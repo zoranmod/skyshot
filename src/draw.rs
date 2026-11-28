@@ -94,8 +94,15 @@ pub enum Mark {
     Blur { l: f32, t: f32, r: f32, b: f32 },
     /// The outline of a rectangle.
     Rect { l: f32, t: f32, r: f32, b: f32, color: u32, width: f32 },
+    /// A numbered step: a filled circle of radius `r` around (x, y) with `n` in it.
+    Step { x: f32, y: f32, n: u32, color: u32, r: f32 },
     /// A line of text with its top-left corner at (x, y), `px` pixels high.
     Text { x: f32, y: f32, text: String, color: u32, px: f32 },
+}
+
+/// The radius of a numbered step for a size setting (1 to 30) at a display scaling.
+pub fn step_r(size: f32, scale: f32) -> f32 {
+    ((9.0 + size * 0.9) * scale).round()
 }
 
 /// How high typed text is for a size setting (1 to 30) at a display scaling.
@@ -113,6 +120,7 @@ impl Mark {
                 let (w, h) = crate::text::measure_px(text, *px);
                 (*x, *y, x + w as f32, y + h as f32)
             }
+            Mark::Step { x, y, r, .. } => (x - r, y - r, x + r, y + r),
         }
     }
 
@@ -146,7 +154,7 @@ impl Mark {
         match self {
             Mark::Arrow(a) => vec![(a.x1, a.y1), (a.x2, a.y2)],
             Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)],
-            Mark::Text { .. } => Vec::new(),
+            Mark::Text { .. } | Mark::Step { .. } => Vec::new(),
         }
     }
 
@@ -164,7 +172,7 @@ impl Mark {
                 *t += dy;
                 *b += dy;
             }
-            Mark::Text { x, y, .. } => {
+            Mark::Text { x, y, .. } | Mark::Step { x, y, .. } => {
                 *x += dx;
                 *y += dy;
             }
@@ -196,14 +204,14 @@ impl Mark {
                     *b = y;
                 }
             }
-            Mark::Text { .. } => {}
+            Mark::Text { .. } | Mark::Step { .. } => {}
         }
     }
 
     pub fn set_color(&mut self, c: u32) {
         match self {
             Mark::Arrow(a) => a.color = c,
-            Mark::Rect { color, .. } | Mark::Text { color, .. } => *color = c,
+            Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Step { color, .. } => *color = c,
             Mark::Blur { .. } => {}
         }
     }
@@ -214,6 +222,7 @@ impl Mark {
             Mark::Arrow(a) => a.width = size * scale,
             Mark::Rect { width, .. } => *width = size * scale,
             Mark::Text { px, .. } => *px = text_px(size, scale),
+            Mark::Step { r, .. } => *r = step_r(size, scale),
             Mark::Blur { .. } => {}
         }
     }
@@ -240,6 +249,19 @@ pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
                 let stroke = Stroke { width: sw, line_join: LineJoin::Miter, ..Default::default() };
                 pm.stroke_path(&p, &paint(*color, 255), &stroke, Transform::identity(), None);
             }
+        }
+        Mark::Step { x, y, n, color, r } => {
+            // The number is white, or dark on a light colour, and sits in the middle.
+            let (cx, cy) = (x - ox, y - oy);
+            fill_circle(pm, cx, cy, *r, *color, 255);
+            stroke_circle(pm, cx, cy, *r - 0.5, 1.0, 0x000000, 40);
+            let luma = ((color >> 16) & 0xff) * 3 + ((color >> 8) & 0xff) * 6 + (color & 0xff);
+            let ink = if luma > 1700 { 0x15181d } else { 0xffffff };
+            let label = n.to_string();
+            let px = (r * if *n > 9 { 1.0 } else { 1.2 }).round();
+            let (tw, th) = crate::text::measure_px(&label, px);
+            let (w, h) = (pm.width() as i32, pm.height() as i32);
+            crate::text::draw_px(pm.data_mut(), w, h, (cx - tw as f32 / 2.0).round() as i32, (cy - th as f32 / 2.0).round() as i32, &label, px, ink);
         }
         Mark::Text { x, y, text, color, px } => {
             let (w, h) = (pm.width() as i32, pm.height() as i32);
@@ -302,6 +324,8 @@ pub enum Icon {
     Trash,
     Check,
     Info,
+    Step,
+    Scroll,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -468,6 +492,27 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.line_to(6.3, 16.0);
             pb.line_to(13.7, 16.0);
             pb.line_to(14.5, 6.0);
+        }
+        Icon::Step => {
+            // a circle with a 1 in it
+            pb.push_circle(10.0, 10.0, 7.0);
+            pb.move_to(8.6, 8.0);
+            pb.line_to(10.4, 6.8);
+            pb.line_to(10.4, 13.4);
+        }
+        Icon::Scroll => {
+            // a page with an arrow running down past its lower edge
+            pb.move_to(5.0, 12.5);
+            pb.line_to(5.0, 4.5);
+            pb.quad_to(5.0, 3.0, 6.5, 3.0);
+            pb.line_to(13.5, 3.0);
+            pb.quad_to(15.0, 3.0, 15.0, 4.5);
+            pb.line_to(15.0, 12.5);
+            pb.move_to(10.0, 7.0);
+            pb.line_to(10.0, 17.0);
+            pb.move_to(7.0, 14.0);
+            pb.line_to(10.0, 17.0);
+            pb.line_to(13.0, 14.0);
         }
         Icon::Check => {
             pb.move_to(4.5, 10.5);

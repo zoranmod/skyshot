@@ -10,6 +10,7 @@ mod icon;
 mod output;
 mod overlay;
 mod rec;
+mod scroll;
 mod setup;
 mod text;
 mod toast;
@@ -285,9 +286,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             rec::finished(wp != 0);
             0
         }
+        scroll::WM_SCROLL_DONE => {
+            scroll::finished(wp);
+            0
+        }
         // One-shot mode: quit when the overlay, a recording and the last note are all gone.
         WM_TIMER if wp == 99 => {
-            if !overlay::is_open() && !rec::active() && !toast::is_open() {
+            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() {
                 PostQuitMessage(0);
             }
             0

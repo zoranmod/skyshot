@@ -26,9 +26,10 @@ give Skyshot other shortcuts in its tray panel.
 | | |
 |---|---|
 | **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. |
-| **Mark it up** | Arrow, rectangle, text and blur. A slider (or the mouse wheel) sets the size, a palette the colour. Anything already placed can be selected, moved, reshaped, recoloured or deleted. |
+| **Mark it up** | Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur. A slider (or the mouse wheel) sets the size, a palette the colour. Anything already placed can be selected, moved, reshaped, recoloured or deleted, and it all travels with the frame when you move it. |
 | **Copy or save** | Ctrl+C copies, Ctrl+S saves a lossless PNG as `Screenshot 1.png`, `Screenshot 2.png`, ... in your folder. |
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |
+| **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
 | **Record video** | Ctrl+Print Screen, then drag: recording starts at once. MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. |
 | **Tray panel** | Right-click the feather: shortcuts (click one to change it), where files go, starting with Windows, and more. |
 
@@ -42,6 +43,7 @@ give Skyshot other shortcuts in its tray panel.
 | Ctrl+C, Enter | Copy |
 | Ctrl+S | Save |
 | Ctrl+R / Ctrl+G | Record MP4 / GIF |
+| Ctrl+L | Scrolling capture of a whole page |
 | Ctrl+A | Select the full screen |
 | Ctrl+Z / Delete | Undo / delete the selected mark |
 | Esc | Close |
@@ -67,6 +69,7 @@ and shown with plain Win32. The look follows [Skyfold](https://github.com/zoranm
 - `src/overlay.rs`: the capture overlay, its tools and toolbar
 - `src/flyout.rs`: the tray panel
 - `src/rec.rs`: recording to MP4 (Media Foundation) and GIF
+- `src/scroll.rs`: scrolling capture of a whole page
 - `src/toast.rs`: the small on-screen notes
 - `src/setup.rs`: installing into Program Files and removing again
 - `src/glass.rs`, `src/draw.rs`, `src/text.rs`, `src/icon.rs`: the material, shapes, text and icon

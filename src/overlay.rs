@@ -77,6 +77,7 @@ enum Tool {
     Arrow,
     Rect,
     Text,
+    Step,
     Blur,
 }
 
@@ -85,7 +86,10 @@ enum Btn {
     Arrow,
     Rect,
     Text,
+    Step,
     Blur,
+    /// Captures a whole page by scrolling it.
+    Scroll,
     Color(usize),
     /// The size slider.
     Slider,
@@ -105,7 +109,9 @@ impl Btn {
             Btn::Arrow => "Arrow",
             Btn::Rect => "Rectangle",
             Btn::Text => "Text (click, then type)",
+            Btn::Step => "Numbered step (click to place 1, 2, 3...)",
             Btn::Blur => "Blur an area",
+            Btn::Scroll => "Scrolling capture: the whole page (Ctrl+L)",
             Btn::Color(_) => "Colour",
             Btn::Slider => "Size (drag, or use the mouse wheel)",
             Btn::Undo => "Undo (Ctrl+Z)",
@@ -126,16 +132,18 @@ enum Mi {
     Save,
     Record,
     Gif,
+    Scroll,
     Full,
     Clear,
     Cancel,
 }
 
-const MENU: [(Mi, &str, &str); 7] = [
+const MENU: [(Mi, &str, &str); 8] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),
     (Mi::Record, "Record video", "Ctrl+R"),
     (Mi::Gif, "Record GIF", "Ctrl+G"),
+    (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
     (Mi::Full, "Select full screen", "Ctrl+A"),
     (Mi::Clear, "Clear selection", ""),
     (Mi::Cancel, "Cancel", "Esc"),
@@ -170,6 +178,7 @@ enum Action {
     Save,
     Record,
     Gif,
+    Scroll,
 }
 
 struct Overlay {
@@ -209,6 +218,8 @@ struct Overlay {
     drag_orig: Option<Mark>,
     /// The palette with more colours is open.
     palette: bool,
+    /// The marks as they were when a move of the frame began.
+    move_marks: Vec<Mark>,
 }
 
 thread_local! {
@@ -331,7 +342,7 @@ pub fn selftest(path: &str) {
 }
 
 pub fn open(video: bool) {
-    if is_open() || crate::rec::active() {
+    if is_open() || crate::rec::active() || crate::scroll::active() {
         return;
     }
     let cfg = config::get();
@@ -434,6 +445,7 @@ pub fn open(video: bool) {
             pending: Action::None,
             drag_orig: None,
             palette: false,
+            move_marks: Vec::new(),
         };
         let mut ov = ov;
         ov.compose(ov.bounds());
@@ -575,7 +587,7 @@ fn perform(hwnd: HWND, act: Action) {
             close(hwnd);
             return;
         }
-        Action::Record | Action::Gif => {
+        Action::Record | Action::Gif | Action::Scroll => {
             let rect = OV.with(|o| {
                 o.borrow().as_ref().and_then(|ov| {
                     ov.sel.map(|s| (s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y))
@@ -583,7 +595,11 @@ fn perform(hwnd: HWND, act: Action) {
             });
             let Some((l, t, r, b)) = rect else { return };
             close(hwnd);
-            crate::rec::start(l, t, r, b, act == Action::Gif);
+            if act == Action::Scroll {
+                crate::scroll::start(l, t, r, b);
+            } else {
+                crate::rec::start(l, t, r, b, act == Action::Gif);
+            }
             return;
         }
         _ => {}
@@ -750,12 +766,15 @@ impl Overlay {
                         Action::Save
                     } else if ctrl && k == b'R' as u16 {
                         Action::Record
+                    } else if ctrl && k == b'L' as u16 {
+                        Action::Scroll
                     } else if ctrl && k == b'G' as u16 {
                         Action::Gif
                     } else if k == VK_DELETE && self.selected.is_some() {
                         if let Some(i) = self.selected.take() {
                             if i < self.marks.len() {
                                 self.marks.remove(i);
+                                self.renumber();
                             }
                         }
                         self.refresh();
@@ -898,6 +917,17 @@ impl Overlay {
         self.marks.get(idx)?.handles().iter().position(|(hx, hy)| (hx - x as f32).abs() <= tol && (hy - y as f32).abs() <= tol).map(|w| (idx, w))
     }
 
+    /// Numbers the steps 1, 2, 3 in the order they were placed (after one was removed).
+    fn renumber(&mut self) {
+        let mut next = 1;
+        for m in &mut self.marks {
+            if let Mark::Step { n, .. } = m {
+                *n = next;
+                next += 1;
+            }
+        }
+    }
+
     /// Turns the text being typed into a mark on the picture.
     fn commit_text(&mut self) {
         if let Some((x, y, s)) = self.typing.take() {
@@ -952,6 +982,7 @@ impl Overlay {
             Mi::Save => return Action::Save,
             Mi::Record => return Action::Record,
             Mi::Gif => return Action::Gif,
+            Mi::Scroll => return Action::Scroll,
             Mi::Cancel => return Action::Close,
             Mi::Full => {
                 let (x, y) = self.mouse;
@@ -1001,6 +1032,7 @@ impl Overlay {
                 return match self.tool {
                     Tool::None => IDC_SIZEALL,
                     Tool::Text => IDC_IBEAM,
+                    Tool::Step => IDC_HAND,
                     _ => IDC_CROSS,
                 };
             }
@@ -1093,7 +1125,12 @@ impl Overlay {
             }
             self.selected = None;
             if s.has(x, y) {
-                if self.tool == Tool::Text {
+                if self.tool == Tool::Step {
+                    // One click places the next number.
+                    let n = self.marks.iter().filter(|m| matches!(m, Mark::Step { .. })).count() as u32 + 1;
+                    self.marks.push(Mark::Step { x: x as f32, y: y as f32, n, color: self.color, r: step_r(self.width, self.scale) });
+                    self.selected = Some(self.marks.len() - 1);
+                } else if self.tool == Tool::Text {
                     // (the click marks the middle of the first line's left end)
                     let th = text::measure_px("Ag", self.text_px()).1;
                     self.typing = Some((x, y - th / 2, String::new()));
@@ -1112,6 +1149,8 @@ impl Overlay {
                     });
                     self.drag = Drag::Arrow;
                 } else {
+                    // (what is drawn on the picture travels with the frame)
+                    self.move_marks = self.marks.clone();
                     self.drag = Drag::Move { mx: x, my: y, orig: s };
                 }
                 return Action::None;
@@ -1138,6 +1177,11 @@ impl Overlay {
                 let dx = (x - mx).clamp(bd.l - orig.l, bd.r - orig.r);
                 let dy = (y - my).clamp(bd.t - orig.t, bd.b - orig.b);
                 self.sel = Some(R { l: orig.l + dx, t: orig.t + dy, r: orig.r + dx, b: orig.b + dy });
+                let mut marks = self.move_marks.clone();
+                for m in &mut marks {
+                    m.translate(dx as f32, dy as f32);
+                }
+                self.marks = marks;
             }
             Drag::Resize { mask, orig } => {
                 let mut s = orig;
@@ -1243,7 +1287,9 @@ impl Overlay {
             Btn::Arrow => self.tool = if self.tool == Tool::Arrow { Tool::None } else { Tool::Arrow },
             Btn::Rect => self.tool = if self.tool == Tool::Rect { Tool::None } else { Tool::Rect },
             Btn::Text => self.tool = if self.tool == Tool::Text { Tool::None } else { Tool::Text },
+            Btn::Step => self.tool = if self.tool == Tool::Step { Tool::None } else { Tool::Step },
             Btn::Blur => self.tool = if self.tool == Tool::Blur { Tool::None } else { Tool::Blur },
+            Btn::Scroll => return Action::Scroll,
             // A colour or thickness is for drawing: with no drawing tool on, the arrow comes on.
             // With a mark selected, the colour and the size change that mark. Otherwise they are
             // for what is drawn next, and with no drawing tool on the arrow comes on.
@@ -1308,11 +1354,11 @@ impl Overlay {
         let sep = self.px(11.0);
         let gap = self.px(10.0);
         let groups: [&[Btn]; 6] = [
-            &[Btn::Arrow, Btn::Rect, Btn::Text, Btn::Blur],
+            &[Btn::Arrow, Btn::Rect, Btn::Text, Btn::Step, Btn::Blur],
             &[Btn::Color(0), Btn::Color(1), Btn::Color(2), Btn::Color(3), Btn::Color(4), Btn::Color(5), Btn::Palette],
             &[Btn::Slider],
             &[Btn::Undo],
-            &[Btn::Copy, Btn::Save, Btn::Record, Btn::Gif],
+            &[Btn::Copy, Btn::Save, Btn::Scroll, Btn::Record, Btn::Gif],
             &[Btn::Close],
         ];
         let mut rel: Vec<(Btn, i32, i32)> = Vec::new();
@@ -1589,11 +1635,12 @@ impl Overlay {
                         Btn::Arrow => self.tool == Tool::Arrow,
                         Btn::Rect => self.tool == Tool::Rect,
                         Btn::Text => self.tool == Tool::Text,
+                        Btn::Step => self.tool == Tool::Step,
                         Btn::Blur => self.tool == Tool::Blur,
                         _ => false,
                     };
                     let main = *b == Btn::Record && self.video;
-                    let is_tool = matches!(b, Btn::Arrow | Btn::Rect | Btn::Text | Btn::Blur);
+                    let is_tool = matches!(b, Btn::Arrow | Btn::Rect | Btn::Text | Btn::Step | Btn::Blur);
                     if active && is_tool {
                         // (the accent marks the tool; a chosen width gets a quiet layer)
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, ACCENT, 64);
@@ -1612,6 +1659,8 @@ impl Overlay {
                     match b {
                         Btn::Arrow => draw_icon(&mut pm, Icon::Arrow, cx, cy, isz, fg),
                         Btn::Blur => draw_icon(&mut pm, Icon::Blur, cx, cy, isz, fg),
+                        Btn::Step => draw_icon(&mut pm, Icon::Step, cx, cy, isz, fg),
+                        Btn::Scroll => draw_icon(&mut pm, Icon::Scroll, cx, cy, isz, fg),
                         Btn::Rect => draw_icon(&mut pm, Icon::Rect, cx, cy, isz, fg),
                         Btn::Text => draw_icon(&mut pm, Icon::Text, cx, cy, isz, fg),
                         Btn::Undo => {
