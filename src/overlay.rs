@@ -1669,6 +1669,14 @@ impl Overlay {
             }
             if let Some(wr) = hov {
                 stroke_rrect(&mut pm, wr.l as f32, wr.t as f32, wr.w() as f32, wr.h() as f32, 0.01, (2.0 * sc).round(), ACCENT, 235);
+                // The lit window is only an offer: say what takes it, so a window that fills the
+                // screen is not mistaken for a selection that is already made.
+                let hint = "Click to select this window, or drag to select an area";
+                let (pw, _) = self.pill_size(hint);
+                if wr.w() > pw + self.px(24.0) && wr.h() > self.px(80.0) {
+                    let (tx, ty) = self.pill(&mut pm, hint, (wr.l + wr.r) / 2 - pw / 2, wr.t + self.px(16.0));
+                    labels.push((hint.to_string(), tx, ty, Font::Small, ink()));
+                }
             }
             if let Some(b) = &self.cur_blur {
                 let (l, t, r, bt) = (b.l as f32, b.t as f32, b.r as f32, b.b as f32);
