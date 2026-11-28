@@ -135,11 +135,11 @@ pub fn show(title: &str, detail: &str) {
         let sh = text::measure("Ag", Font::Small, s).1;
         let tx = (o + 54.0 * s).round() as i32;
         if detail.is_empty() {
-            text::draw(buf, lw, lh, tx, (o + H * s / 2.0) as i32 - th / 2, title, Font::Strong, TEXT, 255, s);
+            text::draw(buf, lw, lh, tx, (o + H * s / 2.0) as i32 - th / 2, title, Font::Strong, ink(), 255, s);
         } else {
             let top = (o + (H * s - (th + sh) as f32) / 2.0).round() as i32;
-            text::draw(buf, lw, lh, tx, top, title, Font::Strong, TEXT, 255, s);
-            text::draw(buf, lw, lh, tx, top + th, &detail, Font::Small, MUTED, 255, s);
+            text::draw(buf, lw, lh, tx, top, title, Font::Strong, ink(), 255, s);
+            text::draw(buf, lw, lh, tx, top + th, &detail, Font::Small, muted(), 255, s);
         }
 
         // Longer text stays longer.

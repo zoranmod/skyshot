@@ -2,8 +2,79 @@
 
 use tiny_skia::*;
 
-pub const TEXT: u32 = 0xf3f5f8;
-pub const MUTED: u32 = 0xb3bbc6;
+/// The look of every surface: 0 dark, 1 light, 2 OLED (nearly black). Chosen in the tray panel.
+static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_theme(t: u8) {
+    THEME.store(t.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn theme() -> u8 {
+    THEME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn pick(dark: u32, light: u32, oled: u32) -> u32 {
+    [dark, light, oled][theme() as usize]
+}
+
+/// Text.
+pub fn ink() -> u32 {
+    pick(0xf3f5f8, 0x1a1c21, 0xf5f6f8)
+}
+
+/// Text one step quieter (labels of settings).
+pub fn soft() -> u32 {
+    pick(0xdfe3e9, 0x2a2e35, 0xe3e6ea)
+}
+
+/// Secondary text and quiet icons.
+pub fn muted() -> u32 {
+    pick(0xb3bbc6, 0x566070, 0xb0b7c1)
+}
+
+/// Secondary text under the mouse.
+pub fn muted_hot() -> u32 {
+    pick(0xc5cdd7, 0x394150, 0xc8ced6)
+}
+
+/// The quietest text (version, shortcuts).
+pub fn faint() -> u32 {
+    pick(0x959ca6, 0x6b7480, 0x8e959f)
+}
+
+/// Text and icons that cannot be used right now.
+pub fn dimmed() -> u32 {
+    pick(0x7a8492, 0x9aa2ad, 0x6f7781)
+}
+
+/// The icon of the tool in use, on its accent tile.
+pub fn tool_ink() -> u32 {
+    pick(0xcfe2ff, 0x0b4fae, 0xcfe2ff)
+}
+
+/// The colour of the see-through layers laid over the glass (cards, hover, hairlines): light
+/// on the dark themes, dark on the light one.
+pub fn layer() -> u32 {
+    pick(0xffffff, 0x000000, 0xffffff)
+}
+
+/// How strong such a layer is: a dark layer needs less than a light one to show the same.
+pub fn la(a: u8) -> u8 {
+    if theme() == 1 {
+        ((a as u32 * 6 / 10).max(5)) as u8
+    } else {
+        a
+    }
+}
+
+/// The tint of the glass, and what a panel is filled with where glass is not possible.
+pub fn glass_rgb() -> u32 {
+    pick(0x1e2127, 0xf3f4f7, 0x000000)
+}
+
+pub fn solid_rgb() -> u32 {
+    pick(0x2a2e35, 0xf8f9fb, 0x0b0b0c)
+}
 pub const ACCENT: u32 = 0x4a90ff;
 pub const RED: u32 = 0xff453a;
 

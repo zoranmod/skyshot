@@ -32,6 +32,8 @@ pub struct Config {
     pub last_rect: Option<[i32; 4]>,
     /// Shortcuts for: capture area, full screen to a file, record video.
     pub hotkeys: [Hotkey; 3],
+    /// The look: 0 dark, 1 light, 2 OLED.
+    pub theme: u8,
 }
 
 pub const DEFAULT_HOTKEYS: [Hotkey; 3] =
@@ -49,6 +51,7 @@ impl Default for Config {
             videos_dir: String::new(),
             last_rect: None,
             hotkeys: DEFAULT_HOTKEYS,
+            theme: 0,
         }
     }
 }

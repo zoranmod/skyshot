@@ -31,7 +31,7 @@ give Skyshot other shortcuts in its tray panel.
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |
 | **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
 | **Record video** | Ctrl+Print Screen, then drag: recording starts at once. MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. |
-| **Tray panel** | Right-click the feather: shortcuts (click one to change it), where files go, starting with Windows, and more. |
+| **Tray panel** | Right-click the feather: shortcuts (click one to change it), where files go, starting with Windows, and the theme: Dark, Light or OLED. |
 
 ### Shortcuts
 

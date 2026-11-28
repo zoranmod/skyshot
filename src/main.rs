@@ -314,6 +314,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        draw::set_theme(config::get().theme);
+        // (the test renders can ask for a theme: SKYSHOT_THEME=0, 1 or 2)
+        if let Some(t) = std::env::var("SKYSHOT_THEME").ok().and_then(|v| v.parse().ok()) {
+            draw::set_theme(t);
+        }
 
         // Renders for checking the look: `--selftest file.png`, `--selftest-menu file.png`.
         let args: Vec<String> = std::env::args().collect();

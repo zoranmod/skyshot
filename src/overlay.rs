@@ -1723,10 +1723,10 @@ impl Overlay {
                 let bd = glass::backdrop(pm.as_ref().data(), w, h, lr.l, lr.t, lr.w(), lr.h());
                 glass::panel(&mut pm, bd.as_ref(), lr.l as f32, lr.t as f32, lr.w() as f32, lr.h() as f32, 7.0 * sc, sc * 0.5, 160);
                 let hot = lr.has(self.mouse.0, self.mouse.1) || matches!(self.drag, Drag::Move { .. });
-                draw_icon(&mut pm, Icon::Move, lr.l as f32 + 15.0 * sc, (lr.t + lr.b) as f32 / 2.0, 13.0 * sc, if hot { TEXT } else { MUTED });
+                draw_icon(&mut pm, Icon::Move, lr.l as f32 + 15.0 * sc, (lr.t + lr.b) as f32 / 2.0, 13.0 * sc, if hot { ink() } else { muted() });
                 // Painted right away with its own pill, so the toolbar (and the menu) can cover it.
                 let th = text::measure(&txt, Font::Small, sc).1;
-                text::draw(pm.data_mut(), w as i32, h as i32, lr.l + self.px(27.0), (lr.t + lr.b - th) / 2, &txt, Font::Small, TEXT, 255, sc);
+                text::draw(pm.data_mut(), w as i32, h as i32, lr.l + self.px(27.0), (lr.t + lr.b - th) / 2, &txt, Font::Small, ink(), 255, sc);
             }
 
             if let Some(bar) = self.layout() {
@@ -1736,9 +1736,9 @@ impl Overlay {
                 glass::panel(&mut pm, bd.as_ref(), bx, by, bw, bh, 11.0 * sc, sc, 160);
                 for sp in &bar.seps {
                     if bar.vertical {
-                        fill_rect(&mut pm, bx + 11.0 * sc, *sp as f32, bw - 22.0 * sc, 1.0, 0xffffff, 26);
+                        fill_rect(&mut pm, bx + 11.0 * sc, *sp as f32, bw - 22.0 * sc, 1.0, layer(), la(26));
                     } else {
-                        fill_rect(&mut pm, *sp as f32, by + 11.0 * sc, 1.0, bh - 22.0 * sc, 0xffffff, 26);
+                        fill_rect(&mut pm, *sp as f32, by + 11.0 * sc, 1.0, bh - 22.0 * sc, layer(), la(26));
                     }
                 }
                 // Six dots at the near end: the place to drag the bar by.
@@ -1746,7 +1746,7 @@ impl Overlay {
                     for c in 0..3 {
                         let (along, across) = ((8.0 + a as f32 * 4.5) * sc, (c as f32 - 1.0) * 4.5 * sc);
                         let (gx, gy) = if bar.vertical { (bx + bw / 2.0 + across, by + along) } else { (bx + along, by + bh / 2.0 + across) };
-                        fill_circle(&mut pm, gx, gy, 1.3 * sc, 0xffffff, 110);
+                        fill_circle(&mut pm, gx, gy, 1.3 * sc, layer(), la(110));
                     }
                 }
                 let sliding = matches!(self.drag, Drag::Slider);
@@ -1775,15 +1775,15 @@ impl Overlay {
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, ACCENT, 64);
                         stroke_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 1.0, 0x97c0ff, 90);
                     } else if active {
-                        fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 0xffffff, 28);
+                        fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, layer(), la(28));
                     } else if main {
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, VIDEO, 60);
                         stroke_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 1.0, VIDEO, 110);
                     }
                     if hover == Some(*b) && *b != Btn::Slider {
-                        fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 0xffffff, 20);
+                        fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, layer(), la(20));
                     }
-                    let fg = if active && is_tool { 0xcfe2ff } else { TEXT };
+                    let fg = if active && is_tool { tool_ink() } else { ink() };
                     let isz = 16.5 * sc;
                     match b {
                         Btn::Arrow => draw_icon(&mut pm, Icon::Arrow, cx, cy, isz, fg),
@@ -1793,7 +1793,7 @@ impl Overlay {
                         Btn::Rect => draw_icon(&mut pm, Icon::Rect, cx, cy, isz, fg),
                         Btn::Text => draw_icon(&mut pm, Icon::Text, cx, cy, isz, fg),
                         Btn::Undo => {
-                            let c = if self.marks.is_empty() { 0x7a8492 } else { TEXT };
+                            let c = if self.marks.is_empty() { dimmed() } else { ink() };
                             draw_icon(&mut pm, Icon::Undo, cx, cy, isz, c)
                         }
                         Btn::Copy => draw_icon(&mut pm, Icon::Copy, cx, cy, isz, fg),
@@ -1814,13 +1814,13 @@ impl Overlay {
                                 stroke_circle(&mut pm, cx, cy, 10.4 * sc, 1.5 * sc, self.color, 255);
                             }
                         }
-                        Btn::Close => draw_icon(&mut pm, Icon::Close, cx, cy, isz, 0xc5cad2),
+                        Btn::Close => draw_icon(&mut pm, Icon::Close, cx, cy, isz, muted()),
                         Btn::Color(i) => {
                             let c = COLORS[*i];
                             fill_circle(&mut pm, cx, cy, 6.3 * sc, c, 255);
-                            stroke_circle(&mut pm, cx, cy, 6.3 * sc, 1.0, 0xffffff, 70);
+                            stroke_circle(&mut pm, cx, cy, 6.3 * sc, 1.0, layer(), la(70));
                             if c == self.color {
-                                stroke_circle(&mut pm, cx, cy, 9.2 * sc, 1.5 * sc, TEXT, 255);
+                                stroke_circle(&mut pm, cx, cy, 9.2 * sc, 1.5 * sc, ink(), 255);
                             }
                         }
                         Btn::Slider => {
@@ -1831,13 +1831,13 @@ impl Overlay {
                             let (kx, ky) = if bar.vertical {
                                 let (y0, y1) = (y + pad, y + bh_ - pad);
                                 let ky = y0 + (y1 - y0) * f;
-                                fill_rrect(&mut pm, cx - 2.0 * sc, y0, 4.0 * sc, y1 - y0, 2.0 * sc, 0xffffff, 46);
+                                fill_rrect(&mut pm, cx - 2.0 * sc, y0, 4.0 * sc, y1 - y0, 2.0 * sc, layer(), la(46));
                                 fill_rrect(&mut pm, cx - 2.0 * sc, y0, 4.0 * sc, (ky - y0).max(4.0 * sc), 2.0 * sc, ACCENT, 255);
                                 (cx, ky)
                             } else {
                                 let (x0, x1) = (x + pad, x + bw_ - pad);
                                 let kx = x0 + (x1 - x0) * f;
-                                fill_rrect(&mut pm, x0, cy - 2.0 * sc, x1 - x0, 4.0 * sc, 2.0 * sc, 0xffffff, 46);
+                                fill_rrect(&mut pm, x0, cy - 2.0 * sc, x1 - x0, 4.0 * sc, 2.0 * sc, layer(), la(46));
                                 fill_rrect(&mut pm, x0, cy - 2.0 * sc, (kx - x0).max(4.0 * sc), 4.0 * sc, 2.0 * sc, ACCENT, 255);
                                 (kx, cy)
                             };
@@ -1866,7 +1866,7 @@ impl Overlay {
                         (tx, ty)
                     };
                     let (lx, ly) = self.pill(&mut pm, &txt, tx, ty);
-                    labels.push((txt, lx, ly, Font::Small, TEXT));
+                    labels.push((txt, lx, ly, Font::Small, ink()));
                 }
             }
             if let Some((r, swatches)) = self.palette_layout() {
@@ -1876,10 +1876,10 @@ impl Overlay {
                 for (c, sr) in &swatches {
                     let (x, y, sw_) = (sr.l as f32 + g, sr.t as f32 + g, sr.w() as f32 - 2.0 * g);
                     fill_rrect(&mut pm, x, y, sw_, sw_, 5.0 * sc, *c, 255);
-                    stroke_rrect(&mut pm, x, y, sw_, sw_, 5.0 * sc, 1.0, 0xffffff, 40);
+                    stroke_rrect(&mut pm, x, y, sw_, sw_, 5.0 * sc, 1.0, layer(), la(40));
                     // The colour in use, and the one under the mouse, get a white ring.
                     if *c == self.color || sr.has(self.mouse.0, self.mouse.1) {
-                        stroke_rrect(&mut pm, x - g, y - g, sw_ + 2.0 * g, sw_ + 2.0 * g, 7.0 * sc, (1.5 * sc).max(1.0), 0xffffff, 255);
+                        stroke_rrect(&mut pm, x - g, y - g, sw_ + 2.0 * g, sw_ + 2.0 * g, 7.0 * sc, (1.5 * sc).max(1.0), ink(), 255);
                     }
                 }
             }
@@ -1900,15 +1900,15 @@ impl Overlay {
                     let (_, label, key) = MENU[i];
                     let on = self.menu_enabled(*m);
                     if on && ir.has(self.mouse.0, self.mouse.1) {
-                        fill_rrect(&mut pm, ir.l as f32, ir.t as f32, ir.w() as f32, ir.h() as f32, 6.0 * sc, 0xffffff, 22);
+                        fill_rrect(&mut pm, ir.l as f32, ir.t as f32, ir.w() as f32, ir.h() as f32, 6.0 * sc, layer(), la(22));
                     }
                     if Self::menu_sep(*m) {
-                        fill_rect(&mut pm, (ir.l + self.px(6.0)) as f32, (ir.t - self.px(5.0)) as f32, (ir.w() - self.px(12.0)) as f32, 1.0, 0xffffff, 20);
+                        fill_rect(&mut pm, (ir.l + self.px(6.0)) as f32, (ir.t - self.px(5.0)) as f32, (ir.w() - self.px(12.0)) as f32, 1.0, layer(), la(20));
                     }
-                    labels.push((label.to_string(), ir.l + self.px(11.0), ir.t + (ir.h() - body_h) / 2, Font::Body, if on { TEXT } else { 0x7a8492 }));
+                    labels.push((label.to_string(), ir.l + self.px(11.0), ir.t + (ir.h() - body_h) / 2, Font::Body, if on { ink() } else { dimmed() }));
                     if !key.is_empty() {
                         let kw = text::measure(key, Font::Small, sc).0;
-                        labels.push((key.to_string(), ir.r - self.px(11.0) - kw, ir.t + (ir.h() - small_h) / 2, Font::Small, if on { MUTED } else { 0x6e7682 }));
+                        labels.push((key.to_string(), ir.r - self.px(11.0) - kw, ir.t + (ir.h() - small_h) / 2, Font::Small, if on { muted() } else { dimmed() }));
                     }
                 }
             }

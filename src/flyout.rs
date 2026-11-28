@@ -62,6 +62,7 @@ const TOGGLES: [&str; 4] = [
 ];
 const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
 const FOLD_H: f32 = 48.0;
+const THEMES: [&str; 3] = ["Dark", "Light", "OLED"];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
@@ -73,6 +74,8 @@ enum Item {
     Change(usize),
     /// The shortcut chip of an action: a click changes the shortcut.
     Key(usize),
+    /// One of the three themes.
+    Theme(usize),
     Install,
     Uninstall,
     Quit,
@@ -147,7 +150,12 @@ fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
     for i in 0..TOGGLES.len() {
         v.push((Item::Toggle(i), [P, y + i as f32 * TOG_H, W - 2.0 * P, TOG_H]));
     }
-    y += TOGGLES.len() as f32 * TOG_H + GAP;
+    // (the theme row closes the settings card: Dark, Light, OLED side by side)
+    let ty = y + TOGGLES.len() as f32 * TOG_H;
+    for i in 0..THEMES.len() {
+        v.push((Item::Theme(i), [W - P - 12.0 - (THEMES.len() - i) as f32 * 56.0, ty + 7.0, 56.0, TOG_H - 14.0]));
+    }
+    y += (TOGGLES.len() + 1) as f32 * TOG_H + GAP;
     for i in 0..FOLDERS.len() {
         // (the button first: it lies on its row and must win the hit test)
         v.push((Item::Change(i), [W - P - 10.0 - 68.0, y + i as f32 * FOLD_H + 11.0, 68.0, 26.0]));
@@ -350,6 +358,11 @@ fn click(item: Item) {
                     _ => overlay::open(true),
                 }
             }
+            Item::Theme(i) => {
+                config::update(|c| c.theme = i as u8);
+                set_theme(i as u8);
+                rerender();
+            }
             Item::Toggle(i) => {
                 match i {
                     0 => config::update(|c| c.capture_cursor = !c.capture_cursor),
@@ -525,46 +538,50 @@ impl Flyout {
                 pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
                 pb.close();
                 if let Some(p) = pb.finish() {
-                    pm.fill_path(&p, &paint(0x000000, 34), FillRule::Winding, Transform::identity(), None);
+                    pm.fill_path(&p, &paint(0x000000, la(34)), FillRule::Winding, Transform::identity(), None);
                 }
-                fill_rect(&mut pm, u(0.0) + 1.0, u(y_foot).round(), W * s - 2.0, 1.0, 0xffffff, 20);
+                fill_rect(&mut pm, u(0.0) + 1.0, u(y_foot).round(), W * s - 2.0, 1.0, layer(), la(20));
             }
-            labels.push((concat!("Skyshot ", env!("CARGO_PKG_VERSION")), P + 10.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, 0x959ca6));
+            labels.push((concat!("Skyshot ", env!("CARGO_PKG_VERSION")), P + 10.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
 
             // Header: the logo lines up with the icon tiles, the text with the row text.
             draw_logo(&mut pm, u(P + 6.0), u(P + 6.0), 40.0 * s);
-            labels.push(("Skyshot", P + 52.0, P + 8.0, Font::Title, TEXT));
-            labels.push(("Screenshots and screen recording", P + 52.0, P + 29.0, Font::Small, MUTED));
+            labels.push(("Skyshot", P + 52.0, P + 8.0, Font::Title, ink()));
+            labels.push(("Screenshots and screen recording", P + 52.0, P + 29.0, Font::Small, muted()));
 
             // Cards behind the three groups
             let card = |pm: &mut PixmapMut, y: f32, h: f32| {
                 // Both bounds are rounded together so the fill and its one-pixel edge line up.
                 let top = u(y).round();
                 let height = u(y + h).round() - top;
-                fill_rrect(pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, 0xffffff, 13);
-                stroke_rrect(pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, 1.0, 0xffffff, 20);
+                fill_rrect(pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, layer(), la(13));
+                stroke_rrect(pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, 1.0, layer(), la(20));
             };
             let y_act = P + HEAD;
             let y_tog = y_act + ACTS.len() as f32 * ACT_H + GAP;
-            let y_fold = y_tog + TOGGLES.len() as f32 * TOG_H + GAP;
+            let y_fold = y_tog + (TOGGLES.len() + 1) as f32 * TOG_H + GAP;
             card(&mut pm, y_act, ACTS.len() as f32 * ACT_H);
-            card(&mut pm, y_tog, TOGGLES.len() as f32 * TOG_H);
+            card(&mut pm, y_tog, (TOGGLES.len() + 1) as f32 * TOG_H);
             card(&mut pm, y_fold, FOLDERS.len() as f32 * FOLD_H);
+            // The theme row: its label, and the track the three segments lie on.
+            let y_theme = y_tog + TOGGLES.len() as f32 * TOG_H;
+            labels.push(("Theme", P + 12.0, y_theme + (TOG_H - th(Font::Body)) / 2.0, Font::Body, soft()));
+            fill_rrect(&mut pm, u(W - P - 12.0 - THEMES.len() as f32 * 56.0 - 2.0), u(y_theme + 5.0), (THEMES.len() as f32 * 56.0 + 4.0) * s, (TOG_H - 10.0) * s, 8.0 * s, layer(), la(18));
             for i in 1..ACTS.len() {
-                fill_rect(&mut pm, u(P + 52.0), u(y_act + i as f32 * ACT_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, 0xffffff, 16);
+                fill_rect(&mut pm, u(P + 52.0), u(y_act + i as f32 * ACT_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
             }
-            for i in 1..TOGGLES.len() {
-                fill_rect(&mut pm, u(P + 12.0), u(y_tog + i as f32 * TOG_H).round(), (W - 2.0 * P - 24.0) * s, 1.0, 0xffffff, 16);
+            for i in 1..=TOGGLES.len() {
+                fill_rect(&mut pm, u(P + 12.0), u(y_tog + i as f32 * TOG_H).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(16));
             }
             for i in 1..FOLDERS.len() {
-                fill_rect(&mut pm, u(P + 52.0), u(y_fold + i as f32 * FOLD_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, 0xffffff, 16);
+                fill_rect(&mut pm, u(P + 52.0), u(y_fold + i as f32 * FOLD_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
             }
 
             for (item, r) in &items {
                 let [x, y, w, h] = *r;
                 let hot = hover == Some(*item);
                 if hot && matches!(item, Item::Act(_) | Item::Toggle(_) | Item::Folder(_)) {
-                    fill_rrect(&mut pm, u(x + 2.0), u(y + 2.0), (w - 4.0) * s, (h - 4.0) * s, 8.0 * s, 0xffffff, 20);
+                    fill_rrect(&mut pm, u(x + 2.0), u(y + 2.0), (w - 4.0) * s, (h - 4.0) * s, 8.0 * s, layer(), la(20));
                 }
                 match item {
                     Item::Act(i) => {
@@ -573,65 +590,75 @@ impl Flyout {
                         fill_rrect(&mut pm, u(x + 10.0), u(y + 11.0), 32.0 * s, 32.0 * s, 8.0 * s, tint, 46);
                         stroke_rrect(&mut pm, u(x + 10.0), u(y + 11.0), 32.0 * s, 32.0 * s, 8.0 * s, 1.0, tint, 60);
                         draw_icon(&mut pm, icon, u(x + 26.0), u(y + 27.0), 18.0 * s, tint);
-                        labels.push((title, x + 52.0, y + 9.0, Font::Strong, TEXT));
-                        labels.push((sub, x + 52.0, y + 29.0, Font::Small, if hot { 0xc5cdd7 } else { MUTED }));
+                        labels.push((title, x + 52.0, y + 9.0, Font::Strong, ink()));
+                        labels.push((sub, x + 52.0, y + 29.0, Font::Small, if hot { muted_hot() } else { muted() }));
                     }
                     Item::Key(i) => {
                         // The shortcut as a quiet chip; a click on it waits for new keys.
                         let waiting = capturing() == Some(*i);
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 0xffffff, if hot || waiting { 36 } else { 16 });
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(if hot || waiting { 36 } else { 16 }));
                         if waiting {
                             stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 1.0, ACCENT, 255);
                         }
-                        labels.push((keys[*i].as_str(), x + 7.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting || hot { TEXT } else { MUTED }));
+                        labels.push((keys[*i].as_str(), x + 7.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting || hot { ink() } else { muted() }));
                     }
                     Item::Install => {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, if hot { 120 } else { 80 });
                         stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, 0x97c0ff, 90);
                         let lw_ = tw("Install", Font::Small);
                         let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
-                        draw_icon(&mut pm, Icon::Install, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, TEXT);
-                        labels.push(("Install", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, TEXT));
+                        draw_icon(&mut pm, Icon::Install, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, ink());
+                        labels.push(("Install", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                     }
                     Item::Uninstall => {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, if hot { 36 } else { 18 });
-                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, 0xffffff, 20);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
                         let lw_ = tw("Uninstall", Font::Small);
                         let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
-                        draw_icon(&mut pm, Icon::Trash, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, MUTED);
-                        labels.push(("Uninstall", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, TEXT));
+                        draw_icon(&mut pm, Icon::Trash, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, muted());
+                        labels.push(("Uninstall", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                    }
+                    Item::Theme(i) => {
+                        // The theme in use is a raised segment in the accent colour.
+                        let on = theme() as usize == *i;
+                        if on {
+                            fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
+                        } else if hot {
+                            fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(26));
+                        }
+                        labels.push((THEMES[*i], x + (w - tw(THEMES[*i], Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { 0xffffff } else { soft() }));
                     }
                     Item::Toggle(i) => {
-                        labels.push((TOGGLES[*i], x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, 0xdfe3e9));
+                        labels.push((TOGGLES[*i], x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                         let (sw, sh) = (36.0, 20.0);
                         let (sx, sy) = (x + w - 12.0 - sw, y + (h - sh) / 2.0);
                         if on[*i] {
                             fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
                             fill_circle(&mut pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
                         } else {
-                            fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 0xffffff, 30);
-                            stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, 0xffffff, 36);
-                            fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, 0xc9cfd8, 255);
+                            fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+                            stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
+                            fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
                         }
                     }
                     Item::Folder(i) => {
                         let (title, icon) = FOLDERS[*i];
-                        draw_icon(&mut pm, icon, u(x + 26.0), u(y + h / 2.0), 18.0 * s, MUTED);
-                        labels.push((title, x + 52.0, y + 7.0, Font::Body, 0xdfe3e9));
-                        labels.push((paths[*i].as_str(), x + 52.0, y + 26.0, Font::Small, if hot { 0xc5cdd7 } else { MUTED }));
+                        draw_icon(&mut pm, icon, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
+                        labels.push((title, x + 52.0, y + 7.0, Font::Body, soft()));
+                        labels.push((paths[*i].as_str(), x + 52.0, y + 26.0, Font::Small, if hot { muted_hot() } else { muted() }));
                     }
                     Item::Change(_) => {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 0xffffff, if hot { 36 } else { 18 });
-                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, 0xffffff, 22);
-                        labels.push(("Change", x + (w - tw("Change", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, TEXT));
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(22));
+                        labels.push(("Change", x + (w - tw("Change", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                     }
                     Item::Quit => {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, if hot { 36 } else { 18 });
-                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, 0xffffff, 20);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
                         let lw_ = tw("Quit", Font::Small);
                         let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
-                        draw_icon(&mut pm, Icon::Power, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, MUTED);
-                        labels.push(("Quit", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, TEXT));
+                        draw_icon(&mut pm, Icon::Power, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, muted());
+                        labels.push(("Quit", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                     }
                 }
             }

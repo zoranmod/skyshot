@@ -331,8 +331,8 @@ impl Rec {
                 let f = 1.0 - i as f32 / 9.0;
                 fill_rrect(&mut pm, u(0.0) - g, u(0.0) - g + 3.0 * s, PW * s + 2.0 * g, PH * s + 2.0 * g, PH * s / 2.0 + g, 0x000000, (16.0 * f * f).round().max(1.0) as u8);
             }
-            fill_rrect(&mut pm, u(0.0), u(0.0), PW * s, PH * s, PH * s / 2.0, 0x1e2127, 238);
-            stroke_rrect(&mut pm, u(0.0), u(0.0), PW * s, PH * s, PH * s / 2.0, 1.0, 0xffffff, 40);
+            fill_rrect(&mut pm, u(0.0), u(0.0), PW * s, PH * s, PH * s / 2.0, glass_rgb(), 240);
+            stroke_rrect(&mut pm, u(0.0), u(0.0), PW * s, PH * s, PH * s / 2.0, 1.0, layer(), la(40));
             if !stopping {
                 // A blinking red dot while it records, a steady amber one while it is paused.
                 if paused {
@@ -341,8 +341,8 @@ impl Rec {
                     fill_circle(&mut pm, u(20.0), u(PH / 2.0), 5.0 * s, RED, if blink { 255 } else { 90 });
                 }
                 let (cx, cy) = (u(PW - 54.0), u(PH / 2.0));
-                fill_circle(&mut pm, cx, cy, 14.0 * s, 0xffffff, if hover == Some(Button::Pause) { 60 } else { 32 });
-                draw_icon(&mut pm, if paused { Icon::Play } else { Icon::Pause }, cx, cy, 17.0 * s, 0xffffff);
+                fill_circle(&mut pm, cx, cy, 14.0 * s, layer(), la(if hover == Some(Button::Pause) { 60 } else { 32 }));
+                draw_icon(&mut pm, if paused { Icon::Play } else { Icon::Pause }, cx, cy, 17.0 * s, ink());
                 let (cx, cy) = (u(PW - 20.0), u(PH / 2.0));
                 fill_circle(&mut pm, cx, cy, 14.0 * s, RED, if hover == Some(Button::Stop) { 255 } else { 215 });
                 draw_icon(&mut pm, Icon::Stop, cx, cy, 17.0 * s, 0xffffff);
@@ -352,7 +352,7 @@ impl Rec {
         let o = (PM * s).round();
         // "Saving…" sits in the middle; the time sits beside the red dot.
         let tx = if stopping { o + (PW * s - tw as f32) / 2.0 } else { o + 34.0 * s };
-        text::draw(buf, lw, lh, tx.round() as i32, (o + PH * s / 2.0).round() as i32 - th / 2, &label, Font::Strong, TEXT, 255, s);
+        text::draw(buf, lw, lh, tx.round() as i32, (o + PH * s / 2.0).round() as i32 - th / 2, &label, Font::Strong, ink(), 255, s);
         if !self.pill.is_null() {
             self.layer.present(self.pill, self.pos.0, self.pos.1, 255);
         }

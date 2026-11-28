@@ -100,13 +100,16 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
             let d = bd.data();
             let n = (d.len() / 4).max(1) as u32;
             let lum = d.as_chunks::<4>().0.iter().map(|p| (p[0] as u32 + p[1] as u32 * 2 + p[2] as u32) / 4).sum::<u32>() / n;
-            let tint = tint as u32 + (200u32.saturating_sub(tint as u32)) * lum / 255;
-            pm.fill_path(&path, &paint(0x1e2127, tint as u8), FillRule::Winding, Transform::identity(), None);
+            // (the light theme does the opposite: denser over a dark page; OLED starts denser)
+            let tint = tint as u32 + if theme() == 2 { 55 } else { 0 };
+            let lum = if theme() == 1 { 255 - lum } else { lum };
+            let tint = (tint + (215u32.saturating_sub(tint)) * lum / 255).min(240);
+            pm.fill_path(&path, &paint(glass_rgb(), tint as u8), FillRule::Winding, Transform::identity(), None);
         }
-        None => pm.fill_path(&path, &paint(0x2a2e35, 255), FillRule::Winding, Transform::identity(), None),
+        None => pm.fill_path(&path, &paint(solid_rgb(), 255), FillRule::Winding, Transform::identity(), None),
     }
     // One hairline of one physical pixel, which also follows the rounded corners.
-    stroke_rrect(pm, x, y, w, h, r, 1.0, 0xffffff, 30);
+    stroke_rrect(pm, x, y, w, h, r, 1.0, layer(), la(30));
 }
 
 /// Blurs what is already drawn inside the rectangle (the blur tool).
