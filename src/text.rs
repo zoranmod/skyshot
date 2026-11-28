@@ -117,6 +117,7 @@ unsafe fn draw_with(tr: &Tr, font: HFONT, buf: &mut [u8], bw: i32, bh: i32, x: i
     TextOutW(tr.dc, 0, 0, w.as_ptr(), w.len() as i32);
     GdiFlush();
     let (r, g, b) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+    let light_ink = r * 3 + g * 6 + b > 1275;
     for j in 0..th {
         let dy = y + j;
         if dy < 0 || dy >= bh {
@@ -131,9 +132,14 @@ unsafe fn draw_with(tr: &Tr, font: HFONT, buf: &mut [u8], bw: i32, bh: i32, x: i
             if cov == 0 {
                 continue;
             }
-            // Light text on dark glass looks thin when blended as is; lift the soft edges
-            // a little (about gamma 0.8) so the strokes keep their weight.
-            let cov = 255 - (255 - cov) * (255 - cov) / 255 * 3 / 10 - (255 - cov) * 7 / 10;
+            // Blended as is, light text on a dark ground comes out thin and dark text on a
+            // light ground comes out heavy. So the soft edges are lifted a little for light
+            // text and pulled back for dark text, and both keep the weight of the font.
+            let cov = if light_ink {
+                255 - (255 - cov) * (255 - cov) / 255 * 3 / 10 - (255 - cov) * 7 / 10
+            } else {
+                cov * 55 / 100 + cov * cov / 255 * 45 / 100
+            };
             let a = cov * alpha as u32 / 255;
             let inv = 255 - a;
             let d = &mut buf[((dy * bw + dx) * 4) as usize..((dy * bw + dx) * 4 + 4) as usize];

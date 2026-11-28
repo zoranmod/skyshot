@@ -100,10 +100,14 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
             let d = bd.data();
             let n = (d.len() / 4).max(1) as u32;
             let lum = d.as_chunks::<4>().0.iter().map(|p| (p[0] as u32 + p[1] as u32 * 2 + p[2] as u32) / 4).sum::<u32>() / n;
-            // (the light theme does the opposite: denser over a dark page; OLED starts denser)
-            let tint = tint as u32 + if theme() == 2 { 55 } else { 0 };
+            // (the light theme does the opposite: denser over a dark page)
             let lum = if theme() == 1 { 255 - lum } else { lum };
-            let tint = (tint + (215u32.saturating_sub(tint)) * lum / 255).min(240);
+            let tint = if theme() == 2 {
+                // OLED is black glass: only a trace of what is behind shows, on any page.
+                238 + 10 * lum / 255
+            } else {
+                (tint as u32 + (215u32.saturating_sub(tint as u32)) * lum / 255).min(240)
+            };
             pm.fill_path(&path, &paint(glass_rgb(), tint as u8), FillRule::Winding, Transform::identity(), None);
         }
         None => pm.fill_path(&path, &paint(solid_rgb(), 255), FillRule::Winding, Transform::identity(), None),
