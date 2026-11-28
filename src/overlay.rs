@@ -152,7 +152,10 @@ const MENU: [(Mi, &str, &str); 8] = [
 struct Bar {
     rect: R,
     items: Vec<(Btn, R)>,
+    /// Where the separators are, along the bar.
     seps: Vec<i32>,
+    /// The bar stands upright beside the selection.
+    vertical: bool,
 }
 
 enum Drag {
@@ -222,9 +225,10 @@ struct Overlay {
     palette: bool,
     /// The marks as they were when a move of the frame began.
     move_marks: Vec<Mark>,
-    /// Where the toolbar was dragged to by hand (its top-left corner); None is its own place.
+    /// Where the toolbar was dragged to by hand (its top-left corner, and whether it stood
+    /// upright); None is its own place.
     /// Every capture starts with None.
-    bar_pos: Option<(i32, i32)>,
+    bar_pos: Option<(i32, i32, bool)>,
 }
 
 thread_local! {
@@ -958,11 +962,20 @@ impl Overlay {
         let (w, h) = (PALETTE_COLS * cell + 2 * pad, rows * cell + 2 * pad);
         let m = self.monitor_of(bar.rect);
         let e = self.px(8.0);
-        let x = ((anchor.l + anchor.r) / 2 - w / 2).min(m.r - w - e).max(m.l + e);
-        let mut y = bar.rect.t - self.px(10.0) - h;
-        if y < m.t + e {
-            y = bar.rect.b + self.px(10.0);
-        }
+        let (x, y) = if bar.vertical {
+            let mut x = bar.rect.r + self.px(10.0);
+            if x + w > m.r - e {
+                x = bar.rect.l - self.px(10.0) - w;
+            }
+            (x, ((anchor.t + anchor.b) / 2 - h / 2).min(m.b - h - e).max(m.t + e))
+        } else {
+            let x = ((anchor.l + anchor.r) / 2 - w / 2).min(m.r - w - e).max(m.l + e);
+            let mut y = bar.rect.t - self.px(10.0) - h;
+            if y < m.t + e {
+                y = bar.rect.b + self.px(10.0);
+            }
+            (x, y)
+        };
         let swatches = colors
             .into_iter()
             .enumerate()
@@ -1219,12 +1232,20 @@ impl Overlay {
                     a.y2 = y.clamp(s.t, s.b) as f32;
                 }
             }
-            Drag::Bar { dx, dy } => self.bar_pos = Some((x - dx, y - dy)),
+            Drag::Bar { dx, dy } => {
+                let vertical = self.layout().map(|b| b.vertical).unwrap_or(false);
+                self.bar_pos = Some((x - dx, y - dy, vertical));
+            }
             Drag::Slider => {
                 if let Some(r) = self.layout().and_then(|b| b.items.into_iter().find(|(b, _)| *b == Btn::Slider).map(|(_, r)| r)) {
                     let pad = self.px(10.0);
-                    let f = ((x - r.l - pad) as f32 / (r.w() - 2 * pad).max(1) as f32).clamp(0.0, 1.0);
-                    self.set_size((1.0 + f * (SIZE_MAX - 1.0)).round());
+                    // (lying down it grows to the right, standing up it grows downwards)
+                    let f = if r.h() > r.w() {
+                        (y - r.t - pad) as f32 / (r.h() - 2 * pad).max(1) as f32
+                    } else {
+                        (x - r.l - pad) as f32 / (r.w() - 2 * pad).max(1) as f32
+                    };
+                    self.set_size((1.0 + f.clamp(0.0, 1.0) * (SIZE_MAX - 1.0)).round());
                 }
             }
             Drag::Mark { idx, mx, my } => {
@@ -1353,6 +1374,13 @@ impl Overlay {
         }
     }
 
+    /// The toolbar and where it goes.
+    ///
+    /// It lies under the selection, or above it when there is no room below. When the selection
+    /// leaves no room above or below, the bar stands upright beside it instead: on the right, or
+    /// on the left when the selection reaches the right edge of the screen. Only when no side
+    /// has room does it lie inside the selection, at the bottom. Dragged by hand, it stays where
+    /// it was put, in the direction it had.
     fn layout(&self) -> Option<Bar> {
         let sel = self.sel?;
         if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
@@ -1371,9 +1399,10 @@ impl Overlay {
             &[Btn::Copy, Btn::Save, Btn::Scroll, Btn::Record, Btn::Gif],
             &[Btn::Close],
         ];
+        // Along the bar: every button's offset and length, and the offsets of the separators.
         let mut rel: Vec<(Btn, i32, i32)> = Vec::new();
         let mut seps_rel = Vec::new();
-        // (room at the left end for the grip the bar is dragged by)
+        // (room at the near end for the grip the bar is dragged by)
         let mut x = pad + self.px(14.0);
         for (gi, g) in groups.iter().enumerate() {
             if gi > 0 {
@@ -1390,44 +1419,57 @@ impl Overlay {
                 x += w;
             }
         }
-        let bw = x + pad;
-        let bh = bs + 2 * pad;
+        let long = x + pad;
+        let thick = bs + 2 * pad;
 
         let m = self.monitor_of(sel);
         let edge = self.px(8.0);
-        let (bx, by) = match self.bar_pos {
-            // Dragged somewhere by hand: it stays there (inside the screen) until the next capture.
-            Some((x, y)) => {
+        let (bx, by, vertical) = match self.bar_pos {
+            Some((x, y, vertical)) => {
                 let b = self.bounds();
-                (x.min(b.r - bw).max(b.l), y.min(b.b - bh).max(b.t))
+                let (w, h) = if vertical { (thick, long) } else { (long, thick) };
+                (x.min(b.r - w).max(b.l), y.min(b.b - h).max(b.t), vertical)
             }
             None => {
-                // Under the selection with their right edges in line. Where that does not fit it
-                // changes sides: lined up with the left edge when it would run off the left of
-                // the screen, above the selection when there is no room under it, and only inside
-                // the selection when there is no room above either.
-                let mut bx = sel.r - bw;
-                if bx < m.l + edge {
-                    bx = sel.l;
+                // Lying down: right edges in line, or left edges when that would run off the
+                // left of the screen.
+                let mut hx = sel.r - long;
+                if hx < m.l + edge {
+                    hx = sel.l;
                 }
-                let bx = bx.min(m.r - bw - edge).max(m.l + edge);
-                let mut by = sel.b + gap;
-                if by + bh > m.b - edge {
-                    by = sel.t - gap - bh;
-                    if by < m.t + edge {
-                        by = sel.b - gap - bh;
-                    }
+                let hx = hx.min(m.r - long - edge).max(m.l + edge);
+                // Standing up: tops in line, kept on the screen.
+                let vy = sel.t.min(m.b - long - edge).max(m.t + edge);
+                let fits_upright = long + 2 * edge <= m.b - m.t;
+                if sel.b + gap + thick <= m.b - edge {
+                    (hx, sel.b + gap, false)
+                } else if sel.t - gap - thick >= m.t + edge {
+                    (hx, sel.t - gap - thick, false)
+                } else if fits_upright && sel.r + gap + thick <= m.r - edge {
+                    (sel.r + gap, vy, true)
+                } else if fits_upright && sel.l - gap - thick >= m.l + edge {
+                    (sel.l - gap - thick, vy, true)
+                } else {
+                    (hx, sel.b - gap - thick, false)
                 }
-                (bx, by)
             }
         };
+        let (bw, bh) = if vertical { (thick, long) } else { (long, thick) };
         Some(Bar {
             rect: R { l: bx, t: by, r: bx + bw, b: by + bh },
             items: rel
                 .into_iter()
-                .map(|(b, rx, w)| (b, R { l: bx + rx, t: by + pad, r: bx + rx + w, b: by + pad + bs }))
+                .map(|(b, at, len)| {
+                    let r = if vertical {
+                        R { l: bx + pad, t: by + at, r: bx + pad + bs, b: by + at + len }
+                    } else {
+                        R { l: bx + at, t: by + pad, r: bx + at + len, b: by + pad + bs }
+                    };
+                    (b, r)
+                })
                 .collect(),
-            seps: seps_rel.into_iter().map(|v| bx + v).collect(),
+            seps: seps_rel.into_iter().map(|v| if vertical { by + v } else { bx + v }).collect(),
+            vertical,
         })
     }
 
@@ -1479,7 +1521,8 @@ impl Overlay {
             add(hv, self.px(6.0));
         }
         if let Some(bar) = self.layout() {
-            add(bar.rect, self.px(110.0)); // its shadow, and the tooltip under it
+            // its shadow and its tooltip: under a lying bar, beside a standing one (and wide)
+            add(bar.rect, self.px(if bar.vertical { 380.0 } else { 110.0 }));
         }
         if let Some((r, _)) = self.menu_layout() {
             add(r, self.px(50.0));
@@ -1646,13 +1689,19 @@ impl Overlay {
                 let (bx, by, bw, bh) = (r.l as f32, r.t as f32, r.w() as f32, r.h() as f32);
                 let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
                 glass::panel(&mut pm, bd.as_ref(), bx, by, bw, bh, 11.0 * sc, sc, 160);
-                for sx in &bar.seps {
-                    fill_rect(&mut pm, *sx as f32, by + 11.0 * sc, 1.0, bh - 22.0 * sc, 0xffffff, 26);
+                for sp in &bar.seps {
+                    if bar.vertical {
+                        fill_rect(&mut pm, bx + 11.0 * sc, *sp as f32, bw - 22.0 * sc, 1.0, 0xffffff, 26);
+                    } else {
+                        fill_rect(&mut pm, *sp as f32, by + 11.0 * sc, 1.0, bh - 22.0 * sc, 0xffffff, 26);
+                    }
                 }
-                // Six dots at the left end: the place to drag the bar by.
-                for col in 0..2 {
-                    for row in 0..3 {
-                        fill_circle(&mut pm, bx + (9.0 + col as f32 * 5.0) * sc, by + bh / 2.0 + (row as f32 - 1.0) * 5.0 * sc, 1.3 * sc, 0xffffff, 110);
+                // Six dots at the near end: the place to drag the bar by.
+                for a in 0..2 {
+                    for c in 0..3 {
+                        let (along, across) = ((9.0 + a as f32 * 5.0) * sc, (c as f32 - 1.0) * 5.0 * sc);
+                        let (gx, gy) = if bar.vertical { (bx + bw / 2.0 + across, by + along) } else { (bx + along, by + bh / 2.0 + across) };
+                        fill_circle(&mut pm, gx, gy, 1.3 * sc, 0xffffff, 110);
                     }
                 }
                 let sliding = matches!(self.drag, Drag::Slider);
@@ -1732,14 +1781,23 @@ impl Overlay {
                         Btn::Slider => {
                             // A track that fills up to the knob; the knob grows a little with the size.
                             let pad = 10.0 * sc;
-                            let (x0, x1) = (x + pad, x + bw_ - pad);
                             let f = (self.width - 1.0) / (SIZE_MAX - 1.0);
-                            let kx = x0 + (x1 - x0) * f;
-                            fill_rrect(&mut pm, x0, cy - 2.0 * sc, x1 - x0, 4.0 * sc, 2.0 * sc, 0xffffff, 46);
-                            fill_rrect(&mut pm, x0, cy - 2.0 * sc, (kx - x0).max(4.0 * sc), 4.0 * sc, 2.0 * sc, ACCENT, 255);
                             let kr = (5.5 + 3.0 * f) * sc;
-                            fill_circle(&mut pm, kx, cy, kr + 1.0, 0x000000, 70);
-                            fill_circle(&mut pm, kx, cy, kr, 0xffffff, 255);
+                            let (kx, ky) = if bar.vertical {
+                                let (y0, y1) = (y + pad, y + bh_ - pad);
+                                let ky = y0 + (y1 - y0) * f;
+                                fill_rrect(&mut pm, cx - 2.0 * sc, y0, 4.0 * sc, y1 - y0, 2.0 * sc, 0xffffff, 46);
+                                fill_rrect(&mut pm, cx - 2.0 * sc, y0, 4.0 * sc, (ky - y0).max(4.0 * sc), 2.0 * sc, ACCENT, 255);
+                                (cx, ky)
+                            } else {
+                                let (x0, x1) = (x + pad, x + bw_ - pad);
+                                let kx = x0 + (x1 - x0) * f;
+                                fill_rrect(&mut pm, x0, cy - 2.0 * sc, x1 - x0, 4.0 * sc, 2.0 * sc, 0xffffff, 46);
+                                fill_rrect(&mut pm, x0, cy - 2.0 * sc, (kx - x0).max(4.0 * sc), 4.0 * sc, 2.0 * sc, ACCENT, 255);
+                                (kx, cy)
+                            };
+                            fill_circle(&mut pm, kx, ky, kr + 1.0, 0x000000, 70);
+                            fill_circle(&mut pm, kx, ky, kr, 0xffffff, 255);
                         }
                     }
                 }
@@ -1748,11 +1806,20 @@ impl Overlay {
                     let (pw, ph) = self.pill_size(&txt);
                     let br = bar.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r).unwrap_or(r);
                     let m = self.monitor_of(r);
-                    let tx = ((br.l + br.r) / 2 - pw / 2).min(m.r - pw - self.px(4.0)).max(m.l + self.px(4.0));
-                    let mut ty = r.b + self.px(8.0);
-                    if ty + ph > m.b - self.px(4.0) {
-                        ty = r.t - self.px(8.0) - ph;
-                    }
+                    let (tx, ty) = if bar.vertical {
+                        let mut tx = r.r + self.px(8.0);
+                        if tx + pw > m.r - self.px(4.0) {
+                            tx = r.l - self.px(8.0) - pw;
+                        }
+                        (tx, ((br.t + br.b) / 2 - ph / 2).min(m.b - ph - self.px(4.0)).max(m.t + self.px(4.0)))
+                    } else {
+                        let tx = ((br.l + br.r) / 2 - pw / 2).min(m.r - pw - self.px(4.0)).max(m.l + self.px(4.0));
+                        let mut ty = r.b + self.px(8.0);
+                        if ty + ph > m.b - self.px(4.0) {
+                            ty = r.t - self.px(8.0) - ph;
+                        }
+                        (tx, ty)
+                    };
                     let (lx, ly) = self.pill(&mut pm, &txt, tx, ty);
                     labels.push((txt, lx, ly, Font::Small, TEXT));
                 }
