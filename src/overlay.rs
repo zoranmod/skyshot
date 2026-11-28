@@ -168,6 +168,8 @@ enum Drag {
     Mark { idx: usize, mx: i32, my: i32 },
     /// One handle of a placed mark is being dragged (an arrow's end, a rectangle's corner).
     Handle { idx: usize, which: usize },
+    /// The toolbar is being dragged; (dx, dy) is where the mouse holds it.
+    Bar { dx: i32, dy: i32 },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -220,6 +222,9 @@ struct Overlay {
     palette: bool,
     /// The marks as they were when a move of the frame began.
     move_marks: Vec<Mark>,
+    /// Where the toolbar was dragged to by hand (its top-left corner); None is its own place.
+    /// Every capture starts with None.
+    bar_pos: Option<(i32, i32)>,
 }
 
 thread_local! {
@@ -446,6 +451,7 @@ pub fn open(video: bool) {
             drag_orig: None,
             palette: false,
             move_marks: Vec::new(),
+            bar_pos: None,
         };
         let mut ov = ov;
         ov.compose(ov.bounds());
@@ -1007,7 +1013,7 @@ impl Overlay {
             Drag::Move { .. } => return IDC_SIZEALL,
             Drag::Resize { mask, .. } => return Self::size_cursor(mask),
             Drag::New { .. } | Drag::Arrow | Drag::Blur { .. } | Drag::Handle { .. } => return IDC_CROSS,
-            Drag::Mark { .. } => return IDC_SIZEALL,
+            Drag::Mark { .. } | Drag::Bar { .. } => return IDC_SIZEALL,
             Drag::Slider => return IDC_HAND,
             Drag::None => {}
         }
@@ -1021,7 +1027,7 @@ impl Overlay {
             return IDC_HAND;
         }
         if on_bar {
-            return IDC_ARROW;
+            return IDC_SIZEALL;
         }
         if let Some(s) = self.sel {
             let m = self.edge_hit(s, x, y);
@@ -1084,6 +1090,9 @@ impl Overlay {
             return self.click(b);
         }
         if on_bar {
+            if let Some(bar) = self.layout() {
+                self.drag = Drag::Bar { dx: x - bar.rect.l, dy: y - bar.rect.t };
+            }
             return Action::None;
         }
         if let Some(s) = self.sel {
@@ -1210,6 +1219,7 @@ impl Overlay {
                     a.y2 = y.clamp(s.t, s.b) as f32;
                 }
             }
+            Drag::Bar { dx, dy } => self.bar_pos = Some((x - dx, y - dy)),
             Drag::Slider => {
                 if let Some(r) = self.layout().and_then(|b| b.items.into_iter().find(|(b, _)| *b == Btn::Slider).map(|(_, r)| r)) {
                     let pad = self.px(10.0);
@@ -1363,7 +1373,8 @@ impl Overlay {
         ];
         let mut rel: Vec<(Btn, i32, i32)> = Vec::new();
         let mut seps_rel = Vec::new();
-        let mut x = pad;
+        // (room at the left end for the grip the bar is dragged by)
+        let mut x = pad + self.px(14.0);
         for (gi, g) in groups.iter().enumerate() {
             if gi > 0 {
                 seps_rel.push(x + sep / 2);
@@ -1384,14 +1395,32 @@ impl Overlay {
 
         let m = self.monitor_of(sel);
         let edge = self.px(8.0);
-        let bx = (sel.r - bw).min(m.r - bw - edge).max(m.l + edge);
-        let mut by = sel.b + gap;
-        if by + bh > m.b - edge {
-            by = sel.t - gap - bh;
-            if by < m.t + edge {
-                by = sel.b - gap - bh;
+        let (bx, by) = match self.bar_pos {
+            // Dragged somewhere by hand: it stays there (inside the screen) until the next capture.
+            Some((x, y)) => {
+                let b = self.bounds();
+                (x.min(b.r - bw).max(b.l), y.min(b.b - bh).max(b.t))
             }
-        }
+            None => {
+                // Under the selection with their right edges in line. Where that does not fit it
+                // changes sides: lined up with the left edge when it would run off the left of
+                // the screen, above the selection when there is no room under it, and only inside
+                // the selection when there is no room above either.
+                let mut bx = sel.r - bw;
+                if bx < m.l + edge {
+                    bx = sel.l;
+                }
+                let bx = bx.min(m.r - bw - edge).max(m.l + edge);
+                let mut by = sel.b + gap;
+                if by + bh > m.b - edge {
+                    by = sel.t - gap - bh;
+                    if by < m.t + edge {
+                        by = sel.b - gap - bh;
+                    }
+                }
+                (bx, by)
+            }
+        };
         Some(Bar {
             rect: R { l: bx, t: by, r: bx + bw, b: by + bh },
             items: rel
@@ -1619,6 +1648,12 @@ impl Overlay {
                 glass::panel(&mut pm, bd.as_ref(), bx, by, bw, bh, 11.0 * sc, sc, 160);
                 for sx in &bar.seps {
                     fill_rect(&mut pm, *sx as f32, by + 11.0 * sc, 1.0, bh - 22.0 * sc, 0xffffff, 26);
+                }
+                // Six dots at the left end: the place to drag the bar by.
+                for col in 0..2 {
+                    for row in 0..3 {
+                        fill_circle(&mut pm, bx + (9.0 + col as f32 * 5.0) * sc, by + bh / 2.0 + (row as f32 - 1.0) * 5.0 * sc, 1.3 * sc, 0xffffff, 110);
+                    }
                 }
                 let sliding = matches!(self.drag, Drag::Slider);
                 let hover = if sliding {
