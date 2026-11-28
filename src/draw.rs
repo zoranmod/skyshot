@@ -326,6 +326,7 @@ pub enum Icon {
     Info,
     Step,
     Scroll,
+    Move,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -492,6 +493,20 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.line_to(6.3, 16.0);
             pb.line_to(13.7, 16.0);
             pb.line_to(14.5, 6.0);
+        }
+        Icon::Move => {
+            // arrows to all four sides
+            pb.move_to(10.0, 3.0);
+            pb.line_to(10.0, 17.0);
+            pb.move_to(3.0, 10.0);
+            pb.line_to(17.0, 10.0);
+            for (x, y, dx, dy) in [(10.0, 3.0, 0.0, 1.0), (10.0, 17.0, 0.0, -1.0), (3.0, 10.0, 1.0, 0.0), (17.0, 10.0, -1.0, 0.0)] {
+                // (a small head: two strokes back from the tip, one to each side)
+                let (px, py): (f32, f32) = (dy, dx);
+                pb.move_to(x + dx * 2.6 + px * 2.6, y + dy * 2.6 + py * 2.6);
+                pb.line_to(x, y);
+                pb.line_to(x + dx * 2.6 - px * 2.6, y + dy * 2.6 - py * 2.6);
+            }
         }
         Icon::Step => {
             // a circle with a 1 in it

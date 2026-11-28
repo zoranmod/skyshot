@@ -17,7 +17,8 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const COLORS: [u32; 6] = [0xff3b30, 0xffcc00, 0x34c759, 0x0a84ff, 0xffffff, 0x111111];
+/// The colours on the toolbar itself. White and the rest are in the palette.
+const COLORS: [u32; 5] = [0xff3b30, 0xffcc00, 0x34c759, 0x0a84ff, 0x111111];
 /// The size setting (line thickness, text height) runs from 1 to 30.
 const SIZE_MAX: f32 = 30.0;
 const VIDEO: u32 = 0xff6b81;
@@ -749,6 +750,22 @@ impl Overlay {
                         self.commit_text();
                         self.refresh();
                     }
+                    if matches!(k, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
+                        // One pixel at a time, ten with Shift.
+                        let n = if GetKeyState(VK_SHIFT as i32) < 0 { 10 } else { 1 };
+                        let (dx, dy) = match k {
+                            VK_LEFT => (-n, 0),
+                            VK_RIGHT => (n, 0),
+                            VK_UP => (0, -n),
+                            _ => (0, n),
+                        };
+                        match self.selected.and_then(|i| self.marks.get_mut(i)) {
+                            Some(m) => m.translate(dx as f32, dy as f32),
+                            None => self.nudge(dx, dy),
+                        }
+                        self.refresh();
+                        return (Some(0), Action::None);
+                    }
                     let a = if k == VK_ESCAPE && self.palette {
                         self.palette = false;
                         self.refresh();
@@ -1043,6 +1060,9 @@ impl Overlay {
             return IDC_SIZEALL;
         }
         if let Some(s) = self.sel {
+            if self.label_rect(s).0.has(x, y) {
+                return IDC_SIZEALL;
+            }
             let m = self.edge_hit(s, x, y);
             if m != 0 {
                 return Self::size_cursor(m);
@@ -1109,6 +1129,11 @@ impl Overlay {
             return Action::None;
         }
         if let Some(s) = self.sel {
+            if self.label_rect(s).0.has(x, y) {
+                self.move_marks = self.marks.clone();
+                self.drag = Drag::Move { mx: x, my: y, orig: s };
+                return Action::None;
+            }
             let m = self.edge_hit(s, x, y);
             if m != 0 {
                 self.drag = Drag::Resize { mask: m, orig: s };
@@ -1386,14 +1411,14 @@ impl Overlay {
         if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
         }
-        let bs = self.px(34.0);
-        let cw = self.px(27.0);
-        let pad = self.px(6.0);
-        let sep = self.px(11.0);
+        let bs = self.px(31.0);
+        let cw = self.px(24.0);
+        let pad = self.px(5.0);
+        let sep = self.px(9.0);
         let gap = self.px(10.0);
         let groups: [&[Btn]; 6] = [
             &[Btn::Arrow, Btn::Rect, Btn::Text, Btn::Step, Btn::Blur],
-            &[Btn::Color(0), Btn::Color(1), Btn::Color(2), Btn::Color(3), Btn::Color(4), Btn::Color(5), Btn::Palette],
+            &[Btn::Color(0), Btn::Color(1), Btn::Color(2), Btn::Color(3), Btn::Color(4), Btn::Palette],
             &[Btn::Slider],
             &[Btn::Undo],
             &[Btn::Copy, Btn::Save, Btn::Scroll, Btn::Record, Btn::Gif],
@@ -1403,7 +1428,7 @@ impl Overlay {
         let mut rel: Vec<(Btn, i32, i32)> = Vec::new();
         let mut seps_rel = Vec::new();
         // (room at the near end for the grip the bar is dragged by)
-        let mut x = pad + self.px(14.0);
+        let mut x = pad + self.px(13.0);
         for (gi, g) in groups.iter().enumerate() {
             if gi > 0 {
                 seps_rel.push(x + sep / 2);
@@ -1412,7 +1437,7 @@ impl Overlay {
             for b in g.iter() {
                 let w = match b {
                     Btn::Color(_) | Btn::Palette => cw,
-                    Btn::Slider => self.px(132.0),
+                    Btn::Slider => self.px(116.0),
                     _ => bs,
                 };
                 rel.push((*b, x, w));
@@ -1431,15 +1456,9 @@ impl Overlay {
                 (x.min(b.r - w).max(b.l), y.min(b.b - h).max(b.t), vertical)
             }
             None => {
-                // Lying down: right edges in line, or left edges when that would run off the
-                // left of the screen.
-                let mut hx = sel.r - long;
-                if hx < m.l + edge {
-                    hx = sel.l;
-                }
-                let hx = hx.min(m.r - long - edge).max(m.l + edge);
-                // Standing up: tops in line, kept on the screen.
-                let vy = sel.t.min(m.b - long - edge).max(m.t + edge);
+                // Centred on the selection, lying down or standing up, and kept on the screen.
+                let hx = ((sel.l + sel.r) / 2 - long / 2).min(m.r - long - edge).max(m.l + edge);
+                let vy = ((sel.t + sel.b) / 2 - long / 2).min(m.b - long - edge).max(m.t + edge);
                 let fits_upright = long + 2 * edge <= m.b - m.t;
                 if sel.b + gap + thick <= m.b - edge {
                     (hx, sel.b + gap, false)
@@ -1471,6 +1490,32 @@ impl Overlay {
             seps: seps_rel.into_iter().map(|v| if vertical { by + v } else { bx + v }).collect(),
             vertical,
         })
+    }
+
+    /// The label with the selection's size (and the move sign), and where it sits: above the
+    /// top-left corner, or just inside it at the top of the screen.
+    fn label_rect(&self, s: R) -> (R, String) {
+        let txt = format!("{} × {}", s.w(), s.h());
+        let (tw, th) = text::measure(&txt, Font::Small, self.scale);
+        let (pw, ph) = (tw + self.px(36.0), th + 2 * self.px(5.0));
+        let mut y = s.t - ph - self.px(9.0);
+        if y < self.monitor_of(s).t + self.px(4.0) {
+            y = s.t + self.px(9.0);
+        }
+        let x = s.l.max(0);
+        (R { l: x, t: y, r: x + pw, b: y + ph }, txt)
+    }
+
+    /// Moves the frame by (dx, dy), with everything drawn on it, as far as the screen allows.
+    fn nudge(&mut self, dx: i32, dy: i32) {
+        let Some(s) = self.sel else { return };
+        let b = self.bounds();
+        let dx = dx.clamp(b.l - s.l, b.r - s.r);
+        let dy = dy.clamp(b.t - s.t, b.b - s.b);
+        self.sel = Some(R { l: s.l + dx, t: s.t + dy, r: s.r + dx, b: s.b + dy });
+        for m in &mut self.marks {
+            m.translate(dx as f32, dy as f32);
+        }
     }
 
     /// A small glass pill with text; returns where the text goes.
@@ -1672,16 +1717,16 @@ impl Overlay {
                     }
                 }
 
-                // The size of the selection.
-                let txt = format!("{} × {}", s.w(), s.h());
-                let (_, ph) = self.pill_size(&txt);
-                let mut ly = s.t - ph - self.px(9.0);
-                if ly < self.monitor_of(s).t + self.px(4.0) {
-                    ly = s.t + self.px(9.0);
-                }
-                let (tx, ty) = self.pill(&mut pm, &txt, s.l.max(0), ly);
+                // The size of the selection, with a move sign: this label is also the handle the
+                // frame is dragged by.
+                let (lr, txt) = self.label_rect(s);
+                let bd = glass::backdrop(pm.as_ref().data(), w, h, lr.l, lr.t, lr.w(), lr.h());
+                glass::panel(&mut pm, bd.as_ref(), lr.l as f32, lr.t as f32, lr.w() as f32, lr.h() as f32, 7.0 * sc, sc * 0.5, 160);
+                let hot = lr.has(self.mouse.0, self.mouse.1) || matches!(self.drag, Drag::Move { .. });
+                draw_icon(&mut pm, Icon::Move, lr.l as f32 + 15.0 * sc, (lr.t + lr.b) as f32 / 2.0, 13.0 * sc, if hot { TEXT } else { MUTED });
                 // Painted right away with its own pill, so the toolbar (and the menu) can cover it.
-                text::draw(pm.data_mut(), w as i32, h as i32, tx, ty, &txt, Font::Small, TEXT, 255, sc);
+                let th = text::measure(&txt, Font::Small, sc).1;
+                text::draw(pm.data_mut(), w as i32, h as i32, lr.l + self.px(27.0), (lr.t + lr.b - th) / 2, &txt, Font::Small, TEXT, 255, sc);
             }
 
             if let Some(bar) = self.layout() {
@@ -1699,7 +1744,7 @@ impl Overlay {
                 // Six dots at the near end: the place to drag the bar by.
                 for a in 0..2 {
                     for c in 0..3 {
-                        let (along, across) = ((9.0 + a as f32 * 5.0) * sc, (c as f32 - 1.0) * 5.0 * sc);
+                        let (along, across) = ((8.0 + a as f32 * 4.5) * sc, (c as f32 - 1.0) * 4.5 * sc);
                         let (gx, gy) = if bar.vertical { (bx + bw / 2.0 + across, by + along) } else { (bx + along, by + bh / 2.0 + across) };
                         fill_circle(&mut pm, gx, gy, 1.3 * sc, 0xffffff, 110);
                     }
@@ -1739,7 +1784,7 @@ impl Overlay {
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 0xffffff, 20);
                     }
                     let fg = if active && is_tool { 0xcfe2ff } else { TEXT };
-                    let isz = 18.0 * sc;
+                    let isz = 16.5 * sc;
                     match b {
                         Btn::Arrow => draw_icon(&mut pm, Icon::Arrow, cx, cy, isz, fg),
                         Btn::Blur => draw_icon(&mut pm, Icon::Blur, cx, cy, isz, fg),
@@ -1764,18 +1809,18 @@ impl Overlay {
                         Btn::Palette => {
                             // A small colour wheel for "more colours"; a ring in the colour in use
                             // when that colour came from the palette.
-                            draw_color_wheel(&mut pm, cx, cy, 8.5 * sc);
+                            draw_color_wheel(&mut pm, cx, cy, 7.6 * sc);
                             if !COLORS.contains(&self.color) {
-                                stroke_circle(&mut pm, cx, cy, 11.5 * sc, 1.5 * sc, self.color, 255);
+                                stroke_circle(&mut pm, cx, cy, 10.4 * sc, 1.5 * sc, self.color, 255);
                             }
                         }
                         Btn::Close => draw_icon(&mut pm, Icon::Close, cx, cy, isz, 0xc5cad2),
                         Btn::Color(i) => {
                             let c = COLORS[*i];
-                            fill_circle(&mut pm, cx, cy, 7.0 * sc, c, 255);
-                            stroke_circle(&mut pm, cx, cy, 7.0 * sc, 1.0, 0xffffff, 70);
+                            fill_circle(&mut pm, cx, cy, 6.3 * sc, c, 255);
+                            stroke_circle(&mut pm, cx, cy, 6.3 * sc, 1.0, 0xffffff, 70);
                             if c == self.color {
-                                stroke_circle(&mut pm, cx, cy, 10.0 * sc, 1.5 * sc, TEXT, 255);
+                                stroke_circle(&mut pm, cx, cy, 9.2 * sc, 1.5 * sc, TEXT, 255);
                             }
                         }
                         Btn::Slider => {
