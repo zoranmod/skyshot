@@ -1,0 +1,543 @@
+//! Drawing with tiny-skia. Buffers are BGRA as Windows wants them, so colours swap R and B.
+
+use tiny_skia::*;
+
+pub const TEXT: u32 = 0xf3f5f8;
+pub const MUTED: u32 = 0xb3bbc6;
+pub const ACCENT: u32 = 0x4a90ff;
+pub const RED: u32 = 0xff453a;
+
+pub fn col(rgb: u32, a: u8) -> Color {
+    Color::from_rgba8(
+        (rgb & 0xff) as u8,
+        ((rgb >> 8) & 0xff) as u8,
+        ((rgb >> 16) & 0xff) as u8,
+        a,
+    )
+}
+
+pub fn paint(rgb: u32, a: u8) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(col(rgb, a));
+    p.anti_alias = true;
+    p
+}
+
+pub fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.01);
+    let k = r * 0.5523;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+pub fn fill_rrect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: u32, a: u8) {
+    if let Some(p) = rrect(x, y, w, h, r) {
+        pm.fill_path(&p, &paint(rgb, a), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// A hairline (or thicker) stroke that sits just inside the given rectangle.
+pub fn stroke_rrect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, rgb: u32, a: u8) {
+    let h2 = sw / 2.0;
+    if let Some(p) = rrect(x + h2, y + h2, w - sw, h - sw, (r - h2).max(0.01)) {
+        let stroke = Stroke { width: sw, ..Default::default() };
+        pm.stroke_path(&p, &paint(rgb, a), &stroke, Transform::identity(), None);
+    }
+}
+
+pub fn fill_rect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, rgb: u32, a: u8) {
+    if let Some(r) = Rect::from_xywh(x, y, w, h) {
+        let mut p = paint(rgb, a);
+        p.anti_alias = false;
+        pm.fill_rect(r, &p, Transform::identity(), None);
+    }
+}
+
+pub fn fill_circle(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, rgb: u32, a: u8) {
+    if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
+        pm.fill_path(&p, &paint(rgb, a), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+pub fn stroke_circle(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, rgb: u32, a: u8) {
+    if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
+        let stroke = Stroke { width: w, ..Default::default() };
+        pm.stroke_path(&p, &paint(rgb, a), &stroke, Transform::identity(), None);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Arrow {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub color: u32,
+    pub width: f32,
+}
+
+/// Something drawn over the screenshot, in the order it was made.
+#[derive(Clone)]
+pub enum Mark {
+    Arrow(Arrow),
+    /// A rectangle whose contents are blurred beyond reading.
+    Blur { l: f32, t: f32, r: f32, b: f32 },
+    /// The outline of a rectangle.
+    Rect { l: f32, t: f32, r: f32, b: f32, color: u32, width: f32 },
+    /// A line of text with its top-left corner at (x, y), `px` pixels high.
+    Text { x: f32, y: f32, text: String, color: u32, px: f32 },
+}
+
+/// How high typed text is for a size setting (1 to 30) at a display scaling.
+pub fn text_px(size: f32, scale: f32) -> f32 {
+    ((10.0 + size * 2.4) * scale).round()
+}
+
+impl Mark {
+    /// The smallest box around the mark: (left, top, right, bottom).
+    pub fn bbox(&self) -> (f32, f32, f32, f32) {
+        match self {
+            Mark::Arrow(a) => (a.x1.min(a.x2), a.y1.min(a.y2), a.x1.max(a.x2), a.y1.max(a.y2)),
+            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } => (l.min(*r), t.min(*b), l.max(*r), t.max(*b)),
+            Mark::Text { x, y, text, px, .. } => {
+                let (w, h) = crate::text::measure_px(text, *px);
+                (*x, *y, x + w as f32, y + h as f32)
+            }
+        }
+    }
+
+    /// Whether a click at (x, y) lands on the mark.
+    pub fn hit(&self, x: f32, y: f32, tol: f32) -> bool {
+        match self {
+            Mark::Arrow(a) => {
+                let (dx, dy) = (a.x2 - a.x1, a.y2 - a.y1);
+                let len2 = (dx * dx + dy * dy).max(1.0);
+                let t = (((x - a.x1) * dx + (y - a.y1) * dy) / len2).clamp(0.0, 1.0);
+                let (px, py) = (a.x1 + t * dx - x, a.y1 + t * dy - y);
+                (px * px + py * py).sqrt() <= tol.max(a.width * 0.9)
+            }
+            Mark::Rect { width, .. } => {
+                // (the outline only: the inside stays free for other things)
+                let (l, t, r, b) = self.bbox();
+                let m = tol.max(width * 0.5);
+                let outer = x >= l - m && x <= r + m && y >= t - m && y <= b + m;
+                let inner = x > l + m && x < r - m && y > t + m && y < b - m;
+                outer && !inner
+            }
+            _ => {
+                let (l, t, r, b) = self.bbox();
+                x >= l && x <= r && y >= t && y <= b
+            }
+        }
+    }
+
+    /// The points a selected mark can be reshaped by.
+    pub fn handles(&self) -> Vec<(f32, f32)> {
+        match self {
+            Mark::Arrow(a) => vec![(a.x1, a.y1), (a.x2, a.y2)],
+            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)],
+            Mark::Text { .. } => Vec::new(),
+        }
+    }
+
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        match self {
+            Mark::Arrow(a) => {
+                a.x1 += dx;
+                a.x2 += dx;
+                a.y1 += dy;
+                a.y2 += dy;
+            }
+            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } => {
+                *l += dx;
+                *r += dx;
+                *t += dy;
+                *b += dy;
+            }
+            Mark::Text { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+        }
+    }
+
+    /// Moves handle `i` (as numbered by `handles`) to (x, y): turns and stretches an arrow,
+    /// resizes a rectangle from that corner.
+    pub fn set_handle(&mut self, i: usize, x: f32, y: f32) {
+        match self {
+            Mark::Arrow(a) => {
+                if i == 0 {
+                    a.x1 = x;
+                    a.y1 = y;
+                } else {
+                    a.x2 = x;
+                    a.y2 = y;
+                }
+            }
+            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } => {
+                if i.is_multiple_of(2) {
+                    *l = x;
+                } else {
+                    *r = x;
+                }
+                if i < 2 {
+                    *t = y;
+                } else {
+                    *b = y;
+                }
+            }
+            Mark::Text { .. } => {}
+        }
+    }
+
+    pub fn set_color(&mut self, c: u32) {
+        match self {
+            Mark::Arrow(a) => a.color = c,
+            Mark::Rect { color, .. } | Mark::Text { color, .. } => *color = c,
+            Mark::Blur { .. } => {}
+        }
+    }
+
+    /// Applies a size setting (1 to 30): line thickness, or the height of text.
+    pub fn set_size(&mut self, size: f32, scale: f32) {
+        match self {
+            Mark::Arrow(a) => a.width = size * scale,
+            Mark::Rect { width, .. } => *width = size * scale,
+            Mark::Text { px, .. } => *px = text_px(size, scale),
+            Mark::Blur { .. } => {}
+        }
+    }
+}
+
+pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
+    match m {
+        Mark::Arrow(a) => draw_arrow(pm, a, ox, oy),
+        Mark::Blur { .. } => {
+            let (l, t, r, b) = m.bbox();
+            crate::glass::blur_rect(pm, l - ox, t - oy, r - l, b - t)
+        }
+        Mark::Rect { color, width, .. } => {
+            // A plain outline with square corners, centred on the dragged edge.
+            let (l, t, r, b) = m.bbox();
+            let sw = (width * 0.6).max(1.0);
+            let mut pb = PathBuilder::new();
+            pb.move_to(l - ox, t - oy);
+            pb.line_to(r - ox, t - oy);
+            pb.line_to(r - ox, b - oy);
+            pb.line_to(l - ox, b - oy);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                let stroke = Stroke { width: sw, line_join: LineJoin::Miter, ..Default::default() };
+                pm.stroke_path(&p, &paint(*color, 255), &stroke, Transform::identity(), None);
+            }
+        }
+        Mark::Text { x, y, text, color, px } => {
+            let (w, h) = (pm.width() as i32, pm.height() as i32);
+            crate::text::draw_px(pm.data_mut(), w, h, (x - ox).round() as i32, (y - oy).round() as i32, text, *px, *color);
+        }
+    }
+}
+
+/// An arrow whose shaft widens towards a swept-back head.
+pub fn draw_arrow(pm: &mut PixmapMut, a: &Arrow, ox: f32, oy: f32) {
+    let (x1, y1, x2, y2) = (a.x1 - ox, a.y1 - oy, a.x2 - ox, a.y2 - oy);
+    let (dx, dy) = (x2 - x1, y2 - y1);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let (px, py) = (-uy, ux);
+    let hl = (a.width * 4.0).max(12.0).min(len);
+    let hw = hl * 0.45;
+    let (bx, by) = (x2 - ux * hl * 0.82, y2 - uy * hl * 0.82);
+    let (wx, wy) = (x2 - ux * hl, y2 - uy * hl);
+    let s0 = a.width * 0.28;
+    let s1 = (a.width * 0.5).min(hw * 0.6);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(x1 + px * s0, y1 + py * s0);
+    pb.line_to(bx + px * s1, by + py * s1);
+    pb.line_to(wx + px * hw, wy + py * hw);
+    pb.line_to(x2, y2);
+    pb.line_to(wx - px * hw, wy - py * hw);
+    pb.line_to(bx - px * s1, by - py * s1);
+    pb.line_to(x1 - px * s0, y1 - py * s0);
+    pb.close();
+    if let Some(p) = pb.finish() {
+        pm.fill_path(&p, &paint(a.color, 255), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+/// Skyfold's line icons: a 20 x 20 grid, 1.6 px round strokes.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon {
+    Arrow,
+    Undo,
+    Copy,
+    Save,
+    Close,
+    Area,
+    Monitor,
+    Video,
+    Folder,
+    Power,
+    Stop,
+    Blur,
+    Install,
+    Rect,
+    Text,
+    Pause,
+    Play,
+    Trash,
+    Check,
+    Info,
+}
+
+fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
+    let n = 28;
+    for i in 0..=n {
+        let a = a0 + (a1 - a0) * i as f32 / n as f32;
+        let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+}
+
+/// The icon in a square of `size` centred on (cx, cy).
+pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rgb: u32) {
+    let k = size / 20.0;
+    let t = Transform::from_scale(k, k).post_translate(cx - size / 2.0, cy - size / 2.0);
+    let mut pb = PathBuilder::new();
+    match icon {
+        Icon::Arrow => {
+            pb.move_to(4.5, 15.5);
+            pb.line_to(15.0, 5.0);
+            pb.move_to(8.0, 5.0);
+            pb.line_to(15.0, 5.0);
+            pb.line_to(15.0, 12.0);
+        }
+        Icon::Undo => {
+            pb.move_to(7.5, 4.5);
+            pb.line_to(3.5, 8.5);
+            pb.line_to(7.5, 12.5);
+            pb.move_to(3.5, 8.5);
+            pb.line_to(12.0, 8.5);
+            pb.cubic_to(17.3, 8.5, 17.3, 16.0, 12.0, 16.0);
+            pb.line_to(8.5, 16.0);
+        }
+        Icon::Copy => {
+            if let Some(p) = rrect(3.5, 6.5, 10.0, 10.0, 2.0) {
+                pb.push_path(&p);
+            }
+            pb.move_to(7.0, 3.5);
+            pb.line_to(14.5, 3.5);
+            pb.cubic_to(15.6, 3.5, 16.5, 4.4, 16.5, 5.5);
+            pb.line_to(16.5, 13.0);
+        }
+        Icon::Save => {
+            pb.move_to(5.0, 3.5);
+            pb.line_to(13.5, 3.5);
+            pb.line_to(16.5, 6.5);
+            pb.line_to(16.5, 15.0);
+            pb.cubic_to(16.5, 15.8, 15.8, 16.5, 15.0, 16.5);
+            pb.line_to(5.0, 16.5);
+            pb.cubic_to(4.2, 16.5, 3.5, 15.8, 3.5, 15.0);
+            pb.line_to(3.5, 5.0);
+            pb.cubic_to(3.5, 4.2, 4.2, 3.5, 5.0, 3.5);
+            pb.close();
+            pb.move_to(6.5, 16.5);
+            pb.line_to(6.5, 11.5);
+            pb.line_to(13.5, 11.5);
+            pb.line_to(13.5, 16.5);
+            pb.move_to(7.0, 3.5);
+            pb.line_to(7.0, 7.0);
+            pb.line_to(11.5, 7.0);
+        }
+        Icon::Close => {
+            pb.move_to(5.5, 5.5);
+            pb.line_to(14.5, 14.5);
+            pb.move_to(14.5, 5.5);
+            pb.line_to(5.5, 14.5);
+        }
+        Icon::Area => {
+            for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                let p = |x: f32, y: f32| (10.0 + sx * x, 10.0 + sy * y);
+                let (a, b, c, d, e) = (p(-6.5, -2.5), p(-6.5, -5.0), p(-6.5, -6.5), p(-5.0, -6.5), p(-2.5, -6.5));
+                pb.move_to(a.0, a.1);
+                pb.line_to(b.0, b.1);
+                pb.quad_to(c.0, c.1, d.0, d.1);
+                pb.line_to(e.0, e.1);
+            }
+        }
+        Icon::Monitor => {
+            if let Some(p) = rrect(2.5, 3.5, 15.0, 10.5, 2.0) {
+                pb.push_path(&p);
+            }
+            pb.move_to(10.0, 14.0);
+            pb.line_to(10.0, 17.0);
+            pb.move_to(6.5, 17.0);
+            pb.line_to(13.5, 17.0);
+        }
+        Icon::Video => {
+            if let Some(p) = rrect(2.5, 5.5, 10.5, 9.0, 2.0) {
+                pb.push_path(&p);
+            }
+            pb.move_to(13.0, 9.0);
+            pb.line_to(17.5, 6.5);
+            pb.line_to(17.5, 13.5);
+            pb.line_to(13.0, 11.0);
+        }
+        Icon::Folder => {
+            pb.move_to(2.5, 6.2);
+            pb.quad_to(2.5, 4.2, 4.5, 4.2);
+            pb.line_to(7.8, 4.2);
+            pb.line_to(9.6, 6.0);
+            pb.line_to(15.5, 6.0);
+            pb.quad_to(17.5, 6.0, 17.5, 8.0);
+            pb.line_to(17.5, 14.8);
+            pb.quad_to(17.5, 16.8, 15.5, 16.8);
+            pb.line_to(4.5, 16.8);
+            pb.quad_to(2.5, 16.8, 2.5, 14.8);
+            pb.close();
+        }
+        Icon::Power => {
+            pb.move_to(10.0, 3.0);
+            pb.line_to(10.0, 9.0);
+            let a0 = (-4.5f32).atan2(4.0);
+            let a1 = (-4.5f32).atan2(-4.0) + std::f32::consts::TAU;
+            arc(&mut pb, 10.0, 10.0, 6.0, a0, a1);
+        }
+        Icon::Blur => {
+            // a drop
+            pb.move_to(10.0, 3.0);
+            pb.cubic_to(7.5, 6.0, 4.5, 9.5, 4.5, 12.5);
+            pb.cubic_to(4.5, 15.5, 7.0, 17.5, 10.0, 17.5);
+            pb.cubic_to(13.0, 17.5, 15.5, 15.5, 15.5, 12.5);
+            pb.cubic_to(15.5, 9.5, 12.5, 6.0, 10.0, 3.0);
+            pb.close();
+        }
+        Icon::Rect => {
+            if let Some(p) = rrect(3.5, 5.0, 13.0, 10.0, 2.0) {
+                pb.push_path(&p);
+            }
+        }
+        Icon::Text => {
+            pb.move_to(5.0, 5.0);
+            pb.line_to(15.0, 5.0);
+            pb.move_to(10.0, 5.0);
+            pb.line_to(10.0, 15.5);
+        }
+        Icon::Pause => {
+            pb.move_to(7.5, 5.5);
+            pb.line_to(7.5, 14.5);
+            pb.move_to(12.5, 5.5);
+            pb.line_to(12.5, 14.5);
+        }
+        Icon::Play => {
+            pb.move_to(7.5, 5.0);
+            pb.line_to(15.0, 10.0);
+            pb.line_to(7.5, 15.0);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pm.fill_path(&p, &paint(rgb, 255), FillRule::Winding, t, None);
+            }
+            return;
+        }
+        Icon::Trash => {
+            pb.move_to(4.0, 6.0);
+            pb.line_to(16.0, 6.0);
+            pb.move_to(8.0, 6.0);
+            pb.line_to(8.0, 4.0);
+            pb.line_to(12.0, 4.0);
+            pb.line_to(12.0, 6.0);
+            pb.move_to(5.5, 6.0);
+            pb.line_to(6.3, 16.0);
+            pb.line_to(13.7, 16.0);
+            pb.line_to(14.5, 6.0);
+        }
+        Icon::Check => {
+            pb.move_to(4.5, 10.5);
+            pb.line_to(8.0, 14.0);
+            pb.line_to(15.5, 6.0);
+        }
+        Icon::Info => {
+            pb.push_circle(10.0, 10.0, 7.5);
+            pb.move_to(10.0, 9.0);
+            pb.line_to(10.0, 14.0);
+            pb.move_to(10.0, 6.3);
+            pb.line_to(10.0, 6.5);
+        }
+        Icon::Install => {
+            pb.move_to(10.0, 4.0);
+            pb.line_to(10.0, 13.0);
+            pb.move_to(6.0, 9.5);
+            pb.line_to(10.0, 13.5);
+            pb.line_to(14.0, 9.5);
+            pb.move_to(4.5, 16.0);
+            pb.line_to(15.5, 16.0);
+        }
+        Icon::Stop => {
+            if let Some(p) = rrect(5.5, 5.5, 9.0, 9.0, 1.75) {
+                pm.fill_path(&p, &paint(rgb, 255), FillRule::Winding, t, None);
+            }
+            return;
+        }
+    }
+    if let Some(p) = pb.finish() {
+        let stroke = Stroke {
+            width: 1.6,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        pm.stroke_path(&p, &paint(rgb, 255), &stroke, t, None);
+    }
+}
+
+/// A hexagonal colour wheel: six hues around, lighter towards a white middle.
+pub fn draw_color_wheel(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32) {
+    // (clockwise from the top-right corner, as on a colour picker)
+    let hues = [0x2f6bff, 0xe23bd0, 0xff3b30, 0xffd60a, 0x34c759, 0x32d6e6];
+    let corner = |i: usize, rad: f32| {
+        let a = (-60.0 + 60.0 * i as f32).to_radians();
+        (cx + rad * a.cos(), cy + rad * a.sin())
+    };
+    let light = |c: u32, t: f32| {
+        let mix = |v: u32| (v as f32 + (255.0 - v as f32) * t) as u32;
+        (mix((c >> 16) & 0xff) << 16) | (mix((c >> 8) & 0xff) << 8) | mix(c & 0xff)
+    };
+    // Two rings of wedges, each a touch oversized so no seam shows between neighbours.
+    for (rad, t) in [(r, 0.0), (r * 0.62, 0.45)] {
+        for i in 0..6 {
+            let (a, b) = (corner(i, rad * 1.02), corner((i + 1) % 6, rad * 1.02));
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy);
+            pb.line_to(a.0, a.1);
+            pb.line_to(b.0, b.1);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pm.fill_path(&p, &paint(light(hues[i], t), 255), FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+    fill_circle(pm, cx, cy, r * 0.26, 0xffffff, 235);
+}
+
+/// The Skyshot mark (see icon.rs) in a square of `s` at (x, y).
+pub fn draw_logo(pm: &mut PixmapMut, x: f32, y: f32, s: f32) {
+    crate::icon::draw_shapes(pm, &crate::icon::logo(), x, y, s);
+}

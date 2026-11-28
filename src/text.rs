@@ -1,0 +1,172 @@
+//! Text for tiny-skia surfaces. Windows rasterises the glyphs (white on black, greyscale
+//! anti-aliasing) and that coverage is blended into the BGRA buffer with a real alpha channel,
+//! so text also works on see-through windows.
+
+use crate::wide;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+use windows_sys::Win32::Foundation::SIZE;
+use windows_sys::Win32::Graphics::Gdi::*;
+
+/// The fonts of the interface, in design sizes that follow the display scaling.
+#[derive(Clone, Copy)]
+pub enum Font {
+    Body,
+    Strong,
+    Small,
+    Title,
+}
+
+const SW: i32 = 4096;
+const SH: i32 = 256;
+
+struct Tr {
+    dc: HDC,
+    bits: *mut u8,
+    fonts: [HFONT; 4],
+    scale: f32,
+    /// Fonts for text typed onto a screenshot, by height in pixels.
+    sized: HashMap<i32, HFONT>,
+}
+
+thread_local! {
+    static TR: RefCell<Option<Tr>> = const { RefCell::new(None) };
+}
+
+fn make_font(px: i32, weight: i32) -> HFONT {
+    let face = wide("Segoe UI Variable Text");
+    unsafe { CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4 /* ANTIALIASED */, 0, face.as_ptr()) }
+}
+
+fn make(scale: f32) -> Option<Tr> {
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = SW;
+        bi.bmiHeader.biHeight = -SH;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let mut bits: *mut c_void = null_mut();
+        let dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if dib.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        SelectObject(dc, dib);
+        SetBkMode(dc, 1 /* TRANSPARENT */);
+        SetTextColor(dc, 0x00FF_FFFF);
+        let mk = |px: f32, weight: i32| make_font((px * scale).round() as i32, weight);
+        let fonts = [mk(13.0, 400), mk(13.0, 600), mk(11.5, 400), mk(15.0, 600)];
+        Some(Tr { dc, bits: bits as *mut u8, fonts, scale, sized: HashMap::new() })
+    }
+}
+
+/// `scale` is given for interface text; text of a fixed pixel height passes None.
+fn with<T>(scale: Option<f32>, f: impl FnOnce(&mut Tr) -> T) -> Option<T> {
+    TR.with(|t| {
+        let mut t = t.borrow_mut();
+        let scale = scale.unwrap_or_else(|| t.as_ref().map(|tr| tr.scale).unwrap_or(1.0));
+        // (a new scaling only replaces the interface fonts; the rest is kept)
+        match t.as_mut() {
+            Some(tr) if (tr.scale - scale).abs() > 0.001 => unsafe {
+                for f in tr.fonts {
+                    DeleteObject(f);
+                }
+                let mk = |px: f32, weight: i32| make_font((px * scale).round() as i32, weight);
+                tr.fonts = [mk(13.0, 400), mk(13.0, 600), mk(11.5, 400), mk(15.0, 600)];
+                tr.scale = scale;
+            },
+            Some(_) => {}
+            None => *t = make(scale),
+        }
+        t.as_mut().map(f)
+    })
+}
+
+fn sized(tr: &mut Tr, px: f32) -> HFONT {
+    let px = (px.round() as i32).clamp(6, 240);
+    *tr.sized.entry(px).or_insert_with(|| make_font(px, 600))
+}
+
+unsafe fn measure_with(tr: &Tr, font: HFONT, s: &str) -> (i32, i32) {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    SelectObject(tr.dc, font);
+    let mut sz: SIZE = zeroed();
+    GetTextExtentPoint32W(tr.dc, w.as_ptr(), w.len() as i32, &mut sz);
+    (sz.cx, sz.cy)
+}
+
+unsafe fn draw_with(tr: &Tr, font: HFONT, buf: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, s: &str, rgb: u32, alpha: u8) {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    SelectObject(tr.dc, font);
+    let mut sz: SIZE = zeroed();
+    GetTextExtentPoint32W(tr.dc, w.as_ptr(), w.len() as i32, &mut sz);
+    let (tw, th) = (sz.cx.min(SW), sz.cy.min(SH));
+    if tw <= 0 || th <= 0 {
+        return;
+    }
+    let scratch = std::slice::from_raw_parts_mut(tr.bits, (SW * SH * 4) as usize);
+    for j in 0..th {
+        let a = (j * SW * 4) as usize;
+        scratch[a..a + (tw * 4) as usize].fill(0);
+    }
+    TextOutW(tr.dc, 0, 0, w.as_ptr(), w.len() as i32);
+    GdiFlush();
+    let (r, g, b) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+    for j in 0..th {
+        let dy = y + j;
+        if dy < 0 || dy >= bh {
+            continue;
+        }
+        for i in 0..tw {
+            let dx = x + i;
+            if dx < 0 || dx >= bw {
+                continue;
+            }
+            let cov = scratch[((j * SW + i) * 4 + 1) as usize] as u32;
+            if cov == 0 {
+                continue;
+            }
+            // Light text on dark glass looks thin when blended as is; lift the soft edges
+            // a little (about gamma 0.8) so the strokes keep their weight.
+            let cov = 255 - (255 - cov) * (255 - cov) / 255 * 3 / 10 - (255 - cov) * 7 / 10;
+            let a = cov * alpha as u32 / 255;
+            let inv = 255 - a;
+            let d = &mut buf[((dy * bw + dx) * 4) as usize..((dy * bw + dx) * 4 + 4) as usize];
+            d[0] = ((b * a + d[0] as u32 * inv) / 255) as u8;
+            d[1] = ((g * a + d[1] as u32 * inv) / 255) as u8;
+            d[2] = ((r * a + d[2] as u32 * inv) / 255) as u8;
+            d[3] = (a + d[3] as u32 * inv / 255).min(255) as u8;
+        }
+    }
+}
+
+/// Width and height of the text in pixels.
+pub fn measure(s: &str, font: Font, scale: f32) -> (i32, i32) {
+    with(Some(scale), |t| unsafe { measure_with(t, t.fonts[font as usize], s) }).unwrap_or((0, 0))
+}
+
+/// Draws the text with its top-left corner at (x, y) into a BGRA buffer of bw x bh pixels.
+pub fn draw(buf: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, s: &str, font: Font, rgb: u32, alpha: u8, scale: f32) {
+    with(Some(scale), |t| unsafe { draw_with(t, t.fonts[font as usize], buf, bw, bh, x, y, s, rgb, alpha) });
+}
+
+/// The same for text of any height in pixels (the text tool).
+pub fn measure_px(s: &str, px: f32) -> (i32, i32) {
+    with(None, |t| unsafe {
+        let f = sized(t, px);
+        measure_with(t, f, s)
+    })
+    .unwrap_or((0, 0))
+}
+
+pub fn draw_px(buf: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, s: &str, px: f32, rgb: u32) {
+    with(None, |t| unsafe {
+        let f = sized(t, px);
+        draw_with(t, f, buf, bw, bh, x, y, s, rgb, 255)
+    });
+}

@@ -1,0 +1,97 @@
+//! Screen capture into a plain pixel buffer.
+
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// A picture of part of the screen. Pixels are BGRA, top row first; (x, y) is its place on the
+/// virtual screen.
+pub struct Shot {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u8>,
+}
+
+/// Draws the mouse pointer into `dc`, whose origin is (ox, oy) on the screen.
+pub unsafe fn draw_cursor(dc: HDC, ox: i32, oy: i32) {
+    let mut ci: CURSORINFO = zeroed();
+    ci.cbSize = size_of::<CURSORINFO>() as u32;
+    if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 {
+        return;
+    }
+    let mut ii: ICONINFO = zeroed();
+    if GetIconInfo(ci.hCursor, &mut ii) == 0 {
+        return;
+    }
+    DrawIconEx(
+        dc,
+        ci.ptScreenPos.x - ox - ii.xHotspot as i32,
+        ci.ptScreenPos.y - oy - ii.yHotspot as i32,
+        ci.hCursor,
+        0,
+        0,
+        0,
+        null_mut(),
+        DI_NORMAL,
+    );
+    if !ii.hbmMask.is_null() {
+        DeleteObject(ii.hbmMask);
+    }
+    if !ii.hbmColor.is_null() {
+        DeleteObject(ii.hbmColor);
+    }
+}
+
+/// Every monitor in one picture.
+pub fn capture(with_cursor: bool) -> Option<Shot> {
+    unsafe {
+        capture_rect(
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            with_cursor,
+        )
+    }
+}
+
+pub fn capture_rect(x: i32, y: i32, w: i32, h: i32, with_cursor: bool) -> Option<Shot> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let mut bits: *mut c_void = null_mut();
+        let dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if dib.is_null() || bits.is_null() {
+            DeleteDC(mem);
+            ReleaseDC(null_mut(), screen);
+            return None;
+        }
+        let old = SelectObject(mem, dib);
+        BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
+        if with_cursor {
+            draw_cursor(mem, x, y);
+        }
+        GdiFlush();
+        let n = w as usize * h as usize * 4;
+        let px = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
+
+        SelectObject(mem, old);
+        DeleteObject(dib);
+        DeleteDC(mem);
+        ReleaseDC(null_mut(), screen);
+        Some(Shot { x, y, w, h, px })
+    }
+}

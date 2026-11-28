@@ -1,0 +1,89 @@
+//! Settings, kept in %APPDATA%\Skyshot\config.json.
+
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+/// A global shortcut: Windows' modifier flags (Alt 1, Ctrl 2, Shift 4, Win 8) and a virtual key.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+pub struct Hotkey {
+    pub mods: u32,
+    pub vk: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Config {
+    /// Whether the mouse pointer shows in screenshots (off by default).
+    pub capture_cursor: bool,
+    /// A small note on screen after copying and saving.
+    pub toasts: bool,
+    /// Offer the same selection next time.
+    pub keep_selection: bool,
+    /// Arrow colour, 0xRRGGBB.
+    pub arrow_color: u32,
+    /// Arrow thickness in pixels at 100 % scaling.
+    pub arrow_width: f32,
+    /// Folder for screenshots; empty means Pictures\Skyshot.
+    pub shots_dir: String,
+    /// Folder for recordings; empty means Videos\Skyshot.
+    pub videos_dir: String,
+    /// The last selection in screen coordinates [left, top, right, bottom].
+    pub last_rect: Option<[i32; 4]>,
+    /// Shortcuts for: capture area, full screen to a file, record video.
+    pub hotkeys: [Hotkey; 3],
+}
+
+pub const DEFAULT_HOTKEYS: [Hotkey; 3] =
+    [Hotkey { mods: 0, vk: 0x2C }, Hotkey { mods: 4, vk: 0x2C }, Hotkey { mods: 2, vk: 0x2C }];
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            capture_cursor: false,
+            toasts: true,
+            keep_selection: false,
+            arrow_color: 0xff3b30,
+            arrow_width: 5.0,
+            shots_dir: String::new(),
+            videos_dir: String::new(),
+            last_rect: None,
+            hotkeys: DEFAULT_HOTKEYS,
+        }
+    }
+}
+
+thread_local! {
+    static CFG: RefCell<Config> = RefCell::new(load());
+}
+
+fn path() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
+        .join("Skyshot")
+        .join("config.json")
+}
+
+fn load() -> Config {
+    std::fs::read_to_string(path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn get() -> Config {
+    CFG.with(|c| c.borrow().clone())
+}
+
+pub fn update(f: impl FnOnce(&mut Config)) {
+    CFG.with(|c| {
+        let mut c = c.borrow_mut();
+        f(&mut c);
+        let p = path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(s) = serde_json::to_string_pretty(&*c) {
+            let _ = std::fs::write(p, s);
+        }
+    })
+}

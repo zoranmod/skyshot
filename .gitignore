@@ -1,0 +1,5 @@
+/target
+/dist
+/compare
+# working notes, not part of the program
+/codex-prompt-*.md
