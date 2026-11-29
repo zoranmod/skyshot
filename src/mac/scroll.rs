@@ -125,6 +125,70 @@ fn esc_down() -> bool {
     unsafe { CGEventSourceKeyState(0, 53) }
 }
 
+/// Paints over what stood still at the sides of the area while the page moved (a sidebar, the
+/// window's own edges) in the rows just added from `cur`, so that it shows once, at the top,
+/// instead of over and over down the picture. `rows` is the height of the part that moves;
+/// `gap` is how wide a stretch that does move (a scroll bar at the very edge) may be without
+/// ending a side.
+fn clear_sides(prev: &[u8], cur: &[u8], added: &mut [u8], w: usize, rows: usize, gap: usize) {
+    // Which columns stood still: at most four rows in a hundred changed (a sidebar that marks
+    // where the reader is changes a little).
+    let mut changed = vec![0u32; w];
+    for y in 0..rows {
+        let (ra, rb) = (&prev[y * w * 4..(y + 1) * w * 4], &cur[y * w * 4..(y + 1) * w * 4]);
+        for (x, (p, q)) in ra.chunks_exact(4).zip(rb.chunks_exact(4)).enumerate() {
+            changed[x] += (p[..3] != q[..3]) as u32;
+        }
+    }
+    let still: Vec<bool> = changed.iter().map(|n| *n as usize * 25 <= rows).collect();
+    // How far the still part reaches in from each edge.
+    let reach = |cols: &mut dyn Iterator<Item = usize>| -> usize {
+        let (mut reach, mut moving, mut n) = (0, 0, 0);
+        for x in cols {
+            n += 1;
+            if still[x] {
+                reach = n;
+                moving = 0;
+            } else {
+                moving += 1;
+                if moving > gap {
+                    break;
+                }
+            }
+        }
+        reach
+    };
+    // A side has to end in a clean gutter: a stretch where nothing changed at all. Without
+    // this the ends of the page's own lines of text, which change only here and there, would
+    // count as part of the side and be painted over.
+    let clean = |n: usize, col: &dyn Fn(usize) -> usize| -> usize {
+        let mut n = n;
+        while n > 0 && !(n >= 16 && (n - 16..n).all(|i| changed[col(i)] == 0)) {
+            n -= 1;
+        }
+        n
+    };
+    let left = clean(reach(&mut (0..w)), &|i| i);
+    let right = clean(reach(&mut (0..w).rev()), &|i| w - 1 - i);
+    // (a page that did not move at all has no sides; a few pixels of edge are not worth it)
+    if left + right >= w {
+        return;
+    }
+    let (left, right) = (if left >= 40 { left } else { 0 }, if right >= 40 { right } else { 0 });
+    for x in (0..left).chain(w - right..w) {
+        // The colour most of the column has: its background. (Every fourth row is plenty.)
+        let mut seen: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+        for y in (0..rows).step_by(4) {
+            let i = (y * w + x) * 4;
+            *seen.entry([cur[i], cur[i + 1], cur[i + 2]]).or_insert(0) += 1;
+        }
+        let c = seen.into_iter().max_by_key(|(_, n)| *n).map(|(c, _)| c).unwrap_or([255; 3]);
+        for row in added.chunks_exact_mut(w * 4) {
+            row[x * 4..x * 4 + 3].copy_from_slice(&c);
+        }
+    }
+}
+
 /// Whether two pictures are the same but for a few rows (a blinking caret, a spinner).
 fn settled(a: &[u8], b: &[u8], w: usize) -> bool {
     let row = w * 4;
@@ -175,6 +239,8 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
     let mut bottom = ((24.0 * scale) as usize).min(hu / 4);
     let mut out: Vec<u8> = Vec::new();
     let mut prev_bands = row_bands(&prev, wu, hu);
+    // (a scroll bar is at most this wide)
+    let gap = (18.0 * scale) as usize;
 
     for i in 0..MAX_STEPS {
         if esc_down() || out.len() / row >= MAX_HEIGHT {
@@ -210,8 +276,12 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
             }
         }
         let Some(d) = moved else { break };
-        // The last d rows of the new picture (above its bottom edge) are new.
-        out.extend_from_slice(&cur[(hu - bottom - d) * row..(hu - bottom) * row]);
+        // The last d rows of the new picture (above its bottom edge) are new. What stands
+        // still at their sides was already shown at the top: there it is left plain.
+        let content = hu - bottom;
+        let at = out.len();
+        out.extend_from_slice(&cur[(content - d) * row..content * row]);
+        clear_sides(&prev, &cur, &mut out[at..], wu, content, gap);
         prev = cur;
         prev_bands = cur_bands;
     }
