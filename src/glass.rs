@@ -59,6 +59,20 @@ pub fn backdrop(src: &[u8], sw: usize, sh: usize, x: i32, y: i32, w: i32, h: i32
             }
         }
     }
+    // A large surface is also calmed: its colours are pulled towards their average, so that a
+    // bright window or a strong colour behind it shows as a hint and not as a cloud. A small
+    // panel keeps all of what is behind it.
+    let keep = (1.0 - (bw.min(bh) as f32 - 60.0) / 90.0).clamp(0.22, 1.0);
+    if keep < 1.0 {
+        let mut mean = [0f64; 3];
+        for p in &a {
+            mean = [mean[0] + p[0] as f64, mean[1] + p[1] as f64, mean[2] + p[2] as f64];
+        }
+        let m = mean.map(|v| (v / a.len() as f64) as f32);
+        for p in a.iter_mut() {
+            *p = [m[0] + (p[0] - m[0]) * keep, m[1] + (p[1] - m[1]) * keep, m[2] + (p[2] - m[2]) * keep];
+        }
+    }
     // (rounded with a little noise, different for each pixel: no bands on a smooth background)
     let mut data = Vec::with_capacity(bw * bh * 4);
     for (i, p) in a.iter().enumerate() {
