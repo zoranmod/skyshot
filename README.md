@@ -25,7 +25,8 @@ give Skyshot other shortcuts in its tray panel.
 ### On a Mac
 
 Download **Skyshot-mac.zip** from the [latest release](https://github.com/zoranmod/skyshot/releases/latest),
-open it and drag **Skyshot** into Applications. It needs an Apple Silicon Mac with macOS 26 or later.
+and open **Skyshot** from it: it offers to install itself into Applications. It needs an Apple
+Silicon Mac with macOS 26 or later.
 
 The app is not signed with an Apple Developer ID, so the first time macOS refuses to open it:
 open System Settings > Privacy & Security, scroll down, and choose **Open Anyway**. Then allow
@@ -46,7 +47,7 @@ Ctrl. A click on the feather in the menu bar captures; a right click opens the p
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |
 | **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
 | **Record video** | Ctrl+Print Screen, then drag: recording starts at once. MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. |
-| **Tray panel** | Right-click the feather: shortcuts (click one to change it), where files go, starting with Windows, and the theme: Dark, Light or OLED. |
+| **Tray panel** | Right-click the feather: shortcuts (click one to change it), where files go, starting with Windows, the theme (Dark, Light or OLED), and whether to ask where to save each file. |
 
 ### Shortcuts
 
