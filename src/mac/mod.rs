@@ -454,6 +454,9 @@ pub fn run() {
                 log(&format!("scroll test; accessibility: {}; window of {owner}: {win:?}", unsafe { AXIsProcessTrusted() }));
                 if let Some((x, y, w, h)) = win {
                     let k = capture::screen_at(x + w / 2.0, y + h / 2.0).map(|s| s.scale).unwrap_or(2.0);
+                    if std::env::var_os("SKYSHOT_SCROLL_TOP").is_some() {
+                        scroll::test_to_top(x + w * 0.6, y + h / 2.0);
+                    }
                     // (the whole window, as a click on it selects it; SKYSHOT_SCROLL_INSET takes a part)
                     if std::env::var_os("SKYSHOT_SCROLL_INSET").is_some() {
                         scroll::start(x + 40.0, y + 140.0, w - 80.0, h - 180.0, k);

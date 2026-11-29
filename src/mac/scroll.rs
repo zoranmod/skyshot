@@ -68,14 +68,28 @@ pub fn finished(ptr: usize) {
     }
     // (packed as a PNG once, on the capture's own thread: the clipboard and the file share it)
     let png = unsafe { *Box::from_raw(ptr as *mut Vec<u8>) };
+    let t0 = std::time::Instant::now();
     output::copy_png(&png);
+    super::log(&format!("scroll: {} MB on the clipboard in {:.0} ms", png.len() / 1_000_000, t0.elapsed().as_secs_f64() * 1000.0));
     let dir = output::pictures_dir();
     let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
-    if std::fs::write(&path, &png).is_ok() {
+    let written = std::fs::write(&path, &png).is_ok();
+    super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
+    if written {
         crate::notify("Page saved and copied", &path.to_string_lossy());
     } else {
         crate::notify("Skyshot", "The page was copied, but could not be saved.");
     }
+}
+
+/// For the test: scrolls the window at (x, y) back to its top.
+pub fn test_to_top(x: f64, y: f64) {
+    park(x, y);
+    for _ in 0..60 {
+        wheel(x, y, -4000);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    std::thread::sleep(Duration::from_millis(800));
 }
 
 /// Scrolls the window at (x, y) down by `points`.
@@ -125,10 +139,12 @@ fn step(x: f64, y: f64, w: f64, h: f64, by: i32) -> Option<Vec<u8>> {
     park(x + w / 2.0, y + h / 2.0);
     wheel(x + w / 2.0, y + h / 2.0, by);
     // Smooth scrolling has settled when two pictures in a row are (all but) the same.
-    std::thread::sleep(Duration::from_millis(180));
+    // (at most three looks: a page with something that never stops moving, a spinner or a
+    // film, must not hold every step up)
+    std::thread::sleep(Duration::from_millis(120));
     let (pw, _, mut cur) = capture_points(x, y, w, h)?;
-    for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(70));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(50));
         let again = capture_points(x, y, w, h)?.2;
         let done = settled(&again, &cur, pw as usize);
         cur = again;
@@ -150,8 +166,9 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
     let (wu, hu) = (pw as usize, ph as usize);
     let row = wu * 4;
     let scale = pw as f64 / w;
-    // (half the area at a time: fewer pictures, and two in a row still overlap well)
-    let by = ((h * 0.5) as i32).clamp(60, 600);
+    // (two thirds of the area at a time: few pictures, and two in a row still overlap enough
+    // to be lined up)
+    let by = ((h * 0.66) as i32).clamp(60, 800);
     // The bottom edge of the area (a window's rounded corners, a bar that stays at the bottom)
     // is kept back while the page moves and added once, at the very end. How high it is shows
     // in the first two pictures: the rows at the bottom that did not move.
@@ -163,10 +180,12 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
         if esc_down() || out.len() / row >= MAX_HEIGHT {
             break;
         }
+        let t_step = std::time::Instant::now();
         let mut cur = step(x, y, w, h, by)?;
         if cur.len() != prev.len() {
             break;
         }
+        let t_shot = t_step.elapsed();
         if settled(&cur, &prev, wu) {
             // Nothing moved. Before calling it the end of the page, try once more: the pointer
             // may have been moved off the page in the meantime.
@@ -182,7 +201,7 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
             out = prev[..(hu - bottom) * row].to_vec();
         }
         let moved = shift_bands(&prev_bands, &cur_bands, bottom, (by as f64 * scale).round() as usize);
-        super::log(&format!("scroll: step by {by} pt, picture {wu}x{hu}, bottom {bottom} px, content moved {moved:?} px"));
+        super::log(&format!("scroll: step by {by} pt, picture {wu}x{hu}, bottom {bottom} px, content moved {moved:?} px ({:.0} ms to scroll and settle, {:.0} ms in all)", t_shot.as_secs_f64() * 1000.0, t_step.elapsed().as_secs_f64() * 1000.0));
         if moved.is_none() && std::env::var_os("SKYSHOT_LOG").is_some() {
             // (the two pictures that would not line up, for looking into it)
             for (name, px) in [("scroll-a.png", &prev), ("scroll-b.png", &cur)] {

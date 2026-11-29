@@ -78,34 +78,49 @@ pub fn still_bottom(a: &[[u64; BANDS]], b: &[[u64; BANDS]]) -> usize {
 
 /// How many rows the content moved up between two pictures, by their `row_bands`.
 ///
-/// As `shift`, but a row counts as moved when at least half of its strips did: the page itself
-/// decides, whatever stands still beside it. The top fifth is left out (headers that stay in
-/// place), so are the last `bottom` rows (a bar that stays at the bottom), and rows that look
-/// like their neighbour (blank space) are no evidence. `near` is how far the page was asked to
-/// move: that neighbourhood is tried first, which is much quicker than trying everything.
+/// As `shift`, but only the strips that changed between the two pictures have a say (a
+/// sidebar that stands still has none), and a row counts as moved when most of those strips
+/// did. The top eighth is left out (headers that stay in place), so are the last `bottom` rows
+/// (a bar that stays at the bottom), and rows that look like their neighbour (blank space) are
+/// no evidence. A part of the rows may fail (something that popped up over the page): the
+/// shift that most rows agree on wins. `near` is how far the page was asked to move: that
+/// neighbourhood is tried first, which is much quicker than trying everything.
 pub fn shift_bands(a: &[[u64; BANDS]], b: &[[u64; BANDS]], bottom: usize, near: usize) -> Option<usize> {
     let h = a.len().min(b.len()).saturating_sub(bottom);
-    let y0 = h / 5;
+    // (an eighth at the top is left out here, so that pictures may overlap by less)
+    let y0 = h / 8;
     let top = h.saturating_sub(y0 + 16);
+    // The strips in which at least a fifth of the rows changed: the page itself.
+    let mut moving = [false; BANDS];
+    let mut n_moving = 0;
+    for (i, m) in moving.iter_mut().enumerate() {
+        let changed = (y0..h).filter(|y| a[*y][i] != b[*y][i]).count();
+        *m = changed * 5 >= h - y0;
+        n_moving += *m as usize;
+    }
+    if n_moving == 0 {
+        return None;
+    }
     let try_range = |from: usize, to: usize| -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None; // (d, rows of evidence)
+        let mut best: Option<(usize, usize, usize)> = None; // (d, share of rows in 1/1000, evidence)
         for d in from.max(1)..to.min(top) {
             let (mut same, mut total, mut evidence) = (0usize, 0usize, 0usize);
             for y in y0..h - d {
                 total += 1;
-                let hits = b[y].iter().zip(&a[y + d]).filter(|(p, q)| p == q).count();
-                if hits * 2 >= BANDS {
+                let hits = (0..BANDS).filter(|i| moving[*i] && b[y][*i] == a[y + d][*i]).count();
+                if hits * 5 >= n_moving * 3 {
                     same += 1;
                     if y > 0 && b[y] != b[y - 1] {
                         evidence += 1;
                     }
                 }
             }
-            if total >= 16 && same * 100 >= total * 94 && evidence >= 6 && best.map(|(_, e)| evidence > e).unwrap_or(true) {
-                best = Some((d, evidence));
+            let share = same * 1000 / total.max(1);
+            if total >= 16 && share >= 750 && evidence >= 6 && best.map(|(_, s, e)| (share, evidence) > (s, e)).unwrap_or(true) {
+                best = Some((d, share, evidence));
             }
         }
-        best.map(|(d, _)| d)
+        best.map(|(d, _, _)| d)
     };
     try_range(near.saturating_sub(8), near + 9).or_else(|| try_range(1, top))
 }
