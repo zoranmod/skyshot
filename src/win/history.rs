@@ -35,6 +35,8 @@ struct Win {
     tracking: bool,
     /// Wheel turns not yet a whole row.
     wheel: i32,
+    /// The list's change count the window shows.
+    seen: u64,
 }
 
 thread_local! {
@@ -106,9 +108,11 @@ pub fn open() {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class.as_ptr(), wide("Clipboard history").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This PC" };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, before, tracking: false, wheel: 0 };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, before, tracking: false, wheel: 0, seen: crate::history::changes() };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
+        // (a look a few times a second: text from another computer shows while it is open)
+        SetTimer(hwnd, 1, 300, None);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
@@ -222,6 +226,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 VK_ESCAPE => Some(Act::Close),
                 _ => Some(Act::None),
             },
+            WM_TIMER => {
+                let now = crate::history::changes();
+                if now != w.seen {
+                    w.seen = now;
+                    // (the entry the keys were on stays chosen, wherever it went in the list)
+                    let chosen = w.view.entries.get(w.view.selected).map(|e| e.text.clone());
+                    w.view.entries = crate::history::entries();
+                    w.view.selected = chosen.and_then(|t| w.view.entries.iter().position(|e| e.text == t)).unwrap_or(0);
+                    follow(&mut w.view);
+                    w.render();
+                }
+                Some(Act::None)
+            }
             // (clicked somewhere else: the window goes, as a menu would)
             WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE => Some(Act::Close),
             WM_CLOSE => Some(Act::Close),

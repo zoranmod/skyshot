@@ -26,6 +26,14 @@ pub struct Entry {
 }
 
 static LIST: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+/// Goes up with every change of the list: an open window that sees it move shows the new list
+/// (text from another computer arrives while the window is open).
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times the list has changed so far (only its moving matters).
+pub fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 fn file() -> std::path::PathBuf {
     crate::config::dir().join("history.json")
@@ -72,6 +80,7 @@ pub fn add(text: &str, from: Option<&str>) {
         // (copied again, or the clipboard change that a clip from another computer caused)
         if let Some(f) = from {
             l[0].from = f.to_string();
+            CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         return;
     }
@@ -79,6 +88,7 @@ pub fn add(text: &str, from: Option<&str>) {
     l.insert(0, Entry { text: text.to_string(), at: now(), from: from.unwrap_or_default().to_string() });
     l.truncate(MAX_ITEMS);
     save(&l);
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The entries, newest first.
@@ -91,6 +101,7 @@ pub fn clear() {
     let mut l = list();
     l.clear();
     save(&l);
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// How long ago, in a few letters: "now", "5 min", "3 h", "2 d".

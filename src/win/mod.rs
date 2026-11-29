@@ -420,6 +420,23 @@ pub fn run() {
             crate::sync::stop();
             return;
         }
+        // `skyshot --history`: only the history window, for tests (SKYSHOT_TESTS=1 with its own
+        // SKYSHOT_CONFIG_DIR); SKYSHOT_HISTORY_ADD is text that "arrives" while it is open.
+        if args.len() == 2 && args[1] == "--history" && test_mode() {
+            if let Some(t) = test_env("SKYSHOT_HISTORY_ADD") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    crate::history::add(&t, Some("TEST-MAC"));
+                });
+            }
+            history::open();
+            let mut msg: MSG = zeroed();
+            while history::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return;
+        }
         if args.len() == 3 && args[1] == "--selftest-history" {
             history::selftest(&args[2]);
             return;
