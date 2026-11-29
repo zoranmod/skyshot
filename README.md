@@ -1,7 +1,8 @@
 # Skyshot
 
-Fast screenshots and screen recording for Windows 10 and 11, in one small program (about 1 MB)
-that sits in the tray. Press Print Screen, drag over what you want, mark it up, and copy or save.
+Fast screenshots and screen recording for Windows 10 and 11 and for macOS, in one small program
+(about 1 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
+want, mark it up, and copy or save.
 
 Free and open source (GPL-3.0). No account, no upload, nothing leaves your PC.
 
@@ -20,6 +21,20 @@ Skyshot's tray panel. Your screenshots and recordings stay where they are.
 
 If another screenshot tool (Lightshot, for example) already uses Print Screen, close it first or
 give Skyshot other shortcuts in its tray panel.
+
+### On a Mac
+
+Download **Skyshot-mac.zip** from the [latest release](https://github.com/zoranmod/skyshot/releases/latest),
+open it and drag **Skyshot** into Applications. It needs an Apple Silicon Mac with macOS 26 or later.
+
+The app is not signed with an Apple Developer ID, so the first time macOS refuses to open it:
+open System Settings > Privacy & Security, scroll down, and choose **Open Anyway**. Then allow
+Skyshot under **Screen & System Audio Recording** (and under **Accessibility** for the scrolling
+capture).
+
+Everything below works the same, with these keys instead: Option+Shift+4 captures an area,
+Option+Shift+3 saves the full screen, Option+Shift+5 records video, and Cmd takes the place of
+Ctrl. A click on the feather in the menu bar captures; a right click opens the panel.
 
 ## What it does
 
@@ -52,27 +67,28 @@ The three global shortcuts can be changed in the tray panel.
 
 ## Build from source
 
-Needs [Rust](https://rustup.rs) with the MSVC toolchain.
+Needs [Rust](https://rustup.rs) (on Windows with the MSVC toolchain).
 
 ```powershell
 cargo build --release
 ```
 
-The result is `target\release\skyshot.exe`. Copied under the name `Skyshot-Setup.exe`, the same
-file offers to install itself when opened.
+On Windows the result is `target\release\skyshot.exe`. Copied under the name `Skyshot-Setup.exe`,
+the same file offers to install itself when opened. On a Mac, `sh mac/bundle.sh` builds
+`target/Skyshot.app`.
 
 ## How it is made
 
 Rust, with no UI toolkit: every surface is drawn with [tiny-skia](https://github.com/linebender/tiny-skia)
-and shown with plain Win32. The look follows [Skyfold](https://github.com/zoranmod/skyfold).
+and shown with plain Win32 on Windows and AppKit on a Mac. The look follows
+[Skyfold](https://github.com/zoranmod/skyfold).
 
-- `src/overlay.rs`: the capture overlay, its tools and toolbar
-- `src/flyout.rs`: the tray panel
-- `src/rec.rs`: recording to MP4 (Media Foundation) and GIF
-- `src/scroll.rs`: scrolling capture of a whole page
-- `src/toast.rs`: the small on-screen notes
-- `src/setup.rs`: installing into Program Files and removing again
-- `src/glass.rs`, `src/draw.rs`, `src/text.rs`, `src/icon.rs`: the material, shapes, text and icon
+- `src/ui/`: what both systems share: the capture overlay with its tools and toolbar, the panel,
+  the notes, the recording control, the matching for the scrolling capture
+- `src/glass.rs`, `src/draw.rs`, `src/icon.rs`: the material, shapes and icon
+- `src/win/`: Windows: windows, tray, hotkeys, capture, recording (Media Foundation), installer
+- `src/mac/`: macOS: windows, menu bar, hotkeys, capture and recording (ScreenCaptureKit)
+- `docs/FEATURES.md`: every feature, and where each system stands
 
 ## Licence
 
