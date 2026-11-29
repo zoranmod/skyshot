@@ -404,3 +404,8 @@ pub fn test_window_of(owner: &str, title: &str) -> Option<(f64, f64, f64, f64)> 
 pub fn test_save() {
     perform(Action::Save);
 }
+
+/// For the save test: saves the selection as a PDF, as Cmd+P does.
+pub fn test_save_pdf() {
+    perform(Action::SavePdf);
+}
