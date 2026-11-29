@@ -6,7 +6,7 @@ want, mark it up, and copy or save.
 
 Free and open source (GPL-3.0). No account, no upload: your pictures and recordings stay on your
 computer. On the network Skyshot asks GitHub, when it starts and once a day, whether there is a
-newer version (nothing about you is sent, and the panel has a switch for it). Only if you put
+newer version (nothing about you is sent, and Settings has a switch for it). Only if you put
 your computers in a group under Devices does it also talk to them, directly and sealed, on your
 local network: then the text you copy and the screenshots you copy with Skyshot go to them (each
 has its own switch). Saved files and recordings are never sent.
@@ -22,10 +22,10 @@ with a paid certificate. Choose **More info**, then **Run anyway**.
 Prefer not to install? `skyshot.exe` from the same release runs as it is, from any folder.
 
 To remove it: Settings > Apps > Installed apps > Skyshot > Uninstall, or **Uninstall** in
-Skyshot's tray panel. Your screenshots and recordings stay where they are.
+Skyshot's Settings > About. Your screenshots and recordings stay where they are.
 
 If another screenshot tool (Lightshot, for example) already uses Print Screen, close it first or
-give Skyshot other shortcuts in its tray panel.
+give Skyshot other shortcuts in Settings > Shortcuts.
 
 ### On a Mac
 
@@ -52,7 +52,12 @@ Ctrl. A click on the feather in the menu bar captures; a right click opens the p
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |
 | **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
 | **Record video** | Ctrl+Print Screen, then drag: recording starts at once. MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. |
-| **Tray panel** | Right-click the feather: shortcuts (click one to change it), where files go, starting with Windows, the theme (Dark, Light or OLED), and whether to ask where to save each file. |
+| **Save as PDF** | Ctrl+P saves the screenshot as a one-page PDF. |
+| **Clipboard history** | Win+Alt+V (Option+Shift+V on a Mac): the text you copied lately and the screenshots Skyshot copied, each with a small picture. A click copies it again. |
+| **Devices** | Put your computers in a group with a six-digit code: copied text, and screenshots copied with Skyshot, are there on the others. Directly on your network, no account. |
+| **Tray panel** | Right-click the feather: the four actions with their shortcuts, and Settings. |
+| **Settings** | One window with tabs: starting with the system, the theme (Dark, Light or OLED), updates, guide lines, where files go and whether to ask each time, your own shortcuts, devices. |
+| **Welcome** | The first start shows a few steps with the things worth choosing; every step that is not needed can be skipped. Settings > About shows it again. |
 
 ### Shortcuts
 
@@ -61,15 +66,17 @@ Ctrl. A click on the feather in the menu bar captures; a right click opens the p
 | Print Screen | Capture an area |
 | Shift+Print Screen | Full screen to a file |
 | Ctrl+Print Screen | Record video |
+| Win+Alt+V | Clipboard history |
 | Ctrl+C, Enter | Copy |
 | Ctrl+S | Save |
+| Ctrl+P | Save as PDF |
 | Ctrl+R / Ctrl+G | Record MP4 / GIF |
 | Ctrl+L | Scrolling capture of a whole page |
 | Ctrl+A | Select the full screen |
 | Ctrl+Z / Delete | Undo / delete the selected mark |
 | Esc | Close |
 
-The three global shortcuts can be changed in the tray panel.
+The global shortcuts can be changed in Settings > Shortcuts: click one and press the new keys.
 
 ## Build from source
 
