@@ -310,13 +310,14 @@ fn perform(act: Action) {
                 crate::notify("Copied to the clipboard", "");
             }
         }
-        Action::Save => {
+        Action::Save | Action::SavePdf => {
             if !OV.with(|o| o.try_borrow().map(|g| g.as_ref().map(|h| h.ov.sel.is_some()).unwrap_or(false)).unwrap_or(false)) {
                 return;
             }
             // Straight into the folder chosen in the panel, under the next free number; or
             // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
-            let Some(path) = output::target(false, "Screenshot", "png", 1) else {
+            let ext = if act == Action::SavePdf { "pdf" } else { "png" };
+            let Some(path) = output::target(false, "Screenshot", ext, 1) else {
                 OV.with(|o| {
                     if let Ok(g) = o.try_borrow() {
                         if let Some(h) = g.as_ref() {
@@ -329,7 +330,7 @@ fn perform(act: Action) {
             let Some(host) = close() else { return };
             let Some(s) = host.ov.sel else { return };
             let Some(img) = output::crop(&host.ov.shot, s.l, s.t, s.r, s.b, &host.ov.marks) else { return };
-            let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+            let ok = output::encode_as(&img, ext).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
             if !ok {
                 crate::notify("Skyshot", "The screenshot could not be saved.");
             } else if config::get().toasts {

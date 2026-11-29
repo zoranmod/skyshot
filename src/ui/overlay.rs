@@ -89,6 +89,8 @@ pub enum Btn {
     Undo,
     Copy,
     Save,
+    /// Saves as a PDF instead of a PNG.
+    Pdf,
     Record,
     Gif,
     /// Opens the palette with more colours.
@@ -110,6 +112,7 @@ impl Btn {
             Btn::Undo => "Undo (Ctrl+Z)",
             Btn::Copy => "Copy (Ctrl+C)",
             Btn::Save => "Save (Ctrl+S)",
+            Btn::Pdf => "Save as PDF (Ctrl+P)",
             Btn::Record => "Record video (Ctrl+R)",
             Btn::Gif => "Record a GIF (Ctrl+G)",
             Btn::Palette => "More colours",
@@ -123,6 +126,7 @@ impl Btn {
 pub enum Mi {
     Copy,
     Save,
+    Pdf,
     Record,
     Gif,
     Scroll,
@@ -131,9 +135,10 @@ pub enum Mi {
     Cancel,
 }
 
-pub const MENU: [(Mi, &str, &str); 8] = [
+pub const MENU: [(Mi, &str, &str); 9] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),
+    (Mi::Pdf, "Save as PDF", "Ctrl+P"),
     (Mi::Record, "Record video", "Ctrl+R"),
     (Mi::Gif, "Record GIF", "Ctrl+G"),
     (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
@@ -174,6 +179,8 @@ pub enum Action {
     Close,
     Copy,
     Save,
+    /// Save as a PDF.
+    SavePdf,
     Record,
     Gif,
     Scroll,
@@ -427,6 +434,8 @@ impl Overlay {
             Action::Copy
         } else if letter(b'S') {
             Action::Save
+        } else if letter(b'P') {
+            Action::SavePdf
         } else if letter(b'R') {
             Action::Record
         } else if letter(b'L') {
@@ -648,6 +657,7 @@ impl Overlay {
         match m {
             Mi::Copy => return Action::Copy,
             Mi::Save => return Action::Save,
+            Mi::Pdf => return Action::SavePdf,
             Mi::Record => return Action::Record,
             Mi::Gif => return Action::Gif,
             Mi::Scroll => return Action::Scroll,
@@ -1000,6 +1010,7 @@ impl Overlay {
             }
             Btn::Copy => return Action::Copy,
             Btn::Save => return Action::Save,
+            Btn::Pdf => return Action::SavePdf,
             Btn::Record => return Action::Record,
             Btn::Gif => return Action::Gif,
             Btn::Palette => self.palette = !self.palette,
@@ -1044,7 +1055,7 @@ impl Overlay {
             &[Btn::Color(0), Btn::Color(1), Btn::Color(2), Btn::Color(3), Btn::Color(4), Btn::Palette],
             &[Btn::Slider],
             &[Btn::Undo],
-            &[Btn::Copy, Btn::Save, Btn::Scroll, Btn::Record, Btn::Gif],
+            &[Btn::Copy, Btn::Save, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif],
             &[Btn::Close],
         ];
         // Along the bar: every button's offset and length, and the offsets of the separators.
@@ -1433,6 +1444,13 @@ impl Overlay {
                         }
                         Btn::Copy => draw_icon(&mut pm, Icon::Copy, cx, cy, isz, fg),
                         Btn::Save => draw_icon(&mut pm, Icon::Save, cx, cy, isz, fg),
+                        Btn::Pdf => {
+                            // The word itself in a small frame, as the GIF button has it.
+                            let (gw, gh) = text::measure("PDF", Font::Small, sc);
+                            let (fw, fh) = (gw as f32 + 8.0 * sc, gh as f32 + 2.0 * sc);
+                            stroke_rrect(&mut pm, (cx - fw / 2.0).round(), (cy - fh / 2.0).round(), fw.round(), fh.round(), 4.0 * sc, (1.4 * sc).max(1.0), fg, 255);
+                            labels.push(("PDF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, fg));
+                        }
                         Btn::Record => draw_icon(&mut pm, Icon::Video, cx, cy, isz, VIDEO),
                         Btn::Gif => {
                             // The word itself in a small frame, in the recording colour.

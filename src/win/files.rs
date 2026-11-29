@@ -152,6 +152,7 @@ pub fn save_dialog(dir: &std::path::Path, name: &str, ext: &str, owner: isize) -
         dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT).ok()?;
         let kind = HSTRING::from(match ext {
             "png" => "PNG picture",
+            "pdf" => "PDF document",
             "gif" => "GIF animation",
             _ => "MP4 video",
         });

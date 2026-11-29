@@ -415,12 +415,13 @@ fn perform(hwnd: HWND, act: Action) {
                 crate::notify("Copied to the clipboard", "");
             }
         }
-        Action::Save => {
+        Action::Save | Action::SavePdf => {
             // Straight into the folder chosen in the panel, under the next free number; or
             // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
-            let Some(path) = output::target(false, "Screenshot", "png", hwnd as isize) else { return };
+            let ext = if act == Action::SavePdf { "pdf" } else { "png" };
+            let Some(path) = output::target(false, "Screenshot", ext, hwnd as isize) else { return };
             close(hwnd);
-            let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+            let ok = output::encode_as(&img, ext).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
             if !ok {
                 crate::notify("Skyshot", "The screenshot could not be saved.");
             } else if notify {

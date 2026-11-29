@@ -82,6 +82,61 @@ pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The picture as a one-page PDF: the page is the picture's size (a pixel is 0.75 point on
+/// Windows, as at 96 dpi; on a Mac a point is a point), and the picture is stored without loss
+/// (8-bit RGB, deflated), so it looks exactly as the PNG would.
+pub fn encode_pdf(img: &Image) -> Option<Vec<u8>> {
+    let (w, h) = (img.w as usize, img.h as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for p in img.px.chunks_exact(4) {
+        rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+    }
+    let data = miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 6);
+    drop(rgb);
+    let scale = PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    let per = if scale > 0 { 100.0 / scale as f64 } else { 0.75 };
+    let (pw, ph) = (w as f64 * per, h as f64 * per);
+    let content = format!("q {pw:.3} 0 0 {ph:.3} 0 0 cm /Im0 Do Q");
+
+    let mut out: Vec<u8> = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut obj = |out: &mut Vec<u8>, body: &[u8]| {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", offsets.len()).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    };
+    obj(&mut out, b"<< /Type /Catalog /Pages 2 0 R >>");
+    obj(&mut out, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    obj(&mut out, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.3} {ph:.3}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>").as_bytes());
+    let mut image = format!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n", data.len()).into_bytes();
+    image.extend_from_slice(&data);
+    image.extend_from_slice(b"\nendstream");
+    obj(&mut out, &image);
+    obj(&mut out, format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()).as_bytes());
+    obj(&mut out, b"<< /Producer (Skyshot) /Creator (Skyshot) >>");
+    // (every entry of the cross-reference table is exactly 20 bytes, line end included)
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+    for o in &offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1).as_bytes());
+    Some(out)
+}
+
+/// The picture packed as the file kind asked for: "pdf", or else PNG.
+pub fn encode_as(img: &Image, ext: &str) -> Option<Vec<u8>> {
+    if ext == "pdf" {
+        encode_pdf(img)
+    } else {
+        encode_png(img)
+    }
+}
+
 /// "Screenshot 7.png": one more than the highest number already used in the folder by files
 /// named "<prefix> <number>" (whatever their extension), starting from 1.
 pub fn numbered(dir: &std::path::Path, prefix: &str, ext: &str) -> String {
