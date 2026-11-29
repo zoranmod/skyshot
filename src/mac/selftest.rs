@@ -103,6 +103,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-history" => history(path, s),
         "--selftest-settings" => settings(path, s),
         "--selftest-welcome" => welcome(path, s),
+        "--selftest-guides-time" => guides_time(path),
         "--selftest-keychain" => keychain(path),
         "--selftest-icon" => icon::selftest(path),
         "--make-iconset" => iconset(path),
@@ -363,6 +364,38 @@ fn welcome(path: &str, s: f32) {
     draw(&mut layer, ww, wh, s, &view, bd.as_ref());
     over(&mut base, &layer);
     save(path, ww, wh, base);
+}
+
+/// How long the overlay takes to draw a frame while the pointer moves with no selection
+/// (with and without the guide lines), on a screen of `SKYSHOT_TIME_W` x `SKYSHOT_TIME_H`
+/// pixels (by default a 14-inch MacBook Pro's 3024 x 1964); the result goes into `path`.
+fn guides_time(path: &str) {
+    let w: i32 = std::env::var("SKYSHOT_TIME_W").ok().and_then(|v| v.parse().ok()).unwrap_or(3024);
+    let h: i32 = std::env::var("SKYSHOT_TIME_H").ok().and_then(|v| v.parse().ok()).unwrap_or(1964);
+    let mut out = String::new();
+    for on in [true, false] {
+        crate::config::update(|c| c.guides = on);
+        let shot = Shot { x: 0, y: 0, w, h, px: desktop(w, h, 2.0) };
+        let mut ov = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], 0xff3b30, 5.0);
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        ov.update_frame(&mut frame);
+        let n = 120;
+        let mut worst = 0.0f64;
+        let mut area = 0i64;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            let t = std::time::Instant::now();
+            ov.mouse_move(w / 3 + i * 7, h / 3 + i * 3);
+            if let Some(d) = ov.dirty() {
+                area += (d.w() as i64) * (d.h() as i64);
+            }
+            ov.update_frame(&mut frame);
+            worst = worst.max(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let avg = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        out.push_str(&format!("guides {on}: {avg:.2} ms a frame on average, {worst:.2} ms at worst, {:.0} % of the screen redrawn a frame\n", area as f64 / n as f64 / (w as f64 * h as f64) * 100.0));
+    }
+    let _ = std::fs::write(path, out);
 }
 
 /// Stores a made-up key in `group.key`, reads it back (and checks that only this user may read

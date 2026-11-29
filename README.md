@@ -34,13 +34,20 @@ and open **Skyshot** from it: it offers to install itself into Applications. It 
 Silicon Mac with macOS 26 or later.
 
 The app is not signed with an Apple Developer ID, so the first time macOS refuses to open it:
-open System Settings > Privacy & Security, scroll down, and choose **Open Anyway**. Then allow
-Skyshot under **Screen & System Audio Recording** (and under **Accessibility** for the scrolling
-capture).
+open System Settings > Privacy & Security, scroll down, and choose **Open Anyway**. The welcome
+then helps with the permissions, each with a button to its page in System Settings and a check
+mark once it is given: **Screen & System Audio Recording** (needed), **Accessibility** (for
+scrolling capture) and **Paste from Other Apps** (for sharing what you copy between your
+computers). One given while Skyshot runs may count only after a restart: the welcome says so and
+has a **Restart** button.
 
 Everything below works the same, with these keys instead: Option+Shift+4 captures an area,
-Option+Shift+3 saves the full screen, Option+Shift+5 records video, and Cmd takes the place of
-Ctrl. A click on the feather in the menu bar captures; a right click opens the panel.
+Option+Shift+3 saves the full screen, Option+Shift+5 records video, Option+Shift+V opens the
+clipboard history, and Cmd takes the place of Ctrl. A click on the feather in the menu bar
+captures; a right click opens the panel, where Cmd+, opens Settings.
+
+To remove it, turn off **Start at login** in Settings > General, quit Skyshot and move it from
+Applications to the Bin.
 
 ## What it does
 
