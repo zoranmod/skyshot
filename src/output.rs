@@ -154,6 +154,15 @@ pub fn numbered(dir: &std::path::Path, prefix: &str, ext: &str) -> String {
     format!("{} {}.{}", prefix, top + 1, ext)
 }
 
+/// What the save dialog came to.
+pub enum Saved {
+    To(PathBuf),
+    /// The user chose Cancel.
+    Cancelled,
+    /// The dialog could not be shown or gave no place: nothing was chosen, nothing is lost.
+    Failed,
+}
+
 /// Where the next file goes: the folder chosen in the panel under the next free number, or,
 /// with "Ask where to save each file" on, wherever the system's save dialog is told (it opens
 /// in that folder with that name filled in). None when the dialog was cancelled.
@@ -162,7 +171,10 @@ pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<Pat
     let dir = if videos { videos_dir() } else { pictures_dir() };
     let name = numbered(&dir, prefix, ext);
     if crate::config::get().ask_save {
-        save_dialog(&dir, &name, ext, owner)
+        match save_dialog(&dir, &name, ext, owner) {
+            Saved::To(p) => Some(p),
+            Saved::Cancelled | Saved::Failed => None,
+        }
     } else {
         Some(dir.join(name))
     }
@@ -170,8 +182,9 @@ pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<Pat
 
 /// A recording is written into the recordings folder as it goes. With "Ask where to save each
 /// file" on, the finished file is moved to where the save dialog says. Cancelling the dialog
-/// means the recording is not wanted: it is deleted. Returns where the file is now, or None
-/// when it was thrown away.
+/// means the recording is not wanted: it is deleted. (A dialog that failed is not a cancel:
+/// the recording stays in the folder.) Returns where the file is now, or None when it was
+/// thrown away.
 pub fn ask_where_recording(path: PathBuf) -> Option<PathBuf> {
     if !crate::config::get().ask_save {
         return Some(path);
@@ -184,9 +197,13 @@ pub fn ask_where_recording(path: PathBuf) -> Option<PathBuf> {
     let held = dir.join(format!(".{name}.saving"));
     let parked = std::fs::rename(&path, &held).is_ok();
     let from = if parked { held } else { path.clone() };
-    let Some(to) = save_dialog(&dir, &name, &ext, 0) else {
-        let _ = std::fs::remove_file(&from);
-        return None;
+    let to = match save_dialog(&dir, &name, &ext, 0) {
+        Saved::To(p) => p,
+        Saved::Cancelled => {
+            let _ = std::fs::remove_file(&from);
+            return None;
+        }
+        Saved::Failed => path.clone(),
     };
     if to != from && (std::fs::rename(&from, &to).is_ok() || (std::fs::copy(&from, &to).is_ok() && std::fs::remove_file(&from).is_ok())) {
         return Some(to);

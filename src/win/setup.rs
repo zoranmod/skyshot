@@ -83,7 +83,7 @@ fn elevated(args: &str, wait: bool) -> Option<u32> {
 
 /// Stops every running Skyshot except the two processes of this install or uninstall.
 fn stop_others(keep: u32) {
-    let _ = std::process::Command::new("taskkill.exe")
+    let _ = std::process::Command::new(crate::output::system_tool("taskkill.exe"))
         .args(["/F", "/IM", "skyshot.exe", "/FI", &format!("PID ne {keep}"), "/FI", &format!("PID ne {}", std::process::id())])
         .creation_flags(NO_WINDOW)
         .stdout(std::process::Stdio::null())
@@ -94,10 +94,13 @@ fn stop_others(keep: u32) {
 
 /// Deletes a folder a moment from now, once the programs in it have quit.
 fn remove_dir_later(dir: &Path) {
-    let _ = std::process::Command::new("cmd.exe")
-        .raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display()))
+    // (every program by its full path, and the system folder as the working folder: cmd looks
+    // for "ping" in its working folder first)
+    let sys = crate::output::system_tool("");
+    let _ = std::process::Command::new(crate::output::system_tool("cmd.exe"))
+        .raw_arg(format!("/c \"\"{}\" -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"\"", crate::output::system_tool("PING.EXE").display(), dir.display()))
         .creation_flags(NO_WINDOW)
-        .current_dir(std::env::temp_dir())
+        .current_dir(&sys)
         .spawn();
 }
 
@@ -209,7 +212,7 @@ pub fn run_setup() {
 /// as it was. The download's folder in Temp is cleared afterwards.
 pub fn run_update() {
     install_with(false, true);
-    if let Some(d) = exe_dir().filter(|d| d.file_name().map(|n| n == "Skyshot-Update").unwrap_or(false)) {
+    if let Some(d) = exe_dir().filter(|d| d.file_name().map(|n| n.to_string_lossy().starts_with("Skyshot-Update")).unwrap_or(false)) {
         remove_dir_later(&d);
     }
 }

@@ -139,7 +139,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(f) = file {
                 // Explorer opens the folder with the file selected.
                 use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", f.display())).spawn();
+                let _ = std::process::Command::new(crate::output::windows_dir().join("explorer.exe")).raw_arg(format!("/select,\"{}\"", f.display())).spawn();
             }
             return 0;
         }

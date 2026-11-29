@@ -82,18 +82,21 @@ fn read_text() -> Option<String> {
         }
         let exclude = format("ExcludeClipboardContentFromMonitorProcessing");
         let history = format("CanIncludeInClipboardHistory");
+        let cloud = format("CanUploadToCloudClipboard");
         if !open(null_mut()) {
             return None;
         }
         let mut private = IsClipboardFormatAvailable(exclude) != 0;
-        if !private && IsClipboardFormatAvailable(history) != 0 {
-            // (a DWORD: 0 means "keep out of the history")
-            let h = GetClipboardData(history);
-            if !h.is_null() {
-                let p = GlobalLock(h) as *const u32;
-                if !p.is_null() {
-                    private = *p == 0;
-                    GlobalUnlock(h);
+        // (each a DWORD: 0 means "keep out of the history" or "not to other devices")
+        for f in [history, cloud] {
+            if !private && IsClipboardFormatAvailable(f) != 0 {
+                let h = GetClipboardData(f);
+                if !h.is_null() {
+                    let p = GlobalLock(h) as *const u32;
+                    if !p.is_null() {
+                        private = *p == 0;
+                        GlobalUnlock(h);
+                    }
                 }
             }
         }

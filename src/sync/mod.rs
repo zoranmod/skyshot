@@ -37,6 +37,12 @@ const PAIRING_FOR: Duration = Duration::from_secs(120);
 /// whatever the order of the ids (a firewall may refuse the usual direction).
 const OTHER_WAY_AFTER: Duration = Duration::from_secs(10);
 const PAIR_IDENTITY: &[u8] = b"skyshot pairing 1";
+/// The largest frame before the other side has proved the group's key, or during joining.
+const SMALL_FRAME: usize = 1024;
+/// The largest frame of a connection (a clip and its seal).
+const SESSION_FRAME: usize = CLIP_MAX + 1024;
+/// At most this many connections from others at once; more are closed at once.
+const MAX_INCOMING: usize = 32;
 
 /// One computer of the group, as the window shows it.
 #[derive(Clone)]
@@ -93,6 +99,8 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Announce at once instead of waiting for the next round.
 static ANNOUNCE_NOW: AtomicBool = AtomicBool::new(false);
+/// Connections from others being served now.
+static INCOMING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Puts a clip that arrived on this computer's clipboard (given by the system; it hands the
 /// text over to its main thread).
 static DELIVER: OnceLock<fn(String)> = OnceLock::new();
@@ -435,7 +443,20 @@ fn listener(tcp: TcpListener, gen: u64) {
     while alive(gen) {
         match tcp.accept() {
             Ok((s, from)) => {
+                // (a stranger opening many connections gets no more threads than this)
+                if INCOMING.fetch_add(1, Ordering::SeqCst) >= MAX_INCOMING {
+                    INCOMING.fetch_sub(1, Ordering::SeqCst);
+                    drop(s);
+                    continue;
+                }
                 std::thread::spawn(move || {
+                    struct Done;
+                    impl Drop for Done {
+                        fn drop(&mut self) {
+                            INCOMING.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _done = Done;
                     let _ = s.set_nonblocking(false);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
                     let mut kind = [0u8; 1];
@@ -478,7 +499,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     hello.extend_from_slice(&mine);
     hello.extend_from_slice(&hmac(&g.key, &[b"hello", &g.id, &me, &mine]));
     write_frame(&mut s, &hello).map_err(e)?;
-    let other = read_frame(&mut s).map_err(e)?;
+    let other = read_frame_max(&mut s, SMALL_FRAME).map_err(e)?;
     if other.len() != 88 || other[..8] != g.id {
         return Err("not of this group".into());
     }
@@ -496,6 +517,10 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     let conn = Arc::new(Mutex::new(Conn { stream: s.try_clone().map_err(e)?, sealer: Sealer::new(&send) }));
     {
         let mut i = lock();
+        // (left the group, or joined another, while this was being agreed: it does not count)
+        if i.group.as_ref() != Some(&g) {
+            return Err("not of this group any more".into());
+        }
         if i.conns.contains_key(&them) {
             return Err("already connected".into());
         }
@@ -513,10 +538,13 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         if !alive(gen) {
             break "stopped".to_string();
         }
-        let frame = match read_frame(&mut s) {
+        let frame = match read_frame_max(&mut s, SESSION_FRAME) {
             Ok(f) => f,
             Err(x) => break x.to_string(),
         };
+        if lock().group.as_ref() != Some(&g) {
+            break "left the group".into();
+        }
         let Some(plain) = opener.open(&frame) else { break "a frame that was not sealed with the group's key".into() };
         match decode(&plain) {
             Some(Msg::Hello { name, version }) => {
@@ -634,22 +662,23 @@ fn pake(code: &str) -> (Spake2<Ed25519Group>, Vec<u8>) {
 
 /// The member's side of joining: one try per code, right or wrong.
 fn pair_answer(mut s: TcpStream) -> Result<(), String> {
+    // The code is taken out at once: whatever this connection does with it, it was its one
+    // try, and a second connection at the same moment finds joining closed.
     let (code, g, me, name) = {
-        let i = lock();
-        let open = i.pairing.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(c, _)| c.clone());
+        let mut i = lock();
+        let open = i.pairing.take().filter(|(_, until)| Instant::now() < *until).map(|(c, _)| c);
         match (open, i.group.clone()) {
             (Some(c), Some(g)) => (c, g, i.me, i.name.clone()),
             _ => return Err("joining is not open".into()),
         }
     };
+    ANNOUNCE_NOW.store(true, Ordering::SeqCst);
     let e = |x: std::io::Error| x.to_string();
     let (state, out) = pake(&code);
     write_frame(&mut s, &out).map_err(e)?;
-    let theirs = read_frame(&mut s).map_err(e)?;
-    // (whatever comes next, this code has had its try)
-    close_pairing();
+    let theirs = read_frame_max(&mut s, SMALL_FRAME).map_err(e)?;
     let k = state.finish(&theirs).map_err(|_| "a broken joining message".to_string())?;
-    let confirm = read_frame(&mut s).map_err(e)?;
+    let confirm = read_frame_max(&mut s, SMALL_FRAME).map_err(e)?;
     if !same(&confirm, &hmac(&k, &[b"joiner"])) {
         note("A wrong code was typed");
         return Err("wrong code".into());
@@ -714,14 +743,14 @@ fn pair_ask(addr: SocketAddr, code: &str) -> Result<String, String> {
     s.write_all(b"P").map_err(e)?;
     let (state, out) = pake(code);
     write_frame(&mut s, &out).map_err(e)?;
-    let theirs = read_frame(&mut s).map_err(|_| "That computer is not adding devices now".to_string())?;
+    let theirs = read_frame_max(&mut s, SMALL_FRAME).map_err(|_| "That computer is not adding devices now".to_string())?;
     let k = state.finish(&theirs).map_err(|_| "a broken joining message".to_string())?;
     write_frame(&mut s, &hmac(&k, &[b"joiner"])).map_err(e)?;
-    let confirm = read_frame(&mut s).map_err(|_| "The code was not accepted".to_string())?;
+    let confirm = read_frame_max(&mut s, SMALL_FRAME).map_err(|_| "The code was not accepted".to_string())?;
     if !same(&confirm, &hmac(&k, &[b"member"])) {
         return Err("The code was not accepted".into());
     }
-    let sealed = read_frame(&mut s).map_err(e)?;
+    let sealed = read_frame_max(&mut s, SMALL_FRAME).map_err(e)?;
     let mut opener = Sealer::new(&hkdf(&k, b"", b"skyshot pair seal"));
     let p = opener.open(&sealed).ok_or("The code was not accepted")?;
     if p.len() < 8 + 32 + 16 {

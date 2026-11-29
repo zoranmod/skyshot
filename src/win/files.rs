@@ -138,18 +138,28 @@ pub fn default_dir(videos: bool) -> PathBuf {
     }
 }
 
-/// Windows' save dialog, opened in `dir` with `name` filled in; None when cancelled.
-/// `owner` is the window it belongs to (0 for none).
-pub fn save_dialog(dir: &std::path::Path, name: &str, ext: &str, owner: isize) -> Option<PathBuf> {
+/// Windows' save dialog, opened in `dir` with `name` filled in. `owner` is the window it
+/// belongs to (0 for none).
+pub fn save_dialog(dir: &std::path::Path, name: &str, ext: &str, owner: isize) -> crate::output::Saved {
+    use crate::output::Saved;
+    match save_dialog_inner(dir, name, ext, owner) {
+        Ok(Some(p)) => Saved::To(p),
+        // (HRESULT_FROM_WIN32(ERROR_CANCELLED): the user chose Cancel)
+        Err(e) if e.code().0 as u32 == 0x8007_04C7 => Saved::Cancelled,
+        _ => Saved::Failed,
+    }
+}
+
+fn save_dialog_inner(dir: &std::path::Path, name: &str, ext: &str, owner: isize) -> windows::core::Result<Option<PathBuf>> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::HWND as Hwnd;
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree as Free, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::*;
     unsafe {
-        let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let opts = dlg.GetOptions().ok()?;
-        dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT).ok()?;
+        let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        let opts = dlg.GetOptions()?;
+        dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
         let kind = HSTRING::from(match ext {
             "png" => "PNG picture",
             "pdf" => "PDF document",
@@ -163,12 +173,35 @@ pub fn save_dialog(dir: &std::path::Path, name: &str, ext: &str, owner: isize) -
         if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(dir.as_os_str()), None) {
             let _ = dlg.SetFolder(&item);
         }
-        dlg.Show(Hwnd(owner as *mut _)).ok()?;
-        let item = dlg.GetResult().ok()?;
-        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        dlg.Show(Hwnd(owner as *mut _))?;
+        let item = dlg.GetResult()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH)?;
         let s = p.to_string().ok();
         Free(Some(p.0 as *const _));
-        s.map(PathBuf::from)
+        Ok(s.map(PathBuf::from))
+    }
+}
+
+/// A program of Windows itself, by its full path in the system folder: never looked up by
+/// name, which would try the folder this exe runs from first (an installer runs from
+/// Downloads, and its elevated half must not start a program someone put there).
+pub fn system_tool(name: &str) -> PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if n > 0 && n < buf.len() { PathBuf::from(String::from_utf16_lossy(&buf[..n])) } else { PathBuf::from("C:\\Windows\\System32") };
+    dir.join(name)
+}
+
+/// The Windows folder (where explorer.exe is), by the system's word.
+pub fn windows_dir() -> PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n > 0 && n < buf.len() {
+        PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+    } else {
+        PathBuf::from("C:\\Windows")
     }
 }
 

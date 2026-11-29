@@ -13,7 +13,7 @@ use crate::{capture, config, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,7 +88,7 @@ fn log(line: &str) {
 
 /// Windows' own curl (part of Windows 10 and 11).
 fn curl() -> Command {
-    let mut c = Command::new(PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\curl.exe"));
+    let mut c = Command::new(crate::output::system_tool("curl.exe"));
     c.creation_flags(NO_WINDOW);
     c
 }
@@ -388,43 +388,66 @@ fn exe_version(file: &Path) -> Option<String> {
     }
 }
 
-/// The SHA-256 of a file, worked out by Windows' own certutil.
-fn sha256(file: &Path) -> Option<String> {
-    let mut c = Command::new(PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\certutil.exe"));
-    let out = c.creation_flags(NO_WINDOW).arg("-hashfile").arg(file).arg("SHA256").output().ok()?;
-    // (the line that is nothing but 64 hexadecimal digits)
-    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().replace(' ', "")).find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+/// The SHA-256 of these bytes, as hexadecimal.
+fn sha256(data: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Downloads the release's installer into a folder of its own in Temp, makes sure it is what
 /// was asked for, and opens it. The installer (setup.rs, `--update`) stops this Skyshot,
 /// replaces the program and starts the new one.
 fn fetch_and_run(release: &Release) -> bool {
-    let dir = std::env::temp_dir().join("Skyshot-Update");
-    let _ = std::fs::remove_dir_all(&dir);
-    if std::fs::create_dir_all(&dir).is_err() {
+    // (a folder of its own, with a name nobody can know beforehand)
+    let dir = std::env::temp_dir().join(format!("Skyshot-Update-{:016x}", u64::from_le_bytes(crate::sync::proto::random())));
+    if std::fs::create_dir(&dir).is_err() {
         return false;
     }
     let file = dir.join("Skyshot-Setup.exe");
     let got = curl().args(["-fsSL", "--max-time", "180", "-A", "Skyshot", "-o"]).arg(&file).arg(&release.url).status().map(|s| s.success()).unwrap_or(false);
+    // From here until the installer has been started the file is held open so that nothing
+    // else may change, replace or delete it: what is checked is what runs.
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0x1 /* FILE_SHARE_READ only */).open(&file)
+    };
+    let data = held.as_ref().ok().and_then(|f| {
+        let mut d = Vec::new();
+        use std::io::Read;
+        (&*f).read_to_end(&mut d).ok().map(|_| d)
+    });
     // The address was already held to the project's own releases (update.rs). What came has
     // to be a program, and the very version that was offered: its own version says so. (The
     // exe is not signed, so there is no signer to compare, as there is on a Mac.)
-    let is_program = std::fs::read(&file).map(|d| d.len() > 200_000 && d.starts_with(b"MZ")).unwrap_or(false);
+    let is_program = data.as_ref().map(|d| d.len() > 200_000 && d.starts_with(b"MZ")).unwrap_or(false);
     let version = exe_version(&file);
     // And, when GitHub's answer gave the file's checksum, the very file it described.
-    let whole = upd::digest_matches(release, sha256(&file).as_deref());
+    let whole = upd::digest_matches(release, data.as_deref().map(sha256).as_deref());
     log(&format!("update: downloaded {got}, a program {is_program}, its version {version:?} (offered {}), checksum as described {whole} (described: {})", release.version, release.digest.is_some()));
     if !got || !is_program || !whole || version.as_deref() != Some(release.version.as_str()) {
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
         return false;
     }
-    // (a test only says so)
-    if std::env::var_os("SKYSHOT_UPDATE_TEST").is_some() {
-        log(&format!("update: would open {} --update", file.display()));
-        return true;
+    // (a test only says so; SKYSHOT_UPDATE_TEST=run starts it with a harmless render instead)
+    match std::env::var("SKYSHOT_UPDATE_TEST").ok().as_deref() {
+        Some("run") => {
+            let replaced = std::fs::write(&file, b"MZ not the program").is_ok() || std::fs::remove_file(&file).is_ok();
+            log(&format!("update: could be changed or deleted while held: {replaced}"));
+            let out = dir.join("started.png");
+            let ok = Command::new(&file).arg("--selftest-icon").arg(&out).status().map(|s| s.success()).unwrap_or(false);
+            log(&format!("update: started while held: {ok}, it rendered: {}", out.exists()));
+            return ok;
+        }
+        Some(_) => {
+            log(&format!("update: would open {} --update", file.display()));
+            return true;
+        }
+        None => {}
     }
-    Command::new(&file).arg("--update").spawn().is_ok()
+    let ok = Command::new(&file).arg("--update").spawn().is_ok();
+    drop(held);
+    ok
 }
 
 /// The download is over (on the main thread): the installer has taken over, or the window

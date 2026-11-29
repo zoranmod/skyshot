@@ -12,8 +12,6 @@ type HmacSha256 = Hmac<Sha256>;
 pub const MAGIC: &[u8; 4] = b"SKYS";
 /// The protocol's version: computers that differ here ignore each other.
 pub const VERSION: u8 = 1;
-/// The largest frame accepted (a clip or a piece of a file, sealed).
-pub const MAX_FRAME: usize = 32 * 1024 * 1024;
 
 pub type Id = [u8; 16];
 
@@ -106,11 +104,13 @@ pub fn write_frame(w: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
     w.flush()
 }
 
-pub fn read_frame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
+/// A frame of at most `max` bytes: before the other side has proved anything, only small
+/// frames are taken, so that a stranger cannot make this computer set aside memory.
+pub fn read_frame_max(r: &mut impl Read, max: usize) -> std::io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > max {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
     }
     let mut data = vec![0u8; len];

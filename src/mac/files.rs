@@ -71,7 +71,17 @@ extern "C" {}
 /// The system's save dialog, opened in `dir` with `name` filled in and the file's kind set by
 /// `ext`; None when cancelled. `owner` is not 0 when the capture overlay is open: the dialog
 /// then floats above it.
-pub fn save_dialog(dir: &Path, name: &str, ext: &str, owner: isize) -> Option<PathBuf> {
+pub fn save_dialog(dir: &Path, name: &str, ext: &str, owner: isize) -> crate::output::Saved {
+    use crate::output::Saved;
+    match save_dialog_inner(dir, name, ext, owner) {
+        Some(Some(p)) => Saved::To(p),
+        Some(None) => Saved::Cancelled,
+        None => Saved::Failed,
+    }
+}
+
+/// Some(None) when the user chose Cancel; None when the dialog gave no place.
+fn save_dialog_inner(dir: &Path, name: &str, ext: &str, owner: isize) -> Option<Option<PathBuf>> {
     unsafe {
         let panel: Retained<AnyObject> = msg_send![class!(NSSavePanel), savePanel];
         let url: Retained<AnyObject> = msg_send![class!(NSURL), fileURLWithPath: &*NSString::from_str(&dir.to_string_lossy()), isDirectory: true];
@@ -103,11 +113,11 @@ pub fn save_dialog(dir: &Path, name: &str, ext: &str, owner: isize) -> Option<Pa
             let _: bool = msg_send![&**b, activateWithOptions: 0usize];
         }
         if ok != 1 {
-            return None;
+            return Some(None);
         }
         let url: Option<Retained<AnyObject>> = msg_send![&*panel, URL];
         let path: Option<Retained<NSString>> = msg_send![&*url?, path];
-        Some(PathBuf::from(path?.to_string()))
+        Some(Some(PathBuf::from(path?.to_string())))
     }
 }
 
