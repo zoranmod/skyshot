@@ -223,13 +223,13 @@ fn start_work() {
         w.view.hover = None;
         w.started = Instant::now();
         w.render();
-        Some(w.release.url.clone())
+        Some(w.release.clone())
     });
-    let Some(url) = url else { return };
+    let Some(release) = url else { return };
     super::start_timer(super::Timer::Update, 0.03);
     std::thread::spawn(move || {
         let t0 = Instant::now();
-        let ok = fetch_and_replace(&url);
+        let ok = fetch_and_replace(&release);
         // (long enough to be seen, when the download takes a blink)
         std::thread::sleep(std::time::Duration::from_millis(900).saturating_sub(t0.elapsed()));
         super::update_done(ok);
@@ -245,9 +245,16 @@ fn signer(app: &Path) -> Option<String> {
     (!req.starts_with("cdhash")).then_some(req)
 }
 
-/// The work: download the zip, unpack it, check that the app in it is whole and signed by the
-/// signer of this copy, and put it where this copy is.
-fn fetch_and_replace(url: &str) -> bool {
+/// The SHA-256 of a file, as 64 hex digits.
+fn sha256(file: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(file).output().ok().filter(|o| o.status.success())?;
+    String::from_utf8_lossy(&out.stdout).split_whitespace().next().map(|h| h.to_string())
+}
+
+/// The work: download the zip, check it against the release's checksum, unpack it, check that
+/// the app in it is whole and signed by the signer of this copy, and put it where this copy is.
+fn fetch_and_replace(release: &Release) -> bool {
+    let url = release.url.as_str();
     let Some(me) = super::setup::bundle() else { return false };
     let dir = std::env::temp_dir().join(format!("skyshot-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -257,6 +264,11 @@ fn fetch_and_replace(url: &str) -> bool {
     let ok = (|| -> Option<()> {
         let zip = dir.join("Skyshot-mac.zip");
         Command::new("/usr/bin/curl").args(["-fsSL", "--max-time", "180", "-A", "Skyshot", "-o"]).arg(&zip).arg(url).status().ok().filter(|s| s.success())?;
+        // The file is the one GitHub lists for the release: its checksum is the listed one.
+        if !upd::digest_matches(release, sha256(&zip).as_deref()) {
+            super::log("update: the download's checksum is not the release's: refused");
+            return None;
+        }
         Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&dir).status().ok().filter(|s| s.success())?;
         let new = dir.join("Skyshot.app");
         // Whole, and Skyshot's own: nothing else is ever put in this copy's place.
