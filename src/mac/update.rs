@@ -127,7 +127,7 @@ fn open(release: Release) {
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
         if let Some(w) = c.borrow().as_ref() {
-            w.surface.show(true);
+            w.surface.appear(true);
         }
     });
     test_drive();

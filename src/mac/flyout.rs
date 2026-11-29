@@ -67,7 +67,7 @@ pub fn open(x: f64, y: f64) {
     FLY.with(|c| *c.borrow_mut() = Some(f));
     FLY.with(|c| {
         if let Some(f) = c.borrow().as_ref() {
-            f.surface.show(true);
+            f.surface.appear(true);
         }
     });
 }

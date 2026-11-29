@@ -76,7 +76,7 @@ pub fn open() {
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
         if let Some(w) = c.borrow().as_ref() {
-            w.surface.show(true);
+            w.surface.appear(true);
         }
     });
     super::start_timer(super::Timer::Devices, 0.5);

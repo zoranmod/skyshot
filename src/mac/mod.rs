@@ -867,6 +867,15 @@ fn tests(args: &[String]) {
                 settings::test_click(SItem::Guides);
                 log(&format!("settings test: guide lines {before} -> {}; window open {}", config::get().guides, settings::is_open()));
             });
+            later(7.0, || {
+                let before = (config::get().share_clip, config::get().share_pictures);
+                settings::test_click(SItem::Tab(crate::ui::settings::DEVICES_TAB));
+                settings::test_click(SItem::ShareClip);
+                settings::test_click(SItem::SharePictures);
+                log(&format!("settings test: share text and screenshots {before:?} -> {:?}", (config::get().share_clip, config::get().share_pictures)));
+                settings::test_click(SItem::ShareClip);
+                settings::test_click(SItem::SharePictures);
+            });
             later(8.0, || {
                 settings::test_click(SItem::Guides);
                 settings::test_click(SItem::Close);

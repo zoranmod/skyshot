@@ -283,6 +283,34 @@ impl Surface {
         }
     }
 
+    /// Puts the window on screen as `show` does, fading in over 160 ms while it rises 8 points
+    /// into place (as on Windows). The system animates it (Core Animation): no timer here.
+    /// With Reduce motion, it simply shows.
+    pub fn appear(&self, key: bool) {
+        if super::settings::reduce_motion() {
+            self.show(key);
+            return;
+        }
+        unsafe {
+            let frame: NSRect = msg_send![&*self.win, frame];
+            let mut low = frame;
+            // (AppKit counts upwards: lower is less)
+            low.origin.y -= 8.0;
+            let _: () = msg_send![&*self.win, setAlphaValue: 0.0f64];
+            let _: () = msg_send![&*self.win, setFrame: low, display: false];
+            self.show(key);
+            let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
+            let ctx: Retained<AnyObject> = msg_send![class!(NSAnimationContext), currentContext];
+            let _: () = msg_send![&*ctx, setDuration: 0.16f64];
+            let ease: Retained<AnyObject> = msg_send![class!(CAMediaTimingFunction), functionWithName: &*NSString::from_str("easeOut")];
+            let _: () = msg_send![&*ctx, setTimingFunction: &*ease];
+            let anim: Retained<AnyObject> = msg_send![&*self.win, animator];
+            let _: () = msg_send![&*anim, setAlphaValue: 1.0f64];
+            let _: () = msg_send![&*anim, setFrame: frame, display: true];
+            let _: () = msg_send![class!(NSAnimationContext), endGrouping];
+        }
+    }
+
     pub fn close(&self) {
         unsafe {
             let _: () = msg_send![&*self.win, orderOut: std::ptr::null::<AnyObject>()];
