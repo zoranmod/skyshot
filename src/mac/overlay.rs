@@ -304,10 +304,17 @@ fn perform(act: Action) {
             let Some(host) = close() else { return };
             let Some(s) = host.ov.sel else { return };
             let Some(img) = output::crop(&host.ov.shot, s.l, s.t, s.r, s.b, &host.ov.marks) else { return };
-            if !output::copy_to_clipboard(&img) {
+            let png = output::encode_png(&img);
+            if !png.as_deref().map(output::copy_png).unwrap_or(false) {
                 crate::notify("Skyshot", "The screenshot could not be copied.");
-            } else if config::get().toasts {
+                return;
+            }
+            if config::get().toasts {
                 crate::notify("Copied to the clipboard", "");
+            }
+            // (into the clipboard history too, with its thumbnail made on a thread of its own)
+            if let Some(png) = png {
+                std::thread::spawn(move || crate::history::add_image(&img, &png, None));
             }
         }
         Action::Save | Action::SavePdf => {

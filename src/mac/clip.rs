@@ -159,6 +159,38 @@ pub fn copy_again(text: &str) {
     copied(text);
 }
 
+/// Puts a screenshot from the clipboard history back on the pasteboard, as a PNG; it goes to
+/// the top of the history again. (Pictures are not sent to the other computers.)
+pub fn copy_image_again(e: &crate::history::Entry) -> bool {
+    let Some(png) = crate::history::image_path(e).and_then(|p| std::fs::read(p).ok()) else { return false };
+    let Some(img) = crate::output::decode_png(&png) else { return false };
+    let pb = pasteboard();
+    let ok: bool = unsafe {
+        let _: isize = msg_send![&*pb, clearContents];
+        let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
+        msg_send![&*pb, setData: &*data, forType: &*NSString::from_str("public.png")]
+    };
+    let n = change_count(&pb);
+    OURS.with(|o| o.set(n));
+    SEEN.with(|s| s.set(n));
+    if ok {
+        crate::history::add_image(&img, &png, None);
+    }
+    ok
+}
+
+/// For the tests: the PNG on the pasteboard Skyshot watches (the test one with SKYSHOT_PASTEBOARD).
+pub fn test_png() -> Option<Vec<u8>> {
+    let pb = pasteboard();
+    unsafe {
+        let d: Option<Retained<AnyObject>> = msg_send![&*pb, dataForType: &*NSString::from_str("public.png")];
+        let d = d?;
+        let len: usize = msg_send![&*d, length];
+        let ptr: *const u8 = msg_send![&*d, bytes];
+        Some(std::slice::from_raw_parts(ptr, len).to_vec())
+    }
+}
+
 /// Says once in this run where to allow Skyshot to read what is copied, and opens the page.
 fn tell_once() {
     if ASKED.with(|a| a.replace(true)) {

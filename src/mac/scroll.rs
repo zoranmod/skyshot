@@ -63,13 +63,22 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
     crate::notify("Scrolling down the page", "Move the mouse, click or press Esc to stop here.");
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
+        let mut page = None;
         let png = run(x, y, w, h).and_then(|img| {
             super::log(&format!("scroll: {} x {} px captured in {:.1} s", img.w, img.h, t0.elapsed().as_secs_f64()));
-            output::encode_png(&img)
+            let png = output::encode_png(&img);
+            page = Some(img);
+            png
         });
         super::log(&format!("scroll: done in {:.1} s", t0.elapsed().as_secs_f64()));
+        // (a copy for the clipboard history, unless it is too big to be kept there)
+        let keep = png.as_ref().filter(|p| p.len() <= crate::history::MAX_IMAGE_BYTES).cloned();
         let ptr = png.map(|p| Box::into_raw(Box::new(p)) as usize).unwrap_or(0);
         super::scroll_done(ptr);
+        // Into the clipboard history too, here, while the main thread copies and saves.
+        if let (Some(img), Some(png)) = (page, keep) {
+            crate::history::add_image(&img, &png, None);
+        }
     });
 }
 

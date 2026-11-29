@@ -138,6 +138,8 @@ enum Act {
     None,
     Close,
     Copy(String),
+    /// A picture entry: copied back as a picture.
+    CopyImage(crate::history::Entry),
 }
 
 fn click(w: &mut Win, item: Item) -> Act {
@@ -151,7 +153,7 @@ fn click(w: &mut Win, item: Item) -> Act {
             w.render();
             Act::None
         }
-        Item::Row(i) => w.view.entries.get(i).map(|e| Act::Copy(e.text.clone())).unwrap_or(Act::None),
+        Item::Row(i) => w.view.entries.get(i).map(|e| if e.is_image() { Act::CopyImage(e.clone()) } else { Act::Copy(e.text.clone()) }).unwrap_or(Act::None),
     }
 }
 
@@ -244,13 +246,31 @@ pub fn event(ev: Ev) {
                 crate::notify("Copied to the clipboard", "");
             }
         }
+        Act::CopyImage(e) => {
+            close(true);
+            if super::clip::copy_image_again(&e) {
+                if crate::config::get().toasts {
+                    crate::notify("Copied to the clipboard", "");
+                }
+            } else {
+                crate::notify("Skyshot", "That screenshot could not be copied.");
+            }
+        }
     }
 }
 
 /// For the tests: `SKYSHOT_HISTORY_TEST=folder` opens the window, saves a picture of the
-/// screen, goes one entry down and copies it.
+/// screen, goes one entry down (`SKYSHOT_HISTORY_PICK=n`: to entry n) and copies it.
+/// `SKYSHOT_HISTORY_IMAGE=file.png` first adds that PNG as a copied screenshot; a picture copied
+/// back is written as `pasted.png` from the (test) pasteboard.
 pub fn test_drive(dir: std::path::PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
+    if let Some(png) = super::test_env("SKYSHOT_HISTORY_IMAGE").and_then(|p| std::fs::read(p).ok()) {
+        if let Some(img) = crate::output::decode_png(&png) {
+            crate::history::add_image(&img, &png, None);
+            super::log(&format!("history test: added a {} x {} screenshot", img.w, img.h));
+        }
+    }
     open();
     super::later(1.0, move || {
         if let Some(s) = capture::screens().first() {
@@ -265,13 +285,24 @@ pub fn test_drive(dir: std::path::PathBuf) {
         let act = WIN.with(|c| {
             let mut g = c.borrow_mut();
             let w = g.as_mut()?;
-            w.view.selected = 1.min(w.view.entries.len().saturating_sub(1));
+            let pick = super::test_env("SKYSHOT_HISTORY_PICK").and_then(|n| n.parse().ok()).unwrap_or(1);
+            w.view.selected = pick.min(w.view.entries.len().saturating_sub(1));
             Some(click(w, Item::Row(w.view.selected)))
         });
-        if let Some(Act::Copy(t)) = act {
+        if let Some(Act::Copy(t)) = &act {
             close(true);
             super::clip::copy_again(&t);
             super::log(&format!("history test: copied again {t:?}"));
+        }
+        if let Some(Act::CopyImage(e)) = act {
+            close(true);
+            let ok = super::clip::copy_image_again(&e);
+            let back = super::clip::test_png();
+            let first = crate::history::entries().first().map(|f| f.image == e.image).unwrap_or(false);
+            super::log(&format!("history test: picture copied again: {ok}; on the pasteboard: {} bytes; at the top: {first}", back.as_ref().map(|b| b.len()).unwrap_or(0)));
+            if let Some(b) = back {
+                let _ = std::fs::write(dir.join("pasted.png"), b);
+            }
         }
     });
 }
