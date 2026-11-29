@@ -68,6 +68,8 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-pill" => pill(path, s),
         "--selftest-setup" => setup(path, s),
         "--selftest-update" => update(path, s),
+        "--selftest-devices" => devices(path, s),
+        "--selftest-keychain" => keychain(path),
         "--selftest-icon" => icon::selftest(path),
         "--make-iconset" => iconset(path),
         _ => return false,
@@ -243,4 +245,53 @@ fn update(path: &str, s: f32) {
     draw(&mut layer, ww, wh, s, &view, bd.as_ref(), "1.4.0");
     over(&mut base, &layer);
     save(path, ww, wh, base);
+}
+
+/// The Devices window on the page SKYSHOT_DEVICES_PAGE names (0 outside a group, 1 a group,
+/// 2 the code, 3 joining with a wrong code typed, 4 joining under way), over the made-up desktop.
+fn devices(path: &str, s: f32) {
+    use crate::sync::{PeerView, View as Sync};
+    use crate::ui::devices::{draw, Page, View, H, M, W};
+    let n: u32 = std::env::var("SKYSHOT_DEVICES_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let peers = vec![PeerView { name: "DESKTOP-ZORAN".into(), connected: true }, PeerView { name: "OFFICE-PC".into(), connected: false }];
+    let sync = Sync {
+        running: true,
+        name: "Zoran's MacBook Pro".into(),
+        in_group: n != 0 && n != 3 && n != 4,
+        code: if n == 2 { Some(("482915".into(), 104)) } else { None },
+        peers: if n == 1 { peers } else { vec![] },
+        note: if n == 1 { "Joined through DESKTOP-ZORAN".into() } else { String::new() },
+    };
+    let (page, typed, error) = match n {
+        2 => (Page::Code, "", ""),
+        3 => (Page::Join, "48291", "The code was not accepted"),
+        4 => (Page::Joining, "482915", ""),
+        _ => (Page::Main, "", ""),
+    };
+    let view = View { page, hover: None, sync, typed: typed.into(), error: error.into(), phase: 0.3 };
+    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+    let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw(&mut layer, ww, wh, s, &view, bd.as_ref());
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// Stores a made-up key in the Keychain, reads it back and forgets it, and writes what came of
+/// it into `path`. (Only when no group's key is there: a real one is never touched.)
+fn keychain(path: &str) {
+    use crate::mac::secret;
+    let out = if secret::load().is_some() {
+        "a key is already stored: not touched".to_string()
+    } else {
+        let key: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+        let stored = secret::store(&key);
+        let back = secret::load();
+        secret::forget();
+        let gone = secret::load().is_none();
+        format!("stored {stored}, read back the same {}, forgotten {gone}", back.as_deref() == Some(&key[..]))
+    };
+    let _ = std::fs::write(path, out);
 }

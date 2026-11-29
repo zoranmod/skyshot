@@ -53,7 +53,7 @@ pub const TOGGLES: [&str; 6] = [
 pub const UPDATES: usize = 4;
 /// The Devices row under the folders (sharing between computers). Only where the system has
 /// the Devices window: TODO (Mac): switch on when src/mac has one.
-pub const DEVICES_ROW: bool = cfg!(windows);
+pub const DEVICES_ROW: bool = true;
 pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
 pub const FOLD_H: f32 = 48.0;
 pub const THEMES: [&str; 3] = ["Dark", "Light", "OLED"];

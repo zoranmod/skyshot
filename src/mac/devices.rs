@@ -1,0 +1,293 @@
+//! The Devices window on a Mac. What it shows is the shared ui/devices.rs; what it does is
+//! src/sync. Here: the window, the mouse and keys, and joining on a thread of its own.
+
+use super::capture;
+use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
+use crate::glass;
+use crate::sync;
+use crate::ui::devices::{draw, items, Item, Page, View, H, M, W};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
+use objc2_foundation::NSString;
+use std::cell::RefCell;
+use std::time::Instant;
+use tiny_skia::Pixmap;
+
+struct Win {
+    surface: Surface,
+    bd: Option<Pixmap>,
+    s: f32,
+    view: View,
+    started: Instant,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+}
+
+impl Win {
+    fn render(&mut self) {
+        self.view.sync = sync::view();
+        let (lw, lh) = (self.surface.w, self.surface.h);
+        draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
+        self.surface.invalidate(None);
+    }
+
+    fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
+        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
+        items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+
+    fn go(&mut self, page: Page) {
+        self.view.page = page;
+        self.view.hover = None;
+        self.render();
+    }
+}
+
+pub fn is_open() -> bool {
+    WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Opens the window in the middle of the screen the pointer is on.
+pub fn open() {
+    if is_open() {
+        return;
+    }
+    // (sharing runs whenever this computer is in a group; opening the window starts it too)
+    super::start_sharing();
+    let (mx, my) = capture::mouse();
+    let Some(screen) = capture::screen_at(mx, my) else { return };
+    let (vx, vy, vw, vh) = screen.visible;
+    let (x, y) = (vx + (vw - W as f64) / 2.0, vy + (vh - H as f64) / 2.0);
+    let s = screen.scale as f32;
+    let (pw, ph) = ((W * s) as i32, (H * s) as i32);
+    let bd = capture::allowed()
+        .then(|| capture::capture_points(x, y, W as f64, H as f64))
+        .flatten()
+        .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
+    let m = M as f64;
+    let Some(surface) = Surface::new(Kind::Devices, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), error: String::new(), phase: 0.0 };
+    let mut w = Win { surface, bd, s, view, started: Instant::now() };
+    w.render();
+    WIN.with(|c| *c.borrow_mut() = Some(w));
+    WIN.with(|c| {
+        if let Some(w) = c.borrow().as_ref() {
+            w.surface.show(true);
+        }
+    });
+    super::start_timer(super::Timer::Devices, 0.5);
+}
+
+fn close() {
+    super::stop_timer(super::Timer::Devices);
+    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        if w.view.page == Page::Code {
+            sync::close_pairing();
+        }
+        w.surface.close();
+    }
+}
+
+/// Digits on the clipboard (a code copied from a message), at most six. Only on Cmd+V: macOS
+/// lets a program read the clipboard without asking when the user pastes.
+fn clipboard_digits() -> String {
+    unsafe {
+        let pb: Retained<AnyObject> = msg_send![class!(NSPasteboard), generalPasteboard];
+        let kind = NSString::from_str("public.utf8-plain-text");
+        let s: Option<Retained<NSString>> = msg_send![&*pb, stringForType: &*kind];
+        s.map(|s| s.to_string().chars().filter(|c| c.is_ascii_digit()).take(6).collect()).unwrap_or_default()
+    }
+}
+
+/// What a click or a key asks for; done after the window's state is let go.
+enum Act {
+    None,
+    Close,
+    Join(String),
+}
+
+fn click(w: &mut Win, item: Item) -> Act {
+    match (item, w.view.page) {
+        (Item::Close, _) => return Act::Close,
+        (Item::Primary, Page::Main) => {
+            if sync::open_pairing().is_some() {
+                w.go(Page::Code);
+            } else {
+                w.render();
+            }
+        }
+        (Item::Primary, Page::Code) => {
+            sync::close_pairing();
+            w.go(Page::Main);
+        }
+        (Item::Primary, Page::Join) if w.view.typed.len() == 6 => {
+            w.view.error.clear();
+            w.started = Instant::now();
+            w.go(Page::Joining);
+            return Act::Join(w.view.typed.clone());
+        }
+        (Item::Secondary, Page::Main) if w.view.sync.in_group => {
+            sync::leave();
+            w.render();
+        }
+        (Item::Secondary, Page::Main) => {
+            w.view.typed.clear();
+            w.view.error.clear();
+            w.go(Page::Join);
+        }
+        (Item::Secondary, Page::Join) => w.go(Page::Main),
+        _ => {}
+    }
+    Act::None
+}
+
+pub fn event(ev: Ev) {
+    let act = WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return Act::None };
+        let Some(w) = g.as_mut() else { return Act::None };
+        match ev {
+            Ev::Draw(dirty) => {
+                w.surface.blit(dirty);
+                Act::None
+            }
+            Ev::MouseMove(x, y) => {
+                let h = w.item_at(x, y);
+                if h != w.view.hover {
+                    w.view.hover = h;
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::Exited => {
+                if w.view.hover.take().is_some() {
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i)).unwrap_or(Act::None),
+            Ev::Key(k) if w.view.page != Page::Joining => {
+                // Typing the code: digits, Delete, Cmd+V; Return joins; Esc goes back or closes.
+                if w.view.page == Page::Join && !k.cmd {
+                    if let Some(c) = k.chars.chars().next().filter(|c| c.is_ascii_digit()) {
+                        if w.view.typed.len() < 6 {
+                            w.view.typed.push(c);
+                            w.view.error.clear();
+                        }
+                        w.render();
+                        return Act::None;
+                    }
+                    if k.code == 51 {
+                        w.view.typed.pop();
+                        w.render();
+                        return Act::None;
+                    }
+                }
+                if w.view.page == Page::Join && k.cmd && k.plain.eq_ignore_ascii_case("v") {
+                    w.view.typed = clipboard_digits();
+                    w.render();
+                    return Act::None;
+                }
+                match k.code {
+                    36 | 76 => click(w, Item::Primary),
+                    53 if w.view.page == Page::Main => Act::Close,
+                    53 => click(w, if w.view.page == Page::Code { Item::Primary } else { Item::Secondary }),
+                    _ => Act::None,
+                }
+            }
+            _ => Act::None,
+        }
+    });
+    perform(act);
+}
+
+fn perform(act: Act) {
+    match act {
+        Act::None => {}
+        Act::Close => close(),
+        Act::Join(code) => {
+            std::thread::spawn(move || {
+                let done = match sync::join(&code) {
+                    Ok(_) => (true, String::new()),
+                    Err(e) => (false, e),
+                };
+                super::devices_joined(Box::into_raw(Box::new(done)) as usize);
+            });
+        }
+    }
+}
+
+/// Joining is over (on the main thread): back to the list, or the reason on the Join page.
+pub fn joined(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    let (ok, why) = unsafe { *Box::from_raw(ptr as *mut (bool, String)) };
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                if ok {
+                    w.view.page = Page::Main;
+                } else {
+                    w.view.page = Page::Join;
+                    w.view.error = why;
+                }
+                w.render();
+            }
+        }
+    });
+}
+
+/// The timer that keeps the window current (computers, the code's time, the bar).
+pub fn tick() {
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                // (the code ran out, or someone joined with it: back to the list)
+                if w.view.page == Page::Code && sync::view().code.is_none() {
+                    w.view.page = Page::Main;
+                }
+                w.render();
+            }
+        }
+    });
+}
+
+/// For the tests: opens the window on a page by itself (`SKYSHOT_DEVICES_TEST`: add opens "Add
+/// device", join types `SKYSHOT_SYNC_CODE` and joins), and saves a picture of the screen.
+pub fn test_drive(what: String, dir: std::path::PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    open();
+    let snap = move |name: &str| {
+        if let Some(s) = capture::screens().first() {
+            if let Some((w, h, px)) = capture::capture_points(s.x, s.y, s.w, s.h) {
+                let img = crate::output::Image { w: w as u32, h: h as u32, px };
+                let _ = std::fs::write(dir.join(name), crate::output::encode_png(&img).unwrap_or_default());
+            }
+        }
+    };
+    let (a, b) = (snap.clone(), snap);
+    super::later(1.0, move || {
+        a("devices-1.png");
+        let act = WIN.with(|c| {
+            let mut g = c.borrow_mut();
+            let w = g.as_mut()?;
+            Some(match what.as_str() {
+                "add" => click(w, Item::Primary),
+                "join" => {
+                    click(w, Item::Secondary);
+                    w.view.typed = std::env::var("SKYSHOT_SYNC_CODE").unwrap_or_default();
+                    click(w, Item::Primary)
+                }
+                _ => Act::None,
+            })
+        });
+        if let Some(a) = act {
+            perform(a);
+        }
+    });
+    super::later(6.0, move || b("devices-2.png"));
+}

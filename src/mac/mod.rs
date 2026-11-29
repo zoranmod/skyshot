@@ -1,6 +1,7 @@
 //! Skyshot on a Mac: the menu bar icon, the global hotkeys, and what they start.
 
 pub mod capture;
+pub mod devices;
 pub mod ffi;
 pub mod files;
 pub mod flyout;
@@ -60,6 +61,7 @@ pub enum Timer {
     Rec,
     Setup,
     Update,
+    Devices,
 }
 
 define_class!(
@@ -111,6 +113,17 @@ define_class!(
         fn update_done(&self, ok: &AnyObject) {
             let ok: bool = unsafe { msg_send![ok, boolValue] };
             update::finished(ok);
+        }
+
+        #[unsafe(method(devicesTick:))]
+        fn devices_tick(&self, _t: Option<&AnyObject>) {
+            devices::tick();
+        }
+
+        #[unsafe(method(devicesJoined:))]
+        fn devices_joined(&self, ptr: &AnyObject) {
+            let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
+            devices::joined(ptr);
         }
 
         #[unsafe(method(recDone:))]
@@ -183,6 +196,55 @@ pub fn release_instance_lock() {
     LOCK.with(|l| *l.borrow_mut() = None);
 }
 
+/// Joining a group is over (said by the thread that joined; `ptr` carries how it went).
+pub fn devices_joined(ptr: usize) {
+    on_main(sel!(devicesJoined:), ptr);
+}
+
+thread_local! {
+    /// Tells macOS that Skyshot is busy while sharing runs, so that it does not nap it: a
+    /// program without a window is slowed down otherwise, and its announcements come late.
+    static AWAKE: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+}
+
+/// Starts sharing between computers (announcing, listening, connecting) and keeps macOS from
+/// napping Skyshot meanwhile. For a computer in a group, at launch; for any, when the Devices
+/// window opens.
+pub fn start_sharing() {
+    if !crate::sync::start() {
+        return;
+    }
+    AWAKE.with(|a| {
+        if a.borrow().is_some() {
+            return;
+        }
+        unsafe {
+            let info: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
+            // (user initiated, but the Mac may still go to sleep when it is idle)
+            let opts: u64 = 0x00FF_FFFF & !(1 << 20);
+            let token: Retained<AnyObject> = msg_send![&*info, beginActivityWithOptions: opts, reason: &*NSString::from_str("Sharing between computers")];
+            *a.borrow_mut() = Some(token);
+        }
+    });
+}
+
+/// The name other computers see for this Mac: the one in System Settings > General > About
+/// (sharing reads it from COMPUTERNAME, as on Windows).
+fn name_this_mac() {
+    if std::env::var_os("COMPUTERNAME").is_some() {
+        return;
+    }
+    let name: Option<String> = unsafe {
+        let host: Retained<AnyObject> = msg_send![class!(NSHost), currentHost];
+        let n: Option<Retained<NSString>> = msg_send![&*host, localizedName];
+        n.map(|n| n.to_string())
+    };
+    if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
+        // (before any other thread runs: sharing's threads start later)
+        unsafe { std::env::set_var("COMPUTERNAME", n) };
+    }
+}
+
 /// The installer has copied the app, or failed to (said by the thread that did it).
 pub fn setup_done(ok: bool) {
     on_main(sel!(setupDone:), ok as usize);
@@ -206,6 +268,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Pill | Kind::Frame => rec::event(kind, ev),
         Kind::Setup => setup::event(ev),
         Kind::Update => update::event(ev),
+        Kind::Devices => devices::event(ev),
     }
 }
 
@@ -229,6 +292,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Rec => sel!(recTick:),
         Timer::Setup => sel!(setupTick:),
         Timer::Update => sel!(updateTick:),
+        Timer::Devices => sel!(devicesTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -478,6 +542,7 @@ pub fn run() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
+    name_this_mac();
     unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
         // No Dock icon and no menu of its own: it lives in the menu bar.
@@ -527,12 +592,22 @@ pub fn start_in_place() {
     }
     // A look for a newer version: a little after starting, and then once a day.
     later(4.0, update::daily);
+    // Sharing between computers runs whenever this one is in a group.
+    if crate::sync::view().in_group {
+        start_sharing();
+    }
     tests(&args);
 }
 
 /// The switches for trying a build without anyone at the mouse (see each one).
 fn tests(args: &[String]) {
     unsafe {
+        // `SKYSHOT_DEVICES_TEST=add|join|open` with `SKYSHOT_DEVICES_SHOTS=folder`: the
+        // Devices window by itself (see devices::test_drive).
+        if let Ok(what) = std::env::var("SKYSHOT_DEVICES_TEST") {
+            let dir = std::env::var_os("SKYSHOT_DEVICES_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            later(0.5, move || devices::test_drive(what, dir));
+        }
         // `SKYSHOT_SCROLL_TEST=Safari SKYSHOT_SCROLL_TITLE=words`: a scrolling capture of that
         // app's window with those words in its title (the test's own page, nobody else's).
         if let Some(owner) = std::env::var("SKYSHOT_SCROLL_TEST").ok() {
