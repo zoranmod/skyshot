@@ -21,6 +21,8 @@ struct Win {
     before: Option<Retained<AnyObject>>,
     /// What the wheel has moved since the last row.
     wheel: f64,
+    /// The history's change count when the list was last read (see `tick`).
+    seen: u64,
 }
 
 thread_local! {
@@ -80,8 +82,9 @@ pub fn open() {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, frontmostApplication]
     };
+    let seen = crate::history::changes();
     let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac" };
-    let mut w = Win { surface, bd, s, view, before, wheel: 0.0 };
+    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -89,11 +92,33 @@ pub fn open() {
             w.surface.show(true);
         }
     });
+    super::start_timer(super::Timer::History, 0.3);
+}
+
+/// While the window is open: what was copied meanwhile (here or on another computer) shows at
+/// once. The entry the arrow keys were on stays chosen, found again by its text.
+pub fn tick() {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(w) = g.as_mut() else { return };
+        let n = crate::history::changes();
+        if n == w.seen {
+            return;
+        }
+        w.seen = n;
+        let chosen = w.view.entries.get(w.view.selected).map(|e| e.text.clone());
+        w.view.entries = crate::history::entries();
+        w.view.selected = chosen.and_then(|t| w.view.entries.iter().position(|e| e.text == t)).unwrap_or(0);
+        follow(&mut w.view);
+        w.render();
+        super::log(&format!("history window: {} entries now", w.view.entries.len()));
+    });
 }
 
 /// Closes the window; `back` hands the keyboard back to the app that had it, so that Cmd+V
 /// pastes there at once.
 fn close(back: bool) {
+    super::stop_timer(super::Timer::History);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         w.surface.close();
         if back {
@@ -202,6 +227,9 @@ pub fn test_drive(dir: std::path::PathBuf) {
                 let img = crate::output::Image { w: w as u32, h: h as u32, px };
                 let _ = std::fs::write(dir.join("history.png"), crate::output::encode_png(&img).unwrap_or_default());
             }
+        }
+        if super::test_env("SKYSHOT_HISTORY_STAY").is_some() {
+            return;
         }
         let act = WIN.with(|c| {
             let mut g = c.borrow_mut();

@@ -81,6 +81,7 @@ pub enum Timer {
     Update,
     Devices,
     Clip,
+    History,
 }
 
 define_class!(
@@ -132,6 +133,11 @@ define_class!(
         fn update_done(&self, ok: &AnyObject) {
             let ok: bool = unsafe { msg_send![ok, boolValue] };
             update::finished(ok);
+        }
+
+        #[unsafe(method(historyTick:))]
+        fn history_tick(&self, _t: Option<&AnyObject>) {
+            history::tick();
         }
 
         #[unsafe(method(clipTick:))]
@@ -341,6 +347,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Update => sel!(updateTick:),
         Timer::Devices => sel!(devicesTick:),
         Timer::Clip => sel!(clipTick:),
+        Timer::History => sel!(historyTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
