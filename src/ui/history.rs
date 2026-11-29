@@ -7,7 +7,25 @@ use crate::draw::*;
 use crate::glass;
 use crate::history::{age, Entry};
 use crate::text::{self, Font};
-use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
+use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Transform};
+
+thread_local! {
+    /// Thumbnails already read from disk, by picture.
+    static THUMBS: std::cell::RefCell<std::collections::HashMap<String, Option<Pixmap>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A picture entry's thumbnail, ready to draw (read once, then kept).
+fn thumb(e: &Entry) -> Option<Pixmap> {
+    THUMBS.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.len() > 64 {
+            t.clear();
+        }
+        t.entry(e.image.clone())
+            .or_insert_with(|| crate::history::thumb(e).and_then(|(w, h, px)| Pixmap::from_vec(px, tiny_skia::IntSize::from_wh(w, h)?)))
+            .clone()
+    })
+}
 
 // Design units (multiplied by the display scaling).
 pub const W: f32 = 420.0;
@@ -121,7 +139,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             draw_icon(&mut pm, Icon::Copy, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint());
             let t = "Nothing copied yet";
             labels.push((t.into(), mid - tw(t, Font::Body) / 2.0, CARD_Y + CARD_H / 2.0, Font::Body, soft()));
-            let t = "Text you copy shows here, newest first";
+            let t = "Text and screenshots you copy show here";
             labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + CARD_H / 2.0 + 20.0, Font::Small, muted()));
         }
         for (item, [x, y, w, h]) in items(v) {
@@ -139,9 +157,26 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let meta = crate::ui::panel::fit_end(&meta, 150.0, Font::Small, s);
             let mw = tw(&meta, Font::Small);
             labels.push((meta, x + w - 10.0 - mw, y + (h - th(Font::Small)) / 2.0, Font::Small, muted()));
-            let room = w - 10.0 - mw - 14.0 - 10.0;
-            let line = crate::ui::panel::fit_end(&first_line(&e.text), room, Font::Body, s);
-            labels.push((line, x + 10.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+            let mut left = x + 10.0;
+            if e.is_image() {
+                // A picture: its thumbnail in a box at the left, then its size.
+                let (bw, bh) = (46.0, h - 10.0);
+                let (bx, by) = (left, y + 5.0);
+                fill_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 4.0 * s, layer(), la(24));
+                if let Some(t) = thumb(e) {
+                    let k = (bw * s / t.width() as f32).min(bh * s / t.height() as f32);
+                    let (tw_, th_) = (t.width() as f32 * k, t.height() as f32 * k);
+                    let (tx, ty) = (u(bx) + (bw * s - tw_) / 2.0, u(by) + (bh * s - th_) / 2.0);
+                    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..PixmapPaint::default() };
+                    pm.draw_pixmap(0, 0, t.as_ref(), &paint, Transform::from_scale(k, k).post_translate(tx, ty), None);
+                }
+                stroke_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 4.0 * s, 1.0, layer(), la(30));
+                left += bw + 10.0;
+            }
+            let room = x + w - 10.0 - mw - 14.0 - left;
+            let what = if e.is_image() { format!("Screenshot {} × {}", e.size.0, e.size.1) } else { first_line(&e.text) };
+            let line = crate::ui::panel::fit_end(&what, room, Font::Body, s);
+            labels.push((line, left, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
         }
         // A thin bar at the right when there is more than fits.
         if v.entries.len() > ROWS {

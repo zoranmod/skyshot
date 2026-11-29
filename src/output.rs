@@ -82,6 +82,61 @@ pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A PNG back to a picture (BGRA); None when it is not one this can read.
+pub fn decode_png(data: &[u8]) -> Option<Image> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(data));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width, info.height);
+    let mut px = Vec::with_capacity(w as usize * h as usize * 4);
+    let n = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        _ => return None,
+    };
+    for p in buf[..info.buffer_size()].chunks_exact(n) {
+        let (r, g, b) = if n >= 3 { (p[0], p[1], p[2]) } else { (p[0], p[0], p[0]) };
+        px.extend_from_slice(&[b, g, r, 255]);
+    }
+    Some(Image { w, h, px })
+}
+
+/// The picture made smaller to fit in max_w x max_h (each new pixel the average of the ones
+/// it covers); a picture that already fits is copied as it is.
+pub fn shrink(img: &Image, max_w: u32, max_h: u32) -> Image {
+    let k = (max_w as f64 / img.w as f64).min(max_h as f64 / img.h as f64).min(1.0);
+    let (w, h) = (((img.w as f64 * k).round() as u32).max(1), ((img.h as f64 * k).round() as u32).max(1));
+    let mut px = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h {
+        let (y0, y1) = ((y as u64 * img.h as u64 / h as u64) as u32, (((y + 1) as u64 * img.h as u64 / h as u64) as u32).max(1));
+        for x in 0..w {
+            let (x0, x1) = ((x as u64 * img.w as u64 / w as u64) as u32, (((x + 1) as u64 * img.w as u64 / w as u64) as u32).max(1));
+            let (mut sum, mut n) = ([0u64; 3], 0u64);
+            // (every second row and column is plenty for a thumbnail of a big picture)
+            let step = (((y1 - y0).max(x1 - x0)) / 8).max(1);
+            for sy in (y0..y1.max(y0 + 1)).step_by(step as usize) {
+                for sx in (x0..x1.max(x0 + 1)).step_by(step as usize) {
+                    let i = (sy as usize * img.w as usize + sx as usize) * 4;
+                    if i + 2 < img.px.len() {
+                        sum[0] += img.px[i] as u64;
+                        sum[1] += img.px[i + 1] as u64;
+                        sum[2] += img.px[i + 2] as u64;
+                        n += 1;
+                    }
+                }
+            }
+            let o = (y as usize * w as usize + x as usize) * 4;
+            let n = n.max(1);
+            px[o..o + 4].copy_from_slice(&[(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8, 255]);
+        }
+    }
+    Image { w, h, px }
+}
+
 /// The picture as a one-page PDF: the page is the picture's size (a pixel is 0.75 point on
 /// Windows, as at 96 dpi; on a Mac a point is a point), and the picture is stored without loss
 /// (8-bit RGB, deflated), so it looks exactly as the PNG would.

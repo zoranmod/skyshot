@@ -411,8 +411,16 @@ fn perform(hwnd: HWND, act: Action) {
             let ok = output::copy_to_clipboard(crate::tray_hwnd(), &img);
             if !ok {
                 crate::notify("Skyshot", "The screenshot could not be copied.");
-            } else if notify {
-                crate::notify("Copied to the clipboard", "");
+            } else {
+                if notify {
+                    crate::notify("Copied to the clipboard", "");
+                }
+                // (into the clipboard history too, packed on a thread of its own)
+                std::thread::spawn(move || {
+                    if let Some(png) = output::encode_png(&img) {
+                        crate::history::add_image(&img, &png, None);
+                    }
+                });
             }
         }
         Action::Save | Action::SavePdf => {

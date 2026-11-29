@@ -93,6 +93,11 @@ pub fn finished() {
         return;
     };
     let copied = output::copy_with_png(crate::tray_hwnd(), &img, png.as_deref());
+    if copied {
+        if let Some(p) = png.as_deref() {
+            crate::history::add_image(&img, p, None);
+        }
+    }
     drop(img);
     let Some(path) = output::target(false, "Screenshot", "png", 0) else {
         // (the save dialog was cancelled: the page is still on the clipboard, if it got there)

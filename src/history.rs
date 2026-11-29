@@ -6,6 +6,10 @@
 //!
 //! What a password manager marks as private never comes here: the systems leave it out before
 //! they call `add`, by the same rules as for sharing.
+//!
+//! Screenshots that Skyshot copies come here too (`add_image`): the picture and a small
+//! thumbnail of it are PNG files in the folder history/ beside history.json, named by their
+//! checksum, and go when their entry goes.
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
@@ -14,8 +18,13 @@ use std::sync::{Mutex, OnceLock};
 pub const MAX_ITEMS: usize = 25;
 /// Longer text is not kept (the same limit as for sharing).
 pub const MAX_BYTES: usize = 1024 * 1024;
+/// A larger picture (as a PNG) is not kept: a very long scrolling capture.
+pub const MAX_IMAGE_BYTES: usize = 40 * 1024 * 1024;
+/// The thumbnail fits in this many pixels (enough for a sharp one on a Retina screen).
+const THUMB_W: u32 = 160;
+const THUMB_H: u32 = 96;
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Entry {
     pub text: String,
     /// Seconds since 1970.
@@ -23,6 +32,19 @@ pub struct Entry {
     /// The computer it came from; empty for this one.
     #[serde(default)]
     pub from: String,
+    /// A copied picture: the name of its PNG in history/ (and "<name>" + "-t" its thumbnail);
+    /// empty for text.
+    #[serde(default)]
+    pub image: String,
+    /// The picture's size in pixels.
+    #[serde(default)]
+    pub size: (u32, u32),
+}
+
+impl Entry {
+    pub fn is_image(&self) -> bool {
+        !self.image.is_empty()
+    }
 }
 
 static LIST: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
@@ -46,6 +68,80 @@ fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     })
     .lock()
     .unwrap_or_else(|e| e.into_inner())
+}
+
+fn folder() -> std::path::PathBuf {
+    crate::config::dir().join("history")
+}
+
+/// Where a picture entry's PNG is.
+pub fn image_path(e: &Entry) -> Option<std::path::PathBuf> {
+    e.is_image().then(|| folder().join(format!("{}.png", e.image)))
+}
+
+fn thumb_path(e: &Entry) -> std::path::PathBuf {
+    folder().join(format!("{}-t.png", e.image))
+}
+
+/// A picture entry's thumbnail, as BGRA pixels: (width, height, pixels).
+pub fn thumb(e: &Entry) -> Option<(u32, u32, Vec<u8>)> {
+    if !e.is_image() {
+        return None;
+    }
+    let img = crate::output::decode_png(&std::fs::read(thumb_path(e)).ok()?)?;
+    Some((img.w, img.h, img.px))
+}
+
+/// Deletes the files of picture entries that are no longer in the list.
+fn tidy(l: &[Entry]) {
+    let keep: std::collections::HashSet<&str> = l.iter().filter(|e| e.is_image()).map(|e| e.image.as_str()).collect();
+    if let Ok(dir) = std::fs::read_dir(folder()) {
+        for f in dir.flatten() {
+            let name = f.file_name().to_string_lossy().to_string();
+            let stem = name.trim_end_matches(".png").trim_end_matches("-t");
+            if !keep.contains(stem) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+}
+
+/// A screenshot Skyshot copied: to the top of the list, with a thumbnail. `png` is the same
+/// picture packed (it is what is kept). The same picture again goes to the top, once.
+pub fn add_image(img: &crate::output::Image, png: &[u8], from: Option<&str>) {
+    if png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 {
+        return;
+    }
+    let name: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(png).iter().take(12).map(|b| format!("{b:02x}")).collect()
+    };
+    let mut l = list();
+    if let Some(i) = l.iter().position(|e| e.image == name) {
+        let mut e = l.remove(i);
+        e.at = now();
+        l.insert(0, e);
+    } else {
+        let _ = std::fs::create_dir_all(folder());
+        let e = Entry { text: String::new(), at: now(), from: from.unwrap_or_default().to_string(), image: name, size: (img.w, img.h) };
+        let small = crate::output::shrink(img, THUMB_W, THUMB_H);
+        let ok = std::fs::write(image_path(&e).unwrap(), png).is_ok() && crate::output::encode_png(&small).map(|d| std::fs::write(thumb_path(&e), d).is_ok()).unwrap_or(false);
+        if !ok {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [image_path(&e).unwrap(), thumb_path(&e)] {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        l.insert(0, e);
+        l.truncate(MAX_ITEMS);
+    }
+    save(&l);
+    tidy(&l);
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn now() -> u64 {
@@ -76,7 +172,7 @@ pub fn add(text: &str, from: Option<&str>) {
         return;
     }
     let mut l = list();
-    if l.first().map(|e| same(&e.text, text)).unwrap_or(false) {
+    if l.first().map(|e| !e.is_image() && same(&e.text, text)).unwrap_or(false) {
         // (copied again, or the clipboard change that a clip from another computer caused)
         if let Some(f) = from {
             l[0].from = f.to_string();
@@ -84,10 +180,11 @@ pub fn add(text: &str, from: Option<&str>) {
         }
         return;
     }
-    l.retain(|e| !same(&e.text, text));
-    l.insert(0, Entry { text: text.to_string(), at: now(), from: from.unwrap_or_default().to_string() });
+    l.retain(|e| e.is_image() || !same(&e.text, text));
+    l.insert(0, Entry { text: text.to_string(), at: now(), from: from.unwrap_or_default().to_string(), image: String::new(), size: (0, 0) });
     l.truncate(MAX_ITEMS);
     save(&l);
+    tidy(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -101,6 +198,7 @@ pub fn clear() {
     let mut l = list();
     l.clear();
     save(&l);
+    let _ = std::fs::remove_dir_all(folder());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 

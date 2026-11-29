@@ -135,6 +135,8 @@ enum Act {
     None,
     Close,
     Copy(String),
+    /// A picture entry: copied back as a picture.
+    CopyImage(crate::history::Entry),
 }
 
 fn click(w: &mut Win, item: Item) -> Act {
@@ -148,7 +150,7 @@ fn click(w: &mut Win, item: Item) -> Act {
             w.render();
             Act::None
         }
-        Item::Row(i) => w.view.entries.get(i).map(|e| Act::Copy(e.text.clone())).unwrap_or(Act::None),
+        Item::Row(i) => w.view.entries.get(i).map(|e| if e.is_image() { Act::CopyImage(e.clone()) } else { Act::Copy(e.text.clone()) }).unwrap_or(Act::None),
     }
 }
 
@@ -161,6 +163,20 @@ fn perform(act: Act) {
             super::clip::copy_again(&text);
             if crate::config::get().toasts {
                 crate::notify("Copied to the clipboard", "");
+            }
+        }
+        Act::CopyImage(e) => {
+            close(true);
+            let png = crate::history::image_path(&e).and_then(|p| std::fs::read(p).ok());
+            let img = png.as_deref().and_then(crate::output::decode_png);
+            match (img, png) {
+                (Some(img), Some(png)) if crate::output::copy_with_png(crate::tray_hwnd(), &img, Some(&png)) => {
+                    crate::history::add_image(&img, &png, None);
+                    if crate::config::get().toasts {
+                        crate::notify("Copied to the clipboard", "");
+                    }
+                }
+                _ => crate::notify("Skyshot", "That screenshot could not be copied."),
             }
         }
     }
@@ -285,10 +301,10 @@ pub fn selftest(path: &str) {
         vec![]
     } else {
         vec![
-            Entry { text: "Meeting moved to Thursday at 10".into(), at: now - 20, from: String::new() },
-            Entry { text: "https://github.com/zoranmod/skyshot/releases".into(), at: now - 300, from: "Zoran’s MacBook Pro".into() },
-            Entry { text: "Dragi Zoran,\nhvala na poruci. Šaljem čćžšđ u prilogu.".into(), at: now - 4000, from: String::new() },
-            Entry { text: "cargo build --release".into(), at: now - 90_000, from: "OFFICE-PC".into() },
+            Entry { text: "Meeting moved to Thursday at 10".into(), at: now - 20, from: String::new(), ..Default::default() },
+            Entry { text: "https://github.com/zoranmod/skyshot/releases".into(), at: now - 300, from: "Zoran’s MacBook Pro".into(), ..Default::default() },
+            Entry { text: "Dragi Zoran,\nhvala na poruci. Šaljem čćžšđ u prilogu.".into(), at: now - 4000, from: String::new(), ..Default::default() },
+            Entry { text: "cargo build --release".into(), at: now - 90_000, from: "OFFICE-PC".into(), ..Default::default() },
         ]
     };
     let view = View { entries, scroll: 0, selected: 1, hover: None, this: "This PC" };

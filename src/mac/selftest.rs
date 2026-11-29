@@ -318,7 +318,7 @@ fn history(path: &str, s: f32) {
     let entries = if std::env::var_os("SKYSHOT_HISTORY_EMPTY").is_some() {
         vec![]
     } else {
-        texts.iter().map(|(t, f, ago)| Entry { text: t.to_string(), at: now - ago, from: f.to_string() }).collect()
+        texts.iter().map(|(t, f, ago)| Entry { text: t.to_string(), at: now - ago, from: f.to_string(), ..Default::default() }).collect()
     };
     let view = View { entries, scroll: 0, selected: 0, hover: Some(Item::Row(1)), this: "This Mac" };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);

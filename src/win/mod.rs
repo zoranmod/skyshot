@@ -423,6 +423,12 @@ pub fn run() {
         // `skyshot --history`: only the history window, for tests (SKYSHOT_TESTS=1 with its own
         // SKYSHOT_CONFIG_DIR); SKYSHOT_HISTORY_ADD is text that "arrives" while it is open.
         if args.len() == 2 && args[1] == "--history" && test_mode() {
+            // (SKYSHOT_HISTORY_IMAGE: a PNG that goes in as a copied screenshot first)
+            if let Some(img) = test_env("SKYSHOT_HISTORY_IMAGE").and_then(|p| std::fs::read(p).ok()) {
+                if let Some(pic) = crate::output::decode_png(&img) {
+                    crate::history::add_image(&pic, &img, None);
+                }
+            }
             if let Some(t) = test_env("SKYSHOT_HISTORY_ADD") {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
