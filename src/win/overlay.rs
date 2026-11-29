@@ -415,10 +415,15 @@ fn perform(hwnd: HWND, act: Action) {
                 if notify {
                     crate::notify("Copied to the clipboard", "");
                 }
-                // (into the clipboard history too, packed on a thread of its own)
+                // (into the clipboard history too, and to the other computers when sharing is
+                // on: packed on a thread of its own)
+                let share = config::get().share_clip && crate::sync::active();
                 std::thread::spawn(move || {
                     if let Some(png) = output::encode_png(&img) {
                         crate::history::add_image(&img, &png, None);
+                        if share {
+                            crate::sync::send_picture(png);
+                        }
                     }
                 });
             }

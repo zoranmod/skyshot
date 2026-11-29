@@ -96,6 +96,7 @@ pub fn finished() {
     if copied {
         if let Some(p) = png.as_deref() {
             crate::history::add_image(&img, p, None);
+            super::clip::share_picture(p.to_vec());
         }
     }
     drop(img);

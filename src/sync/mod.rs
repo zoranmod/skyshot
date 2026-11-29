@@ -40,7 +40,7 @@ const PAIR_IDENTITY: &[u8] = b"skyshot pairing 1";
 /// The largest frame before the other side has proved the group's key, or during joining.
 const SMALL_FRAME: usize = 1024;
 /// The largest frame of a connection (a clip and its seal).
-const SESSION_FRAME: usize = CLIP_MAX + 1024;
+const SESSION_FRAME: usize = PICTURE_MAX + 1024;
 /// At most this many connections from others at once; more are closed at once.
 const MAX_INCOMING: usize = 32;
 /// The whole handshake (or joining) has to be over in this long.
@@ -70,6 +70,8 @@ pub struct View {
 }
 
 struct Peer {
+    /// It said in its Hello that it takes screenshots.
+    pictures: bool,
     name: String,
     addr: Option<SocketAddr>,
     connected: bool,
@@ -107,7 +109,19 @@ static ANNOUNCE_NOW: AtomicBool = AtomicBool::new(false);
 static INCOMING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Copied text waiting to go out (sending never holds up the caller: a slow computer cannot
 /// stop the clipboard or the window).
-static OUTBOX: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock::new();
+static OUTBOX: OnceLock<std::sync::mpsc::SyncSender<Out>> = OnceLock::new();
+
+/// What waits to go out.
+enum Out {
+    Text(String),
+    Picture(Vec<u8>),
+}
+
+/// Puts a screenshot that arrived on this computer's clipboard (given by the system, as for
+/// text: it hands the PNG over to its main thread).
+static DELIVER_PICTURE: OnceLock<fn(Vec<u8>)> = OnceLock::new();
+/// The checksum of the last screenshot that came in, and when (see LAST_CLIP).
+static LAST_PICTURE: Mutex<Option<([u8; 32], Instant)>> = Mutex::new(None);
 /// When each address was last answered directly (at most once a second each).
 static ANSWERED: Mutex<Option<HashMap<IpAddr, Instant>>> = Mutex::new(None);
 /// `--sync-test` keeps to 127.0.0.1 even when no ports were named.
@@ -262,7 +276,7 @@ fn core() -> &'static Core {
         let peers = s
             .devices
             .iter()
-            .filter_map(|(id, n)| Some((unhex::<16>(id)?, Peer { name: n.clone(), addr: None, connected: false, connecting: false, first_seen: None })))
+            .filter_map(|(id, n)| Some((unhex::<16>(id)?, Peer { name: n.clone(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false })))
             .collect();
         let inner = Inner { me, name, port: port(), group, pairing: None, peers, joinable: HashMap::new(), conns: HashMap::new(), note: String::new() };
         persist(&inner);
@@ -305,11 +319,11 @@ pub fn start() -> bool {
     std::thread::spawn(move || listener(tcp, gen));
     std::thread::spawn(move || pinger(gen));
     if OUTBOX.get().is_none() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(8);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Out>(8);
         if OUTBOX.set(tx).is_ok() {
             std::thread::spawn(move || {
-                for t in rx {
-                    deliver_out(t);
+                for o in rx {
+                    deliver_out(o);
                 }
             });
         }
@@ -474,7 +488,7 @@ fn heard(b: &[u8], from: SocketAddr, gen: u64) -> Option<SocketAddr> {
         return None;
     }
     let me = i.me;
-    let p = i.peers.entry(a.id).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None });
+    let p = i.peers.entry(a.id).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false });
     p.addr = Some(addr);
     let first = *p.first_seen.get_or_insert_with(Instant::now);
     if !p.connected && !p.connecting && (me < a.id || first.elapsed() >= OTHER_WAY_AFTER) {
@@ -585,11 +599,11 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
             return Err("too many computers".into());
         }
         i.conns.insert(them, conn.clone());
-        let p = i.peers.entry(them).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None });
+        let p = i.peers.entry(them).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false });
         p.addr = s.peer_addr().ok().map(|a| if initiator { a } else { SocketAddr::new(a.ip(), p.addr.map(|x| x.port()).unwrap_or(PORT)) });
     }
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into() });
+    let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true });
 
     let _ = s.set_read_timeout(Some(DEAD_AFTER));
     let mut opener = Sealer::new(&recv);
@@ -613,7 +627,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
             break "did not start with Hello".into();
         }
         match msg {
-            Some(Msg::Hello { name, version }) => {
+            Some(Msg::Hello { name, version, pictures }) => {
                 if hello_seen {
                     continue;
                 }
@@ -622,6 +636,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
                     let mut i = lock();
                     if let Some(p) = i.peers.get_mut(&them) {
                         p.connected = true;
+                        p.pictures = pictures;
                         if !name.is_empty() {
                             p.name = name.clone();
                         }
@@ -632,6 +647,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
                 log(&format!("connected to {} ({name}, Skyshot {version})", hex(&them)));
             }
             Some(Msg::Clip { text }) => received(text, &them),
+            Some(Msg::Picture { png }) => received_picture(png, &them),
             Some(Msg::Ping) | None => {}
         }
     };
@@ -728,18 +744,69 @@ pub fn send_text(text: &str) -> bool {
         }
     }
     match OUTBOX.get() {
-        Some(tx) => tx.try_send(t).is_ok(),
+        Some(tx) => tx.try_send(Out::Text(t)).is_ok(),
         None => false,
     }
 }
 
-/// (the sending thread) Copied text goes to every computer that is connected.
-fn deliver_out(t: String) {
+/// A screenshot Skyshot copied on this computer (its PNG): it goes to the other computers of
+/// the group that take screenshots. False when it did not go (not in a group, too large, or
+/// the very picture that just came in).
+pub fn send_picture(png: Vec<u8>) -> bool {
+    if !active() || png.len() > PICTURE_MAX || !png.starts_with(b"\x89PNG") {
+        return false;
+    }
+    let d = digest_bytes(&png);
+    {
+        let last = LAST_PICTURE.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*last, Some((x, at)) if x == d && at.elapsed() < ECHO_FOR) {
+            return false;
+        }
+    }
+    match OUTBOX.get() {
+        Some(tx) => tx.try_send(Out::Picture(png)).is_ok(),
+        None => false,
+    }
+}
+
+/// Gives the function that puts a screenshot that arrived on this computer's clipboard.
+pub fn on_picture(f: fn(Vec<u8>)) {
+    let _ = DELIVER_PICTURE.set(f);
+}
+
+fn digest_bytes(b: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(b).into()
+}
+
+/// (on a connection's thread) A screenshot came from another computer: into the history, and
+/// onto the clipboard.
+fn received_picture(png: Vec<u8>, from: &Id) {
+    let Some(img) = crate::output::decode_png(&png) else {
+        log("a picture came that is not one");
+        return;
+    };
+    *LAST_PICTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((digest_bytes(&png), Instant::now()));
+    log(&format!("a screenshot came from {} ({} x {}, {} bytes)", hex(from), img.w, img.h, png.len()));
+    let name = lock().peers.get(from).map(|p| p.name.clone()).unwrap_or_default();
+    crate::history::add_image(&img, &png, Some(&name));
+    if let Some(f) = DELIVER_PICTURE.get() {
+        f(png);
+    }
+}
+
+/// (the sending thread) What waits goes to every computer that is connected (screenshots only
+/// to those that take them).
+fn deliver_out(o: Out) {
+    let pictures = matches!(o, Out::Picture(_));
     let conns: Vec<Arc<Mutex<Conn>>> = {
         let i = lock();
-        i.conns.iter().filter(|(id, _)| i.peers.get(*id).map(|p| p.connected).unwrap_or(false)).map(|(_, c)| c.clone()).collect()
+        i.conns.iter().filter(|(id, _)| i.peers.get(*id).map(|p| p.connected && (p.pictures || !pictures)).unwrap_or(false)).map(|(_, c)| c.clone()).collect()
     };
-    let msg = Msg::Clip { text: t };
+    let msg = match o {
+        Out::Text(t) => Msg::Clip { text: t },
+        Out::Picture(png) => Msg::Picture { png },
+    };
     for c in &conns {
         if send_to(c, &msg).is_err() {
             if let Ok(c) = c.try_lock() {
@@ -747,7 +814,7 @@ fn deliver_out(t: String) {
             }
         }
     }
-    log(&format!("copied text sent to {} computer(s)", conns.len()));
+    log(&format!("{} sent to {} computer(s)", if pictures { "a screenshot" } else { "copied text" }, conns.len()));
 }
 
 /// Copied text came from another computer (on that connection's thread).
@@ -878,7 +945,7 @@ fn pair_ask(addr: SocketAddr, code: &str) -> Result<String, String> {
     let mut i = lock();
     i.group = Some(g);
     i.joinable.clear();
-    i.peers.insert(member, Peer { name: name.clone(), addr: Some(addr), connected: false, connecting: false, first_seen: None });
+    i.peers.insert(member, Peer { name: name.clone(), addr: Some(addr), connected: false, connecting: false, first_seen: None, pictures: false });
     persist(&i);
     drop(i);
     ANNOUNCE_NOW.store(true, Ordering::SeqCst);
@@ -915,6 +982,15 @@ pub fn test_main() {
         });
     }
     let mut to_send = std::env::var("SKYSHOT_SYNC_TEXT").ok();
+    let mut picture = crate::test_env("SKYSHOT_SYNC_PICTURE").and_then(|p| std::fs::read(p).ok());
+    if crate::test_env("SKYSHOT_SYNC_CLIP").is_some() {
+        on_picture(|png| {
+            if let Some(f) = crate::test_env("SKYSHOT_SYNC_CLIP") {
+                let _ = std::fs::write(format!("{f}.png"), &png);
+            }
+            log(&format!("picture echo sent back: {}", send_picture(png)));
+        });
+    }
     if !start() {
         log("could not start");
         return;
@@ -947,6 +1023,10 @@ pub fn test_main() {
             let t = to_send.take().unwrap();
             log(&format!("sending copied text: {}", send_text(&t)));
             log(&format!("the same again, by hand: {}", send_text(&t)));
+        }
+        if picture.is_some() && lock().peers.values().any(|p| p.connected && p.pictures) {
+            std::thread::sleep(Duration::from_millis(300));
+            log(&format!("sending a screenshot: {}", send_picture(picture.take().unwrap())));
         }
         if role == "host" && lock().pairing.is_none() {
             if let Some(c) = codes.pop() {

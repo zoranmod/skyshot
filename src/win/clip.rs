@@ -16,12 +16,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 /// A clip came from another computer; wParam carries it (to the tray window).
 pub const WM_SYNC_CLIP: u32 = WM_APP + 7;
+/// A screenshot came from another computer (to the tray window; it waits in PICTURE).
+pub const WM_SYNC_PICTURE: u32 = WM_APP + 8;
 pub const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const CF_UNICODETEXT: u32 = 13;
 
 static TRAY: AtomicIsize = AtomicIsize::new(0);
 /// Clips that came in, waiting for the main thread (a few at most: older ones go).
 static INBOX: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// The newest screenshot that came in, waiting for the main thread.
+static PICTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 /// The clipboard's sequence number right after Skyshot itself put a clip there: that change
 /// is not sent back.
 static OURS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -33,6 +37,35 @@ pub fn start(tray: HWND) {
         AddClipboardFormatListener(tray);
     }
     sync::on_clip(arrived);
+    sync::on_picture(arrived_picture);
+}
+
+/// (on a connection's thread) Hands the screenshot to the main thread.
+fn arrived_picture(png: Vec<u8>) {
+    *PICTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(png);
+    unsafe {
+        PostMessageW(TRAY.load(Ordering::SeqCst) as HWND, WM_SYNC_PICTURE, 0, 0);
+    }
+}
+
+/// (main thread) A screenshot that came in goes on the clipboard, as a picture and as a PNG.
+pub fn deliver_picture() {
+    let Some(png) = PICTURE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    if !config::get().share_clip || !sync::active() {
+        return;
+    }
+    if let Some(img) = crate::output::decode_png(&png) {
+        if crate::output::copy_with_png(TRAY.load(Ordering::SeqCst) as HWND, &img, Some(&png)) {
+            OURS.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A screenshot Skyshot copied here: to the other computers too, when sharing is on.
+pub fn share_picture(png: Vec<u8>) {
+    if config::get().share_clip && sync::active() {
+        sync::send_picture(png);
+    }
 }
 
 /// (on a connection's thread) Hands the text to the main thread.

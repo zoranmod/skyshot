@@ -172,6 +172,7 @@ fn perform(act: Act) {
             match (img, png) {
                 (Some(img), Some(png)) if crate::output::copy_with_png(crate::tray_hwnd(), &img, Some(&png)) => {
                     crate::history::add_image(&img, &png, None);
+                    super::clip::share_picture(png);
                     if crate::config::get().toasts {
                         crate::notify("Copied to the clipboard", "");
                     }

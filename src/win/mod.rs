@@ -329,6 +329,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             clip::deliver();
             0
         }
+        clip::WM_SYNC_PICTURE => {
+            clip::deliver_picture();
+            0
+        }
         update::WM_UPDATE_FOUND => {
             update::found();
             // (a test answers the window by itself)
