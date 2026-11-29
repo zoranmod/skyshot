@@ -415,6 +415,16 @@ fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
     }
 }
 
+/// A three-quarter arc that turns with `a0` (a "working" mark).
+pub fn draw_spinner(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, a0: f32, w: f32, rgb: u32) {
+    let mut pb = PathBuilder::new();
+    arc(&mut pb, cx, cy, r, a0, a0 + std::f32::consts::PI * 1.5);
+    if let Some(p) = pb.finish() {
+        let stroke = Stroke { width: w, line_cap: LineCap::Round, ..Default::default() };
+        pm.stroke_path(&p, &paint(rgb, 255), &stroke, Transform::identity(), None);
+    }
+}
+
 /// The icon in a square of `size` centred on (cx, cy).
 pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rgb: u32) {
     let k = size / 20.0;

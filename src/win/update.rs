@@ -140,6 +140,7 @@ pub fn check(manual: bool) {
     if WIN.with(|w| w.borrow().is_some()) || LOOKING.swap(true, Ordering::SeqCst) {
         return;
     }
+    upd::begin();
     let tray = crate::tray_hwnd() as isize;
     std::thread::spawn(move || {
         let release = ask();
@@ -168,6 +169,12 @@ fn ask() -> Option<Release> {
 pub fn found() {
     let Some(Found { manual, release }) = FOUND.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     LOOKING.store(false, Ordering::SeqCst);
+    upd::done(release.is_some());
+    // (an open panel shows the answer itself: no note on top of it)
+    let quiet = super::flyout::is_open();
+    if quiet {
+        super::flyout::refresh();
+    }
     log(&format!("update: found {:?} (this is {}; asked by hand: {manual})", release.as_ref().map(|r| r.version.as_str()), upd::current()));
     match release {
         Some(r) if upd::worth_offering(&r.version, manual) => {
@@ -182,8 +189,8 @@ pub fn found() {
             }
         }
         // A look by hand always gets an answer; one Skyshot took by itself stays quiet.
-        Some(_) if manual => crate::notify("Skyshot is up to date", concat!("Version ", env!("CARGO_PKG_VERSION"))),
-        None if manual => crate::notify("Skyshot", "Could not check for updates."),
+        Some(_) if manual && !quiet => crate::notify("Skyshot is up to date", concat!("Version ", env!("CARGO_PKG_VERSION"))),
+        None if manual && !quiet => crate::notify("Skyshot", "Could not check for updates."),
         _ => {}
     }
 }

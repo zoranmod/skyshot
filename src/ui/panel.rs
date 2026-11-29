@@ -136,7 +136,7 @@ pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
     }
     y += ACTS.len() as f32 * ACT_H + GAP;
     // (the chip first: it lies on its row, left of the switch, and must win the hit test)
-    let cw = text::measure("Check now", Font::Small, s).0 as f32 / s + 14.0;
+    let cw = (text::measure("Check now", Font::Small, s).0 as f32 / s).max(text::measure("Checking", Font::Small, s).0 as f32 / s + 16.0) + 14.0;
     v.push((Item::CheckNow, [W - P - 12.0 - 36.0 - 8.0 - cw, y + UPDATES as f32 * TOG_H + (TOG_H - 20.0) / 2.0, cw, 20.0]));
     for i in 0..TOGGLES.len() {
         v.push((Item::Toggle(i), [P, y + i as f32 * TOG_H, W - 2.0 * P, TOG_H]));
@@ -192,6 +192,9 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
     buf.fill(0);
     let path_w = W - 2.0 * P - 52.0 - 68.0 - 26.0;
     let paths: Vec<String> = (0..FOLDERS.len()).map(|i| fit(&folder(i).to_string_lossy(), path_w, s)).collect();
+    // (when Skyshot last looked for a newer version: up to the "Check now" chip)
+    let chip = items.iter().find(|(it, _)| *it == Item::CheckNow).map(|(_, r)| r[0]).unwrap_or(W - P);
+    let update_fit = fit_end(&crate::update::status(), chip - 8.0 - (P + 12.0), Font::Small, s);
     let devices_line = if DEVICES_ROW { fit_end(&crate::ui::devices::summary(&crate::sync::view()), path_w, Font::Small, s) } else { String::new() };
     // An action's title and description stop 8 units short of its shortcut chip, however
     // long the shortcut is.
@@ -210,6 +213,19 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
         let o = M * s;
         let u = |v: f32| o + v * s;
+        // A switch at the right of a row.
+        let switch = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, on: bool| {
+            let (sw, sh) = (36.0, 20.0);
+            let (sx, sy) = (x + w - 12.0 - sw, y + (h - sh) / 2.0);
+            if on {
+                fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
+                fill_circle(pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
+            } else {
+                fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+                stroke_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
+                fill_circle(pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
+            }
+        };
         // (whole pixels for the bottom edge, so it stays one sharp line at 125 % and 150 %)
         let bottom = u(ph).round();
         glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 12.0 * s, s, 132);
@@ -318,18 +334,15 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     }
                     labels.push((THEMES[*i], x + (w - tw(THEMES[*i], Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { 0xffffff } else { soft() }));
                 }
+                Item::Toggle(i) if *i == UPDATES => {
+                    // Two lines: the switch's name, and when Skyshot last looked.
+                    labels.push((TOGGLES[*i], x + 12.0, y + 3.0, Font::Body, soft()));
+                    labels.push((update_fit.as_str(), x + 12.0, y + 21.0, Font::Small, if crate::update::checking() { ACCENT } else { muted() }));
+                    switch(&mut pm, x, y, w, h, on[*i]);
+                }
                 Item::Toggle(i) => {
                     labels.push((TOGGLES[*i], x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
-                    let (sw, sh) = (36.0, 20.0);
-                    let (sx, sy) = (x + w - 12.0 - sw, y + (h - sh) / 2.0);
-                    if on[*i] {
-                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
-                        fill_circle(&mut pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
-                    } else {
-                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
-                        stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
-                        fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
-                    }
+                    switch(&mut pm, x, y, w, h, on[*i]);
                 }
                 Item::Folder(i) => {
                     let (title, icon) = FOLDERS[*i];
@@ -347,10 +360,19 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     stroke_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, 1.0, layer(), la(22));
                     labels.push(("Open", bx + (bw - tw("Open", Font::Small)) / 2.0, by + (26.0 - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
+                Item::CheckNow if crate::update::checking() => {
+                    // While it looks: a turning arc and "Checking".
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(16));
+                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                    let a0 = (t % 900) as f32 / 900.0 * std::f32::consts::TAU;
+                    draw_spinner(&mut pm, u(x + 13.0), u(y + h / 2.0), 5.0 * s, a0, (1.6 * s).max(1.0), ACCENT);
+                    labels.push(("Checking", x + 23.0, y + (h - th(Font::Small)) / 2.0, Font::Small, muted()));
+                }
                 Item::CheckNow => {
                     // A quiet chip, as the shortcuts': a click looks for a newer version now.
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(if hot { 36 } else { 16 }));
-                    labels.push(("Check now", x + 7.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { ink() } else { muted() }));
+                    let tx = x + (w - tw("Check now", Font::Small)) / 2.0;
+                    labels.push(("Check now", tx, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { ink() } else { muted() }));
                 }
                 Item::Change(_) => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(if hot { 36 } else { 18 }));

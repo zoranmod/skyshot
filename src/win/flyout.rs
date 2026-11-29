@@ -108,6 +108,10 @@ pub fn open() {
 
 /// Renders the panel to a PNG without showing it (`skyshot --selftest-menu file.png`).
 pub fn selftest(path: &str) {
+    // (a test may show the panel while an update look is under way)
+    if crate::test_env("SKYSHOT_SELFTEST_CHECKING").is_some() {
+        crate::update::begin();
+    }
     unsafe {
         let s = GetDpiForSystem() as f32 / 96.0;
         let (_, ph) = layout(s);
@@ -148,6 +152,11 @@ pub fn close() {
             DestroyWindow(f.hwnd);
         }
     }
+}
+
+/// Draws the panel again, when it is open (an update look has ended).
+pub fn refresh() {
+    rerender();
 }
 
 fn rerender() {
@@ -237,8 +246,14 @@ fn click(item: Item) {
                 rerender();
             }
             Item::CheckNow => {
-                close();
+                // (the panel stays open: its update row shows the look and then the answer)
                 crate::check_updates(true);
+                FLY.with(|c| {
+                    if let Some(f) = c.borrow().as_ref() {
+                        SetTimer(f.hwnd, 7, 40, None);
+                    }
+                });
+                rerender();
             }
             Item::Quit => {
                 close();
@@ -351,6 +366,14 @@ impl Flyout {
                 }
                 WM_KEYDOWN if wp as u16 == VK_ESCAPE => Some(Act::Close),
                 WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE => Some(Act::Close),
+                // (the turning mark while an update look is under way)
+                WM_TIMER if wp == 7 => {
+                    if !crate::update::checking() {
+                        KillTimer(self.hwnd, 7);
+                    }
+                    self.render();
+                    Some(Act::None)
+                }
                 _ => None,
             }
         }

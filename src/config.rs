@@ -40,6 +40,10 @@ pub struct Config {
     pub videos_dir: String,
     /// The last selection in screen coordinates [left, top, right, bottom].
     pub last_rect: Option<[i32; 4]>,
+    /// When Skyshot last asked GitHub for a newer version (seconds since 1970; 0: never), and
+    /// whether it got an answer.
+    pub update_checked_at: u64,
+    pub update_check_ok: bool,
     /// Shortcuts for: capture area, full screen to a file, record video.
     pub hotkeys: [Hotkey; 3],
     /// The shortcut that opens the clipboard history (apart from the three above, so that
@@ -94,6 +98,8 @@ impl Default for Config {
             shots_dir: String::new(),
             videos_dir: String::new(),
             last_rect: None,
+            update_checked_at: 0,
+            update_check_ok: false,
             hotkeys: DEFAULT_HOTKEYS,
             history_hotkey: DEFAULT_HISTORY_HOTKEY,
             theme: 0,

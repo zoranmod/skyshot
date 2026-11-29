@@ -19,6 +19,49 @@ pub struct Release {
     pub digest: Option<String>,
 }
 
+/// A look is under way (the panel shows a turning mark).
+static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A look begins (each system calls it when it asks GitHub).
+pub fn begin() {
+    CHECKING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A look is over (on the main thread): `ok` when GitHub answered.
+pub fn done(ok: bool) {
+    CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    crate::config::update(|c| {
+        c.update_checked_at = now;
+        c.update_check_ok = ok;
+    });
+}
+
+pub fn checking() -> bool {
+    CHECKING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// What the panel says under "Check for updates".
+pub fn status() -> String {
+    if checking() {
+        return "Asking GitHub…".into();
+    }
+    let c = crate::config::get();
+    match (c.update_checked_at, c.update_check_ok) {
+        (0, _) => "Not checked yet".into(),
+        (at, true) => format!("Up to date · {}", ago(at)),
+        (at, false) => format!("No answer · {}", ago(at)),
+    }
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 d ago".
+fn ago(at: u64) -> String {
+    match crate::history::age(at).as_str() {
+        "now" => "just now".into(),
+        a => format!("{a} ago"),
+    }
+}
+
 /// The version of this program.
 pub fn current() -> &'static str {
     env!("CARGO_PKG_VERSION")

@@ -56,6 +56,7 @@ pub fn check(manual: bool) {
     if WIN.with(|w| w.borrow().is_some()) || LOOKING.swap(true, Ordering::SeqCst) {
         return;
     }
+    upd::begin();
     std::thread::spawn(move || {
         let release = ask();
         let ptr = Box::into_raw(Box::new(Found { manual, release })) as usize;
@@ -81,6 +82,7 @@ pub fn found(ptr: usize) {
         return;
     }
     let Found { manual, release } = unsafe { *Box::from_raw(ptr as *mut Found) };
+    upd::done(release.is_some());
     super::log(&format!("update: found {:?} (this is {}; asked by hand: {manual})", release.as_ref().map(|r| r.version.as_str()), upd::current()));
     match release {
         Some(r) if upd::worth_offering(&r.version, manual) => {
