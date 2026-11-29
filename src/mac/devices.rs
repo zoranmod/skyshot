@@ -112,7 +112,6 @@ enum Act {
 fn click(w: &mut Win, item: Item) -> Act {
     match (item, w.view.page) {
         (Item::Close, _) => return Act::Close,
-        // TODO (Mac): the switch is stored, but the Mac does not watch its clipboard yet.
         (Item::ShareClip, _) => {
             crate::config::update(|c| c.share_clip = !c.share_clip);
             w.view.share_clip = crate::config::get().share_clip;
@@ -296,4 +295,14 @@ pub fn test_drive(what: String, dir: std::path::PathBuf) {
         }
     });
     super::later(6.0, move || b("devices-2.png"));
+    // (`SKYSHOT_DEVICES_SWITCH_AT=seconds`: then a click on "Share copied text")
+    if let Some(at) = std::env::var("SKYSHOT_DEVICES_SWITCH_AT").ok().and_then(|v| v.parse::<f64>().ok()) {
+        super::later(at, || {
+            let act = WIN.with(|c| c.borrow_mut().as_mut().map(|w| click(w, Item::ShareClip)));
+            if let Some(a) = act {
+                perform(a);
+            }
+            super::log(&format!("devices test: share copied text is now {}", crate::config::get().share_clip));
+        });
+    }
 }

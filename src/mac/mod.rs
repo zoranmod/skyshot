@@ -1,6 +1,7 @@
 //! Skyshot on a Mac: the menu bar icon, the global hotkeys, and what they start.
 
 pub mod capture;
+pub mod clip;
 pub mod devices;
 pub mod ffi;
 pub mod files;
@@ -62,6 +63,7 @@ pub enum Timer {
     Setup,
     Update,
     Devices,
+    Clip,
 }
 
 define_class!(
@@ -113,6 +115,17 @@ define_class!(
         fn update_done(&self, ok: &AnyObject) {
             let ok: bool = unsafe { msg_send![ok, boolValue] };
             update::finished(ok);
+        }
+
+        #[unsafe(method(clipTick:))]
+        fn clip_tick(&self, _t: Option<&AnyObject>) {
+            clip::tick();
+        }
+
+        #[unsafe(method(clipArrived:))]
+        fn clip_arrived(&self, ptr: &AnyObject) {
+            let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
+            clip::put(ptr);
         }
 
         #[unsafe(method(devicesTick:))]
@@ -194,6 +207,11 @@ pub fn update_done(ok: bool) {
 /// still on its way out.
 pub fn release_instance_lock() {
     LOCK.with(|l| *l.borrow_mut() = None);
+}
+
+/// Copied text arrived from another computer (said by the connection's thread).
+pub fn clip_arrived(ptr: usize) {
+    on_main(sel!(clipArrived:), ptr);
 }
 
 /// Joining a group is over (said by the thread that joined; `ptr` carries how it went).
@@ -293,6 +311,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Setup => sel!(setupTick:),
         Timer::Update => sel!(updateTick:),
         Timer::Devices => sel!(devicesTick:),
+        Timer::Clip => sel!(clipTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -596,6 +615,7 @@ pub fn start_in_place() {
     if crate::sync::view().in_group {
         start_sharing();
     }
+    clip::start();
     tests(&args);
 }
 
