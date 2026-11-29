@@ -144,7 +144,9 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
                 x += c + 8.0;
             }
             if crate::ui::welcome::HERE {
-                it.push((Item::Welcome, [cx, y + 38.0, chip("Show welcome") + 8.0, 30.0]));
+                // (at the top right, beside the name: the row of buttons below is full)
+                let c = chip("Show welcome") + 8.0;
+                it.push((Item::Welcome, [cx + cw - c, TOP + 6.0, c, 28.0]));
             }
         }
     }
