@@ -8,7 +8,8 @@ Free and open source (GPL-3.0). No account, no upload: your pictures and recordi
 computer. On the network Skyshot asks GitHub, when it starts and once a day, whether there is a
 newer version (nothing about you is sent, and the panel has a switch for it). Only if you put
 your computers in a group under Devices does it also talk to them, directly and sealed, on your
-local network: then what you copy as text goes to them (a switch turns that off).
+local network: then the text you copy and the screenshots you copy with Skyshot go to them (each
+has its own switch). Saved files and recordings are never sent.
 
 ## Install
 
