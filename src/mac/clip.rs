@@ -78,6 +78,15 @@ fn read_text(pb: &AnyObject) -> Option<String> {
     s.map(|s| s.to_string())
 }
 
+/// What the Devices window says under its switch while macOS does not let Skyshot read what is
+/// copied.
+pub const NOT_ALLOWED: &str = "Allow Skyshot under Paste from Other Apps";
+
+/// Why copied text cannot go from this Mac yet, for the Devices window.
+pub fn note() -> Option<String> {
+    (access() != Access::Allowed).then(|| NOT_ALLOWED.to_string())
+}
+
 /// Looks whether the pasteboard changed (twice a second, from the main thread) and sends new
 /// text to the other computers.
 pub fn tick() {

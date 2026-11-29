@@ -29,6 +29,7 @@ thread_local! {
 impl Win {
     fn render(&mut self) {
         self.view.sync = sync::view();
+        self.view.clip_note = super::clip::note();
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
@@ -69,7 +70,7 @@ pub fn open() {
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Devices, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
-    let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, error: String::new(), phase: 0.0 };
+    let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, clip_note: None, error: String::new(), phase: 0.0 };
     let mut w = Win { surface, bd, s, view, started: Instant::now() };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));

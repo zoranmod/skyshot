@@ -60,6 +60,9 @@ pub struct View {
     pub typed: String,
     /// "Share copied text" is on.
     pub share_clip: bool,
+    /// Why copied text cannot go from this computer yet (on a Mac: macOS has not allowed
+    /// reading what is copied); shown under the switch in place of its description.
+    pub clip_note: Option<String>,
     /// Why joining did not work, on the Join page.
     pub error: String,
     /// Where the moving part of the progress bar is, 0..1.
@@ -176,7 +179,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     fill_rrect(&mut pm, u(P + 4.0), u(SWITCH_Y + 4.0), (W - 2.0 * P - 8.0) * s, 36.0 * s, 7.0 * s, layer(), la(14));
                 }
                 labels.push(("Share copied text".into(), P + 12.0, SWITCH_Y + 5.0, Font::Body, soft()));
-                labels.push(("What you copy here can be pasted on the others".into(), P + 12.0, SWITCH_Y + 24.0, Font::Small, muted()));
+                match (&v.clip_note, v.share_clip) {
+                    (Some(n), true) => labels.push((n.clone(), P + 12.0, SWITCH_Y + 24.0, Font::Small, RED)),
+                    _ => labels.push(("What you copy here can be pasted on the others".into(), P + 12.0, SWITCH_Y + 24.0, Font::Small, muted())),
+                }
                 let (sw, sh) = (36.0, 20.0);
                 let (sx, sy) = (W - P - 12.0 - sw, SWITCH_Y + (44.0 - sh) / 2.0);
                 if v.share_clip {
