@@ -28,6 +28,8 @@ const MAX_BYTES: usize = 600_000_000;
 const MAX_STEPS: usize = 400;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The finished capture, waiting for the main thread.
+static RESULT: std::sync::Mutex<Option<Done>> = std::sync::Mutex::new(None);
 /// Whether the last capture ended at the height limit instead of at the end of the page.
 static CUT: AtomicBool = AtomicBool::new(false);
 
@@ -64,21 +66,24 @@ pub fn start(l: i32, t: i32, r: i32, b: i32) {
             Done { img, png }
         });
         log(&format!("scroll: done in {:.1} s", t0.elapsed().as_secs_f64()));
-        let ptr = done.map(|d| Box::into_raw(Box::new(d)) as usize).unwrap_or(0);
+        // (the picture waits here; the message only wakes the main thread, it carries nothing)
+        *RESULT.lock().unwrap_or_else(|e| e.into_inner()) = done;
         unsafe {
-            PostMessageW(tray as HWND, WM_SCROLL_DONE, ptr, 0);
+            PostMessageW(tray as HWND, WM_SCROLL_DONE, 0, 0);
         }
     });
 }
 
 /// The capture thread is done (`ptr` carries the picture, or 0): copy it, save it, say so.
-pub fn finished(ptr: usize) {
-    ACTIVE.store(false, Ordering::SeqCst);
-    if ptr == 0 {
-        crate::notify("Skyshot", "The page could not be captured.");
+pub fn finished() {
+    if !ACTIVE.swap(false, Ordering::SeqCst) {
+        // (not one of ours: a stray message)
         return;
     }
-    let Done { img, png } = unsafe { *Box::from_raw(ptr as *mut Done) };
+    let Some(Done { img, png }) = RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        crate::notify("Skyshot", "The page could not be captured.");
+        return;
+    };
     output::copy_with_png(crate::tray_hwnd(), &img, png.as_deref());
     drop(img);
     let Some(path) = output::target(false, "Screenshot", "png", 0) else {

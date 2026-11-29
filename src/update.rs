@@ -32,21 +32,22 @@ pub fn parse(json: &str, asset: &str) -> Option<Release> {
     let file = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset))?;
     let url = file.get("browser_download_url")?.as_str()?.to_string();
     // ("sha256:34fa…": only that kind is understood)
-    let digest = file.get("digest").and_then(|d| d.as_str()).and_then(|d| d.strip_prefix("sha256:")).map(|d| d.trim().to_lowercase()).filter(|d| d.len() == 64);
+    let digest = file.get("digest").and_then(|d| d.as_str()).and_then(|d| d.strip_prefix("sha256:")).map(|d| d.trim().to_lowercase()).filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()));
     // Only from the project's own releases, whatever the answer says. (A test that points
     // Skyshot at its own made-up answer with SKYSHOT_UPDATE_URL may use a file on this disk.)
-    let own = url.starts_with("https://github.com/zoranmod/skyshot/releases/download/");
+    // (exactly that release's file: the tag and the file's name, nothing else on the way)
+    let own = numbers(&version).is_some() && url == format!("https://github.com/zoranmod/skyshot/releases/download/v{version}/{asset}");
     let test = std::env::var_os("SKYSHOT_UPDATE_URL").is_some() && url.starts_with("file://");
     (own || test).then_some(Release { version, url, digest })
 }
 
 /// Whether a downloaded file is the one GitHub described: `sha256` is the file's SHA-256 as
 /// each system worked it out (hexadecimal; None when it could not). A release whose answer
-/// carries no checksum is not held to one.
+/// carries no checksum is not taken (every release since 1.3.0 has one).
 pub fn digest_matches(release: &Release, sha256: Option<&str>) -> bool {
-    match &release.digest {
-        None => true,
-        Some(want) => sha256.map(|got| got.trim().eq_ignore_ascii_case(want)).unwrap_or(false),
+    match (&release.digest, sha256) {
+        (Some(want), Some(got)) => got.trim().eq_ignore_ascii_case(want),
+        _ => false,
     }
 }
 

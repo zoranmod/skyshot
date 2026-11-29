@@ -14,13 +14,15 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Joining is over; wParam is 1 when it worked, lParam a boxed message.
 const WM_JOINED: u32 = WM_APP + 1;
+/// How joining ended (and what to say), waiting for the main thread.
+static JOINED: std::sync::Mutex<Option<(bool, String)>> = std::sync::Mutex::new(None);
 /// The timer that keeps the window current (computers, the code's time, the bar).
 const T_TICK: usize = 1;
 
@@ -113,6 +115,9 @@ fn close() {
         if w.view.page == Page::Code {
             sync::close_pairing();
         }
+        if !sync::view().in_group {
+            sync::stop();
+        }
         unsafe {
             KillTimer(w.hwnd, T_TICK);
             DestroyWindow(w.hwnd);
@@ -131,8 +136,9 @@ fn clipboard_digits() -> String {
         if !h.is_null() {
             let p = GlobalLock(h) as *const u16;
             if !p.is_null() {
+                let cap = (GlobalSize(h) / 2).min(4096);
                 let mut n = 0;
-                while *p.add(n) != 0 && n < 4096 {
+                while n < cap && *p.add(n) != 0 {
                     n += 1;
                 }
                 out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n)).chars().filter(|c| c.is_ascii_digit()).take(6).collect();
@@ -203,9 +209,9 @@ fn perform(act: Act) {
                     Ok(n) => (1usize, format!("Joined the group through {n}")),
                     Err(e) => (0, e),
                 };
-                let ptr = Box::into_raw(Box::new(text)) as isize;
+                *JOINED.lock().unwrap_or_else(|e| e.into_inner()) = Some((ok == 1, text));
                 unsafe {
-                    PostMessageW(hwnd as HWND, WM_JOINED, ok, ptr);
+                    PostMessageW(hwnd as HWND, WM_JOINED, 0, 0);
                 }
             });
         }
@@ -280,8 +286,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_JOINED => {
-                let text = *Box::from_raw(lp as *mut String);
-                if wp == 1 {
+                let Some((ok, text)) = JOINED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Some(Act::None) };
+                if ok {
                     w.view.page = Page::Main;
                 } else {
                     w.view.page = Page::Join;

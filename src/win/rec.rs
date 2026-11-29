@@ -135,7 +135,7 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
         }
 
         let dir = output::videos_dir();
-        let path = dir.join(output::numbered(&dir, "Recording", if gif { "gif" } else { "mp4" }));
+        let path = output::reserve(&dir, "Recording", if gif { "gif" } else { "mp4" });
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let (stop2, paused2, path2, tray) = (stop.clone(), paused.clone(), path.clone(), crate::tray_hwnd() as isize);
@@ -352,6 +352,9 @@ mod gif_rec {
                     prev = tick;
                     enc.write_frame(&frame).ok()?;
                     if last {
+                        // (the end of the file written and on the disk, or it does not count)
+                        let file = enc.into_inner().ok()?.into_inner().ok()?;
+                        file.sync_all().ok()?;
                         return Some(());
                     }
                     let used = tick.elapsed();

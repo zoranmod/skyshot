@@ -19,6 +19,11 @@ pub const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const CF_UNICODETEXT: u32 = 13;
 
 static TRAY: AtomicIsize = AtomicIsize::new(0);
+/// Clips that came in, waiting for the main thread (a few at most: older ones go).
+static INBOX: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// The clipboard's sequence number right after Skyshot itself put a clip there: that change
+/// is not sent back.
+static OURS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Starts listening to the clipboard on the tray window, and takes the clips that arrive.
 pub fn start(tray: HWND) {
@@ -31,25 +36,32 @@ pub fn start(tray: HWND) {
 
 /// (on a connection's thread) Hands the text to the main thread.
 fn arrived(text: String) {
-    let ptr = Box::into_raw(Box::new(text)) as usize;
-    unsafe {
-        if PostMessageW(TRAY.load(Ordering::SeqCst) as HWND, WM_SYNC_CLIP, ptr, 0) == 0 {
-            drop(Box::from_raw(ptr as *mut String));
+    {
+        let mut q = INBOX.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(text);
+        while q.len() > 4 {
+            q.pop_front();
         }
+    }
+    // (the message only wakes the main thread; it carries nothing)
+    unsafe {
+        PostMessageW(TRAY.load(Ordering::SeqCst) as HWND, WM_SYNC_CLIP, 0, 0);
     }
 }
 
 /// (main thread) A clip that arrived goes on the clipboard, with Windows' line ends.
-pub fn deliver(ptr: usize) {
-    let text = unsafe { *Box::from_raw(ptr as *mut String) };
-    if config::get().share_clip {
+pub fn deliver() {
+    // (the newest one: the clipboard holds one thing)
+    let Some(text) = INBOX.lock().unwrap_or_else(|e| e.into_inner()).drain(..).last() else { return };
+    if config::get().share_clip && sync::active() {
         set_text(&text.replace('\n', "\r\n"));
     }
 }
 
 /// (main thread) The clipboard changed: text goes to the other computers.
 pub fn changed() {
-    if !config::get().share_clip {
+    // (nothing is read when it would not go anywhere, nor the change Skyshot made itself)
+    if !config::get().share_clip || !sync::active() || unsafe { GetClipboardSequenceNumber() } == OURS.load(Ordering::SeqCst) {
         return;
     }
     if let Some(t) = read_text() {
@@ -91,10 +103,12 @@ fn read_text() -> Option<String> {
         for f in [history, cloud] {
             if !private && IsClipboardFormatAvailable(f) != 0 {
                 let h = GetClipboardData(f);
-                if !h.is_null() {
+                // (a mark that cannot be read counts as "keep it here")
+                private = true;
+                if !h.is_null() && GlobalSize(h) >= 4 {
                     let p = GlobalLock(h) as *const u32;
                     if !p.is_null() {
-                        private = *p == 0;
+                        private = std::ptr::read_unaligned(p) == 0;
                         GlobalUnlock(h);
                     }
                 }
@@ -103,7 +117,8 @@ fn read_text() -> Option<String> {
         let mut out = None;
         if !private {
             let h = GetClipboardData(CF_UNICODETEXT);
-            if !h.is_null() {
+            // (too long to be shared: not even read)
+            if !h.is_null() && GlobalSize(h) <= sync::proto::CLIP_MAX * 2 + 2 {
                 let p = GlobalLock(h) as *const u16;
                 if !p.is_null() {
                     let cap = GlobalSize(h) / 2;
@@ -141,10 +156,36 @@ fn set_text(text: &str) -> bool {
         }
         EmptyClipboard();
         let ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
+        // (what came from the group stays with the group: Windows' cloud clipboard is told
+        // not to take it further)
+        if ok {
+            let no = global_dword(0);
+            if !no.is_null() && SetClipboardData(format("CanUploadToCloudClipboard"), no).is_null() {
+                GlobalFree(no);
+            }
+        }
         CloseClipboard();
-        if !ok {
+        if ok {
+            OURS.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
+        } else {
             GlobalFree(h);
         }
         ok
     }
+}
+
+/// A clipboard block holding one DWORD.
+unsafe fn global_dword(v: u32) -> windows_sys::Win32::Foundation::HGLOBAL {
+    let h = GlobalAlloc(GMEM_MOVEABLE, 4);
+    if h.is_null() {
+        return h;
+    }
+    let p = GlobalLock(h) as *mut u32;
+    if p.is_null() {
+        GlobalFree(h);
+        return null_mut();
+    }
+    std::ptr::write_unaligned(p, v);
+    GlobalUnlock(h);
+    h
 }

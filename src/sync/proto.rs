@@ -10,8 +10,10 @@ use std::io::{Read, Write};
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MAGIC: &[u8; 4] = b"SKYS";
-/// The protocol's version: computers that differ here ignore each other.
-pub const VERSION: u8 = 1;
+/// The protocol's version: computers that differ here ignore each other. (2: the
+/// announcement's tag covers its port and its "Add device" mark; the handshake no longer
+/// shows the group's id.)
+pub const VERSION: u8 = 2;
 
 pub type Id = [u8; 16];
 
@@ -33,13 +35,16 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    let s = s.trim();
-    if s.len() != N * 2 {
+    // (by bytes, two at a time: a letter that is not a hexadecimal digit is refused, whatever
+    // it is, without cutting a string in the middle of a character)
+    let b = s.trim().as_bytes();
+    if b.len() != N * 2 {
         return None;
     }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     let mut out = [0u8; N];
     for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+        *o = digit(b[i * 2])? << 4 | digit(b[i * 2 + 1])?;
     }
     Some(out)
 }
@@ -141,10 +146,16 @@ pub fn announce(id: &Id, port: u16, pairing: bool, group: Option<&Group>) -> Vec
     out.push(pairing as u8);
     out.extend_from_slice(&salt);
     match group {
-        Some(g) => out.extend_from_slice(&hmac(&g.key, &[b"announce", &g.id, &salt, id])[..8]),
+        Some(g) => out.extend_from_slice(&announce_tag(g, &salt, id, port, pairing)),
         None => out.extend_from_slice(&[0u8; 8]),
     }
     out
+}
+
+/// Members' proof on an announcement: it covers everything a receiver acts on.
+fn announce_tag(g: &Group, salt: &[u8], id: &Id, port: u16, pairing: bool) -> [u8; 8] {
+    let t = hmac(&g.key, &[b"announce 2", &g.id, salt, id, &port.to_be_bytes(), &[pairing as u8]]);
+    t[..8].try_into().unwrap()
 }
 
 pub fn read_announce(b: &[u8], group: Option<&Group>) -> Option<Announce> {
@@ -156,7 +167,7 @@ pub fn read_announce(b: &[u8], group: Option<&Group>) -> Option<Announce> {
     let pairing = b[23] & 1 != 0;
     let salt = &b[24..40];
     let tag = &b[40..48];
-    let member = group.map(|g| same(&hmac(&g.key, &[b"announce", &g.id, salt, &id])[..8], tag)).unwrap_or(false);
+    let member = group.map(|g| same(&announce_tag(g, salt, &id, port, pairing), tag)).unwrap_or(false);
     Some(Announce { id, port, pairing, member })
 }
 
@@ -231,6 +242,13 @@ mod tests {
         assert!(!read_announce(&a, Some(&other)).unwrap().member);
         assert!(!read_announce(&a, None).unwrap().member);
         assert!(read_announce(&a[..10], Some(&g)).is_none());
+        // (a changed port or "Add device" mark is no longer the member's word)
+        let mut b = a.clone();
+        b[22] ^= 1;
+        assert!(!read_announce(&b, Some(&g)).unwrap().member);
+        let mut c = a.clone();
+        c[23] ^= 1;
+        assert!(!read_announce(&c, Some(&g)).unwrap().member);
     }
 
     #[test]
@@ -238,5 +256,8 @@ mod tests {
         let b: [u8; 16] = random();
         assert_eq!(unhex::<16>(&hex(&b)), Some(b));
         assert_eq!(unhex::<16>("zz"), None);
+        // (32 bytes, but a two-byte letter where a digit should be: refused, no panic)
+        assert_eq!(unhex::<2>("aé12"), None);
+        assert_eq!(unhex::<2>("abçd"), None);
     }
 }

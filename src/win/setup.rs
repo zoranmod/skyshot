@@ -147,8 +147,14 @@ pub fn install_elevated(asker: u32) -> i32 {
     if std::fs::create_dir_all(&dir).is_err() {
         return 1;
     }
-    if !same(&exe, &dst) && std::fs::copy(&exe, &dst).is_err() {
-        return 1;
+    if !same(&exe, &dst) {
+        // (copied whole beside it first, then put in its place: a failure halfway leaves the
+        // installed program as it was)
+        let new = dst.with_extension("new");
+        if std::fs::copy(&exe, &new).is_err() || std::fs::rename(&new, &dst).is_err() {
+            let _ = std::fs::remove_file(&new);
+            return 1;
+        }
     }
     shortcut(&common_shortcut(), &dst);
     unsafe {

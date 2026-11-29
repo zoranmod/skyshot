@@ -61,6 +61,8 @@ thread_local! {
 
 /// A look is under way (one at a time).
 static LOOKING: AtomicBool = AtomicBool::new(false);
+/// What the last look found, waiting for the main thread.
+static FOUND: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
 /// Whether the look put off by a capture was asked for by hand.
 static AGAIN_MANUAL: AtomicBool = AtomicBool::new(false);
 
@@ -91,6 +93,16 @@ fn curl() -> Command {
     let mut c = Command::new(crate::output::system_tool("curl.exe"));
     c.creation_flags(NO_WINDOW);
     c
+}
+
+/// For curl: an https address may only lead on to https ones (GitHub sends the download on
+/// to its file servers). (A test's made-up answer on this disk has no such rule.)
+fn https_only(url: &str) -> Vec<&'static str> {
+    if url.starts_with("https://") {
+        vec!["--proto", "=https", "--proto-redir", "=https"]
+    } else {
+        vec![]
+    }
 }
 
 /// Starts the looks Skyshot takes by itself: one a few seconds from now, then one a day.
@@ -131,9 +143,9 @@ pub fn check(manual: bool) {
     let tray = crate::tray_hwnd() as isize;
     std::thread::spawn(move || {
         let release = ask();
-        let ptr = Box::into_raw(Box::new(Found { manual, release })) as usize;
+        *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found { manual, release });
         unsafe {
-            PostMessageW(tray as HWND, WM_UPDATE_FOUND, ptr, 0);
+            PostMessageW(tray as HWND, WM_UPDATE_FOUND, 0, 0);
         }
     });
 }
@@ -142,7 +154,10 @@ pub fn check(manual: bool) {
 /// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer.)
 fn ask() -> Option<Release> {
     let url = std::env::var("SKYSHOT_UPDATE_URL").unwrap_or_else(|_| upd::LATEST.to_string());
-    let out = curl().args(["-fsSL", "--max-time", "15", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).arg(&url).output().ok()?;
+    let out = curl().args(["-fsSL", "--max-time", "15", "--max-filesize", "2000000", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).args(https_only(&url)).arg(&url).output().ok()?;
+    if out.stdout.len() > 2_000_000 {
+        return None;
+    }
     if !out.status.success() {
         return None;
     }
@@ -150,12 +165,9 @@ fn ask() -> Option<Release> {
 }
 
 /// The look is over (on the main thread).
-pub fn found(ptr: usize) {
+pub fn found() {
+    let Some(Found { manual, release }) = FOUND.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     LOOKING.store(false, Ordering::SeqCst);
-    if ptr == 0 {
-        return;
-    }
-    let Found { manual, release } = unsafe { *Box::from_raw(ptr as *mut Found) };
     log(&format!("update: found {:?} (this is {}; asked by hand: {manual})", release.as_ref().map(|r| r.version.as_str()), upd::current()));
     match release {
         Some(r) if upd::worth_offering(&r.version, manual) => {
@@ -383,7 +395,15 @@ fn exe_version(file: &Path) -> Option<String> {
         if VerQueryValueW(data.as_ptr() as *const _, wide("\\").as_ptr(), &mut info as *mut _ as *mut _, &mut len) == 0 || info.is_null() {
             return None;
         }
-        let (ms, ls) = ((*info).dwFileVersionMS, (*info).dwFileVersionLS);
+        // (the block has to be the whole structure, with its signature)
+        if (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let fixed: VS_FIXEDFILEINFO = std::ptr::read_unaligned(info);
+        if fixed.dwSignature != 0xFEEF_04BD {
+            return None;
+        }
+        let (ms, ls) = (fixed.dwFileVersionMS, fixed.dwFileVersionLS);
         Some(format!("{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16))
     }
 }
@@ -404,7 +424,7 @@ fn fetch_and_run(release: &Release) -> bool {
         return false;
     }
     let file = dir.join("Skyshot-Setup.exe");
-    let got = curl().args(["-fsSL", "--max-time", "180", "-A", "Skyshot", "-o"]).arg(&file).arg(&release.url).status().map(|s| s.success()).unwrap_or(false);
+    let got = curl().args(["-fsSL", "--max-time", "180", "--max-filesize", "100000000", "-A", "Skyshot"]).args(https_only(&release.url)).arg("-o").arg(&file).arg(&release.url).status().map(|s| s.success()).unwrap_or(false);
     // From here until the installer has been started the file is held open so that nothing
     // else may change, replace or delete it: what is checked is what runs.
     let held = {

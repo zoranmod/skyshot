@@ -127,6 +127,25 @@ fn path() -> PathBuf {
     dir().join("config.json")
 }
 
+/// Writes a file whole or not at all: into a temporary file beside it, then put in its place
+/// (a crash or a full disk halfway leaves the old file as it was).
+pub fn write_safely(p: &std::path::Path, data: &[u8]) -> bool {
+    let tmp = p.with_extension("tmp");
+    let ok = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })()
+    .is_ok();
+    if ok && std::fs::rename(&tmp, p).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
+}
+
 fn load() -> Config {
     std::fs::read_to_string(path())
         .ok()
@@ -147,7 +166,7 @@ pub fn update(f: impl FnOnce(&mut Config)) {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(s) = serde_json::to_string_pretty(&*c) {
-            let _ = std::fs::write(p, s);
+            write_safely(&p, s.as_bytes());
         }
     })
 }

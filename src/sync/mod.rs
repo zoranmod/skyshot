@@ -43,6 +43,10 @@ const SMALL_FRAME: usize = 1024;
 const SESSION_FRAME: usize = CLIP_MAX + 1024;
 /// At most this many connections from others at once; more are closed at once.
 const MAX_INCOMING: usize = 32;
+/// The whole handshake (or joining) has to be over in this long.
+const HANDSHAKE_FOR: Duration = Duration::from_secs(10);
+/// At most this many computers are remembered.
+const MAX_PEERS: usize = 64;
 
 /// One computer of the group, as the window shows it.
 #[derive(Clone)]
@@ -101,6 +105,13 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static ANNOUNCE_NOW: AtomicBool = AtomicBool::new(false);
 /// Connections from others being served now.
 static INCOMING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Copied text waiting to go out (sending never holds up the caller: a slow computer cannot
+/// stop the clipboard or the window).
+static OUTBOX: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock::new();
+/// When each address was last answered directly (at most once a second each).
+static ANSWERED: Mutex<Option<HashMap<IpAddr, Instant>>> = Mutex::new(None);
+/// `--sync-test` keeps to 127.0.0.1 even when no ports were named.
+static TEST_LOOPBACK: AtomicBool = AtomicBool::new(false);
 /// Puts a clip that arrived on this computer's clipboard (given by the system; it hands the
 /// text over to its main thread).
 static DELIVER: OnceLock<fn(String)> = OnceLock::new();
@@ -141,22 +152,31 @@ fn load_stored() -> Stored {
 }
 
 fn persist(i: &Inner) {
-    let s = Stored {
+    save(snapshot(i));
+}
+
+fn snapshot(i: &Inner) -> Stored {
+    Stored {
         device_id: hex(&i.me),
         device_name: i.name.clone(),
         group_id: i.group.as_ref().map(|g| hex(&g.id)).unwrap_or_default(),
         devices: i.peers.iter().map(|(id, p)| (hex(id), p.name.clone())).collect(),
-    };
+    }
+}
+
+fn save(s: Stored) {
     let _ = std::fs::create_dir_all(crate::config::dir());
     if let Ok(t) = serde_json::to_string_pretty(&s) {
-        let _ = std::fs::write(stored_path(), t);
+        crate::config::write_safely(&stored_path(), t.as_bytes());
     }
 }
 
 /// Test instances (`SKYSHOT_CONFIG_DIR`) keep the key in a plain file in their folder, so that
 /// they never touch the system's key store or bring up its questions.
 fn test_dir() -> bool {
-    std::env::var_os("SKYSHOT_CONFIG_DIR").is_some()
+    // (only for test instances, which stay on this computer: an ordinary Skyshot keeps its key
+    // in the system's store wherever its settings are)
+    std::env::var_os("SKYSHOT_CONFIG_DIR").is_some() && test_ports().is_some()
 }
 
 fn load_key() -> Option<[u8; 32]> {
@@ -196,7 +216,11 @@ fn port() -> u16 {
 /// Test instances (`SKYSHOT_SYNC_PORTS`, the ports of all of them) stay on this computer: they
 /// listen on 127.0.0.1 only and announce only there, so the firewall never asks about them.
 fn test_ports() -> Option<Vec<u16>> {
-    std::env::var("SKYSHOT_SYNC_PORTS").ok().map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+    match std::env::var("SKYSHOT_SYNC_PORTS") {
+        Ok(s) => Some(s.split(',').filter_map(|p| p.trim().parse().ok()).collect()),
+        Err(_) if TEST_LOOPBACK.load(Ordering::SeqCst) => Some(vec![port()]),
+        Err(_) => None,
+    }
 }
 
 /// Where announcements go: the port on the whole local network (broadcast and multicast).
@@ -280,7 +304,23 @@ pub fn start() -> bool {
     std::thread::spawn(move || announcer(udp, gen));
     std::thread::spawn(move || listener(tcp, gen));
     std::thread::spawn(move || pinger(gen));
+    if OUTBOX.get().is_none() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(8);
+        if OUTBOX.set(tx).is_ok() {
+            std::thread::spawn(move || {
+                for t in rx {
+                    deliver_out(t);
+                }
+            });
+        }
+    }
     true
+}
+
+/// Whether this computer is in a group and sharing is running (cheap: for the clipboard's
+/// listener to ask before it reads anything).
+pub fn active() -> bool {
+    RUNNING.load(Ordering::SeqCst) && lock().group.is_some()
 }
 
 /// Stops it all: no announcing, no connections.
@@ -410,12 +450,28 @@ fn heard(b: &[u8], from: SocketAddr, gen: u64) -> Option<SocketAddr> {
         return None;
     }
     let addr = SocketAddr::new(from.ip(), a.port);
-    if a.pairing && i.group.is_none() {
+    i.joinable.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(15));
+    if a.pairing && i.group.is_none() && i.joinable.len() < 32 {
         i.joinable.insert(a.id, (addr, Instant::now()));
     }
     if !a.member {
+        // A newcomer is answered directly; a computer that has Add device open itself (of
+        // another group) is not, so two of them cannot keep answering each other.
         let open = i.pairing.as_ref().map(|(_, until)| Instant::now() < *until).unwrap_or(false);
-        return open.then_some(addr);
+        if !open || a.pairing {
+            return None;
+        }
+        let mut answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = answered.get_or_insert_with(HashMap::new);
+        map.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+        if map.get(&from.ip()).map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) || map.len() >= 64 {
+            return None;
+        }
+        map.insert(from.ip(), Instant::now());
+        return Some(addr);
+    }
+    if !i.peers.contains_key(&a.id) && i.peers.len() >= MAX_PEERS {
+        return None;
     }
     let me = i.me;
     let p = i.peers.entry(a.id).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None });
@@ -488,24 +544,25 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     };
     let e = |x: std::io::Error| x.to_string();
     let _ = s.set_nodelay(true);
-    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(e)?;
+    let deadline = Instant::now() + HANDSHAKE_FOR;
     if initiator {
         s.write_all(b"S").map_err(e)?;
     }
+    // Each side: its id, 32 fresh random bytes, and a proof of the group's key over both. (The
+    // group's own id is not sent: a stranger cannot tell which group this is.)
     let mine: [u8; 32] = random();
-    let mut hello = Vec::with_capacity(88);
-    hello.extend_from_slice(&g.id);
+    let mut hello = Vec::with_capacity(80);
     hello.extend_from_slice(&me);
     hello.extend_from_slice(&mine);
-    hello.extend_from_slice(&hmac(&g.key, &[b"hello", &g.id, &me, &mine]));
+    hello.extend_from_slice(&hmac(&g.key, &[b"hello 2", &g.id, &me, &mine]));
     write_frame(&mut s, &hello).map_err(e)?;
-    let other = read_frame_max(&mut s, SMALL_FRAME).map_err(e)?;
-    if other.len() != 88 || other[..8] != g.id {
-        return Err("not of this group".into());
+    let other = read_frame_by(&mut s, SMALL_FRAME, deadline).map_err(e)?;
+    if other.len() != 80 {
+        return Err("not a handshake".into());
     }
-    let them: Id = other[8..24].try_into().unwrap();
-    let theirs: [u8; 32] = other[24..56].try_into().unwrap();
-    if !same(&other[56..88], &hmac(&g.key, &[b"hello", &g.id, &them, &theirs])) || them == me || expect.map(|x| x != them).unwrap_or(false) {
+    let them: Id = other[..16].try_into().unwrap();
+    let theirs: [u8; 32] = other[16..48].try_into().unwrap();
+    if !same(&other[48..80], &hmac(&g.key, &[b"hello 2", &g.id, &them, &theirs])) || them == me || expect.map(|x| x != them).unwrap_or(false) {
         return Err("did not prove the group's key".into());
     }
     let (lo, hi) = if me < them { (mine, theirs) } else { (theirs, mine) };
@@ -524,16 +581,21 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         if i.conns.contains_key(&them) {
             return Err("already connected".into());
         }
+        if !i.peers.contains_key(&them) && i.peers.len() >= MAX_PEERS {
+            return Err("too many computers".into());
+        }
         i.conns.insert(them, conn.clone());
         let p = i.peers.entry(them).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None });
-        p.connected = true;
         p.addr = s.peer_addr().ok().map(|a| if initiator { a } else { SocketAddr::new(a.ip(), p.addr.map(|x| x.port()).unwrap_or(PORT)) });
     }
-    log(&format!("connected to {}", hex(&them)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into() });
 
     let _ = s.set_read_timeout(Some(DEAD_AFTER));
     let mut opener = Sealer::new(&recv);
+    // (the first sealed frame has to be the other side's Hello, by the keys of this
+    // connection: only then is it connected, and only then does copied text go to it)
+    let mut hello_seen = false;
     let end = loop {
         if !alive(gen) {
             break "stopped".to_string();
@@ -546,17 +608,28 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
             break "left the group".into();
         }
         let Some(plain) = opener.open(&frame) else { break "a frame that was not sealed with the group's key".into() };
-        match decode(&plain) {
+        let msg = decode(&plain);
+        if !hello_seen && !matches!(msg, Some(Msg::Hello { .. })) {
+            break "did not start with Hello".into();
+        }
+        match msg {
             Some(Msg::Hello { name, version }) => {
-                let mut i = lock();
-                if let Some(p) = i.peers.get_mut(&them) {
-                    if !name.is_empty() {
-                        p.name = name.clone();
-                    }
+                if hello_seen {
+                    continue;
                 }
-                persist(&i);
-                drop(i);
-                log(&format!("{} is {name} (Skyshot {version})", hex(&them)));
+                hello_seen = true;
+                let stored = {
+                    let mut i = lock();
+                    if let Some(p) = i.peers.get_mut(&them) {
+                        p.connected = true;
+                        if !name.is_empty() {
+                            p.name = name.clone();
+                        }
+                    }
+                    snapshot(&i)
+                };
+                save(stored);
+                log(&format!("connected to {} ({name}, Skyshot {version})", hex(&them)));
             }
             Some(Msg::Clip { text }) => received(text, &them),
             Some(Msg::Ping) | None => {}
@@ -594,6 +667,32 @@ fn pinger(gen: u64) {
     }
 }
 
+/// A frame of at most `max` bytes that has to be all here by `deadline`: a side that sends a
+/// byte now and then cannot keep the connection waiting longer than that.
+fn read_frame_by(s: &mut TcpStream, max: usize, deadline: Instant) -> std::io::Result<Vec<u8>> {
+    let mut exact = |buf: &mut [u8]| -> std::io::Result<()> {
+        let mut got = 0;
+        while got < buf.len() {
+            let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "too slow"))?;
+            s.set_read_timeout(Some(left))?;
+            match s.read(&mut buf[got..])? {
+                0 => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed")),
+                n => got += n,
+            }
+        }
+        Ok(())
+    };
+    let mut len = [0u8; 4];
+    exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > max {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+    }
+    let mut data = vec![0u8; len];
+    exact(&mut data)?;
+    Ok(data)
+}
+
 // ---- copied text ----
 
 /// Gives the function that puts a clip that arrived on this computer's clipboard.
@@ -628,17 +727,27 @@ pub fn send_text(text: &str) -> bool {
             return false;
         }
     }
-    let conns: Vec<Arc<Mutex<Conn>>> = lock().conns.values().cloned().collect();
+    match OUTBOX.get() {
+        Some(tx) => tx.try_send(t).is_ok(),
+        None => false,
+    }
+}
+
+/// (the sending thread) Copied text goes to every computer that is connected.
+fn deliver_out(t: String) {
+    let conns: Vec<Arc<Mutex<Conn>>> = {
+        let i = lock();
+        i.conns.iter().filter(|(id, _)| i.peers.get(*id).map(|p| p.connected).unwrap_or(false)).map(|(_, c)| c.clone()).collect()
+    };
     let msg = Msg::Clip { text: t };
     for c in &conns {
         if send_to(c, &msg).is_err() {
-            if let Ok(c) = c.lock() {
+            if let Ok(c) = c.try_lock() {
                 let _ = c.stream.shutdown(Shutdown::Both);
             }
         }
     }
     log(&format!("copied text sent to {} computer(s)", conns.len()));
-    true
 }
 
 /// Copied text came from another computer (on that connection's thread).
@@ -676,11 +785,12 @@ fn pair_answer(mut s: TcpStream) -> Result<(), String> {
     };
     ANNOUNCE_NOW.store(true, Ordering::SeqCst);
     let e = |x: std::io::Error| x.to_string();
+    let deadline = Instant::now() + HANDSHAKE_FOR;
     let (state, out) = pake(&code);
     write_frame(&mut s, &out).map_err(e)?;
-    let theirs = read_frame_max(&mut s, SMALL_FRAME).map_err(e)?;
+    let theirs = read_frame_by(&mut s, SMALL_FRAME, deadline).map_err(e)?;
     let k = state.finish(&theirs).map_err(|_| "a broken joining message".to_string())?;
-    let confirm = read_frame_max(&mut s, SMALL_FRAME).map_err(e)?;
+    let confirm = read_frame_by(&mut s, SMALL_FRAME, deadline).map_err(e)?;
     if !same(&confirm, &hmac(&k, &[b"joiner"])) {
         note("A wrong code was typed");
         return Err("wrong code".into());
@@ -745,14 +855,15 @@ fn pair_ask(addr: SocketAddr, code: &str) -> Result<String, String> {
     s.write_all(b"P").map_err(e)?;
     let (state, out) = pake(code);
     write_frame(&mut s, &out).map_err(e)?;
-    let theirs = read_frame_max(&mut s, SMALL_FRAME).map_err(|_| "That computer is not adding devices now".to_string())?;
+    let deadline = Instant::now() + HANDSHAKE_FOR;
+    let theirs = read_frame_by(&mut s, SMALL_FRAME, deadline).map_err(|_| "That computer is not adding devices now".to_string())?;
     let k = state.finish(&theirs).map_err(|_| "a broken joining message".to_string())?;
     write_frame(&mut s, &hmac(&k, &[b"joiner"])).map_err(e)?;
-    let confirm = read_frame_max(&mut s, SMALL_FRAME).map_err(|_| "The code was not accepted".to_string())?;
+    let confirm = read_frame_by(&mut s, SMALL_FRAME, deadline).map_err(|_| "The code was not accepted".to_string())?;
     if !same(&confirm, &hmac(&k, &[b"member"])) {
         return Err("The code was not accepted".into());
     }
-    let sealed = read_frame_max(&mut s, SMALL_FRAME).map_err(e)?;
+    let sealed = read_frame_by(&mut s, SMALL_FRAME, deadline).map_err(e)?;
     let mut opener = Sealer::new(&hkdf(&k, b"", b"skyshot pair seal"));
     let p = opener.open(&sealed).ok_or("The code was not accepted")?;
     if p.len() < 8 + 32 + 16 {
@@ -782,6 +893,7 @@ fn pair_ask(addr: SocketAddr, code: &str) -> Result<String, String> {
 /// Give each instance its own `SKYSHOT_CONFIG_DIR` and `SKYSHOT_SYNC_PORT`, and all of them the
 /// list `SKYSHOT_SYNC_PORTS`. What happens goes to `SKYSHOT_LOG`.
 pub fn test_main() {
+    TEST_LOOPBACK.store(true, Ordering::SeqCst);
     let role = std::env::var("SKYSHOT_SYNC_ROLE").unwrap_or_else(|_| "run".into());
     let code = std::env::var("SKYSHOT_SYNC_CODE").unwrap_or_else(|_| "123456".into());
     let secs: u64 = std::env::var("SKYSHOT_SYNC_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);

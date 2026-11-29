@@ -151,7 +151,22 @@ pub fn numbered(dir: &std::path::Path, prefix: &str, ext: &str) -> String {
             }
         }
     }
-    format!("{} {}.{}", prefix, top + 1, ext)
+    format!("{} {}.{}", prefix, top.saturating_add(1), ext)
+}
+
+/// The next free numbered name in `dir`, taken by creating the file at once (empty): two
+/// Skyshots saving into the same folder at the same moment, on one computer or two sharing
+/// a folder, cannot pick the same name.
+pub fn reserve(dir: &std::path::Path, prefix: &str, ext: &str) -> PathBuf {
+    for _ in 0..50 {
+        let p = dir.join(numbered(dir, prefix, ext));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return p,
+        }
+    }
+    dir.join(numbered(dir, prefix, ext))
 }
 
 /// What the save dialog came to.
@@ -169,14 +184,14 @@ pub enum Saved {
 /// `owner` is the window the dialog belongs to (0 for none).
 pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<PathBuf> {
     let dir = if videos { videos_dir() } else { pictures_dir() };
-    let name = numbered(&dir, prefix, ext);
     if crate::config::get().ask_save {
+        let name = numbered(&dir, prefix, ext);
         match save_dialog(&dir, &name, ext, owner) {
             Saved::To(p) => Some(p),
             Saved::Cancelled | Saved::Failed => None,
         }
     } else {
-        Some(dir.join(name))
+        Some(reserve(&dir, prefix, ext))
     }
 }
 
@@ -205,14 +220,28 @@ pub fn ask_where_recording(path: PathBuf) -> Option<PathBuf> {
         }
         Saved::Failed => path.clone(),
     };
-    if to != from && (std::fs::rename(&from, &to).is_ok() || (std::fs::copy(&from, &to).is_ok() && std::fs::remove_file(&from).is_ok())) {
+    if to != from && (std::fs::rename(&from, &to).is_ok() || copy_whole(&from, &to)) {
         return Some(to);
     }
-    if parked {
-        // (it could not go where it was sent: back to where it was)
-        let _ = std::fs::rename(&from, &path);
+    if parked && std::fs::rename(&from, &path).is_err() {
+        // (it could not go where it was sent, nor back: it stays where it waited, and the
+        // note says where that is)
+        return Some(from);
     }
     Some(path)
+}
+
+/// Copies a file to another disk: into a temporary file beside the place it goes, then put
+/// in place; only then is the original removed. A failure halfway leaves both as they were.
+fn copy_whole(from: &std::path::Path, to: &std::path::Path) -> bool {
+    let part = to.with_extension("part");
+    let ok = std::fs::copy(from, &part).is_ok() && std::fs::File::open(&part).and_then(|f| f.sync_all()).is_ok() && std::fs::rename(&part, to).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&part);
+        return false;
+    }
+    let _ = std::fs::remove_file(from);
+    true
 }
 
 fn chosen(dir: &str) -> Option<PathBuf> {

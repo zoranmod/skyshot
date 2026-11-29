@@ -301,7 +301,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         scroll::WM_SCROLL_DONE => {
-            scroll::finished(wp);
+            scroll::finished();
             0
         }
         // Sharing copied text with the other computers (clip.rs).
@@ -310,11 +310,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         clip::WM_SYNC_CLIP => {
-            clip::deliver(wp);
+            clip::deliver();
             0
         }
         update::WM_UPDATE_FOUND => {
-            update::found(wp);
+            update::found();
             // (a test answers the window by itself)
             SetTimer(hwnd, 94, 1500, None);
             0
