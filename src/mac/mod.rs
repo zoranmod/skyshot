@@ -219,8 +219,7 @@ pub fn full_save() {
     let Some((shot, screen)) = overlay::grab_screen() else { return };
     output::PNG_SCALE.store((screen.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
-    let dir = output::pictures_dir();
-    let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
+    let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
     let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
@@ -470,6 +469,30 @@ pub fn run() {
                         scroll::start(x, y, w, h, k);
                     }
                 }
+            });
+        }
+        // `SKYSHOT_SAVE_TEST=1`: saves the full screen, a selection from the overlay and a short
+        // film, one after the other, and says in the log what came of each (for trying "Ask
+        // where to save each file" together with SKYSHOT_DIALOG_TEST).
+        if std::env::var_os("SKYSHOT_SAVE_TEST").is_some() {
+            log(&format!("save test; ask where to save: {}", config::get().ask_save));
+            later(1.0, || {
+                full_save();
+                log("save test: full screen done");
+                overlay::open(false);
+                overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
+                overlay::test_save();
+                log(&format!("save test: overlay save done; overlay still open: {}", overlay::is_open()));
+                overlay::test_close();
+                let s = capture::screens()[0];
+                rec::start(s.x + 200.0, s.y + 200.0, 480.0, 300.0, s.scale, false);
+                later(2.0, rec::stop);
+                later(9.0, || {
+                    for f in std::fs::read_dir(output::pictures_dir()).into_iter().flatten().flatten() {
+                        log(&format!("file {}", f.file_name().to_string_lossy()));
+                    }
+                    quit();
+                });
             });
         }
         if let Some(dir) = std::env::var_os("SKYSHOT_LIVE_TEST") {

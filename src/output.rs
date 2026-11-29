@@ -103,7 +103,6 @@ pub fn numbered(dir: &std::path::Path, prefix: &str, ext: &str) -> String {
 /// with "Ask where to save each file" on, wherever the system's save dialog is told (it opens
 /// in that folder with that name filled in). None when the dialog was cancelled.
 /// `owner` is the window the dialog belongs to (0 for none).
-#[cfg_attr(target_os = "macos", allow(dead_code))] // (the Mac does not ask yet)
 pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<PathBuf> {
     let dir = if videos { videos_dir() } else { pictures_dir() };
     let name = numbered(&dir, prefix, ext);

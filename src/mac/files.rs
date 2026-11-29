@@ -65,10 +65,79 @@ pub fn open_folder(dir: &Path) {
     let _ = std::process::Command::new("open").arg(dir).spawn();
 }
 
-/// The system's save dialog, opened in `dir` with `name` filled in; None when cancelled.
-/// TODO (Mac): not written yet. Until it is, "Ask where to save each file" changes nothing
-/// here: see `save_dialog` in src/win/files.rs and how src/win uses `output::target`.
-#[allow(dead_code)]
-pub fn save_dialog(dir: &Path, name: &str, _ext: &str, _owner: isize) -> Option<PathBuf> {
-    Some(dir.join(name))
+#[link(name = "UniformTypeIdentifiers", kind = "framework")]
+extern "C" {}
+
+/// The system's save dialog, opened in `dir` with `name` filled in and the file's kind set by
+/// `ext`; None when cancelled. `owner` is not 0 when the capture overlay is open: the dialog
+/// then floats above it.
+pub fn save_dialog(dir: &Path, name: &str, ext: &str, owner: isize) -> Option<PathBuf> {
+    unsafe {
+        let panel: Retained<AnyObject> = msg_send![class!(NSSavePanel), savePanel];
+        let url: Retained<AnyObject> = msg_send![class!(NSURL), fileURLWithPath: &*NSString::from_str(&dir.to_string_lossy()), isDirectory: true];
+        let _: () = msg_send![&*panel, setDirectoryURL: &*url];
+        let _: () = msg_send![&*panel, setNameFieldStringValue: &*NSString::from_str(name)];
+        let _: () = msg_send![&*panel, setCanCreateDirectories: true];
+        // (the kind keeps the ending on the name, whatever is typed)
+        let kind: Option<Retained<AnyObject>> = msg_send![class!(UTType), typeWithFilenameExtension: &*NSString::from_str(ext)];
+        if let Some(kind) = kind {
+            let kinds: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*kind];
+            let _: () = msg_send![&*panel, setAllowedContentTypes: &*kinds];
+        }
+        if owner != 0 {
+            let _: () = msg_send![&*panel, setLevel: super::surface::LEVEL_OVERLAY + 1];
+        }
+        // The dialog needs Skyshot in front; afterwards the keyboard goes back to the app that
+        // had it (the overlay sees to that itself).
+        let before: Option<Retained<AnyObject>> = if owner == 0 {
+            let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+            msg_send![&*ws, frontmostApplication]
+        } else {
+            None
+        };
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+        test_answer(&panel);
+        let ok: isize = msg_send![&*panel, runModal];
+        if let Some(b) = &before {
+            let _: bool = msg_send![&**b, activateWithOptions: 0usize];
+        }
+        if ok != 1 {
+            return None;
+        }
+        let url: Option<Retained<AnyObject>> = msg_send![&*panel, URL];
+        let path: Option<Retained<NSString>> = msg_send![&*url?, path];
+        Some(PathBuf::from(path?.to_string()))
+    }
+}
+
+/// For the tests: `SKYSHOT_DIALOG_TEST=ok` (or `cancel`) answers the save dialog by itself
+/// after a moment, and first saves a picture of the screen with the dialog on it into the
+/// test's folder. Without it nothing happens here.
+fn test_answer(panel: &AnyObject) {
+    let Ok(answer) = std::env::var("SKYSHOT_DIALOG_TEST") else { return };
+    let _ = panel;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1800));
+        if let Some(s) = super::capture::screens().first() {
+            if let Some((w, h, px)) = super::capture::capture_points(s.x, s.y, s.w, s.h) {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let img = Image { w: w as u32, h: h as u32, px };
+                let _ = std::fs::write(crate::output::pictures_dir().join(format!("dialog-{n}.png")), encode_png(&img).unwrap_or_default());
+            }
+        }
+        unsafe {
+            // The answer is a key press, as a person gives it: Return for Save, Esc for Cancel.
+            let key: u16 = if answer == "ok" { 36 } else { 53 };
+            for down in [true, false] {
+                let e = super::ffi::CGEventCreateKeyboardEvent(std::ptr::null(), key, down);
+                if !e.is_null() {
+                    super::ffi::CGEventPost(1, e);
+                    super::ffi::CFRelease(e);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        }
+    });
 }

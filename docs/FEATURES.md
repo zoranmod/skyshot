@@ -19,7 +19,7 @@ by hand.
 | Notes on screen | shared drawing, own window | yes | yes |
 | Copy to the clipboard, save as PNG | own | yes | yes |
 | Full screen straight to a file | own | yes | yes |
-| "Ask where to save each file" switch in the panel (off by default, `ask_save` in the config): the system's save dialog opens in the chosen folder with the next numbered name filled in. Save in the overlay (cancel returns to the picture), full screen, scrolling capture (cancel: the page stays on the clipboard) and recordings (asked when the recording ends; cancel leaves it in the folder). `output::target` decides, `save_dialog` is each system's own | shared switch and `output::target`, own dialog | yes | **no: the switch shows and is stored, but `save_dialog` in `src/mac/files.rs` is a stub and the Mac's saving does not call `output::target` yet** |
+| "Ask where to save each file" switch in the panel (off by default, `ask_save` in the config): the system's save dialog opens in the chosen folder with the next numbered name filled in. Save in the overlay (cancel returns to the picture), full screen, scrolling capture (cancel: the page stays on the clipboard) and recordings (asked when the recording ends; cancel leaves it in the folder). `output::target` decides, `save_dialog` is each system's own | shared switch and `output::target`, own dialog | yes | yes (the dialog floats above the overlay; a recording waits under another name while its dialog is open, so the dialog does not ask whether to replace it) |
 | Global shortcuts, editable in the panel | own | yes (Print Screen) | yes (Option+Shift+4 / 3 / 5) |
 | Left click on the icon captures, right click opens the panel | own | yes | yes |
 | Record MP4, with pause | own | yes | yes |

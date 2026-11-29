@@ -75,8 +75,11 @@ pub fn finished(ptr: usize) {
     let t0 = std::time::Instant::now();
     output::copy_png(&png);
     super::log(&format!("scroll: {} MB on the clipboard in {:.0} ms", png.len() / 1_000_000, t0.elapsed().as_secs_f64() * 1000.0));
-    let dir = output::pictures_dir();
-    let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
+    let Some(path) = output::target(false, "Screenshot", "png", 0) else {
+        // (the save dialog was cancelled: the page is still on the clipboard)
+        crate::notify("Page copied", "");
+        return;
+    };
     let written = std::fs::write(&path, &png).is_ok();
     super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
     if written {

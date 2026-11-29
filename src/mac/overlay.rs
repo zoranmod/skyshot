@@ -300,27 +300,40 @@ fn perform(act: Action) {
                 super::rec::start(x, y, w, h, k, act == Action::Gif);
             }
         }
-        Action::Copy | Action::Save => {
+        Action::Copy => {
             let Some(host) = close() else { return };
             let Some(s) = host.ov.sel else { return };
             let Some(img) = output::crop(&host.ov.shot, s.l, s.t, s.r, s.b, &host.ov.marks) else { return };
-            let notify = config::get().toasts;
-            if act == Action::Copy {
-                if !output::copy_to_clipboard(&img) {
-                    crate::notify("Skyshot", "The screenshot could not be copied.");
-                } else if notify {
-                    crate::notify("Copied to the clipboard", "");
-                }
-            } else {
-                // Straight into the folder chosen in the panel, under the next free number.
-                let dir = output::pictures_dir();
-                let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
-                let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
-                if !ok {
-                    crate::notify("Skyshot", "The screenshot could not be saved.");
-                } else if notify {
-                    crate::notify("Screenshot saved", &path.to_string_lossy());
-                }
+            if !output::copy_to_clipboard(&img) {
+                crate::notify("Skyshot", "The screenshot could not be copied.");
+            } else if config::get().toasts {
+                crate::notify("Copied to the clipboard", "");
+            }
+        }
+        Action::Save => {
+            if !OV.with(|o| o.try_borrow().map(|g| g.as_ref().map(|h| h.ov.sel.is_some()).unwrap_or(false)).unwrap_or(false)) {
+                return;
+            }
+            // Straight into the folder chosen in the panel, under the next free number; or
+            // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
+            let Some(path) = output::target(false, "Screenshot", "png", 1) else {
+                OV.with(|o| {
+                    if let Ok(g) = o.try_borrow() {
+                        if let Some(h) = g.as_ref() {
+                            h.surface.show(true);
+                        }
+                    }
+                });
+                return;
+            };
+            let Some(host) = close() else { return };
+            let Some(s) = host.ov.sel else { return };
+            let Some(img) = output::crop(&host.ov.shot, s.l, s.t, s.r, s.b, &host.ov.marks) else { return };
+            let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+            if !ok {
+                crate::notify("Skyshot", "The screenshot could not be saved.");
+            } else if config::get().toasts {
+                crate::notify("Screenshot saved", &path.to_string_lossy());
             }
         }
     }
@@ -384,4 +397,9 @@ pub fn test_window_of(owner: &str, title: &str) -> Option<(f64, f64, f64, f64)> 
         CFRelease(list);
         found
     }
+}
+
+/// For the save test: saves the selection as Cmd+S does.
+pub fn test_save() {
+    perform(Action::Save);
 }

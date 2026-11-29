@@ -400,13 +400,31 @@ pub fn stop() {
 
 /// The film is written (or not): tidy up and say where the file is.
 pub fn finished(ok: bool) {
-    let Some(rec) = REC.with(|c| c.borrow_mut().take()) else { return };
+    let Some(mut rec) = REC.with(|c| c.borrow_mut().take()) else { return };
     super::stop_timer(super::Timer::Rec);
     rec.pill.close();
     if let Some(f) = &rec.frame {
         f.close();
     }
     if ok {
+        // The film was written into the recordings folder. With "Ask where to save each
+        // file" on it is moved to where the dialog says (cancelled: it stays where it is).
+        if crate::config::get().ask_save {
+            let ext = rec.path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+            let (dir, name) = (rec.path.parent().map(|d| d.to_path_buf()).unwrap_or_default(), rec.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            // (while the dialog is up the film waits under another name: offered its own name
+            // in its own folder, the dialog would ask whether to replace it)
+            let held = dir.join(format!(".{name}.saving"));
+            let parked = std::fs::rename(&rec.path, &held).is_ok();
+            let from = if parked { held } else { rec.path.clone() };
+            let to = output::save_dialog(&dir, &name, &ext, 0).unwrap_or_else(|| rec.path.clone());
+            if to != from && (std::fs::rename(&from, &to).is_ok() || (std::fs::copy(&from, &to).is_ok() && std::fs::remove_file(&from).is_ok())) {
+                rec.path = to;
+            } else if parked {
+                // (it could not go where it was sent: back to where it was)
+                let _ = std::fs::rename(&from, &rec.path);
+            }
+        }
         crate::notify("Recording saved", &rec.path.to_string_lossy());
     } else {
         let _ = std::fs::remove_file(&rec.path);
