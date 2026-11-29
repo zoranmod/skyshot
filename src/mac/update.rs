@@ -1,0 +1,380 @@
+//! Updating on a Mac: Skyshot asks GitHub what the latest release is (when it starts, once a
+//! day, and when asked in the panel), offers a newer one in its own window (ui/update.rs), and
+//! on "Update" downloads it, checks that it is Skyshot's own, puts it in the place of this
+//! copy and starts it.
+//!
+//! "Skyshot's own" means signed by the same signer as the copy that is running: a download
+//! that is not is refused. (A build without a real signature can therefore not update itself.)
+
+use super::capture;
+use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
+use crate::glass;
+use crate::ui::update::{draw, items, Item, Page, View, H, M, W};
+use crate::update::{self as upd, Release};
+use crate::config;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+use tiny_skia::Pixmap;
+
+struct Win {
+    surface: Surface,
+    bd: Option<Pixmap>,
+    s: f32,
+    view: View,
+    release: Release,
+    started: Instant,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+}
+
+/// A look is under way (one at a time).
+static LOOKING: AtomicBool = AtomicBool::new(false);
+
+/// What a look came to, handed from its thread to the main one.
+struct Found {
+    manual: bool,
+    /// None when GitHub could not be asked.
+    release: Option<Release>,
+}
+
+/// The look Skyshot takes by itself: now, and again in a day. (Not with the switch off.)
+pub fn daily() {
+    if config::get().check_updates {
+        check(false);
+    }
+    super::later(24.0 * 3600.0, daily);
+}
+
+/// Asks GitHub, on a thread of its own, what the latest release is. `manual` when the user
+/// asked for it in the panel: then the answer is always said, whatever it is.
+pub fn check(manual: bool) {
+    if WIN.with(|w| w.borrow().is_some()) || LOOKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let release = ask();
+        let ptr = Box::into_raw(Box::new(Found { manual, release })) as usize;
+        super::update_found(ptr);
+    });
+}
+
+/// One plain request for a public page: nothing about the user or this Mac goes with it.
+/// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer.)
+fn ask() -> Option<Release> {
+    let url = std::env::var("SKYSHOT_UPDATE_URL").unwrap_or_else(|_| upd::LATEST.to_string());
+    let out = Command::new("/usr/bin/curl").args(["-fsSL", "--max-time", "15", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).arg(&url).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    upd::parse(&String::from_utf8_lossy(&out.stdout), "Skyshot-mac.zip")
+}
+
+/// The look is over (on the main thread).
+pub fn found(ptr: usize) {
+    LOOKING.store(false, Ordering::SeqCst);
+    if ptr == 0 {
+        return;
+    }
+    let Found { manual, release } = unsafe { *Box::from_raw(ptr as *mut Found) };
+    super::log(&format!("update: found {:?} (this is {}; asked by hand: {manual})", release.as_ref().map(|r| r.version.as_str()), upd::current()));
+    match release {
+        Some(r) if upd::worth_offering(&r.version, manual) => {
+            // (not over a capture or a recording: then a little later)
+            if super::overlay::is_open() || super::rec::active() || super::scroll::active() {
+                super::later(600.0, move || check(manual));
+            } else {
+                open(r);
+            }
+        }
+        // A look by hand always gets an answer; one Skyshot took by itself stays quiet.
+        Some(_) if manual => crate::notify("Skyshot is up to date", concat!("Version ", env!("CARGO_PKG_VERSION"))),
+        None if manual => crate::notify("Skyshot", "Could not check for updates."),
+        _ => {}
+    }
+}
+
+/// Shows the window that offers the release, in the middle of the screen the pointer is on.
+fn open(release: Release) {
+    let (mx, my) = capture::mouse();
+    let Some(screen) = capture::screen_at(mx, my) else { return };
+    let (vx, vy, vw, vh) = screen.visible;
+    let (x, y) = (vx + (vw - W as f64) / 2.0, vy + (vh - H as f64) / 2.0);
+    let s = screen.scale as f32;
+    let (pw, ph) = ((W * s) as i32, (H * s) as i32);
+    let bd = capture::allowed()
+        .then(|| capture::capture_points(x, y, W as f64, H as f64))
+        .flatten()
+        .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
+    let m = M as f64;
+    let Some(surface) = Surface::new(Kind::Update, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    let view = View { page: Page::Offer, hover: None, phase: 0.0 };
+    let mut w = Win { surface, bd, s, view, release, started: Instant::now() };
+    w.render();
+    WIN.with(|c| *c.borrow_mut() = Some(w));
+    WIN.with(|c| {
+        if let Some(w) = c.borrow().as_ref() {
+            w.surface.show(true);
+        }
+    });
+    test_drive();
+}
+
+impl Win {
+    fn render(&mut self) {
+        let (lw, lh) = (self.surface.w, self.surface.h);
+        draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), &self.release.version);
+        self.surface.invalidate(None);
+    }
+
+    /// The item under a point of the window, in pixels.
+    fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
+        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
+        items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+}
+
+/// What a click or a key asked for.
+enum Act {
+    None,
+    /// Download the release and put it in place.
+    Work,
+    /// "Later": this version is not offered again by itself.
+    Later,
+    Close,
+}
+
+fn click(w: &Win, item: Item) -> Act {
+    match (item, w.view.page) {
+        (Item::Primary, Page::Offer | Page::Failed) => Act::Work,
+        (Item::Secondary, Page::Offer) => Act::Later,
+        (Item::Secondary, _) => Act::Close,
+        _ => Act::None,
+    }
+}
+
+pub fn event(ev: Ev) {
+    let act = WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return Act::None };
+        let Some(w) = g.as_mut() else { return Act::None };
+        match ev {
+            Ev::Draw(dirty) => {
+                w.surface.blit(dirty);
+                Act::None
+            }
+            Ev::MouseMove(x, y) => {
+                let h = w.item_at(x, y);
+                if h != w.view.hover {
+                    w.view.hover = h;
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::Exited => {
+                if w.view.hover.take().is_some() {
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i)).unwrap_or(Act::None),
+            // Return is the coloured button, Esc the other one (not while it is downloading).
+            Ev::Key(k) if w.view.page != Page::Working => match k.code {
+                36 | 76 => click(w, Item::Primary),
+                53 => click(w, Item::Secondary),
+                _ => Act::None,
+            },
+            _ => Act::None,
+        }
+    });
+    perform(act);
+}
+
+fn perform(act: Act) {
+    match act {
+        Act::None => {}
+        Act::Work => start_work(),
+        Act::Later => {
+            if let Some(v) = WIN.with(|c| c.borrow().as_ref().map(|w| w.release.version.clone())) {
+                config::update(|c| c.skipped_version = v);
+            }
+            close();
+        }
+        Act::Close => close(),
+    }
+}
+
+fn close() {
+    super::stop_timer(super::Timer::Update);
+    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        w.surface.close();
+    }
+}
+
+/// Downloads and installs on a thread of its own, while the window shows that it is working.
+fn start_work() {
+    let url = WIN.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let w = g.as_mut()?;
+        w.view.page = Page::Working;
+        w.view.hover = None;
+        w.started = Instant::now();
+        w.render();
+        Some(w.release.url.clone())
+    });
+    let Some(url) = url else { return };
+    super::start_timer(super::Timer::Update, 0.03);
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let ok = fetch_and_replace(&url);
+        // (long enough to be seen, when the download takes a blink)
+        std::thread::sleep(std::time::Duration::from_millis(900).saturating_sub(t0.elapsed()));
+        super::update_done(ok);
+    });
+}
+
+/// Who signed an app, as macOS writes it ("identifier … and certificate leaf = H"…"").
+fn signer(app: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(app).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    let req = text.lines().find_map(|l| l.split_once("designated => ").map(|(_, r)| r.trim().to_string()))?;
+    // (a signature that is only a hash of the program itself names no signer)
+    (!req.starts_with("cdhash")).then_some(req)
+}
+
+/// The work: download the zip, unpack it, check that the app in it is whole and signed by the
+/// signer of this copy, and put it where this copy is.
+fn fetch_and_replace(url: &str) -> bool {
+    let Some(me) = super::setup::bundle() else { return false };
+    let dir = std::env::temp_dir().join(format!("skyshot-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let ok = (|| -> Option<()> {
+        let zip = dir.join("Skyshot-mac.zip");
+        Command::new("/usr/bin/curl").args(["-fsSL", "--max-time", "180", "-A", "Skyshot", "-o"]).arg(&zip).arg(url).status().ok().filter(|s| s.success())?;
+        Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&dir).status().ok().filter(|s| s.success())?;
+        let new = dir.join("Skyshot.app");
+        // Whole, and Skyshot's own: nothing else is ever put in this copy's place.
+        Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&new).status().ok().filter(|s| s.success())?;
+        let (mine, theirs) = (signer(&me)?, signer(&new)?);
+        if mine != theirs {
+            super::log("update: the download is not signed by this copy's signer: refused");
+            return None;
+        }
+        replace(&me, &new).then_some(())
+    })()
+    .is_some();
+    let _ = std::fs::remove_dir_all(&dir);
+    ok
+}
+
+/// Puts the new app where this copy is. The old one steps aside first and comes back if the
+/// new one cannot take its place.
+fn replace(me: &Path, new: &Path) -> bool {
+    let Some(parent) = me.parent() else { return false };
+    let (fresh, old) = (parent.join(".Skyshot.app.updating"), parent.join(".Skyshot.app.old"));
+    let _ = std::fs::remove_dir_all(&fresh);
+    let _ = std::fs::remove_dir_all(&old);
+    let copied = Command::new("/usr/bin/ditto").arg(new).arg(&fresh).status().map(|s| s.success()).unwrap_or(false);
+    if !copied || std::fs::rename(me, &old).is_err() {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return false;
+    }
+    if std::fs::rename(&fresh, me).is_err() {
+        let _ = std::fs::rename(&old, me);
+        let _ = std::fs::remove_dir_all(&fresh);
+        return false;
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    true
+}
+
+/// The download is over (on the main thread): the new version starts, or the window says
+/// that it could not be done.
+pub fn finished(ok: bool) {
+    super::stop_timer(super::Timer::Update);
+    super::log(&format!("update: new version in place: {ok}"));
+    if !ok {
+        WIN.with(|c| {
+            if let Ok(mut g) = c.try_borrow_mut() {
+                if let Some(w) = g.as_mut() {
+                    w.view.page = Page::Failed;
+                    w.render();
+                }
+            }
+        });
+        return;
+    }
+    close();
+    restart();
+}
+
+/// Starts the copy that is now in this one's place, and leaves.
+fn restart() {
+    let Some(me) = super::setup::bundle() else { return };
+    // (a test only says so, unless SKYSHOT_UPDATE_RESTART asks for the real thing)
+    if std::env::var_os("SKYSHOT_UPDATE_TEST").is_some() && std::env::var_os("SKYSHOT_UPDATE_RESTART").is_none() {
+        super::log(&format!("update: would restart {}", me.display()));
+        super::later(0.5, super::quit);
+        return;
+    }
+    super::release_instance_lock();
+    let _ = Command::new("/usr/bin/open").arg("-n").arg(&me).spawn();
+    super::later(0.3, super::quit);
+}
+
+/// The timer of the travelling bar.
+pub fn tick() {
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                w.render();
+            }
+        }
+    });
+}
+
+/// For the tests: `SKYSHOT_UPDATE_TEST=folder` answers the window by itself (Update, or Later
+/// with `SKYSHOT_UPDATE_ANSWER=later`) and saves a picture of the screen at each page.
+fn test_drive() {
+    let Some(dir) = std::env::var_os("SKYSHOT_UPDATE_TEST").map(PathBuf::from) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let snap = move |name: &str| {
+        if let Some(s) = capture::screens().first() {
+            if let Some((w, h, px)) = capture::capture_points(s.x, s.y, s.w, s.h) {
+                let img = crate::output::Image { w: w as u32, h: h as u32, px };
+                let _ = std::fs::write(dir.join(name), crate::output::encode_png(&img).unwrap_or_default());
+            }
+        }
+    };
+    let later_answer = std::env::var("SKYSHOT_UPDATE_ANSWER").map(|a| a == "later").unwrap_or(false);
+    let (a, b, c) = (snap.clone(), snap.clone(), snap);
+    super::later(1.2, move || {
+        a("update-1-offer.png");
+        if later_answer {
+            perform(Act::Later);
+            super::log(&format!("update test: later; skipped version is now {:?}", config::get().skipped_version));
+            super::later(0.5, super::quit);
+        } else {
+            perform(Act::Work);
+        }
+    });
+    super::later(1.7, move || {
+        if WIN.with(|w| w.borrow().as_ref().map(|w| w.view.page == Page::Working).unwrap_or(false)) {
+            b("update-2-working.png")
+        }
+    });
+    super::later(4.0, move || {
+        if WIN.with(|w| w.borrow().as_ref().map(|w| w.view.page == Page::Failed).unwrap_or(false)) {
+            c("update-3-failed.png");
+            super::log("update test: failed page");
+            super::quit();
+        }
+    });
+}

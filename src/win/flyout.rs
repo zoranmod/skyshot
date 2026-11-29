@@ -227,9 +227,14 @@ fn click(item: Item) {
                     1 => config::update(|c| c.toasts = !c.toasts),
                     2 => config::update(|c| c.keep_selection = !c.keep_selection),
                     3 => config::update(|c| c.ask_save = !c.ask_save),
+                    4 => config::update(|c| c.check_updates = !c.check_updates),
                     _ => crate::set_autostart(!crate::autostart_on()),
                 }
                 rerender();
+            }
+            Item::CheckNow => {
+                close();
+                crate::check_updates(true);
             }
             Item::Quit => {
                 close();

@@ -14,6 +14,7 @@ mod icon;
 mod output;
 mod text;
 mod ui;
+mod update;
 
 #[cfg(target_os = "macos")]
 mod mac;

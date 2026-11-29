@@ -12,6 +12,7 @@ pub mod setup;
 pub mod surface;
 pub mod text;
 pub mod toast;
+pub mod update;
 
 use crate::{config, draw, icon, output};
 use ffi::*;
@@ -57,6 +58,7 @@ pub enum Timer {
     Note,
     Rec,
     Setup,
+    Update,
 }
 
 define_class!(
@@ -91,6 +93,23 @@ define_class!(
         fn setup_done(&self, ok: &AnyObject) {
             let ok: bool = unsafe { msg_send![ok, boolValue] };
             setup::finished(ok);
+        }
+
+        #[unsafe(method(updateTick:))]
+        fn update_tick(&self, _t: Option<&AnyObject>) {
+            update::tick();
+        }
+
+        #[unsafe(method(updateFound:))]
+        fn update_found(&self, ptr: &AnyObject) {
+            let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
+            update::found(ptr);
+        }
+
+        #[unsafe(method(updateDone:))]
+        fn update_done(&self, ok: &AnyObject) {
+            let ok: bool = unsafe { msg_send![ok, boolValue] };
+            update::finished(ok);
         }
 
         #[unsafe(method(recDone:))]
@@ -147,6 +166,22 @@ pub fn rec_done(ok: bool) {
     on_main(sel!(recDone:), ok as usize);
 }
 
+/// A look for a newer version is over (said by its thread; `ptr` carries what it found).
+pub fn update_found(ptr: usize) {
+    on_main(sel!(updateFound:), ptr);
+}
+
+/// The new version is in place, or is not (said by the thread that fetched it).
+pub fn update_done(ok: bool) {
+    on_main(sel!(updateDone:), ok as usize);
+}
+
+/// Lets go of the single-instance lock, so that the new version can start while this one is
+/// still on its way out.
+pub fn release_instance_lock() {
+    LOCK.with(|l| *l.borrow_mut() = None);
+}
+
 /// The installer has copied the app, or failed to (said by the thread that did it).
 pub fn setup_done(ok: bool) {
     on_main(sel!(setupDone:), ok as usize);
@@ -169,6 +204,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Note => toast::event(ev),
         Kind::Pill | Kind::Frame => rec::event(kind, ev),
         Kind::Setup => setup::event(ev),
+        Kind::Update => update::event(ev),
     }
 }
 
@@ -191,6 +227,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Note => sel!(noteTick:),
         Timer::Rec => sel!(recTick:),
         Timer::Setup => sel!(setupTick:),
+        Timer::Update => sel!(updateTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -487,6 +524,8 @@ pub fn start_in_place() {
             ensure_allowed();
         });
     }
+    // A look for a newer version: a little after starting, and then once a day.
+    later(4.0, update::daily);
     tests(&args);
 }
 

@@ -124,6 +124,12 @@ Renders that need no permission and show nobody's screen (a made-up desktop behi
 A build opened from `target/` is outside Applications, so it shows the installer window first:
 start test runs with `SKYSHOT_NO_SETUP=1`. `SKYSHOT_INSTALL_DIR=folder` with
 `SKYSHOT_SETUP_TEST=folder` installs into that folder by itself and saves a picture of each page.
+The updater is tried on a copy of the app in a test folder: `SKYSHOT_UPDATE_URL=file://answer.json`
+(a made-up answer of GitHub's, whose download address may then be a `file://` zip) with
+`SKYSHOT_UPDATE_TEST=folder` (answers the window by itself; `SKYSHOT_UPDATE_ANSWER=later`,
+`SKYSHOT_UPDATE_RESTART=1` for the real restart). Releases must be signed with the same
+certificate as the copies people run ("Skyshot Local Signing" on the owner's Mac), or those
+copies refuse the update.
 
 Decided with the owner: shortcuts Option+Shift+4 / 3 / 5; macOS 26 or later; no Developer ID yet
 (ad hoc signature: after every rebuild macOS wants the Screen Recording permission given again).

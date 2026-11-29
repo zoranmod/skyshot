@@ -4,7 +4,9 @@ Fast screenshots and screen recording for Windows 10 and 11 and for macOS, in on
 (about 1 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
 want, mark it up, and copy or save.
 
-Free and open source (GPL-3.0). No account, no upload, nothing leaves your PC.
+Free and open source (GPL-3.0). No account, no upload: your pictures and recordings stay on your
+computer. The only thing Skyshot does on the network is ask GitHub, when it starts and once a day,
+whether there is a newer version (nothing about you is sent, and the panel has a switch for it).
 
 ## Install
 

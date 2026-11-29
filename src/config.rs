@@ -24,6 +24,10 @@ pub struct Config {
     pub keep_selection: bool,
     /// Ask where to save each file, instead of putting it straight into the chosen folder.
     pub ask_save: bool,
+    /// Look on GitHub for a newer version when Skyshot starts and once a day (on by default).
+    pub check_updates: bool,
+    /// The version the user put off with "Later": it is not offered again by itself.
+    pub skipped_version: String,
     /// Arrow colour, 0xRRGGBB.
     pub arrow_color: u32,
     /// Arrow thickness in pixels at 100 % scaling.
@@ -58,6 +62,8 @@ impl Default for Config {
             toasts: true,
             keep_selection: false,
             ask_save: false,
+            check_updates: true,
+            skipped_version: String::new(),
             arrow_color: 0xff3b30,
             arrow_width: 5.0,
             shots_dir: String::new(),

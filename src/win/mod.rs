@@ -186,6 +186,15 @@ fn nid() -> NOTIFYICONDATAW {
     d
 }
 
+/// Looks on GitHub for a newer version; `manual` when the user asked for it in the panel.
+/// TODO (Windows): not written yet. See src/mac/update.rs for the Mac's, src/update.rs for the
+/// shared reading and comparing, and src/ui/update.rs for the window's picture.
+pub fn check_updates(manual: bool) {
+    if manual {
+        notify("Skyshot", "Checking for updates is not built on Windows yet.");
+    }
+}
+
 /// A small note on screen, in Skyshot's own look (see toast.rs).
 pub fn notify(title: &str, text: &str) {
     toast::show(title, text);

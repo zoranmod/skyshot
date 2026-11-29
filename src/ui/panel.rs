@@ -41,13 +41,16 @@ pub fn key_labels() -> Vec<String> {
         .map(|(i, h)| if cap == Some(i) { "Press keys…".to_string() } else { crate::hotkey_name(*h) })
         .collect()
 }
-pub const TOGGLES: [&str; 5] = [
+pub const TOGGLES: [&str; 6] = [
     "Capture the cursor in screenshots",
     "Show a note after copying and saving",
     "Keep the selected area position",
     "Ask where to save each file",
+    "Check for updates",
     if cfg!(windows) { "Start with Windows" } else { "Start at login" },
 ];
+/// Which of the switches is "Check for updates".
+pub const UPDATES: usize = 4;
 pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
 pub const FOLD_H: f32 = 48.0;
 pub const THEMES: [&str; 3] = ["Dark", "Light", "OLED"];
@@ -64,6 +67,8 @@ pub enum Item {
     Key(usize),
     /// One of the three themes.
     Theme(usize),
+    /// The "Check now" chip on the "Check for updates" row: looks for a newer version at once.
+    CheckNow,
     Install,
     Uninstall,
     Quit,
@@ -120,6 +125,9 @@ pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
         v.push((Item::Act(i), [P, y + i as f32 * ACT_H, W - 2.0 * P, ACT_H]));
     }
     y += ACTS.len() as f32 * ACT_H + GAP;
+    // (the chip first: it lies on its row, left of the switch, and must win the hit test)
+    let cw = text::measure("Check now", Font::Small, s).0 as f32 / s + 14.0;
+    v.push((Item::CheckNow, [W - P - 12.0 - 36.0 - 8.0 - cw, y + UPDATES as f32 * TOG_H + (TOG_H - 20.0) / 2.0, cw, 20.0]));
     for i in 0..TOGGLES.len() {
         v.push((Item::Toggle(i), [P, y + i as f32 * TOG_H, W - 2.0 * P, TOG_H]));
     }
@@ -146,9 +154,9 @@ pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
     (v, y + FOOT_H)
 }
 
-pub fn toggles() -> [bool; 5] {
+pub fn toggles() -> [bool; 6] {
     let c = config::get();
-    [c.capture_cursor, c.toasts, c.keep_selection, c.ask_save, crate::autostart_on()]
+    [c.capture_cursor, c.toasts, c.keep_selection, c.ask_save, c.check_updates, crate::autostart_on()]
 }
 
 /// The item under a point of the panel's window (in pixels; the window has `M` of room around
@@ -314,6 +322,11 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     draw_icon(&mut pm, icon, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
                     labels.push((title, x + 52.0, y + 7.0, Font::Body, soft()));
                     labels.push((paths[*i].as_str(), x + 52.0, y + 26.0, Font::Small, if hot { muted_hot() } else { muted() }));
+                }
+                Item::CheckNow => {
+                    // A quiet chip, as the shortcuts': a click looks for a newer version now.
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(if hot { 36 } else { 16 }));
+                    labels.push(("Check now", x + 7.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { ink() } else { muted() }));
                 }
                 Item::Change(_) => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(if hot { 36 } else { 18 }));

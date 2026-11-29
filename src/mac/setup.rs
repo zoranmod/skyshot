@@ -30,7 +30,7 @@ thread_local! {
 }
 
 /// The app bundle this program runs from (…/Skyshot.app), if it runs from one.
-fn bundle() -> Option<PathBuf> {
+pub fn bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let app = exe.parent()?.parent()?.parent()?;
     (app.extension().map(|e| e == "app").unwrap_or(false)).then(|| app.to_path_buf())

@@ -67,6 +67,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-note" => a_note(path, s),
         "--selftest-pill" => pill(path, s),
         "--selftest-setup" => setup(path, s),
+        "--selftest-update" => update(path, s),
         "--selftest-icon" => icon::selftest(path),
         "--make-iconset" => iconset(path),
         _ => return false,
@@ -216,6 +217,30 @@ fn setup(path: &str, s: f32) {
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     draw(&mut layer, ww, wh, s, &view, bd.as_ref(), "/Applications");
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// The window that offers a newer version, on the page SKYSHOT_UPDATE_PAGE names (offer,
+/// working, failed), over the made-up desktop.
+fn update(path: &str, s: f32) {
+    use crate::ui::update::{draw, Item, Page, View, H, M, W};
+    let page = std::env::var("SKYSHOT_UPDATE_PAGE").unwrap_or_default();
+    let view = View {
+        page: match page.as_str() {
+            "working" => Page::Working,
+            "failed" => Page::Failed,
+            _ => Page::Offer,
+        },
+        hover: (page == "offer" || page.is_empty()).then_some(Item::Primary),
+        phase: 0.3,
+    };
+    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+    let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw(&mut layer, ww, wh, s, &view, bd.as_ref(), "1.4.0");
     over(&mut base, &layer);
     save(path, ww, wh, base);
 }

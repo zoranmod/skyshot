@@ -19,6 +19,7 @@ pub enum Kind {
     Pill,
     Frame,
     Setup,
+    Update,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.
