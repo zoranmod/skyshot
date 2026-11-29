@@ -315,15 +315,40 @@ fn test_drive() {
             }
         }
     };
+    // (`SKYSHOT_SETUP_ANSWER`: "cancel" presses Cancel, "off" switches starting at login off
+    // before installing; anything else just installs)
+    let answer = std::env::var("SKYSHOT_SETUP_ANSWER").unwrap_or_default();
     let (a, b, c) = (snap.clone(), snap.clone(), snap);
     super::later(1.2, move || {
+        if answer == "off" {
+            event(Ev::Key(super::surface::KeyEv { code: 0, chars: String::new(), plain: String::new(), cmd: false, shift: false, ctrl: false, opt: false }));
+            let flip = WIN.with(|w| w.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|w| click(w, Item::Toggle))));
+            drop(flip);
+        }
         a("setup-1-ask.png");
-        perform(Act::Work);
+        if answer == "cancel" {
+            perform(Act::Skip);
+            super::log("setup test: cancelled");
+            super::later(2.0, super::quit);
+        } else {
+            perform(Act::Work);
+        }
     });
-    super::later(1.7, move || b("setup-2-working.png"));
+    super::later(1.7, move || {
+        if WIN.with(|w| w.borrow().is_some()) {
+            b("setup-2-working.png")
+        }
+    });
     super::later(3.5, move || {
-        c("setup-3-done.png");
-        let auto = WIN.with(|w| w.borrow().as_ref().map(|w| w.view.autostart).unwrap_or(false));
-        perform(Act::Launch(auto));
+        let state = WIN.with(|w| w.borrow().as_ref().map(|w| (w.view.page, w.view.autostart)));
+        let Some((page, auto)) = state else { return };
+        if page == Page::Done {
+            c("setup-3-done.png");
+            perform(Act::Launch(auto));
+        } else {
+            c("setup-3-failed.png");
+            super::log("setup test: not installed");
+            super::quit();
+        }
     });
 }
