@@ -400,6 +400,10 @@ pub enum Icon {
     Move,
     /// A page with a folded corner and the letters PDF on it.
     Pdf,
+    /// A cog wheel: settings.
+    Gear,
+    /// A keyboard: shortcuts.
+    Keys,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -648,6 +652,26 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
                 let thin = Stroke { width: 1.2, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
                 pm.stroke_path(&p, &paint(rgb, 255), &thin, t, None);
             }
+        }
+        Icon::Gear => {
+            pb.push_circle(10.0, 10.0, 2.5);
+            pb.push_circle(10.0, 10.0, 5.6);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                pb.move_to(10.0 + 5.6 * a.cos(), 10.0 + 5.6 * a.sin());
+                pb.line_to(10.0 + 7.9 * a.cos(), 10.0 + 7.9 * a.sin());
+            }
+        }
+        Icon::Keys => {
+            if let Some(p) = rrect(2.5, 5.0, 15.0, 10.0, 2.2) {
+                pb.push_path(&p);
+            }
+            for x in [5.6, 8.5, 11.5, 14.4] {
+                pb.move_to(x, 8.2);
+                pb.line_to(x + 0.1, 8.2);
+            }
+            pb.move_to(7.0, 11.8);
+            pb.line_to(13.0, 11.8);
         }
         Icon::Check => {
             pb.move_to(4.5, 10.5);

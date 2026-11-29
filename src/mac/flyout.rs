@@ -206,7 +206,9 @@ fn click(item: Item) {
             close();
             super::devices::open();
         }
-        Item::Install | Item::Uninstall => {}
+        // TODO (Mac): Settings opens the Settings window (src/win/settings.rs is the model); the
+        // slim panel that has this button is off on a Mac until then (panel::SLIM).
+        Item::Install | Item::Uninstall | Item::Settings => {}
         Item::Key(i) => {
             // The hotkeys are off while waiting, so the keys reach this panel.
             end_capture();

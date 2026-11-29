@@ -1,12 +1,14 @@
 //! What Skyshot shows, drawn into plain pixel buffers: the same on every system. The windows
 //! that put these pictures on screen are the platform's (src/win, src/mac).
 
+pub mod anim;
 pub mod devices;
 pub mod history;
 pub mod note;
 pub mod overlay;
 pub mod panel;
 pub mod recpill;
+pub mod settings;
 pub mod setup;
 pub mod stitch;
 pub mod update;

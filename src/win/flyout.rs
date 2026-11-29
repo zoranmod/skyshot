@@ -139,7 +139,7 @@ pub fn selftest(path: &str) {
 }
 
 /// Stops waiting for a new shortcut and puts the hotkeys back.
-fn end_capture() {
+pub fn end_capture() {
     if CAPTURING.with(|c| c.take()).is_some() {
         crate::register_hotkeys();
     }
@@ -178,7 +178,7 @@ enum Act {
     CancelKey,
 }
 
-fn set_key(h: config::Hotkey) {
+pub fn set_key(h: config::Hotkey) {
     let Some(i) = CAPTURING.with(|c| c.take()) else { return };
     let old = config::hotkeys()[i];
     config::set_hotkey(i, h);
@@ -213,7 +213,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-fn click(item: Item) {
+pub fn click(item: Item) {
     unsafe {
         match item {
             Item::Act(3) => {
@@ -282,6 +282,10 @@ fn click(item: Item) {
             Item::Devices => {
                 close();
                 super::devices::open();
+            }
+            Item::Settings => {
+                close();
+                super::settings::open(None);
             }
             Item::Change(i) => {
                 close();

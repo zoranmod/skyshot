@@ -1,0 +1,406 @@
+//! The Settings window as a picture: tabs at the left (General, Capture, Shortcuts, Devices,
+//! About), the chosen tab's rows at the right. Everything the tray panel used to carry besides
+//! its actions lives here. The same on every system; the window, the mouse and the keys are
+//! each system's own (src/win/settings.rs). What a click on a row does is what the panel did:
+//! the rows are the panel's own items (`Item::P`).
+
+use crate::draw::*;
+use crate::glass;
+use crate::text::{self, Font};
+use crate::ui::anim::mix;
+use crate::ui::panel::{self, fit, fit_end, Item as PItem, ACTS, THEMES, TOGGLES, UPDATES};
+use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
+
+// Design units (multiplied by the display scaling).
+pub const W: f32 = 640.0;
+pub const H: f32 = 452.0;
+/// Room around the window for its shadow.
+pub const M: f32 = 24.0;
+/// The part at the top by which the window is moved (the × excepted).
+pub const HEAD: f32 = 52.0;
+const P: f32 = 20.0;
+/// The column of tabs.
+const SIDE: f32 = 172.0;
+const TOP: f32 = 64.0;
+const ROW: f32 = 42.0;
+const FOLD: f32 = 50.0;
+const GAP: f32 = 12.0;
+
+pub const TABS: [(&str, Icon); 5] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
+pub const DEVICES_TAB: usize = 3;
+/// The switch for the guide lines (after the panel's six).
+pub const GUIDES: usize = 6;
+pub const LINKS: [(&str, &str); 3] = [
+    ("GitHub page", "https://github.com/zoranmod/skyshot"),
+    ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
+    ("Licence", "https://github.com/zoranmod/skyshot/blob/main/LICENSE"),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Item {
+    Tab(usize),
+    /// The × at the top right.
+    Close,
+    /// A row the panel used to have: a switch, a theme, a folder, a shortcut, Check now,
+    /// Install, Uninstall.
+    P(PItem),
+    /// The "Guide lines" switch.
+    Guides,
+    /// "Reset to defaults" under the shortcuts.
+    ResetKeys,
+    /// Opens the Devices window.
+    OpenDevices,
+    /// One of `LINKS`.
+    Link(usize),
+}
+
+/// What the window shows at this moment.
+#[derive(Clone)]
+pub struct View {
+    pub tab: usize,
+    pub hover: Option<Item>,
+    /// How far the hover highlight has faded in, 0 to 1.
+    pub hover_a: f32,
+    /// Where each switch's knob is, 0 (off) to 1 (on): the panel's six, then guide lines.
+    pub knobs: [f32; 7],
+    /// How far the tab's content is still shifted to the side (design units): it slides in.
+    pub slide: f32,
+}
+
+/// How the switches stand now: the panel's six, then guide lines.
+pub fn switches() -> [bool; 7] {
+    let t = panel::toggles();
+    [t[0], t[1], t[2], t[3], t[4], t[5], crate::config::get().guides]
+}
+
+/// The content's left edge and width.
+fn content() -> (f32, f32) {
+    (SIDE + 16.0, W - SIDE - 16.0 - P)
+}
+
+/// The cards (top, height) and the clickable parts of the chosen tab, in design units.
+fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
+    let (cx, cw) = content();
+    let mut cards = Vec::new();
+    let mut it: Vec<(Item, [f32; 4])> = Vec::new();
+    let chip = |label: &str| text::measure(label, Font::Small, s).0 as f32 / s + 16.0;
+    match v.tab {
+        0 => {
+            // Start with the system, theme, the note, updates.
+            cards.push([TOP, 3.0 * ROW + 48.0]);
+            it.push((Item::P(PItem::Toggle(5)), [cx, TOP, cw, ROW]));
+            for i in 0..THEMES.len() {
+                it.push((Item::P(PItem::Theme(i)), [cx + cw - 12.0 - (THEMES.len() - i) as f32 * 60.0, TOP + ROW + 8.0, 60.0, ROW - 16.0]));
+            }
+            it.push((Item::P(PItem::Toggle(1)), [cx, TOP + 2.0 * ROW, cw, ROW]));
+            let c = chip("Check now").max(chip("Checking") + 16.0);
+            it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - 36.0 - 10.0 - c, TOP + 3.0 * ROW + 13.0, c, 22.0]));
+            it.push((Item::P(PItem::Toggle(UPDATES)), [cx, TOP + 3.0 * ROW, cw, 48.0]));
+        }
+        1 => {
+            cards.push([TOP, 4.0 * ROW]);
+            it.push((Item::Guides, [cx, TOP, cw, ROW]));
+            for (k, i) in [0usize, 2, 3].into_iter().enumerate() {
+                it.push((Item::P(PItem::Toggle(i)), [cx, TOP + (k + 1) as f32 * ROW, cw, ROW]));
+            }
+            let y = TOP + 4.0 * ROW + GAP;
+            cards.push([y, 2.0 * FOLD]);
+            for i in 0..2 {
+                it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
+                it.push((Item::P(PItem::Folder(i)), [cx, y + i as f32 * FOLD, cw, FOLD]));
+            }
+        }
+        2 => {
+            cards.push([TOP, ACTS.len() as f32 * 46.0]);
+            for (i, k) in panel::key_labels().iter().enumerate() {
+                let c = chip(k) + 4.0;
+                it.push((Item::P(PItem::Key(i)), [cx + cw - 12.0 - c, TOP + i as f32 * 46.0 + 11.0, c, 24.0]));
+            }
+            let c = chip("Reset to defaults") + 8.0;
+            it.push((Item::ResetKeys, [cx + cw - c, TOP + ACTS.len() as f32 * 46.0 + GAP, c, 28.0]));
+        }
+        3 => {
+            let n = crate::sync::view();
+            let rows = if n.in_group { (1 + n.peers.len()).min(5) } else { 2 };
+            cards.push([TOP, rows as f32 * 38.0 + 8.0]);
+            it.push((Item::OpenDevices, [cx + cw - 132.0, TOP + rows as f32 * 38.0 + 8.0 + GAP, 132.0, 32.0]));
+        }
+        _ => {
+            cards.push([TOP + 92.0, 82.0]);
+            let y = TOP + 92.0 + 82.0 + GAP;
+            let mut x = cx;
+            #[cfg(windows)]
+            {
+                let (item, label) = if crate::installed() { (PItem::Uninstall, "Uninstall") } else { (PItem::Install, "Install") };
+                let c = chip(label) + 30.0;
+                it.push((Item::P(item), [x, y, c, 30.0]));
+                x += c + 8.0;
+            }
+            for (i, (label, _)) in LINKS.iter().enumerate() {
+                let c = chip(label) + 8.0;
+                it.push((Item::Link(i), [x, y, c, 30.0]));
+                x += c + 8.0;
+            }
+        }
+    }
+    (cards, it)
+}
+
+/// Every clickable part as (item, [x, y, w, h]) in design units.
+pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
+    let mut out = vec![(Item::Close, [W - P - 24.0, P - 6.0, 28.0, 28.0])];
+    for i in 0..TABS.len() {
+        out.push((Item::Tab(i), [12.0, TOP + i as f32 * 40.0, SIDE - 24.0, 36.0]));
+    }
+    out.extend(build(v, s).1);
+    out
+}
+
+/// Draws the window into a premultiplied BGRA buffer of lw x lh pixels (the window and the
+/// room for its shadow). `bd` is the blurred screen behind it.
+pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
+    buf.fill(0);
+    let (cards, its) = build(v, s);
+    let (cx, cw) = content();
+    // Text is laid on afterwards: (text, x, y, font, colour), in design units.
+    let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
+    let mut big: Vec<(String, f32, f32, f32, u32)> = Vec::new();
+    let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
+    let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+    let keys = panel::key_labels();
+    let sync = crate::sync::view();
+    // (the tab's content slides in from the side it is shifted to)
+    let dx = v.slide;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+        let o = M * s;
+        let u = |x: f32| o + x * s;
+        let bottom = u(H).round();
+        glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 14.0 * s, s, 132);
+
+        // The column of tabs: a darker strip that follows the window's left corners.
+        {
+            let (x0, y0, x1, y1, r) = (u(0.0) + 1.0, u(0.0) + 1.0, u(SIDE).round(), bottom - 1.0, 13.0 * s);
+            let k = r * 0.5523;
+            let mut pb = PathBuilder::new();
+            pb.move_to(x0 + r, y0);
+            pb.line_to(x1, y0);
+            pb.line_to(x1, y1);
+            pb.line_to(x0 + r, y1);
+            pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+            pb.line_to(x0, y0 + r);
+            pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pm.fill_path(&p, &paint(0x000000, la(30)), FillRule::Winding, Transform::identity(), None);
+            }
+            fill_rect(&mut pm, u(SIDE).round(), u(0.0) + 1.0, 1.0, H * s - 2.0, layer(), la(20));
+        }
+        draw_logo(&mut pm, u(18.0), u(16.0), 30.0 * s);
+        labels.push(("Skyshot".into(), 56.0, 16.0, Font::Title, ink()));
+        labels.push(("Settings".into(), 56.0, 35.0, Font::Small, muted()));
+        labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, H - 30.0, Font::Small, faint()));
+        for (i, (name, icon)) in TABS.iter().enumerate() {
+            let [x, y, w, h] = [12.0, TOP + i as f32 * 40.0, SIDE - 24.0, 36.0];
+            let chosen = v.tab == i;
+            if chosen {
+                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT, 255);
+            } else if v.hover == Some(Item::Tab(i)) {
+                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), (la(22) as f32 * v.hover_a) as u8);
+            }
+            draw_icon(&mut pm, *icon, u(x + 20.0), u(y + h / 2.0), 17.0 * s, if chosen { 0xffffff } else { muted() });
+            labels.push(((*name).into(), x + 40.0, y + (h - th(Font::Body)) / 2.0, Font::Body, if chosen { 0xffffff } else { soft() }));
+        }
+
+        // The tab's title and the ×.
+        big.push((TABS[v.tab.min(TABS.len() - 1)].0.into(), cx + dx, 20.0, 20.0, ink()));
+        if v.hover == Some(Item::Close) {
+            fill_rrect(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, layer(), (la(24) as f32 * v.hover_a) as u8);
+        }
+        draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), 14.0 * s, muted());
+
+        // Cards, and a hairline over every row but a card's first.
+        for [y, h] in &cards {
+            let top = u(*y).round();
+            let height = u(y + h).round() - top;
+            fill_rrect(&mut pm, u(cx + dx).round(), top, (cw * s).round(), height, 10.0 * s, layer(), la(13));
+            stroke_rrect(&mut pm, u(cx + dx).round(), top, (cw * s).round(), height, 10.0 * s, 1.0, layer(), la(20));
+        }
+        let line = |pm: &mut PixmapMut, y: f32| {
+            if !cards.iter().any(|c| (c[0] - y).abs() < 0.5) {
+                fill_rect(pm, u(cx + dx + 12.0), u(y).round(), (cw - 24.0) * s, 1.0, layer(), la(16));
+            }
+        };
+        // A switch at the right of a row, its knob wherever it has come to.
+        let switch = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, k: f32| {
+            let (sw, sh) = (36.0, 20.0);
+            let (sx, sy) = (x + w - 12.0 - sw, y + (h - sh) / 2.0);
+            fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+            stroke_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), (la(36) as f32 * (1.0 - k)) as u8);
+            fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, (255.0 * k) as u8);
+            let kx = mix(sx + 10.0, sx + sw - 10.0, k);
+            fill_circle(pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, muted(), 255);
+            fill_circle(pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, 0xffffff, (255.0 * k) as u8);
+        };
+        let button = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, hot: f32| {
+            fill_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18) + ((la(36) - la(18)) as f32 * hot) as u8);
+            stroke_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(22));
+        };
+
+        if v.tab == 0 {
+            // (the theme row has no item of its own: its label and the track of its segments)
+            let y = TOP + ROW;
+            line(&mut pm, y);
+            labels.push(("Theme".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
+            fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - THEMES.len() as f32 * 60.0 - 2.0), u(y + 6.0), (THEMES.len() as f32 * 60.0 + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
+        }
+        if v.tab == 2 {
+            for (i, (title, sub, icon, tint)) in ACTS.iter().enumerate() {
+                let y = TOP + i as f32 * 46.0;
+                line(&mut pm, y);
+                fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + 9.0), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
+                draw_icon(&mut pm, *icon, u(cx + dx + 26.0), u(y + 23.0), 16.0 * s, *tint);
+                labels.push(((*title).into(), cx + dx + 50.0, y + 6.0, Font::Body, soft()));
+                labels.push(((*sub).into(), cx + dx + 50.0, y + 25.0, Font::Small, muted()));
+            }
+            let y = TOP + ACTS.len() as f32 * 46.0 + GAP;
+            labels.push(("Click a shortcut, then press the new keys".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
+        }
+        if v.tab == 3 {
+            if sync.in_group {
+                let mut rows: Vec<(String, &str, bool)> = vec![(sync.name.clone(), "This computer", true)];
+                rows.extend(sync.peers.iter().map(|p| (p.name.clone(), if p.connected { "Connected" } else { "Not connected" }, p.connected)));
+                for (n, (name, state, lit)) in rows.iter().take(5).enumerate() {
+                    let y = TOP + 4.0 + n as f32 * 38.0;
+                    if n > 0 {
+                        line(&mut pm, y);
+                    }
+                    draw_icon(&mut pm, Icon::Monitor, u(cx + dx + 24.0), u(y + 19.0), 16.0 * s, muted());
+                    labels.push((fit_end(name, cw - 190.0, Font::Body, s), cx + dx + 44.0, y + (38.0 - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    let sw = tw(state, Font::Small);
+                    labels.push(((*state).into(), cx + dx + cw - 14.0 - sw, y + (38.0 - th(Font::Small)) / 2.0, Font::Small, muted()));
+                    fill_circle(&mut pm, u(cx + dx + cw - 24.0 - sw), u(y + 19.0), 3.5 * s, if *lit { 0x34c759 } else { 0x8e8e93 }, 255);
+                }
+            } else {
+                draw_icon(&mut pm, Icon::Monitor, u(cx + dx + 26.0), u(TOP + 42.0), 20.0 * s, muted());
+                labels.push(("This computer is not in a group".into(), cx + dx + 52.0, TOP + 22.0, Font::Body, soft()));
+                labels.push(("In a group, what you copy goes to your other computers".into(), cx + dx + 52.0, TOP + 43.0, Font::Small, muted()));
+            }
+        }
+        if v.tab == 4 {
+            draw_logo(&mut pm, u(cx + dx + 4.0), u(TOP + 6.0), 64.0 * s);
+            big.push(("Skyshot".into(), cx + dx + 86.0, TOP + 8.0, 24.0, ink()));
+            labels.push((concat!("Version ", env!("CARGO_PKG_VERSION"), " · free and open source (GPL-3.0)").into(), cx + dx + 86.0, TOP + 42.0, Font::Small, muted()));
+            labels.push((crate::update::status(), cx + dx + 86.0, TOP + 60.0, Font::Small, faint()));
+            let y = TOP + 92.0;
+            draw_icon(&mut pm, Icon::Info, u(cx + dx + 24.0), u(y + 22.0), 16.0 * s, muted());
+            labels.push(("On the network".into(), cx + dx + 44.0, y + 10.0, Font::Body, soft()));
+            labels.push(("Skyshot asks GitHub for a newer version, and talks to your own".into(), cx + dx + 44.0, y + 32.0, Font::Small, muted()));
+            labels.push(("computers only when you put them in a group. No account, no server.".into(), cx + dx + 44.0, y + 50.0, Font::Small, muted()));
+        }
+
+        for (item, [x, y, w, h]) in &its {
+            let (x, y, w, h) = (*x + dx, *y, *w, *h);
+            let hot = if v.hover == Some(*item) { v.hover_a } else { 0.0 };
+            let row_light = |pm: &mut PixmapMut| {
+                if hot > 0.0 {
+                    fill_rrect(pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, layer(), (la(14) as f32 * hot) as u8);
+                }
+            };
+            match item {
+                Item::P(PItem::Toggle(i)) => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    if *i == UPDATES {
+                        labels.push((TOGGLES[*i].into(), x + 12.0, y + 6.0, Font::Body, soft()));
+                        let room = its.iter().find(|(it, _)| *it == Item::P(PItem::CheckNow)).map(|(_, r)| r[0] + dx - 8.0 - (x + 12.0)).unwrap_or(w);
+                        labels.push((fit_end(&crate::update::status(), room, Font::Small, s), x + 12.0, y + 25.0, Font::Small, if crate::update::checking() { ACCENT } else { muted() }));
+                    } else {
+                        labels.push((TOGGLES[*i].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    }
+                    switch(&mut pm, x, y, w, h, v.knobs[*i]);
+                }
+                Item::Guides => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    labels.push(("Guide lines while choosing an area".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    switch(&mut pm, x, y, w, h, v.knobs[GUIDES]);
+                }
+                Item::P(PItem::Theme(i)) => {
+                    let chosen = theme() as usize == *i;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
+                    } else if hot > 0.0 {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), (la(26) as f32 * hot) as u8);
+                    }
+                    labels.push((THEMES[*i].into(), x + (w - tw(THEMES[*i], Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
+                Item::P(PItem::CheckNow) => {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(16) + ((la(36) - la(16)) as f32 * hot) as u8);
+                    if crate::update::checking() {
+                        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                        draw_spinner(&mut pm, u(x + 14.0), u(y + h / 2.0), 5.0 * s, (t % 900) as f32 / 900.0 * std::f32::consts::TAU, (1.6 * s).max(1.0), ACCENT);
+                        labels.push(("Checking".into(), x + 24.0, y + (h - th(Font::Small)) / 2.0, Font::Small, muted()));
+                    } else {
+                        labels.push(("Check now".into(), x + (w - tw("Check now", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                    }
+                }
+                Item::P(PItem::Folder(i)) => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    let (title, icon) = panel::FOLDERS[*i];
+                    draw_icon(&mut pm, icon, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
+                    labels.push((title.into(), x + 50.0, y + 8.0, Font::Body, soft()));
+                    labels.push((fit(&panel::folder(*i).to_string_lossy(), w - 50.0 - 72.0 - 30.0, s), x + 50.0, y + 27.0, Font::Small, muted()));
+                }
+                Item::P(PItem::Change(_)) => {
+                    button(&mut pm, x, y, w, h, hot);
+                    labels.push(("Change".into(), x + (w - tw("Change", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                }
+                Item::P(PItem::Key(i)) => {
+                    let waiting = panel::capturing() == Some(*i);
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(24));
+                    let k = keys[*i].as_str();
+                    labels.push((k.into(), x + (w - tw(k, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else { ink() }));
+                }
+                Item::ResetKeys | Item::Link(_) | Item::P(PItem::Install) | Item::P(PItem::Uninstall) => {
+                    button(&mut pm, x, y, w, h, hot);
+                    let label = match item {
+                        Item::ResetKeys => "Reset to defaults",
+                        Item::Link(i) => LINKS[*i].0,
+                        Item::P(PItem::Install) => "Install",
+                        _ => "Uninstall",
+                    };
+                    let icon = match item {
+                        Item::P(PItem::Install) => Some(Icon::Install),
+                        Item::P(PItem::Uninstall) => Some(Icon::Trash),
+                        _ => None,
+                    };
+                    let lw_ = tw(label, Font::Small) + if icon.is_some() { 22.0 } else { 0.0 };
+                    let tx = x + (w - lw_) / 2.0;
+                    if let Some(ic) = icon {
+                        draw_icon(&mut pm, ic, u(tx + 8.0), u(y + h / 2.0), 16.0 * s, muted());
+                    }
+                    labels.push((label.into(), tx + if icon.is_some() { 22.0 } else { 0.0 }, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                }
+                Item::OpenDevices => {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, 255);
+                    if hot > 0.0 {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, (36.0 * hot) as u8);
+                    }
+                    let t = if sync.in_group { "Manage devices" } else { "Set up devices" };
+                    labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
+                }
+                _ => {}
+            }
+        }
+    }
+    let o = M * s;
+    for (t, x, y, font, rgb) in labels {
+        text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, &t, font, rgb, 255, s);
+    }
+    for (t, x, y, px, rgb) in big {
+        text::draw_px(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, &t, px * s, rgb);
+    }
+}

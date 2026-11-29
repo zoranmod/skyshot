@@ -11,6 +11,7 @@ pub mod overlay;
 pub mod rec;
 pub mod scroll;
 pub mod secret;
+pub mod settings;
 pub mod setup;
 pub mod setupwin;
 pub mod text;
@@ -442,6 +443,21 @@ pub fn run() {
             history::open();
             let mut msg: MSG = zeroed();
             while history::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return;
+        }
+        if args.len() == 3 && args[1] == "--selftest-settings" {
+            settings::selftest(&args[2]);
+            return;
+        }
+        // `skyshot --settings`: only the Settings window, for tests (test mode, with its own
+        // SKYSHOT_CONFIG_DIR).
+        if args.len() == 2 && args[1] == "--settings" && test_mode() {
+            settings::open(test_env("SKYSHOT_SETTINGS_TAB").and_then(|t| t.parse().ok()));
+            let mut msg: MSG = zeroed();
+            while settings::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

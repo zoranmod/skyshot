@@ -54,6 +54,11 @@ pub const UPDATES: usize = 4;
 /// The Devices row under the folders (sharing between computers). Only where the system has
 /// the Devices window: TODO (Mac): switch on when src/mac has one.
 pub const DEVICES_ROW: bool = true;
+/// The slim panel: only what Skyshot does (the actions), a line about the devices while this
+/// computer is in a group, and Settings and Quit. Everything else is in the Settings window
+/// (ui/settings.rs). Only where the system has that window: TODO (Mac): switch on when
+/// src/mac has one.
+pub const SLIM: bool = cfg!(windows);
 pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
 pub const FOLD_H: f32 = 48.0;
 pub const THEMES: [&str; 3] = ["Dark", "Light", "OLED"];
@@ -74,6 +79,8 @@ pub enum Item {
     CheckNow,
     /// The Devices row: opens the Devices window.
     Devices,
+    /// Opens the Settings window (the slim panel).
+    Settings,
     Install,
     Uninstall,
     Quit,
@@ -117,6 +124,9 @@ pub fn fit(path: &str, max: f32, s: f32) -> String {
     String::new()
 }
 
+/// The height of the slim panel's line about the devices.
+const SLIM_ROW: f32 = 38.0;
+
 /// How many rows the card under the switches has: the folders, and Devices where it is.
 fn rows_below() -> usize {
     FOLDERS.len() + DEVICES_ROW as usize
@@ -135,6 +145,18 @@ pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
         v.push((Item::Act(i), [P, y + i as f32 * ACT_H, W - 2.0 * P, ACT_H]));
     }
     y += ACTS.len() as f32 * ACT_H + GAP;
+    if SLIM {
+        // (the shortcut chips only show the shortcut here: they are changed in Settings)
+        v.retain(|(i, _)| !matches!(i, Item::Key(_)));
+        if crate::sync::view().in_group {
+            v.push((Item::Devices, [P, y, W - 2.0 * P, SLIM_ROW]));
+            y += SLIM_ROW + GAP;
+        }
+        y += P - GAP;
+        v.push((Item::Quit, [W - P - 78.0, y + 10.0, 78.0, 32.0]));
+        v.push((Item::Settings, [W - P - 78.0 - 8.0 - 100.0, y + 10.0, 100.0, 32.0]));
+        return (v, y + FOOT_H);
+    }
     // (the chip first: it lies on its row, left of the switch, and must win the hit test)
     let cw = (text::measure("Check now", Font::Small, s).0 as f32 / s).max(text::measure("Checking", Font::Small, s).0 as f32 / s + 16.0) + 14.0;
     v.push((Item::CheckNow, [W - P - 12.0 - 36.0 - 8.0 - cw, y + UPDATES as f32 * TOG_H + (TOG_H - 20.0) / 2.0, cw, 20.0]));
@@ -267,20 +289,33 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
         let y_tog = y_act + ACTS.len() as f32 * ACT_H + GAP;
         let y_fold = y_tog + (TOGGLES.len() + 1) as f32 * TOG_H + GAP;
         card(&mut pm, y_act, ACTS.len() as f32 * ACT_H);
-        card(&mut pm, y_tog, (TOGGLES.len() + 1) as f32 * TOG_H);
-        card(&mut pm, y_fold, rows_below() as f32 * FOLD_H);
-        // The theme row: its label, and the track the three segments lie on.
-        let y_theme = y_tog + TOGGLES.len() as f32 * TOG_H;
-        labels.push(("Theme", P + 12.0, y_theme + (TOG_H - th(Font::Body)) / 2.0, Font::Body, soft()));
-        fill_rrect(&mut pm, u(W - P - 12.0 - THEMES.len() as f32 * 56.0 - 2.0), u(y_theme + 5.0), (THEMES.len() as f32 * 56.0 + 4.0) * s, (TOG_H - 10.0) * s, 8.0 * s, layer(), la(18));
         for i in 1..ACTS.len() {
             fill_rect(&mut pm, u(P + 52.0), u(y_act + i as f32 * ACT_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
         }
-        for i in 1..=TOGGLES.len() {
-            fill_rect(&mut pm, u(P + 12.0), u(y_tog + i as f32 * TOG_H).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(16));
-        }
-        for i in 1..rows_below() {
-            fill_rect(&mut pm, u(P + 52.0), u(y_fold + i as f32 * FOLD_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
+        if SLIM {
+            if items.iter().any(|(it, _)| *it == Item::Devices) {
+                card(&mut pm, y_tog, SLIM_ROW);
+            }
+            // (the shortcuts show as quiet chips: they are changed in Settings)
+            for (i, k) in keys.iter().enumerate() {
+                let kw = tw(k, Font::Small) + 14.0;
+                let (x, y) = (W - P - 10.0 - kw, y_act + i as f32 * ACT_H + (ACT_H - 20.0) / 2.0);
+                fill_rrect(&mut pm, u(x), u(y), kw * s, 20.0 * s, 5.0 * s, layer(), la(16));
+                labels.push((k.as_str(), x + 7.0, y + (20.0 - th(Font::Small)) / 2.0, Font::Small, muted()));
+            }
+        } else {
+            card(&mut pm, y_tog, (TOGGLES.len() + 1) as f32 * TOG_H);
+            card(&mut pm, y_fold, rows_below() as f32 * FOLD_H);
+            // The theme row: its label, and the track the three segments lie on.
+            let y_theme = y_tog + TOGGLES.len() as f32 * TOG_H;
+            labels.push(("Theme", P + 12.0, y_theme + (TOG_H - th(Font::Body)) / 2.0, Font::Body, soft()));
+            fill_rrect(&mut pm, u(W - P - 12.0 - THEMES.len() as f32 * 56.0 - 2.0), u(y_theme + 5.0), (THEMES.len() as f32 * 56.0 + 4.0) * s, (TOG_H - 10.0) * s, 8.0 * s, layer(), la(18));
+            for i in 1..=TOGGLES.len() {
+                fill_rect(&mut pm, u(P + 12.0), u(y_tog + i as f32 * TOG_H).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(16));
+            }
+            for i in 1..rows_below() {
+                fill_rect(&mut pm, u(P + 52.0), u(y_fold + i as f32 * FOLD_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
+            }
         }
 
         for (item, r) in &items {
@@ -349,6 +384,22 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     draw_icon(&mut pm, icon, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
                     labels.push((title, x + 52.0, y + 7.0, Font::Body, soft()));
                     labels.push((paths[*i].as_str(), x + 52.0, y + 26.0, Font::Small, if hot { muted_hot() } else { muted() }));
+                }
+                Item::Devices if SLIM => {
+                    // One line: a dot (lit when another computer is connected) and how many.
+                    let lit = crate::sync::view().peers.iter().any(|p| p.connected);
+                    fill_circle(&mut pm, u(x + 18.0), u(y + h / 2.0), 3.5 * s, if lit { 0x34c759 } else { 0x8e8e93 }, 255);
+                    labels.push(("Devices", x + 32.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    let lw_ = tw(devices_line.as_str(), Font::Small);
+                    labels.push((devices_line.as_str(), x + w - 12.0 - lw_, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { muted_hot() } else { muted() }));
+                }
+                Item::Settings => {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+                    let lw_ = tw("Settings", Font::Small);
+                    let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
+                    draw_icon(&mut pm, Icon::Gear, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, muted());
+                    labels.push(("Settings", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::Devices => {
                     draw_icon(&mut pm, Icon::Monitor, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
