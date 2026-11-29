@@ -92,6 +92,19 @@ pub fn close() {
     }
 }
 
+/// Draws the panel again, when it is open (an update look has ended).
+pub fn refresh() {
+    rerender();
+}
+
+/// The turning mark while an update look is under way; stops with the look or the panel.
+pub fn tick() {
+    if !crate::update::checking() || !is_open() {
+        super::stop_timer(super::Timer::Panel);
+    }
+    rerender();
+}
+
 fn rerender() {
     FLY.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
@@ -140,6 +153,11 @@ pub fn event(ev: Ev) {
     }
 }
 
+/// For the tests: as if that row of the open panel was clicked.
+pub fn test_click(item: Item) {
+    click(item);
+}
+
 fn click(item: Item) {
     match item {
         Item::Act(3) => {
@@ -172,8 +190,12 @@ fn click(item: Item) {
             rerender();
         }
         Item::CheckNow => {
-            close();
+            // (the panel stays open: its update row shows the look and then the answer)
             super::update::check(true);
+            if crate::update::checking() {
+                super::start_timer(super::Timer::Panel, 0.04);
+            }
+            rerender();
         }
         Item::Quit => {
             close();

@@ -83,6 +83,10 @@ pub fn found(ptr: usize) {
     }
     let Found { manual, release } = unsafe { *Box::from_raw(ptr as *mut Found) };
     upd::done(release.is_some());
+    let quiet = super::flyout::is_open();
+    if quiet {
+        super::flyout::refresh();
+    }
     super::log(&format!("update: found {:?} (this is {}; asked by hand: {manual})", release.as_ref().map(|r| r.version.as_str()), upd::current()));
     match release {
         Some(r) if upd::worth_offering(&r.version, manual) => {
@@ -93,9 +97,10 @@ pub fn found(ptr: usize) {
                 open(r);
             }
         }
-        // A look by hand always gets an answer; one Skyshot took by itself stays quiet.
-        Some(_) if manual => crate::notify("Skyshot is up to date", concat!("Version ", env!("CARGO_PKG_VERSION"))),
-        None if manual => crate::notify("Skyshot", "Could not check for updates."),
+        // A look by hand always gets an answer; one Skyshot took by itself stays quiet. (An
+        // open panel shows the answer itself, in its update row: no note on top of it.)
+        Some(_) if manual && !quiet => crate::notify("Skyshot is up to date", concat!("Version ", env!("CARGO_PKG_VERSION"))),
+        None if manual && !quiet => crate::notify("Skyshot", "Could not check for updates."),
         _ => {}
     }
 }

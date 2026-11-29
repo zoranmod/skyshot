@@ -82,6 +82,8 @@ pub enum Timer {
     Devices,
     Clip,
     History,
+    /// The panel's turning mark while an update look is under way.
+    Panel,
 }
 
 define_class!(
@@ -138,6 +140,11 @@ define_class!(
         #[unsafe(method(historyTick:))]
         fn history_tick(&self, _t: Option<&AnyObject>) {
             history::tick();
+        }
+
+        #[unsafe(method(panelTick:))]
+        fn panel_tick(&self, _t: Option<&AnyObject>) {
+            flyout::tick();
         }
 
         #[unsafe(method(clipTick:))]
@@ -348,6 +355,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Devices => sel!(devicesTick:),
         Timer::Clip => sel!(clipTick:),
         Timer::History => sel!(historyTick:),
+        Timer::Panel => sel!(panelTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -736,6 +744,24 @@ fn tests(args: &[String]) {
         if let Some(dir) = test_env("SKYSHOT_LIVE_TEST") {
             live_test(std::path::PathBuf::from(dir));
         }
+        // `SKYSHOT_CHECKNOW_TEST=folder`: opens the panel, clicks "Check now", and saves a
+        // picture of the screen while it looks and after the answer (with SKYSHOT_UPDATE_URL).
+        if let Some(dir) = test_env("SKYSHOT_CHECKNOW_TEST") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            later(1.0, open_panel);
+            later(2.0, || flyout::test_click(crate::ui::panel::Item::CheckNow));
+            let d = dir.clone();
+            later(2.4, move || {
+                log(&format!("check now: panel open {}, checking {}, says {:?}", flyout::is_open(), crate::update::checking(), crate::update::status()));
+                snap_to(&d, "checking.png");
+            });
+            later(8.0, move || {
+                log(&format!("check now: panel open {}, checking {}, says {:?}", flyout::is_open(), crate::update::checking(), crate::update::status()));
+                snap_to(&dir, "answer.png");
+                flyout::close();
+            });
+        }
         // `skyshot --shot`: opens the overlay right away (for trying it out).
         if args.len() == 2 && args[1] == "--shot" {
             later(0.3, || overlay::open(false));
@@ -756,6 +782,14 @@ pub fn log(what: &str) {
 /// `SKYSHOT_LIVE_TEST=folder`: runs through the real windows on the real screen (overlay,
 /// panel, note, a short film and a short GIF), saves a picture of the screen after each step
 /// into the folder, and quits. For checking a build without anyone at the mouse.
+/// For the tests: a picture of the screen the pointer is on, into `dir`.
+fn snap_to(dir: &std::path::Path, name: &str) {
+    if let Some((shot, _)) = overlay::grab_screen() {
+        let img = output::Image { w: shot.w as u32, h: shot.h as u32, px: shot.px };
+        let _ = std::fs::write(dir.join(name), output::encode_png(&img).unwrap_or_default());
+    }
+}
+
 fn live_test(dir: std::path::PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
     let snap = |dir: &std::path::Path, name: &str| {
