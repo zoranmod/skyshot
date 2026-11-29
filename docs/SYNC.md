@@ -35,9 +35,13 @@ copied and what was saved, encrypted. There is no computer in the middle.
 - Each computer has a random 16-byte id and a name (the computer's name at first, editable).
 - The group is a random 32-byte key plus a random 8-byte group id. The first computer makes it
   when the owner switches sharing on.
-- The key is kept by the system, not in `config.json`: DPAPI (`CryptProtectData`) on Windows,
-  a generic password in the login Keychain on a Mac (tied to the signer "Skyshot Local
-  Signing", so it stays readable across updates). With `SKYSHOT_CONFIG_DIR` set (tests), the key
+- The key is not in `config.json`. On Windows it is `group.key` sealed with DPAPI
+  (`CryptProtectData`). On a Mac it is `group.key` beside the settings, readable by this user
+  only (0600): it was a login Keychain item until 29 Nov 2026, but an app signed without an
+  Apple team is known to the Keychain by the hash of its code, so every build and every update
+  asked for the login password (owner's choice: a private file instead; back to the Keychain
+  once the app has a Developer ID). A key still in the Keychain is moved into the file once and
+  taken out of the Keychain. With `SKYSHOT_CONFIG_DIR` set (tests), the key
   is a file in that folder instead, so that test instances and unsigned builds never prompt. `config.json` holds the device id and name, the switches, and the list
   of known devices (id, name, last seen).
 - "Leave group" forgets the key. Removing one computer from the others means: leave on that
@@ -149,7 +153,7 @@ File names:
 | What to do with a clip or a file; rules above | `src/sync/mod.rs` | shared |
 | The window's picture | `src/ui/devices.rs` | shared |
 | Watching and setting the clipboard | `src/win/clip.rs`, `src/mac/clip.rs` | own |
-| Keeping the group key (DPAPI, Keychain) | `src/win/secret.rs`, `src/mac/secret.rs` | own |
+| Keeping the group key (DPAPI file, private file on a Mac) | `src/win/secret.rs`, `src/mac/secret.rs` | own |
 
 `src/sync` depends on nothing in `src/win` or `src/mac`. What it needs from a system is a few
 small functions each system gives (as `output::save_dialog` is): load and store the key, read

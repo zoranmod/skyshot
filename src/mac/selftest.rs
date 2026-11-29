@@ -280,19 +280,24 @@ fn devices(path: &str, s: f32) {
     save(path, ww, wh, base);
 }
 
-/// Stores a made-up key in the Keychain, reads it back and forgets it, and writes what came of
-/// it into `path`. (Only when no group's key is there: a real one is never touched.)
+/// Stores a made-up key in `group.key`, reads it back (and checks that only this user may read
+/// it) and forgets it, and writes what came of it into `path`. Only in a test folder
+/// (SKYSHOT_CONFIG_DIR), and only when no key is there: a real one is never touched.
 fn keychain(path: &str) {
     use crate::mac::secret;
-    let out = if secret::load().is_some() {
+    use std::os::unix::fs::PermissionsExt;
+    let out = if std::env::var_os("SKYSHOT_CONFIG_DIR").is_none() {
+        "SKYSHOT_CONFIG_DIR is needed: the real key is never touched".to_string()
+    } else if secret::load().is_some() {
         "a key is already stored: not touched".to_string()
     } else {
         let key: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
         let stored = secret::store(&key);
         let back = secret::load();
+        let mode = std::fs::metadata(crate::config::dir().join("group.key")).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
         secret::forget();
         let gone = secret::load().is_none();
-        format!("stored {stored}, read back the same {}, forgotten {gone}", back.as_deref() == Some(&key[..]))
+        format!("stored {stored}, read back the same {}, mode {mode:o}, forgotten {gone}", back.as_deref() == Some(&key[..]))
     };
     let _ = std::fs::write(path, out);
 }
