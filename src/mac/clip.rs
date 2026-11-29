@@ -175,6 +175,10 @@ pub fn copy_image_again(e: &crate::history::Entry) -> bool {
     SEEN.with(|s| s.set(n));
     if ok {
         crate::history::add_image(&img, &png, None);
+        // (to the other computers too, as text copied again from the history is)
+        if sharing_pictures() {
+            crate::sync::send_picture(png);
+        }
     }
     ok
 }
@@ -205,6 +209,42 @@ fn arrived(text: String) {
     super::clip_arrived(Box::into_raw(Box::new(text)) as usize);
 }
 
+/// A screenshot arrived from another computer (on a connection's thread; sync has already put
+/// it in the history): to the main thread.
+fn arrived_picture(png: Vec<u8>) {
+    super::picture_arrived(Box::into_raw(Box::new(png)) as usize);
+}
+
+/// Puts a screenshot that arrived on the pasteboard, as a PNG (on the main thread).
+pub fn put_picture(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    let png = unsafe { *Box::from_raw(ptr as *mut Vec<u8>) };
+    if !config::get().share_clip || !crate::sync::active() {
+        return;
+    }
+    let pb = pasteboard();
+    unsafe {
+        let _: isize = msg_send![&*pb, clearContents];
+        let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
+        let _: bool = msg_send![&*pb, setData: &*data, forType: &*NSString::from_str("public.png")];
+    }
+    let n = change_count(&pb);
+    OURS.with(|o| o.set(n));
+    SEEN.with(|s| s.set(n));
+    super::log(&format!("sharing: a screenshot of {} KB put on the pasteboard", png.len() / 1024));
+    // (for the tests: what the pasteboard now holds, into SKYSHOT_SYNC_CLIP + ".png")
+    if let Some(f) = super::test_env("SKYSHOT_SYNC_CLIP") {
+        let _ = std::fs::write(format!("{f}.png"), test_png().unwrap_or_default());
+    }
+}
+
+/// Whether a screenshot copied here goes to the other computers (asked on the main thread).
+pub fn sharing_pictures() -> bool {
+    config::get().share_clip && crate::sync::active()
+}
+
 /// Puts a clip that arrived on the pasteboard (on the main thread).
 pub fn put(ptr: usize) {
     if ptr == 0 {
@@ -230,6 +270,7 @@ pub fn put(ptr: usize) {
 /// Starts watching (once, at launch).
 pub fn start() {
     crate::sync::on_clip(arrived);
+    crate::sync::on_picture(arrived_picture);
     SEEN.with(|s| s.set(change_count(&pasteboard())));
     super::start_timer(super::Timer::Clip, 0.5);
 }

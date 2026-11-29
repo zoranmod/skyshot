@@ -158,6 +158,12 @@ define_class!(
             clip::put(ptr);
         }
 
+        #[unsafe(method(pictureArrived:))]
+        fn picture_arrived(&self, ptr: &AnyObject) {
+            let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
+            clip::put_picture(ptr);
+        }
+
         #[unsafe(method(devicesTick:))]
         fn devices_tick(&self, _t: Option<&AnyObject>) {
             devices::tick();
@@ -242,6 +248,11 @@ pub fn release_instance_lock() {
 /// Copied text arrived from another computer (said by the connection's thread).
 pub fn clip_arrived(ptr: usize) {
     on_main(sel!(clipArrived:), ptr);
+}
+
+/// A screenshot arrived from another computer (said by the connection's thread).
+pub fn picture_arrived(ptr: usize) {
+    on_main(sel!(pictureArrived:), ptr);
 }
 
 /// Joining a group is over (said by the thread that joined; `ptr` carries how it went).
@@ -674,7 +685,9 @@ fn tests(args: &[String]) {
         // Devices window by itself (see devices::test_drive).
         if let Some(dir) = test_env("SKYSHOT_HISTORY_TEST") {
             let dir = std::path::PathBuf::from(dir);
-            later(1.5, move || history::test_drive(dir));
+            // (`SKYSHOT_HISTORY_AFTER=seconds`: later, e.g. once a test group is joined)
+            let after = test_env("SKYSHOT_HISTORY_AFTER").and_then(|v| v.parse().ok()).unwrap_or(1.5);
+            later(after, move || history::test_drive(dir));
         }
         if let Ok(what) = test_env("SKYSHOT_DEVICES_TEST").ok_or(()) {
             let dir = test_env("SKYSHOT_DEVICES_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);

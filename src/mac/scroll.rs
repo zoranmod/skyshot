@@ -61,6 +61,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
     STOPPED.store(false, Ordering::SeqCst);
     output::PNG_SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
     crate::notify("Scrolling down the page", "Move the mouse, click or press Esc to stop here.");
+    let share = super::clip::sharing_pictures();
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
         let mut page = None;
@@ -78,6 +79,10 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
         // Into the clipboard history too, here, while the main thread copies and saves.
         if let (Some(img), Some(png)) = (page, keep) {
             crate::history::add_image(&img, &png, None);
+            // (and to the other computers when sharing is on; send_picture keeps to its limit)
+            if share {
+                crate::sync::send_picture(png);
+            }
         }
     });
 }

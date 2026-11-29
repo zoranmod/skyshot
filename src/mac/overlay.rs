@@ -312,9 +312,16 @@ fn perform(act: Action) {
             if config::get().toasts {
                 crate::notify("Copied to the clipboard", "");
             }
-            // (into the clipboard history too, with its thumbnail made on a thread of its own)
+            // (into the clipboard history too, with its thumbnail made on a thread of its own,
+            // and to the other computers when sharing is on)
             if let Some(png) = png {
-                std::thread::spawn(move || crate::history::add_image(&img, &png, None));
+                let share = super::clip::sharing_pictures();
+                std::thread::spawn(move || {
+                    crate::history::add_image(&img, &png, None);
+                    if share {
+                        crate::sync::send_picture(png);
+                    }
+                });
             }
         }
         Action::Save | Action::SavePdf => {
