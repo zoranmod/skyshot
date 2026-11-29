@@ -554,6 +554,9 @@ fn single_instance() -> bool {
 }
 
 pub fn run() {
+    // (first of all: even a test render of the panel asks sharing for its view, and sharing
+    // keeps the name it sees first)
+    name_this_mac();
     draw::set_theme(config::get().theme);
     // (the test renders can ask for a theme: SKYSHOT_THEME=0, 1 or 2)
     if let Some(t) = std::env::var("SKYSHOT_THEME").ok().and_then(|v| v.parse().ok()) {
@@ -564,7 +567,6 @@ pub fn run() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
-    name_this_mac();
     unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
         // No Dock icon and no menu of its own: it lives in the menu bar.
