@@ -1,0 +1,231 @@
+//! The wire: random bytes, keys, sealed frames, the announcement and the messages.
+//! (Why it is built this way: docs/SYNC.md.)
+
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use std::io::{Read, Write};
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const MAGIC: &[u8; 4] = b"SKYS";
+/// The protocol's version: computers that differ here ignore each other.
+pub const VERSION: u8 = 1;
+/// The largest frame accepted (a clip or a piece of a file, sealed).
+pub const MAX_FRAME: usize = 32 * 1024 * 1024;
+
+pub type Id = [u8; 16];
+
+/// What makes a group: its id (not secret) and its key (secret).
+#[derive(Clone, PartialEq)]
+pub struct Group {
+    pub id: [u8; 8],
+    pub key: [u8; 32],
+}
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::getrandom(&mut b).expect("the system gave no random bytes");
+    b
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let s = s.trim();
+    if s.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut m = <HmacSha256 as Mac>::new_from_slice(key).expect("any key length");
+    for p in parts {
+        m.update(p);
+    }
+    m.finalize().into_bytes().into()
+}
+
+/// Compares in constant time (a tag, a confirmation).
+pub fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub fn hkdf(key: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    hkdf::Hkdf::<Sha256>::new(Some(salt), key).expand(info, &mut out).expect("32 bytes fit");
+    out
+}
+
+/// Seals frames in one direction: ChaCha20-Poly1305 with a counter as the nonce.
+pub struct Sealer {
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+}
+
+fn nonce(counter: u64) -> Nonce {
+    let mut n = [0u8; 12];
+    n[4..].copy_from_slice(&counter.to_le_bytes());
+    *Nonce::from_slice(&n)
+}
+
+impl Sealer {
+    pub fn new(key: &[u8; 32]) -> Sealer {
+        Sealer { cipher: ChaCha20Poly1305::new(Key::from_slice(key)), counter: 0 }
+    }
+
+    pub fn seal(&mut self, plain: &[u8]) -> Vec<u8> {
+        let n = nonce(self.counter);
+        self.counter += 1;
+        self.cipher.encrypt(&n, plain).expect("sealing cannot fail")
+    }
+
+    /// Opens the next frame from the other side; None when it was not sealed with this key, or
+    /// not in order: the connection is then dropped.
+    pub fn open(&mut self, sealed: &[u8]) -> Option<Vec<u8>> {
+        let n = nonce(self.counter);
+        self.counter += 1;
+        self.cipher.decrypt(&n, sealed).ok()
+    }
+}
+
+/// A frame: its length (4 bytes, big-endian), then its bytes.
+pub fn write_frame(w: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4 + data.len());
+    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    buf.extend_from_slice(data);
+    w.write_all(&buf)?;
+    w.flush()
+}
+
+pub fn read_frame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_FRAME {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+    }
+    let mut data = vec![0u8; len];
+    r.read_exact(&mut data)?;
+    Ok(data)
+}
+
+/// What a computer says about itself on the local network every few seconds.
+pub struct Announce {
+    pub id: Id,
+    /// The TCP port it accepts connections on.
+    pub port: u16,
+    /// "Add device" is open on it: a newcomer may join through it.
+    pub pairing: bool,
+    /// It proved that it holds the key of the receiver's group.
+    pub member: bool,
+}
+
+const ANNOUNCE_LEN: usize = 4 + 1 + 16 + 2 + 1 + 16 + 8;
+
+pub fn announce(id: &Id, port: u16, pairing: bool, group: Option<&Group>) -> Vec<u8> {
+    let salt: [u8; 16] = random();
+    let mut out = Vec::with_capacity(ANNOUNCE_LEN);
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    out.extend_from_slice(id);
+    out.extend_from_slice(&port.to_be_bytes());
+    out.push(pairing as u8);
+    out.extend_from_slice(&salt);
+    match group {
+        Some(g) => out.extend_from_slice(&hmac(&g.key, &[b"announce", &g.id, &salt, id])[..8]),
+        None => out.extend_from_slice(&[0u8; 8]),
+    }
+    out
+}
+
+pub fn read_announce(b: &[u8], group: Option<&Group>) -> Option<Announce> {
+    if b.len() != ANNOUNCE_LEN || &b[..4] != MAGIC || b[4] != VERSION {
+        return None;
+    }
+    let id: Id = b[5..21].try_into().ok()?;
+    let port = u16::from_be_bytes([b[21], b[22]]);
+    let pairing = b[23] & 1 != 0;
+    let salt = &b[24..40];
+    let tag = &b[40..48];
+    let member = group.map(|g| same(&hmac(&g.key, &[b"announce", &g.id, salt, &id])[..8], tag)).unwrap_or(false);
+    Some(Announce { id, port, pairing, member })
+}
+
+/// What goes through a connection, once it is sealed.
+pub enum Msg {
+    /// The first message each way.
+    Hello { name: String, version: String },
+    Ping,
+}
+
+pub fn encode(m: &Msg) -> Vec<u8> {
+    match m {
+        Msg::Hello { name, version } => {
+            let mut out = vec![1u8];
+            out.extend_from_slice(serde_json::json!({ "name": name, "version": version }).to_string().as_bytes());
+            out
+        }
+        Msg::Ping => vec![2u8],
+    }
+}
+
+/// None for a message this version does not know (a newer computer may send more kinds).
+pub fn decode(b: &[u8]) -> Option<Msg> {
+    match b.first()? {
+        1 => {
+            let v: serde_json::Value = serde_json::from_slice(&b[1..]).ok()?;
+            let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").chars().take(64).collect::<String>();
+            Some(Msg::Hello { name: s("name"), version: s("version") })
+        }
+        2 => Some(Msg::Ping),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_open_only_with_the_right_key_and_in_order() {
+        let k: [u8; 32] = random();
+        let (mut a, mut b) = (Sealer::new(&k), Sealer::new(&k));
+        let one = a.seal(b"one");
+        let two = a.seal(b"two");
+        assert!(b.open(&two).is_none(), "out of order");
+        let mut c = Sealer::new(&k);
+        assert_eq!(c.open(&one).unwrap(), b"one");
+        assert_eq!(c.open(&two).unwrap(), b"two");
+        let mut wrong = Sealer::new(&random());
+        assert!(wrong.open(&one).is_none(), "wrong key");
+    }
+
+    #[test]
+    fn only_members_recognise_an_announcement() {
+        let g = Group { id: random(), key: random() };
+        let other = Group { id: random(), key: random() };
+        let id: Id = random();
+        let a = announce(&id, 47913, true, Some(&g));
+        let seen = read_announce(&a, Some(&g)).unwrap();
+        assert!(seen.member && seen.pairing && seen.port == 47913 && seen.id == id);
+        assert!(!read_announce(&a, Some(&other)).unwrap().member);
+        assert!(!read_announce(&a, None).unwrap().member);
+        assert!(read_announce(&a[..10], Some(&g)).is_none());
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        let b: [u8; 16] = random();
+        assert_eq!(unhex::<16>(&hex(&b)), Some(b));
+        assert_eq!(unhex::<16>("zz"), None);
+    }
+}

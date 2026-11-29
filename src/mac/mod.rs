@@ -7,6 +7,7 @@ pub mod flyout;
 pub mod overlay;
 pub mod rec;
 pub mod scroll;
+pub mod secret;
 pub mod selftest;
 pub mod setup;
 pub mod surface;

@@ -7,6 +7,7 @@ pub mod layer;
 pub mod overlay;
 pub mod rec;
 pub mod scroll;
+pub mod secret;
 pub mod setup;
 pub mod setupwin;
 pub mod text;

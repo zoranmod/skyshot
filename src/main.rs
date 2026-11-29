@@ -12,6 +12,7 @@ mod draw;
 mod glass;
 mod icon;
 mod output;
+mod sync;
 mod text;
 mod ui;
 mod update;
@@ -29,5 +30,10 @@ use mac::*;
 use win::*;
 
 fn main() {
+    // (sharing between computers without any window, for tests: see sync::test_main)
+    if std::env::args().nth(1).as_deref() == Some("--sync-test") {
+        sync::test_main();
+        return;
+    }
     run();
 }

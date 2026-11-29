@@ -1,0 +1,694 @@
+//! Skyshot devices: computers in a group that find each other on the local network and keep a
+//! sealed connection to each other. (The design, and why: docs/SYNC.md.)
+//!
+//! Phase 1: the group, joining it with a six-digit code, finding and connecting. Nothing is
+//! shared yet. Everything here is the same on every system; what a system gives is in its own
+//! `secret` module (keeping the group's key) and the window that shows all this.
+
+pub mod proto;
+
+use proto::*;
+use serde::{Deserialize, Serialize};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+use crate::mac::secret as sys;
+#[cfg(windows)]
+use crate::win::secret as sys;
+
+/// The port computers announce themselves on and accept connections on.
+pub const PORT: u16 = 47913;
+const MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 77);
+const ANNOUNCE_EVERY: Duration = Duration::from_secs(3);
+const PING_EVERY: Duration = Duration::from_secs(10);
+/// No frame for this long: the connection is dead (sleep, another network).
+const DEAD_AFTER: Duration = Duration::from_secs(30);
+const PAIRING_FOR: Duration = Duration::from_secs(120);
+/// A member that was seen this long without a connection is connected to from this side too,
+/// whatever the order of the ids (a firewall may refuse the usual direction).
+const OTHER_WAY_AFTER: Duration = Duration::from_secs(10);
+const PAIR_IDENTITY: &[u8] = b"skyshot pairing 1";
+
+/// One computer of the group, as the window shows it.
+#[derive(Clone)]
+pub struct PeerView {
+    pub name: String,
+    pub connected: bool,
+}
+
+/// What the Devices window shows.
+#[derive(Clone, Default)]
+pub struct View {
+    pub running: bool,
+    /// This computer's name.
+    pub name: String,
+    pub in_group: bool,
+    /// "Add device" is open: the code and the seconds it has left.
+    pub code: Option<(String, u64)>,
+    pub peers: Vec<PeerView>,
+    /// The last thing worth saying ("A computer joined", "The code was not accepted").
+    pub note: String,
+}
+
+struct Peer {
+    name: String,
+    addr: Option<SocketAddr>,
+    connected: bool,
+    connecting: bool,
+    first_seen: Option<Instant>,
+}
+
+struct Conn {
+    stream: TcpStream,
+    sealer: Sealer,
+}
+
+struct Inner {
+    me: Id,
+    name: String,
+    port: u16,
+    group: Option<Group>,
+    pairing: Option<(String, Instant)>,
+    peers: HashMap<Id, Peer>,
+    /// Members with "Add device" open, as a newcomer sees them.
+    joinable: HashMap<Id, (SocketAddr, Instant)>,
+    conns: HashMap<Id, Arc<Mutex<Conn>>>,
+    note: String,
+}
+
+type Core = Arc<Mutex<Inner>>;
+
+static CORE: OnceLock<Core> = OnceLock::new();
+/// Raised by every start and stop: threads of an older run see it and end.
+static GEN: AtomicU64 = AtomicU64::new(0);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Announce at once instead of waiting for the next round.
+static ANNOUNCE_NOW: AtomicBool = AtomicBool::new(false);
+
+/// `SKYSHOT_LOG=file` appends what sharing did.
+pub fn log(line: &str) {
+    if let Some(f) = std::env::var_os("SKYSHOT_LOG") {
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = writeln!(out, "sync: {line}");
+        }
+    }
+}
+
+// ---- what is kept on disk ----
+
+/// sync.json beside config.json: who this computer is, its group's id, the names of the
+/// computers it has met. (The group's key is not here: see `secret`.)
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Stored {
+    device_id: String,
+    device_name: String,
+    group_id: String,
+    devices: HashMap<String, String>,
+}
+
+fn stored_path() -> PathBuf {
+    crate::config::dir().join("sync.json")
+}
+
+fn load_stored() -> Stored {
+    std::fs::read_to_string(stored_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn persist(i: &Inner) {
+    let s = Stored {
+        device_id: hex(&i.me),
+        device_name: i.name.clone(),
+        group_id: i.group.as_ref().map(|g| hex(&g.id)).unwrap_or_default(),
+        devices: i.peers.iter().map(|(id, p)| (hex(id), p.name.clone())).collect(),
+    };
+    let _ = std::fs::create_dir_all(crate::config::dir());
+    if let Ok(t) = serde_json::to_string_pretty(&s) {
+        let _ = std::fs::write(stored_path(), t);
+    }
+}
+
+/// Test instances (`SKYSHOT_CONFIG_DIR`) keep the key in a plain file in their folder, so that
+/// they never touch the system's key store or bring up its questions.
+fn test_dir() -> bool {
+    std::env::var_os("SKYSHOT_CONFIG_DIR").is_some()
+}
+
+fn load_key() -> Option<[u8; 32]> {
+    let b = if test_dir() { std::fs::read(crate::config::dir().join("group.key")).ok()? } else { sys::load()? };
+    b.try_into().ok()
+}
+
+fn save_key(k: &[u8; 32]) -> bool {
+    if test_dir() {
+        std::fs::write(crate::config::dir().join("group.key"), k).is_ok()
+    } else {
+        sys::store(k)
+    }
+}
+
+fn forget_key() {
+    if test_dir() {
+        let _ = std::fs::remove_file(crate::config::dir().join("group.key"));
+    } else {
+        sys::forget();
+    }
+}
+
+fn computer_name() -> String {
+    let n = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
+    if n.trim().is_empty() {
+        "This computer".into()
+    } else {
+        n.trim().chars().take(40).collect()
+    }
+}
+
+fn port() -> u16 {
+    std::env::var("SKYSHOT_SYNC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT)
+}
+
+/// Test instances (`SKYSHOT_SYNC_PORTS`, the ports of all of them) stay on this computer: they
+/// listen on 127.0.0.1 only and announce only there, so the firewall never asks about them.
+fn test_ports() -> Option<Vec<u16>> {
+    std::env::var("SKYSHOT_SYNC_PORTS").ok().map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+}
+
+/// Where announcements go: the port on the whole local network (broadcast and multicast).
+fn targets() -> Vec<SocketAddr> {
+    if let Some(ports) = test_ports() {
+        return ports.into_iter().map(|p| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)).collect();
+    }
+    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), PORT), SocketAddr::new(IpAddr::V4(MULTICAST), PORT)]
+}
+
+fn core() -> &'static Core {
+    CORE.get_or_init(|| {
+        let s = load_stored();
+        let me = unhex::<16>(&s.device_id).unwrap_or_else(random);
+        let name = if s.device_name.trim().is_empty() { computer_name() } else { s.device_name.clone() };
+        let group = unhex::<8>(&s.group_id).and_then(|id| load_key().map(|key| Group { id, key }));
+        let peers = s
+            .devices
+            .iter()
+            .filter_map(|(id, n)| Some((unhex::<16>(id)?, Peer { name: n.clone(), addr: None, connected: false, connecting: false, first_seen: None })))
+            .collect();
+        let inner = Inner { me, name, port: port(), group, pairing: None, peers, joinable: HashMap::new(), conns: HashMap::new(), note: String::new() };
+        persist(&inner);
+        Arc::new(Mutex::new(inner))
+    })
+}
+
+fn lock() -> std::sync::MutexGuard<'static, Inner> {
+    core().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn note(n: &str) {
+    log(n);
+    lock().note = n.to_string();
+}
+
+// ---- starting and stopping ----
+
+/// Starts announcing, listening and connecting. False when the port could not be had.
+pub fn start() -> bool {
+    if RUNNING.load(Ordering::SeqCst) {
+        return true;
+    }
+    let p = lock().port;
+    let ip = if test_ports().is_some() { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+    let udp = UdpSocket::bind((ip, p));
+    let tcp = TcpListener::bind((ip, p));
+    let (Ok(udp), Ok(tcp)) = (udp, tcp) else {
+        note(&format!("Port {p} is in use by another program"));
+        return false;
+    };
+    let _ = udp.set_broadcast(true);
+    let _ = udp.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
+    let _ = udp.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = tcp.set_nonblocking(true);
+    let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    RUNNING.store(true, Ordering::SeqCst);
+    log(&format!("started on port {p} as {}", lock().name));
+    std::thread::spawn(move || announcer(udp, gen));
+    std::thread::spawn(move || listener(tcp, gen));
+    std::thread::spawn(move || pinger(gen));
+    true
+}
+
+/// Stops it all: no announcing, no connections.
+pub fn stop() {
+    GEN.fetch_add(1, Ordering::SeqCst);
+    RUNNING.store(false, Ordering::SeqCst);
+    drop_all();
+    log("stopped");
+}
+
+fn alive(gen: u64) -> bool {
+    GEN.load(Ordering::SeqCst) == gen
+}
+
+fn drop_all() {
+    let mut i = lock();
+    for c in i.conns.values() {
+        if let Ok(c) = c.lock() {
+            let _ = c.stream.shutdown(Shutdown::Both);
+        }
+    }
+    i.conns.clear();
+    for p in i.peers.values_mut() {
+        p.connected = false;
+    }
+}
+
+// ---- the group ----
+
+/// Makes a new group with this computer in it (when it is in none).
+pub fn create_group() -> bool {
+    let mut i = lock();
+    if i.group.is_some() {
+        return true;
+    }
+    let g = Group { id: random(), key: random() };
+    if !save_key(&g.key) {
+        i.note = "The group's key could not be stored".into();
+        return false;
+    }
+    i.group = Some(g);
+    persist(&i);
+    log("made a new group");
+    true
+}
+
+/// Opens "Add device": a six-digit code that lets one newcomer join, for two minutes.
+pub fn open_pairing() -> Option<String> {
+    let n = u32::from_le_bytes(random()) % 1_000_000;
+    open_pairing_with(&format!("{n:06}"))
+}
+
+pub fn open_pairing_with(code: &str) -> Option<String> {
+    if !create_group() {
+        return None;
+    }
+    lock().pairing = Some((code.to_string(), Instant::now() + PAIRING_FOR));
+    ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+    log("Add device is open");
+    Some(code.to_string())
+}
+
+pub fn close_pairing() {
+    lock().pairing = None;
+    ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+}
+
+/// Leaves the group: the key is forgotten and every connection ends.
+pub fn leave() {
+    drop_all();
+    forget_key();
+    let mut i = lock();
+    i.group = None;
+    i.pairing = None;
+    i.peers.clear();
+    i.note = "Left the group".into();
+    persist(&i);
+    log("left the group");
+}
+
+pub fn view() -> View {
+    let i = lock();
+    let code = i.pairing.as_ref().and_then(|(c, until)| until.checked_duration_since(Instant::now()).map(|d| (c.clone(), d.as_secs())));
+    let mut peers: Vec<PeerView> = i.peers.values().map(|p| PeerView { name: p.name.clone(), connected: p.connected }).collect();
+    peers.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    View { running: RUNNING.load(Ordering::SeqCst), name: i.name.clone(), in_group: i.group.is_some(), code, peers, note: i.note.clone() }
+}
+
+// ---- finding each other ----
+
+fn announcer(udp: UdpSocket, gen: u64) {
+    let mut last: Option<Instant> = None;
+    let mut buf = [0u8; 256];
+    while alive(gen) {
+        if last.map(|t| t.elapsed() >= ANNOUNCE_EVERY).unwrap_or(true) || ANNOUNCE_NOW.swap(false, Ordering::SeqCst) {
+            let pkt = {
+                let mut i = lock();
+                if i.pairing.as_ref().map(|(_, until)| Instant::now() >= *until).unwrap_or(false) {
+                    i.pairing = None;
+                }
+                announce(&i.me, i.port, i.pairing.is_some(), i.group.as_ref())
+            };
+            for t in targets() {
+                let _ = udp.send_to(&pkt, t);
+            }
+            last = Some(Instant::now());
+        }
+        if let Ok((n, from)) = udp.recv_from(&mut buf) {
+            heard(&buf[..n], from, gen);
+        }
+    }
+}
+
+fn heard(b: &[u8], from: SocketAddr, gen: u64) {
+    let mut i = lock();
+    let Some(a) = read_announce(b, i.group.as_ref()) else { return };
+    if a.id == i.me {
+        return;
+    }
+    let addr = SocketAddr::new(from.ip(), a.port);
+    if a.pairing && i.group.is_none() {
+        i.joinable.insert(a.id, (addr, Instant::now()));
+    }
+    if !a.member {
+        return;
+    }
+    let me = i.me;
+    let p = i.peers.entry(a.id).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None });
+    p.addr = Some(addr);
+    let first = *p.first_seen.get_or_insert_with(Instant::now);
+    if !p.connected && !p.connecting && (me < a.id || first.elapsed() >= OTHER_WAY_AFTER) {
+        p.connecting = true;
+        let id = a.id;
+        std::thread::spawn(move || {
+            let r = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| e.to_string()).and_then(|s| session(s, true, Some(id), gen));
+            if let Err(e) = r {
+                log(&format!("connecting to {addr}: {e}"));
+            }
+            if let Some(p) = lock().peers.get_mut(&id) {
+                p.connecting = false;
+            }
+        });
+    }
+}
+
+// ---- connections ----
+
+fn listener(tcp: TcpListener, gen: u64) {
+    while alive(gen) {
+        match tcp.accept() {
+            Ok((s, from)) => {
+                std::thread::spawn(move || {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                    let mut kind = [0u8; 1];
+                    let mut s = s;
+                    if s.read_exact(&mut kind).is_err() {
+                        return;
+                    }
+                    let r = match &kind {
+                        b"S" => session(s, false, None, gen),
+                        b"P" => pair_answer(s),
+                        _ => Ok(()),
+                    };
+                    if let Err(e) = r {
+                        log(&format!("from {from}: {e}"));
+                    }
+                });
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(150)),
+        }
+    }
+}
+
+/// The sealed conversation with one member, until it ends. Both sides prove that they hold
+/// the group's key and agree on two keys for this connection only.
+fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> Result<(), String> {
+    let (me, name, g) = {
+        let i = lock();
+        (i.me, i.name.clone(), i.group.clone().ok_or("not in a group")?)
+    };
+    let e = |x: std::io::Error| x.to_string();
+    let _ = s.set_nodelay(true);
+    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(e)?;
+    if initiator {
+        s.write_all(b"S").map_err(e)?;
+    }
+    let mine: [u8; 32] = random();
+    let mut hello = Vec::with_capacity(88);
+    hello.extend_from_slice(&g.id);
+    hello.extend_from_slice(&me);
+    hello.extend_from_slice(&mine);
+    hello.extend_from_slice(&hmac(&g.key, &[b"hello", &g.id, &me, &mine]));
+    write_frame(&mut s, &hello).map_err(e)?;
+    let other = read_frame(&mut s).map_err(e)?;
+    if other.len() != 88 || other[..8] != g.id {
+        return Err("not of this group".into());
+    }
+    let them: Id = other[8..24].try_into().unwrap();
+    let theirs: [u8; 32] = other[24..56].try_into().unwrap();
+    if !same(&other[56..88], &hmac(&g.key, &[b"hello", &g.id, &them, &theirs])) || them == me || expect.map(|x| x != them).unwrap_or(false) {
+        return Err("did not prove the group's key".into());
+    }
+    let (lo, hi) = if me < them { (mine, theirs) } else { (theirs, mine) };
+    let salt = [lo, hi].concat();
+    let up = hkdf(&g.key, &salt, b"skyshot lo->hi");
+    let down = hkdf(&g.key, &salt, b"skyshot hi->lo");
+    let (send, recv) = if me < them { (up, down) } else { (down, up) };
+
+    let conn = Arc::new(Mutex::new(Conn { stream: s.try_clone().map_err(e)?, sealer: Sealer::new(&send) }));
+    {
+        let mut i = lock();
+        if i.conns.contains_key(&them) {
+            return Err("already connected".into());
+        }
+        i.conns.insert(them, conn.clone());
+        let p = i.peers.entry(them).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None });
+        p.connected = true;
+        p.addr = s.peer_addr().ok().map(|a| if initiator { a } else { SocketAddr::new(a.ip(), p.addr.map(|x| x.port()).unwrap_or(PORT)) });
+    }
+    log(&format!("connected to {}", hex(&them)));
+    let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into() });
+
+    let _ = s.set_read_timeout(Some(DEAD_AFTER));
+    let mut opener = Sealer::new(&recv);
+    let end = loop {
+        if !alive(gen) {
+            break "stopped".to_string();
+        }
+        let frame = match read_frame(&mut s) {
+            Ok(f) => f,
+            Err(x) => break x.to_string(),
+        };
+        let Some(plain) = opener.open(&frame) else { break "a frame that was not sealed with the group's key".into() };
+        match decode(&plain) {
+            Some(Msg::Hello { name, version }) => {
+                let mut i = lock();
+                if let Some(p) = i.peers.get_mut(&them) {
+                    if !name.is_empty() {
+                        p.name = name.clone();
+                    }
+                }
+                persist(&i);
+                drop(i);
+                log(&format!("{} is {name} (Skyshot {version})", hex(&them)));
+            }
+            Some(Msg::Ping) | None => {}
+        }
+    };
+    let _ = s.shutdown(Shutdown::Both);
+    let mut i = lock();
+    if i.conns.get(&them).map(|c| Arc::ptr_eq(c, &conn)).unwrap_or(false) {
+        i.conns.remove(&them);
+        if let Some(p) = i.peers.get_mut(&them) {
+            p.connected = false;
+        }
+    }
+    log(&format!("connection to {} ended: {end}", hex(&them)));
+    Ok(())
+}
+
+fn send_to(conn: &Arc<Mutex<Conn>>, m: &Msg) -> std::io::Result<()> {
+    let mut c = conn.lock().unwrap_or_else(|e| e.into_inner());
+    let sealed = c.sealer.seal(&encode(m));
+    write_frame(&mut c.stream, &sealed)
+}
+
+fn pinger(gen: u64) {
+    while alive(gen) {
+        std::thread::sleep(PING_EVERY);
+        let conns: Vec<Arc<Mutex<Conn>>> = lock().conns.values().cloned().collect();
+        for c in conns {
+            if send_to(&c, &Msg::Ping).is_err() {
+                if let Ok(c) = c.lock() {
+                    let _ = c.stream.shutdown(Shutdown::Both);
+                }
+            }
+        }
+    }
+}
+
+// ---- joining ----
+
+fn pake(code: &str) -> (Spake2<Ed25519Group>, Vec<u8>) {
+    Spake2::<Ed25519Group>::start_symmetric(&Password::new(code.as_bytes()), &Identity::new(PAIR_IDENTITY))
+}
+
+/// The member's side of joining: one try per code, right or wrong.
+fn pair_answer(mut s: TcpStream) -> Result<(), String> {
+    let (code, g, me, name) = {
+        let i = lock();
+        let open = i.pairing.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(c, _)| c.clone());
+        match (open, i.group.clone()) {
+            (Some(c), Some(g)) => (c, g, i.me, i.name.clone()),
+            _ => return Err("joining is not open".into()),
+        }
+    };
+    let e = |x: std::io::Error| x.to_string();
+    let (state, out) = pake(&code);
+    write_frame(&mut s, &out).map_err(e)?;
+    let theirs = read_frame(&mut s).map_err(e)?;
+    // (whatever comes next, this code has had its try)
+    close_pairing();
+    let k = state.finish(&theirs).map_err(|_| "a broken joining message".to_string())?;
+    let confirm = read_frame(&mut s).map_err(e)?;
+    if !same(&confirm, &hmac(&k, &[b"joiner"])) {
+        note("A wrong code was typed on another computer");
+        return Err("wrong code".into());
+    }
+    write_frame(&mut s, &hmac(&k, &[b"member"])).map_err(e)?;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&g.id);
+    payload.extend_from_slice(&g.key);
+    payload.extend_from_slice(&me);
+    payload.extend_from_slice(name.as_bytes());
+    let mut sealer = Sealer::new(&hkdf(&k, b"", b"skyshot pair seal"));
+    write_frame(&mut s, &sealer.seal(&payload)).map_err(e)?;
+    note("A computer joined the group");
+    Ok(())
+}
+
+/// Joins the group of a computer that has "Add device" open, with the code it shows. Takes a
+/// few seconds: call it off the main thread. Ok with the name of the computer joined through.
+pub fn join(code: &str) -> Result<String, String> {
+    let code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if code.len() != 6 {
+        return Err("Type the six digits".into());
+    }
+    if lock().group.is_some() {
+        return Err("This computer is already in a group".into());
+    }
+    start();
+    // Wait a little for an announcement from a computer with "Add device" open.
+    let t0 = Instant::now();
+    let mut found = Vec::new();
+    while t0.elapsed() < Duration::from_secs(8) {
+        ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+        found = lock().joinable.iter().filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(15)).map(|(id, (a, _))| (*id, *a)).collect();
+        if !found.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    if found.is_empty() {
+        return Err("No computer with \"Add device\" open was found on this network".into());
+    }
+    let mut last = String::new();
+    for (_, addr) in found {
+        match pair_ask(addr, &code) {
+            Ok(name) => {
+                note(&format!("Joined the group through {name}"));
+                return Ok(name);
+            }
+            Err(e) => {
+                log(&format!("joining through {addr}: {e}"));
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+fn pair_ask(addr: SocketAddr, code: &str) -> Result<String, String> {
+    let e = |x: std::io::Error| x.to_string();
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(e)?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(e)?;
+    s.write_all(b"P").map_err(e)?;
+    let (state, out) = pake(code);
+    write_frame(&mut s, &out).map_err(e)?;
+    let theirs = read_frame(&mut s).map_err(|_| "That computer is not adding devices now".to_string())?;
+    let k = state.finish(&theirs).map_err(|_| "a broken joining message".to_string())?;
+    write_frame(&mut s, &hmac(&k, &[b"joiner"])).map_err(e)?;
+    let confirm = read_frame(&mut s).map_err(|_| "The code was not accepted".to_string())?;
+    if !same(&confirm, &hmac(&k, &[b"member"])) {
+        return Err("The code was not accepted".into());
+    }
+    let sealed = read_frame(&mut s).map_err(e)?;
+    let mut opener = Sealer::new(&hkdf(&k, b"", b"skyshot pair seal"));
+    let p = opener.open(&sealed).ok_or("The code was not accepted")?;
+    if p.len() < 8 + 32 + 16 {
+        return Err("a broken joining message".into());
+    }
+    let g = Group { id: p[..8].try_into().unwrap(), key: p[8..40].try_into().unwrap() };
+    let member: Id = p[40..56].try_into().unwrap();
+    let name = String::from_utf8_lossy(&p[56..]).chars().take(64).collect::<String>();
+    if !save_key(&g.key) {
+        return Err("The group's key could not be stored".into());
+    }
+    let mut i = lock();
+    i.group = Some(g);
+    i.joinable.clear();
+    i.peers.insert(member, Peer { name: name.clone(), addr: Some(addr), connected: false, connecting: false, first_seen: None });
+    persist(&i);
+    drop(i);
+    ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+    Ok(name)
+}
+
+// ---- trying it without a window ----
+
+/// `skyshot --sync-test`: runs sharing without any window, for trying several instances on one
+/// computer. `SKYSHOT_SYNC_ROLE` = host (makes a group and opens "Add device" with
+/// `SKYSHOT_SYNC_CODE`), join (joins with that code) or run; `SKYSHOT_SYNC_SECONDS` how long.
+/// Give each instance its own `SKYSHOT_CONFIG_DIR` and `SKYSHOT_SYNC_PORT`, and all of them the
+/// list `SKYSHOT_SYNC_PORTS`. What happens goes to `SKYSHOT_LOG`.
+pub fn test_main() {
+    let role = std::env::var("SKYSHOT_SYNC_ROLE").unwrap_or_else(|_| "run".into());
+    let code = std::env::var("SKYSHOT_SYNC_CODE").unwrap_or_else(|_| "123456".into());
+    let secs: u64 = std::env::var("SKYSHOT_SYNC_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    if let Ok(n) = std::env::var("SKYSHOT_SYNC_NAME") {
+        let mut i = lock();
+        i.name = n;
+        persist(&i);
+    }
+    if !start() {
+        log("could not start");
+        return;
+    }
+    // (a host may be given several codes: when one has had its try, the next is opened)
+    let mut codes: Vec<String> = code.split(',').map(|c| c.trim().to_string()).collect();
+    codes.reverse();
+    match role.as_str() {
+        "host" => {
+            if let Some(c) = codes.pop() {
+                open_pairing_with(&c);
+            }
+        }
+        "join" => {
+            std::thread::sleep(Duration::from_millis(800));
+            match join(&code) {
+                Ok(n) => log(&format!("joined through {n}")),
+                Err(e) => log(&format!("could not join: {e}")),
+            }
+        }
+        "leave" => leave(),
+        _ => {}
+    }
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        std::thread::sleep(Duration::from_millis(500));
+        if role == "host" && lock().pairing.is_none() {
+            if let Some(c) = codes.pop() {
+                open_pairing_with(&c);
+            }
+        }
+    }
+    let v = view();
+    let peers: Vec<String> = v.peers.iter().map(|p| format!("{}{}", p.name, if p.connected { " (connected)" } else { "" })).collect();
+    log(&format!("{} at the end: in a group {}, computers: [{}]", v.name, v.in_group, peers.join(", ")));
+    stop();
+}

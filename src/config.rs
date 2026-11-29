@@ -79,18 +79,26 @@ thread_local! {
     static CFG: RefCell<Config> = RefCell::new(load());
 }
 
+/// The folder of Skyshot's settings. (`SKYSHOT_CONFIG_DIR` gives a test instance its own.)
+pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("SKYSHOT_CONFIG_DIR") {
+        return PathBuf::from(d);
+    }
+    base_dir()
+}
+
 #[cfg(windows)]
-fn path() -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
-        .join("Skyshot")
-        .join("config.json")
+fn base_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Skyshot")
 }
 
 #[cfg(target_os = "macos")]
+fn base_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Skyshot")
+}
+
 fn path() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join("Library/Application Support/Skyshot")
-        .join("config.json")
+    dir().join("config.json")
 }
 
 fn load() -> Config {
