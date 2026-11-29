@@ -59,20 +59,6 @@ pub fn backdrop(src: &[u8], sw: usize, sh: usize, x: i32, y: i32, w: i32, h: i32
             }
         }
     }
-    // A large surface is also calmed: its colours are pulled towards their average, so that a
-    // bright window or a strong colour behind it shows as a hint and not as a cloud. A small
-    // panel keeps all of what is behind it.
-    let keep = (1.0 - (bw.min(bh) as f32 - 60.0) / 90.0).clamp(0.22, 1.0);
-    if keep < 1.0 {
-        let mut mean = [0f64; 3];
-        for p in &a {
-            mean = [mean[0] + p[0] as f64, mean[1] + p[1] as f64, mean[2] + p[2] as f64];
-        }
-        let m = mean.map(|v| (v / a.len() as f64) as f32);
-        for p in a.iter_mut() {
-            *p = [m[0] + (p[0] - m[0]) * keep, m[1] + (p[1] - m[1]) * keep, m[2] + (p[2] - m[2]) * keep];
-        }
-    }
     // (rounded with a little noise, different for each pixel: no bands on a smooth background)
     let mut data = Vec::with_capacity(bw * bh * 4);
     for (i, p) in a.iter().enumerate() {
@@ -109,9 +95,24 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
                 Transform::from_scale(DOWN as f32, DOWN as f32).post_translate(x, y),
             );
             pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
-            // Over a bright page the tint gets denser, so the text keeps its contrast.
             let d = bd.data();
             let n = (d.len() / 4).max(1) as u32;
+            // A large surface is calmed: its colours are pulled towards their average, so that
+            // a bright window or a strong colour behind it shows as a hint and not as a cloud.
+            // A small panel keeps what is behind it. (Measured in units, not pixels: the same
+            // on every screen.)
+            let keep = (1.0 - (w.min(h) / sc - 192.0) / 288.0).clamp(0.22, 1.0);
+            if keep < 1.0 {
+                let mut m = [0u64; 3];
+                for q in d.as_chunks::<4>().0 {
+                    m = [m[0] + q[0] as u64, m[1] + q[1] as u64, m[2] + q[2] as u64];
+                }
+                let mut avg = Paint::default();
+                avg.anti_alias = true;
+                avg.set_color_rgba8((m[0] / n as u64) as u8, (m[1] / n as u64) as u8, (m[2] / n as u64) as u8, ((1.0 - keep) * 255.0) as u8);
+                pm.fill_path(&path, &avg, FillRule::Winding, Transform::identity(), None);
+            }
+            // Over a bright page the tint gets denser, so the text keeps its contrast.
             let lum = d.as_chunks::<4>().0.iter().map(|p| (p[0] as u32 + p[1] as u32 * 2 + p[2] as u32) / 4).sum::<u32>() / n;
             // (the light theme does the opposite: denser over a dark page)
             let lum = if theme() == 1 { 255 - lum } else { lum };
