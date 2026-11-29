@@ -17,6 +17,7 @@ pub mod setupwin;
 pub mod text;
 pub mod toast;
 pub mod update;
+pub mod welcome;
 
 use crate::{config, draw, icon, output};
 use std::cell::Cell;
@@ -463,6 +464,21 @@ pub fn run() {
             }
             return;
         }
+        if args.len() == 3 && args[1] == "--selftest-welcome" {
+            welcome::selftest(&args[2]);
+            return;
+        }
+        // `skyshot --welcome`: only the welcome, for tests (test mode, with its own
+        // SKYSHOT_CONFIG_DIR). "Try it now" does nothing here.
+        if args.len() == 2 && args[1] == "--welcome" && test_mode() {
+            welcome::open(test_env("SKYSHOT_WELCOME_PAGE").and_then(|t| t.parse().ok()).unwrap_or(0));
+            let mut msg: MSG = zeroed();
+            while welcome::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return;
+        }
         if args.len() == 3 && args[1] == "--selftest-history" {
             history::selftest(&args[2]);
             return;
@@ -537,8 +553,12 @@ pub fn run() {
             if !register_hotkeys() {
                 notify(
                     "A shortcut is taken",
-                    "Another app (Lightshot, for example) already uses one of Skyshot's shortcuts. Close it and start Skyshot again, or change the shortcut in the tray panel.",
+                    "Another app (Lightshot, for example) already uses one of Skyshot's shortcuts. Close it and start Skyshot again, or change the shortcut in Settings.",
                 );
+            }
+            // The first start after a fresh install: the welcome.
+            if config::fresh() {
+                welcome::open(0);
             }
         }
 

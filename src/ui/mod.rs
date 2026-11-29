@@ -9,6 +9,7 @@ pub mod overlay;
 pub mod panel;
 pub mod recpill;
 pub mod settings;
+pub mod welcome;
 pub mod setup;
 pub mod stitch;
 pub mod update;

@@ -52,6 +52,8 @@ pub enum Item {
     OpenDevices,
     /// One of `LINKS`.
     Link(usize),
+    /// "Show welcome": the first-run welcome again.
+    Welcome,
 }
 
 /// What the window shows at this moment.
@@ -140,6 +142,9 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
                 let c = chip(label) + 8.0;
                 it.push((Item::Link(i), [x, y, c, 30.0]));
                 x += c + 8.0;
+            }
+            if crate::ui::welcome::HERE {
+                it.push((Item::Welcome, [cx, y + 38.0, chip("Show welcome") + 8.0, 30.0]));
             }
         }
     }
@@ -364,11 +369,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let k = keys[*i].as_str();
                     labels.push((k.into(), x + (w - tw(k, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else { ink() }));
                 }
-                Item::ResetKeys | Item::Link(_) | Item::P(PItem::Install) | Item::P(PItem::Uninstall) => {
+                Item::ResetKeys | Item::Link(_) | Item::Welcome | Item::P(PItem::Install) | Item::P(PItem::Uninstall) => {
                     button(&mut pm, x, y, w, h, hot);
                     let label = match item {
                         Item::ResetKeys => "Reset to defaults",
                         Item::Link(i) => LINKS[*i].0,
+                        Item::Welcome => "Show welcome",
                         Item::P(PItem::Install) => "Install",
                         _ => "Uninstall",
                     };

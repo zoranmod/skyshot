@@ -1,0 +1,437 @@
+//! The first-run welcome on Windows. What it shows is the shared ui/welcome.rs; what its
+//! switches, themes and folder do is what the tray panel's rows did (flyout.rs). Here: the
+//! window, the mouse and keys, "Try it now" (the welcome steps aside for one capture and comes
+//! back on the next step), and its motion: it fades in, a step slides in over the old one in
+//! the direction of travel, the lit dot travels, switches slide, the illustrations move.
+
+use super::{flyout, overlay, rec, scroll, settings};
+use crate::glass::{self, Layer};
+use crate::ui::anim;
+use crate::ui::welcome::{draw, items, knob_targets, pages, Item, View, H, HEAD, M, W};
+use crate::{capture, config, wide};
+use std::cell::RefCell;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+use std::sync::Once;
+use std::time::Instant;
+use tiny_skia::Pixmap;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The frames of whatever is moving.
+const T_FRAME: usize = 1;
+/// A slow look: has the capture that "Try it now" opened ended?
+const T_WATCH: usize = 2;
+/// A moment after the window hid, the capture opens (so that the welcome is not in it).
+const T_TRY: usize = 3;
+
+struct Win {
+    hwnd: HWND,
+    layer: Layer,
+    bd: Option<Pixmap>,
+    s: f32,
+    x: i32,
+    y: i32,
+    view: View,
+    tracking: bool,
+    last: Instant,
+    /// How far the window has faded in, 0 to 1.
+    shown: f32,
+    /// The picture before the step changed, how far the new one has come over it, and the
+    /// direction of travel (1 forward, -1 back).
+    old: Option<Vec<u8>>,
+    cross: f32,
+    dir: f32,
+    ticking: bool,
+    /// "Try it now" is on: the window is hidden until the capture ends.
+    trying: bool,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+}
+
+impl Win {
+    /// Moves what is moving by the time since the last frame, draws, and shows. Asks for
+    /// frames while anything still moves.
+    fn render(&mut self) {
+        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        self.last = Instant::now();
+        let mut moving = false;
+        for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
+            moving |= anim::approach(k, t, dt, 0.14);
+        }
+        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, 0.09);
+        moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
+        moving |= anim::approach(&mut self.cross, 1.0, dt, 0.22);
+        moving |= anim::approach(&mut self.view.dot, self.view.page as f32, dt, 0.2);
+        self.view.slide = self.dir * 24.0 * (1.0 - anim::ease_out(self.cross));
+        if anim::reduced() {
+            self.view.time = 100.0;
+        } else {
+            self.view.time += dt;
+            moving |= self.view.moving();
+        }
+        let (lw, lh) = (self.layer.w, self.layer.h);
+        draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
+        if self.cross < 1.0 {
+            if let Some(old) = &self.old {
+                anim::blend_from(self.layer.bytes(), old, anim::ease_out(self.cross));
+            }
+        } else {
+            self.old = None;
+        }
+        // (it rises a little as it fades in)
+        let a = anim::ease_out(self.shown);
+        let rise = ((1.0 - a) * 10.0 * self.s) as i32;
+        self.layer.present(self.hwnd, self.x, self.y + rise, (a * 255.0) as u8);
+        unsafe {
+            if moving && !self.ticking {
+                SetTimer(self.hwnd, T_FRAME, 15, None);
+                self.ticking = true;
+            } else if !moving && self.ticking {
+                KillTimer(self.hwnd, T_FRAME);
+                self.ticking = false;
+            }
+        }
+    }
+
+    fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
+        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
+        // (the content may still be sliding: its items are where they will be)
+        let mut v = self.view.clone();
+        v.slide = 0.0;
+        items(&v, self.s).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+
+    fn go(&mut self, page: usize) {
+        if page == self.view.page || page >= pages().len() {
+            return;
+        }
+        // (the picture as it is now stays under the new step while that comes in)
+        self.old = Some(self.layer.bytes().to_vec());
+        self.cross = 0.0;
+        self.dir = if page > self.view.page { 1.0 } else { -1.0 };
+        self.view.page = page;
+        self.view.time = 0.0;
+        self.view.hover = None;
+        self.view.warn = false;
+        self.render();
+    }
+
+    /// The blurred screen behind the window, as it is now (the window must not be showing).
+    fn take_backdrop(&mut self) {
+        let (pw, ph, m) = ((W * self.s) as i32, (H * self.s) as i32, (M * self.s).round() as i32);
+        self.bd = capture::capture_rect(self.x + m, self.y + m, pw, ph, false).and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
+    }
+}
+
+pub fn is_open() -> bool {
+    WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Opens the welcome in the middle of the screen the pointer is on, on its first step (or on
+/// `page`, for the tests). Open already, it comes to the front.
+pub fn open(page: usize) {
+    if is_open() {
+        WIN.with(|c| {
+            if let Ok(g) = c.try_borrow() {
+                if let Some(w) = g.as_ref() {
+                    unsafe {
+                        SetForegroundWindow(w.hwnd);
+                    }
+                }
+            }
+        });
+        return;
+    }
+    // (from here on the settings file exists: the welcome shows by itself only once)
+    config::update(|_| {});
+    unsafe {
+        // (less motion, when Windows is set so)
+        let mut on: i32 = 1;
+        SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &mut on as *mut i32 as *mut _, 0);
+        anim::set_reduced(on == 0);
+
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let wa = mi.rcWork;
+        let s = crate::scale_at((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
+        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let (x, y) = ((wa.left + wa.right - ww) / 2, (wa.top + wa.bottom - wh) / 2);
+
+        let hinst = GetModuleHandleW(null_mut());
+        let class = wide("SkyshotWelcome");
+        static REG: Once = Once::new();
+        REG.call_once(|| {
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+            wc.hIcon = LoadIconW(hinst, 1 as *const u16);
+            RegisterClassW(&wc);
+        });
+        let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, class.as_ptr(), wide("Welcome to Skyshot").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
+        let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
+        let mut view = View::new();
+        view.page = page.min(pages().len() - 1);
+        view.dot = view.page as f32;
+        let mut w = Win { hwnd, layer, bd: None, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, dir: 1.0, ticking: false, trying: false };
+        w.take_backdrop();
+        w.render();
+        WIN.with(|c| *c.borrow_mut() = Some(w));
+        SetTimer(hwnd, T_WATCH, 300, None);
+        ShowWindow(hwnd, SW_SHOW);
+        // (Windows may refuse the front to a program that was not just clicked: on top for a
+        // moment brings it over the other windows all the same)
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn close() {
+    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        unsafe {
+            KillTimer(w.hwnd, T_FRAME);
+            KillTimer(w.hwnd, T_WATCH);
+            KillTimer(w.hwnd, T_TRY);
+            DestroyWindow(w.hwnd);
+        }
+    }
+}
+
+/// Draws the window again, when it is open (something outside changed).
+pub fn refresh() {
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut().filter(|w| !w.trying) {
+                w.render();
+            }
+        }
+    });
+}
+
+/// What a click or a key asks for; done after the window's state is let go (a folder picker
+/// or the capture may open, and this window must be free to draw meanwhile).
+enum Act {
+    None,
+    Close,
+    Go(usize),
+    /// Done on the last step: closes, and opens the Devices tab if that was asked for.
+    Finish(bool),
+    Do(Item),
+    /// The window has hidden: the capture opens.
+    Capture,
+    /// The capture has ended: the window comes back on the next step.
+    Return,
+}
+
+fn perform(act: Act) {
+    match act {
+        Act::None => {}
+        Act::Close => close(),
+        Act::Go(p) => WIN.with(|c| {
+            if let Some(w) = c.borrow_mut().as_mut() {
+                w.go(p);
+            }
+        }),
+        Act::Finish(devices) => {
+            close();
+            if devices {
+                settings::open(Some(crate::ui::settings::DEVICES_TAB));
+            }
+        }
+        Act::Capture => overlay::open(false),
+        Act::Return => WIN.with(|c| {
+            if let Some(w) = c.borrow_mut().as_mut() {
+                w.trying = false;
+                w.take_backdrop();
+                w.shown = 0.0;
+                w.last = Instant::now();
+                let next = (w.view.page + 1).min(pages().len() - 1);
+                w.view.page = next;
+                w.view.dot = next as f32;
+                w.view.time = 0.0;
+                w.render();
+                unsafe {
+                    ShowWindow(w.hwnd, SW_SHOW);
+                    SetForegroundWindow(w.hwnd);
+                }
+            }
+        }),
+        Act::Do(item) => {
+            match item {
+                Item::Try => WIN.with(|c| {
+                    if let Some(w) = c.borrow_mut().as_mut() {
+                        w.trying = true;
+                        unsafe {
+                            KillTimer(w.hwnd, T_FRAME);
+                            w.ticking = false;
+                            ShowWindow(w.hwnd, SW_HIDE);
+                            SetTimer(w.hwnd, T_TRY, 160, None);
+                        }
+                    }
+                }),
+                Item::P(p) => flyout::click(p),
+                Item::Guides => config::update(|c| c.guides = !c.guides),
+                Item::Devices(on) => WIN.with(|c| {
+                    if let Some(w) = c.borrow_mut().as_mut() {
+                        w.view.devices = on;
+                    }
+                }),
+                _ => {}
+            }
+            refresh();
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+    let act = WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return None };
+        let w = g.as_mut().filter(|w| w.hwnd == hwnd)?;
+        let step = |w: &Win, by: i32| -> Act {
+            let p = w.view.page as i32 + by;
+            if p < 0 {
+                Act::None
+            } else if p as usize >= pages().len() {
+                Act::Finish(w.view.devices)
+            } else {
+                Act::Go(p as usize)
+            }
+        };
+        match msg {
+            WM_MOUSEMOVE => {
+                if !w.tracking {
+                    let mut t: TRACKMOUSEEVENT = zeroed();
+                    t.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+                    t.dwFlags = TME_LEAVE;
+                    t.hwndTrack = hwnd;
+                    TrackMouseEvent(&mut t);
+                    w.tracking = true;
+                }
+                let h = w.item_at(mx, my);
+                if h != w.view.hover {
+                    w.view.hover = h;
+                    w.view.hover_a = 0.0;
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            WM_MOUSELEAVE => {
+                w.tracking = false;
+                if w.view.hover.take().is_some() {
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
+                SetCursor(LoadCursorW(null_mut(), if w.view.hover.is_some() { IDC_HAND } else { IDC_ARROW }));
+                Some(Act::None)
+            }
+            WM_LBUTTONUP => Some(match w.item_at(mx, my) {
+                Some(Item::Close) => Act::Close,
+                Some(Item::Next) | Some(Item::Skip) => step(w, 1),
+                Some(Item::Back) => step(w, -1),
+                Some(i) => Act::Do(i),
+                None => Act::None,
+            }),
+            // Esc closes (as skipping everything would); Enter and the arrows go through the
+            // steps.
+            WM_KEYDOWN => match wp as u16 {
+                VK_ESCAPE => Some(Act::Close),
+                VK_RETURN | VK_RIGHT => Some(step(w, 1)),
+                VK_LEFT => Some(step(w, -1)),
+                _ => Some(Act::None),
+            },
+            WM_MOVE => {
+                (w.x, w.y) = (mx, my);
+                Some(Act::None)
+            }
+            WM_TIMER => Some(match wp {
+                T_TRY => {
+                    KillTimer(hwnd, T_TRY);
+                    Act::Capture
+                }
+                T_WATCH if w.trying => {
+                    if overlay::is_open() || rec::active() || scroll::active() {
+                        Act::None
+                    } else {
+                        Act::Return
+                    }
+                }
+                T_FRAME => {
+                    w.render();
+                    Act::None
+                }
+                _ => {
+                    if w.view.knobs != knob_targets() {
+                        w.render();
+                    }
+                    Act::None
+                }
+            }),
+            WM_CLOSE => Some(Act::Close),
+            _ => None,
+        }
+    });
+    match act {
+        Some(a) => {
+            perform(a);
+            0
+        }
+        None => {
+            if msg == WM_NCHITTEST {
+                let at = WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.x, w.y, w.s))));
+                if let Some((wx, wy, s)) = at {
+                    let (x, y) = ((mx - wx) as f32 / s - M, (my - wy) as f32 / s - M);
+                    if (0.0..HEAD).contains(&y) && (0.0..W - 60.0).contains(&x) {
+                        return HTCAPTION as LRESULT;
+                    }
+                }
+                return HTCLIENT as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+/// Renders one step of the welcome to a PNG without showing it (`skyshot --selftest-welcome
+/// file.png`; `SKYSHOT_WELCOME_PAGE` picks the step, `SKYSHOT_WELCOME_TIME` the moment of its
+/// illustration in seconds).
+pub fn selftest(path: &str) {
+    let mut view = View::new();
+    view.page = std::env::var("SKYSHOT_WELCOME_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(pages().len() - 1);
+    view.dot = view.page as f32;
+    view.time = std::env::var("SKYSHOT_WELCOME_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(100.0);
+    unsafe {
+        let s = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0;
+        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+        let Some(shot) = capture::capture_rect(300, 200, ww, wh, false) else { return };
+        let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
+        let Some(mut layer) = Layer::new(ww, wh) else { return };
+        draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
+        let mut px = shot.px.clone();
+        for (d, sp) in px.chunks_exact_mut(4).zip(layer.bytes().chunks_exact(4)) {
+            let inv = 255 - sp[3] as u32;
+            for i in 0..3 {
+                d[i] = (sp[i] as u32 + d[i] as u32 * inv / 255).min(255) as u8;
+            }
+        }
+        let img = crate::output::Image { w: ww as u32, h: wh as u32, px };
+        if let Some(d) = crate::output::encode_png(&img) {
+            let _ = std::fs::write(path, d);
+        }
+    }
+}

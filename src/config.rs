@@ -158,7 +158,19 @@ pub fn write_safely(p: &std::path::Path, data: &[u8]) -> bool {
     false
 }
 
+/// True when there was no settings file when Skyshot started: a fresh install.
+static FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this start is the first after a fresh install (the welcome shows then).
+pub fn fresh() -> bool {
+    CFG.with(|_| {});
+    FRESH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn load() -> Config {
+    if !path().exists() {
+        FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     std::fs::read_to_string(path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())

@@ -255,6 +255,11 @@ fn perform(act: Act) {
                     crate::register_hotkeys();
                 }
                 Item::OpenDevices => super::devices::open(),
+                Item::Welcome => {
+                    close();
+                    super::welcome::open(0);
+                    return;
+                }
                 Item::Link(i) => unsafe {
                     ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(LINKS[i].1).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
                 },
