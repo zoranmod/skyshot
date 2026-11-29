@@ -32,6 +32,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RESULT: std::sync::Mutex<Option<Done>> = std::sync::Mutex::new(None);
 /// Whether the last capture ended at the height limit instead of at the end of the page.
 static CUT: AtomicBool = AtomicBool::new(false);
+/// Whether the user stopped it (Esc, the mouse moved, a click).
+static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Whether it stopped before the end because a step could not be lined up with the last one
 /// (a page that changes as it scrolls), or after the most steps.
 static PART: AtomicBool = AtomicBool::new(false);
@@ -58,7 +60,8 @@ pub fn start(l: i32, t: i32, r: i32, b: i32) {
     }
     CUT.store(false, Ordering::SeqCst);
     PART.store(false, Ordering::SeqCst);
-    crate::notify("Scrolling down the page", "Press Esc to stop early.");
+    STOPPED.store(false, Ordering::SeqCst);
+    crate::notify("Scrolling down the page", "Move the mouse, click or press Esc to stop here.");
     let tray = crate::tray_hwnd() as isize;
     let scale = crate::scale_at(l + w / 2, t + h / 2);
     std::thread::spawn(move || {
@@ -104,6 +107,8 @@ pub fn finished() {
         let part = PART.swap(false, Ordering::SeqCst);
         let title = if CUT.swap(false, Ordering::SeqCst) {
             "Saved up to the height limit"
+        } else if STOPPED.swap(false, Ordering::SeqCst) {
+            "Saved up to where you stopped"
         } else if part {
             "Saved part of the page"
         } else if copied {
@@ -138,6 +143,25 @@ fn wheel(notches: i32) {
 
 fn esc_down() -> bool {
     unsafe { GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000 != 0 }
+}
+
+/// Whether the user wants it to stop: Esc, a mouse button, or the pointer moved away from where
+/// the capture put it (in the middle of the area) by more than a few pixels.
+fn user_stops(cx: i32, cy: i32) -> Option<&'static str> {
+    if esc_down() {
+        return Some("Esc");
+    }
+    unsafe {
+        let down = |k: u16| GetAsyncKeyState(k as i32) as u16 & 0x8000 != 0;
+        if down(VK_LBUTTON) || down(VK_RBUTTON) || down(VK_MBUTTON) {
+            return Some("a click");
+        }
+        let mut p: windows_sys::Win32::Foundation::POINT = std::mem::zeroed();
+        if windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) != 0 && ((p.x - cx).abs() > 6 || (p.y - cy).abs() > 6) {
+            return Some("the mouse moved");
+        }
+    }
+    None
 }
 
 /// Scrolls the page down by so many notches of the wheel and returns its picture once it has
@@ -208,8 +232,10 @@ fn run(l: i32, t: i32, w: i32, h: i32, scale: f32) -> Option<Image> {
             PART.store(true, Ordering::SeqCst);
             break;
         }
-        if esc_down() {
-            log("scroll: stopped by Esc");
+        // (the first look comes after the pointer was put in place)
+        if let Some(why) = user_stops(l + w / 2, t + h / 2) {
+            log(&format!("scroll: stopped by {why}"));
+            STOPPED.store(true, Ordering::SeqCst);
             break;
         }
         if out.len() / row >= max_rows {

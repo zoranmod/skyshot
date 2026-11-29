@@ -7,7 +7,7 @@
 //! pastes there at once. Esc, or a click anywhere else, closes it.
 
 use crate::glass::{self, Layer};
-use crate::ui::history::{draw, follow, items, Item, View, H, M, ROWS, W};
+use crate::ui::history::{draw, follow, items, Item, View, H, HEAD, M, ROWS, W};
 use crate::{capture, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -239,6 +239,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 Some(Act::None)
             }
+            // The window can be moved by its header.
+            WM_MOVE => {
+                (w.x, w.y) = (mx, my);
+                Some(Act::None)
+            }
             // (clicked somewhere else: the window goes, as a menu would)
             WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE => Some(Act::Close),
             WM_CLOSE => Some(Act::Close),
@@ -255,7 +260,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             perform(a);
             0
         }
-        None => DefWindowProcW(hwnd, msg, wp, lp),
+        None => {
+            if msg == WM_NCHITTEST {
+                let at = WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.x, w.y, w.s))));
+                if let Some((wx, wy, s)) = at {
+                    let (x, y) = ((mx - wx) as f32 / s - M, (my - wy) as f32 / s - M);
+                    if (0.0..HEAD).contains(&y) && (0.0..W - 60.0).contains(&x) {
+                        return HTCAPTION as LRESULT;
+                    }
+                }
+                return HTCLIENT as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
     }
 }
 

@@ -16,6 +16,8 @@ pub const H: f32 = 486.0;
 pub const M: f32 = 24.0;
 const P: f32 = 20.0;
 const CARD_Y: f32 = 92.0;
+/// The part at the top by which the window is moved (the × excepted).
+pub const HEAD: f32 = CARD_Y - 8.0;
 pub const ROW_H: f32 = 40.0;
 /// How many entries show at once; the wheel and the arrow keys move through the rest.
 pub const ROWS: usize = 8;
