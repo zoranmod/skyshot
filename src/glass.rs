@@ -16,7 +16,7 @@ pub fn backdrop(src: &[u8], sw: usize, sh: usize, x: i32, y: i32, w: i32, h: i32
         return None;
     }
     let (bw, bh) = ((w as usize).div_ceil(DOWN), (h as usize).div_ceil(DOWN));
-    let mut a = vec![[0u32; 3]; bw * bh];
+    let mut a = vec![[0f32; 3]; bw * bh];
     for by in 0..bh {
         for bx in 0..bw {
             let mut acc = [0u32; 3];
@@ -28,43 +28,44 @@ pub fn backdrop(src: &[u8], sw: usize, sh: usize, x: i32, y: i32, w: i32, h: i32
                 acc[1] += src[i + 1] as u32;
                 acc[2] += src[i + 2] as u32;
             }
-            a[by * bw + bx] = [acc[0] / 8, acc[1] / 8, acc[2] / 8];
+            a[by * bw + bx] = [acc[0] as f32 / 8.0, acc[1] as f32 / 8.0, acc[2] as f32 / 8.0];
         }
     }
-    // Three box passes each way come close to a Gaussian.
-    let r = 5i32;
-    let mut b = a.clone();
+    // Three box passes each way come close to a Gaussian. A large surface is blurred more: over
+    // a whole window, desktop icons and edges behind it would otherwise stay as smudges. (A
+    // running sum: the cost does not grow with the radius. Fractions are kept, so that smooth
+    // backgrounds do not come out in steps.)
+    let r = (bw.min(bh) as i32 / 7).clamp(5, 22);
+    let n = (2 * r + 1) as f32;
+    let mut line = vec![[0f32; 3]; bw.max(bh)];
     for _ in 0..3 {
-        for yy in 0..bh {
-            for xx in 0..bw {
-                let mut acc = [0u32; 3];
+        for (len, stride, starts) in [(bw, 1usize, bh), (bh, bw, bw)] {
+            for k in 0..starts {
+                let base = if stride == 1 { k * bw } else { k };
+                let at = |i: i32| a[base + (i.clamp(0, len as i32 - 1) as usize) * stride];
+                let mut acc = [0f32; 3];
                 for d in -r..=r {
-                    let p = a[yy * bw + (xx as i32 + d).clamp(0, bw as i32 - 1) as usize];
-                    acc[0] += p[0];
-                    acc[1] += p[1];
-                    acc[2] += p[2];
+                    let p = at(d);
+                    acc = [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]];
                 }
-                let n = (2 * r + 1) as u32;
-                b[yy * bw + xx] = [acc[0] / n, acc[1] / n, acc[2] / n];
-            }
-        }
-        for yy in 0..bh {
-            for xx in 0..bw {
-                let mut acc = [0u32; 3];
-                for d in -r..=r {
-                    let p = b[(yy as i32 + d).clamp(0, bh as i32 - 1) as usize * bw + xx];
-                    acc[0] += p[0];
-                    acc[1] += p[1];
-                    acc[2] += p[2];
+                for i in 0..len as i32 {
+                    line[i as usize] = [acc[0] / n, acc[1] / n, acc[2] / n];
+                    let (out, inn) = (at(i - r), at(i + r + 1));
+                    acc = [acc[0] - out[0] + inn[0], acc[1] - out[1] + inn[1], acc[2] - out[2] + inn[2]];
                 }
-                let n = (2 * r + 1) as u32;
-                a[yy * bw + xx] = [acc[0] / n, acc[1] / n, acc[2] / n];
+                for i in 0..len {
+                    a[base + i * stride] = line[i];
+                }
             }
         }
     }
+    // (rounded with a little noise, different for each pixel: no bands on a smooth background)
     let mut data = Vec::with_capacity(bw * bh * 4);
-    for p in &a {
-        data.extend_from_slice(&[p[0] as u8, p[1] as u8, p[2] as u8, 255]);
+    for (i, p) in a.iter().enumerate() {
+        let h = (i as u32).wrapping_mul(2654435761).rotate_left(13).wrapping_mul(0x9E3779B1);
+        let noise = (h >> 24) as f32 / 255.0;
+        let q = |v: f32| (v + noise).floor().clamp(0.0, 255.0) as u8;
+        data.extend_from_slice(&[q(p[0]), q(p[1]), q(p[2]), 255]);
     }
     Pixmap::from_vec(data, IntSize::from_wh(bw as u32, bh as u32)?)
 }
