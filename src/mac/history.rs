@@ -1,0 +1,218 @@
+//! The clipboard history window on a Mac. What it shows is the shared ui/history.rs; the list
+//! is src/history.rs. Here: the window, the mouse and keys, and putting an entry back on the
+//! pasteboard.
+
+use super::capture;
+use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
+use crate::glass;
+use crate::ui::history::{draw, follow, items, Item, View, H, M, ROWS, W};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
+use std::cell::RefCell;
+use tiny_skia::Pixmap;
+
+struct Win {
+    surface: Surface,
+    bd: Option<Pixmap>,
+    s: f32,
+    view: View,
+    /// The app that was in front, to hand the keyboard back to (where the text is pasted).
+    before: Option<Retained<AnyObject>>,
+    /// What the wheel has moved since the last row.
+    wheel: f64,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+}
+
+impl Win {
+    fn render(&mut self) {
+        let (lw, lh) = (self.surface.w, self.surface.h);
+        draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
+        self.surface.invalidate(None);
+    }
+
+    fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
+        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
+        items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+
+    fn scroll(&mut self, by: isize) {
+        let max = self.view.entries.len().saturating_sub(ROWS) as isize;
+        self.view.scroll = (self.view.scroll as isize + by).clamp(0, max) as usize;
+        self.render();
+    }
+}
+
+pub fn is_open() -> bool {
+    WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// The shortcut: opens the window, or closes it when it is open.
+pub fn toggle() {
+    if is_open() {
+        close(false);
+    } else {
+        open();
+    }
+}
+
+/// Opens the window in the middle of the screen the pointer is on.
+pub fn open() {
+    if is_open() {
+        return;
+    }
+    let (mx, my) = capture::mouse();
+    let Some(screen) = capture::screen_at(mx, my) else { return };
+    let (vx, vy, vw, vh) = screen.visible;
+    let (x, y) = (vx + (vw - W as f64) / 2.0, vy + (vh - H as f64) / 2.0);
+    let s = screen.scale as f32;
+    let (pw, ph) = ((W * s) as i32, (H * s) as i32);
+    let bd = capture::allowed()
+        .then(|| capture::capture_points(x, y, W as f64, H as f64))
+        .flatten()
+        .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
+    let m = M as f64;
+    let Some(surface) = Surface::new(Kind::History, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    let before: Option<Retained<AnyObject>> = unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![&*ws, frontmostApplication]
+    };
+    let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac" };
+    let mut w = Win { surface, bd, s, view, before, wheel: 0.0 };
+    w.render();
+    WIN.with(|c| *c.borrow_mut() = Some(w));
+    WIN.with(|c| {
+        if let Some(w) = c.borrow().as_ref() {
+            w.surface.show(true);
+        }
+    });
+}
+
+/// Closes the window; `back` hands the keyboard back to the app that had it, so that Cmd+V
+/// pastes there at once.
+fn close(back: bool) {
+    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        w.surface.close();
+        if back {
+            if let Some(app) = &w.before {
+                let _: bool = unsafe { msg_send![&**app, activateWithOptions: 0usize] };
+            }
+        }
+    }
+}
+
+/// What a click or a key asks for; done after the window's state is let go.
+enum Act {
+    None,
+    Close,
+    Copy(String),
+}
+
+fn click(w: &mut Win, item: Item) -> Act {
+    match item {
+        Item::Close => Act::Close,
+        Item::Clear => {
+            crate::history::clear();
+            w.view.entries.clear();
+            w.view.scroll = 0;
+            w.view.selected = 0;
+            w.render();
+            Act::None
+        }
+        Item::Row(i) => w.view.entries.get(i).map(|e| Act::Copy(e.text.clone())).unwrap_or(Act::None),
+    }
+}
+
+pub fn event(ev: Ev) {
+    let act = WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return Act::None };
+        let Some(w) = g.as_mut() else { return Act::None };
+        match ev {
+            Ev::Draw(dirty) => {
+                w.surface.blit(dirty);
+                Act::None
+            }
+            Ev::MouseMove(x, y) => {
+                let h = w.item_at(x, y);
+                if h != w.view.hover {
+                    w.view.hover = h;
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::Exited => {
+                if w.view.hover.take().is_some() {
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i)).unwrap_or(Act::None),
+            Ev::Wheel(dy, precise) => {
+                w.wheel += if precise { dy / 20.0 } else { dy.signum() };
+                while w.wheel.abs() >= 1.0 {
+                    let by = if w.wheel > 0.0 { -1 } else { 1 };
+                    w.wheel -= w.wheel.signum();
+                    w.scroll(by);
+                }
+                Act::None
+            }
+            // Up and Down choose, Return copies, Esc closes.
+            Ev::Key(k) => match k.code {
+                125 | 126 if !w.view.entries.is_empty() => {
+                    let n = w.view.entries.len();
+                    w.view.selected = if k.code == 125 { (w.view.selected + 1).min(n - 1) } else { w.view.selected.saturating_sub(1) };
+                    w.view.hover = None;
+                    follow(&mut w.view);
+                    w.render();
+                    Act::None
+                }
+                36 | 76 => click(w, Item::Row(w.view.selected)),
+                53 => Act::Close,
+                _ => Act::None,
+            },
+            // (clicked somewhere else: the window goes, as a menu would)
+            Ev::ResignKey => Act::Close,
+            _ => Act::None,
+        }
+    });
+    match act {
+        Act::None => {}
+        Act::Close => close(true),
+        Act::Copy(text) => {
+            close(true);
+            super::clip::copy_again(&text);
+            if crate::config::get().toasts {
+                crate::notify("Copied to the clipboard", "");
+            }
+        }
+    }
+}
+
+/// For the tests: `SKYSHOT_HISTORY_TEST=folder` opens the window, saves a picture of the
+/// screen, goes one entry down and copies it.
+pub fn test_drive(dir: std::path::PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    open();
+    super::later(1.0, move || {
+        if let Some(s) = capture::screens().first() {
+            if let Some((w, h, px)) = capture::capture_points(s.x, s.y, s.w, s.h) {
+                let img = crate::output::Image { w: w as u32, h: h as u32, px };
+                let _ = std::fs::write(dir.join("history.png"), crate::output::encode_png(&img).unwrap_or_default());
+            }
+        }
+        let act = WIN.with(|c| {
+            let mut g = c.borrow_mut();
+            let w = g.as_mut()?;
+            w.view.selected = 1.min(w.view.entries.len().saturating_sub(1));
+            Some(click(w, Item::Row(w.view.selected)))
+        });
+        if let Some(Act::Copy(t)) = act {
+            close(true);
+            super::clip::copy_again(&t);
+            super::log(&format!("history test: copied again {t:?}"));
+        }
+    });
+}

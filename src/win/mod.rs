@@ -59,12 +59,12 @@ pub fn scale_at(x: i32, y: i32) -> f32 {
     }
 }
 
-/// (Re)registers the three global shortcuts from the settings. False when one is taken.
+/// (Re)registers the four global shortcuts from the settings. False when one is taken.
 pub fn register_hotkeys() -> bool {
     unsafe {
         let hwnd = tray_hwnd();
         let mut ok = true;
-        for (i, h) in config::get().hotkeys.iter().enumerate() {
+        for (i, h) in config::hotkeys().iter().enumerate() {
             UnregisterHotKey(hwnd, i as i32 + 1);
             ok &= RegisterHotKey(hwnd, i as i32 + 1, h.mods | MOD_NOREPEAT, h.vk) != 0;
         }
@@ -74,7 +74,7 @@ pub fn register_hotkeys() -> bool {
 
 pub fn unregister_hotkeys() {
     unsafe {
-        for id in 1..=3 {
+        for id in 1..=4 {
             UnregisterHotKey(tray_hwnd(), id);
         }
     }
@@ -195,6 +195,13 @@ pub fn check_updates(manual: bool) {
     update::check(manual);
 }
 
+/// Opens the clipboard history (the panel's fourth action, and its shortcut).
+/// TODO (Windows): the window is not written yet. See src/mac/history.rs, the shared list in
+/// src/history.rs (fill it with history::add from clip.rs) and the picture in src/ui/history.rs.
+pub fn open_history() {
+    notify("Skyshot", "The clipboard history is not built on Windows yet.");
+}
+
 /// A small note on screen, in Skyshot's own look (see toast.rs).
 pub fn notify(title: &str, text: &str) {
     toast::show(title, text);
@@ -264,6 +271,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             flyout::close();
             match wp as i32 {
+                4 => open_history(),
                 HK_REGION => overlay::open(false),
                 HK_VIDEO => overlay::open(true),
                 HK_FULL

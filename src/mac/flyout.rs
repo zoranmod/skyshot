@@ -113,10 +113,10 @@ enum Act {
 
 fn set_key(h: config::Hotkey) {
     let Some(i) = CAPTURING.with(|c| c.take()) else { return };
-    let old = config::get().hotkeys[i];
-    config::update(|c| c.hotkeys[i] = h);
+    let old = config::hotkeys()[i];
+    config::set_hotkey(i, h);
     if !crate::register_hotkeys() {
-        config::update(|c| c.hotkeys[i] = old);
+        config::set_hotkey(i, old);
         crate::register_hotkeys();
         crate::notify("Skyshot", "That shortcut is already in use. The old one stays.");
     }
@@ -142,6 +142,10 @@ pub fn event(ev: Ev) {
 
 fn click(item: Item) {
     match item {
+        Item::Act(3) => {
+            close();
+            super::history::open();
+        }
         Item::Act(i) => {
             close();
             // (the panel has to leave the screen before it is captured)

@@ -16,10 +16,11 @@ pub const TOG_H: f32 = 40.0;
 pub const FOOT_H: f32 = 52.0;
 pub const GAP: f32 = 10.0;
 
-pub const ACTS: [(&str, &str, Icon, u32); 3] = [
+pub const ACTS: [(&str, &str, Icon, u32); 4] = [
     ("Capture area", "Select, mark up, copy or save", Icon::Area, 0x7dacff),
     ("Full screen", "Saved straight to your folder", Icon::Monitor, 0xb6a3ff),
     ("Record video", "Select an area to record", Icon::Video, 0xf6809e),
+    ("Clipboard history", "What you copied lately", Icon::Copy, 0x7fd9a4),
 ];
 
 thread_local! {
@@ -31,11 +32,10 @@ pub fn capturing() -> Option<usize> {
     CAPTURING.with(|c| c.get())
 }
 
-/// What the three shortcut chips say.
+/// What the four shortcut chips say.
 pub fn key_labels() -> Vec<String> {
     let cap = capturing();
-    config::get()
-        .hotkeys
+    config::hotkeys()
         .iter()
         .enumerate()
         .map(|(i, h)| if cap == Some(i) { "Press keys…".to_string() } else { crate::hotkey_name(*h) })

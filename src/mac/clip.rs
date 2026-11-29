@@ -1,4 +1,5 @@
-//! Copied text shared between computers, on a Mac (see src/sync and docs/SYNC.md).
+//! Copied text on a Mac: kept in the clipboard history (src/history.rs) and shared between
+//! computers (see src/sync and docs/SYNC.md).
 //!
 //! The pasteboard is looked at twice a second: only its change count, which macOS lets any
 //! program read. Its text is read only when macOS allows Skyshot to read what other apps copied
@@ -96,7 +97,8 @@ pub fn tick() {
     if last == -1 || n == last || n == OURS.with(|o| o.get()) {
         return;
     }
-    if !config::get().share_clip || !crate::sync::view().in_group || private(&pb) {
+    // (what a password manager marks as private is neither shared nor kept in the history)
+    if private(&pb) {
         return;
     }
     match access() {
@@ -109,7 +111,7 @@ pub fn tick() {
                 return;
             }
             if let Some(t) = read_text(&pb) {
-                crate::sync::send_text(&t);
+                copied(&t);
             }
             if access() != Access::Allowed {
                 super::later(2.0, || {
@@ -121,8 +123,32 @@ pub fn tick() {
         }
     }
     if let Some(t) = read_text(&pb) {
-        crate::sync::send_text(&t);
+        copied(&t);
     }
+}
+
+/// Text was copied on this Mac: into the clipboard history, and to the other computers when
+/// sharing is on.
+fn copied(t: &str) {
+    crate::history::add(t, None);
+    if config::get().share_clip {
+        crate::sync::send_text(t);
+    }
+}
+
+/// Puts text from the clipboard history back on the pasteboard: as if it was copied here (it
+/// goes to the top of the history and, with sharing on, to the other computers).
+pub fn copy_again(text: &str) {
+    let pb = pasteboard();
+    unsafe {
+        let _: isize = msg_send![&*pb, clearContents];
+        let kind = NSString::from_str("public.utf8-plain-text");
+        let _: bool = msg_send![&*pb, setString: &*NSString::from_str(text), forType: &*kind];
+    }
+    let n = change_count(&pb);
+    OURS.with(|o| o.set(n));
+    SEEN.with(|s| s.set(n));
+    copied(text);
 }
 
 /// Says once in this run where to allow Skyshot to read what is copied, and opens the page.

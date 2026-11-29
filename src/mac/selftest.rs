@@ -69,6 +69,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-setup" => setup(path, s),
         "--selftest-update" => update(path, s),
         "--selftest-devices" => devices(path, s),
+        "--selftest-history" => history(path, s),
         "--selftest-keychain" => keychain(path),
         "--selftest-icon" => icon::selftest(path),
         "--make-iconset" => iconset(path),
@@ -294,4 +295,38 @@ fn keychain(path: &str) {
         format!("stored {stored}, read back the same {}, forgotten {gone}", back.as_deref() == Some(&key[..]))
     };
     let _ = std::fs::write(path, out);
+}
+
+/// The clipboard history window with made-up entries (SKYSHOT_HISTORY_EMPTY: none), over the
+/// made-up desktop.
+fn history(path: &str, s: f32) {
+    use crate::history::Entry;
+    use crate::ui::history::{draw, Item, View, H, M, W};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let texts = [
+        ("https://github.com/zoranmod/skyshot/releases/latest", "", 20),
+        ("Meeting moved to Thursday at 10:30, room 4.", "DESKTOP-ZORAN", 300),
+        ("cargo build --release && sh mac/bundle.sh", "", 1500),
+        ("Dear Ana,\nthank you for the files; the second one is the one we need.", "", 7200),
+        ("Sarajevo, Zmaja od Bosne 8", "OFFICE-PC", 90_000),
+        ("1 512 × 736", "", 200_000),
+        ("čćžšđ ČĆŽŠĐ", "DESKTOP-ZORAN", 300_000),
+        ("SELECT * FROM orders WHERE created_at > now() - interval '7 days';", "", 400_000),
+        ("Ninth entry, under the fold", "", 500_000),
+        ("Tenth", "", 600_000),
+    ];
+    let entries = if std::env::var_os("SKYSHOT_HISTORY_EMPTY").is_some() {
+        vec![]
+    } else {
+        texts.iter().map(|(t, f, ago)| Entry { text: t.to_string(), at: now - ago, from: f.to_string() }).collect()
+    };
+    let view = View { entries, scroll: 0, selected: 0, hover: Some(Item::Row(1)), this: "This Mac" };
+    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+    let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw(&mut layer, ww, wh, s, &view, bd.as_ref());
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
 }

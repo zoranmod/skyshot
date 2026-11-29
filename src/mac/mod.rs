@@ -5,6 +5,7 @@ pub mod clip;
 pub mod devices;
 pub mod ffi;
 pub mod files;
+pub mod history;
 pub mod flyout;
 pub mod overlay;
 pub mod rec;
@@ -287,6 +288,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Setup => setup::event(ev),
         Kind::Update => update::event(ev),
         Kind::Devices => devices::event(ev),
+        Kind::History => history::event(ev),
     }
 }
 
@@ -379,6 +381,7 @@ fn hotkey(id: u32) {
     }
     flyout::close();
     match id {
+        4 => history::toggle(),
         1 => overlay::open(false),
         3 => overlay::open(true),
         2 if !overlay::is_open() => full_save(),
@@ -397,11 +400,11 @@ extern "C" fn hotkey_handler(_next: Ref, event: Ref, _user: *mut c_void) -> i32 
     0
 }
 
-/// (Re)registers the three global shortcuts from the settings. False when one is taken.
+/// (Re)registers the four global shortcuts from the settings. False when one is taken.
 pub fn register_hotkeys() -> bool {
     unregister_hotkeys();
     let mut ok = true;
-    for (i, h) in config::get().hotkeys.iter().enumerate() {
+    for (i, h) in config::hotkeys().iter().enumerate() {
         let mut out: Ref = std::ptr::null();
         let id = EventHotKeyID { signature: u32::from_be_bytes(*b"Skys"), id: i as u32 + 1 };
         let err = unsafe { RegisterEventHotKey(h.vk, h.mods, id, GetApplicationEventTarget(), 0, &mut out) };
@@ -624,6 +627,10 @@ fn tests(args: &[String]) {
     unsafe {
         // `SKYSHOT_DEVICES_TEST=add|join|open` with `SKYSHOT_DEVICES_SHOTS=folder`: the
         // Devices window by itself (see devices::test_drive).
+        if let Some(dir) = std::env::var_os("SKYSHOT_HISTORY_TEST") {
+            let dir = std::path::PathBuf::from(dir);
+            later(1.5, move || history::test_drive(dir));
+        }
         if let Ok(what) = std::env::var("SKYSHOT_DEVICES_TEST") {
             let dir = std::env::var_os("SKYSHOT_DEVICES_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
             later(0.5, move || devices::test_drive(what, dir));

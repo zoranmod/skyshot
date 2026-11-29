@@ -649,6 +649,8 @@ fn received(text: String, from: &Id) {
     }
     *LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((digest(&t), Instant::now()));
     log(&format!("copied text came from {} ({} bytes)", hex(from), t.len()));
+    let name = lock().peers.get(from).map(|p| p.name.clone()).unwrap_or_default();
+    crate::history::add(&t, Some(&name));
     if let Some(f) = DELIVER.get() {
         f(t);
     }

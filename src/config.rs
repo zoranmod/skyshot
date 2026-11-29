@@ -42,6 +42,9 @@ pub struct Config {
     pub last_rect: Option<[i32; 4]>,
     /// Shortcuts for: capture area, full screen to a file, record video.
     pub hotkeys: [Hotkey; 3],
+    /// The shortcut that opens the clipboard history (apart from the three above, so that
+    /// settings written before it existed still read).
+    pub history_hotkey: Hotkey,
     /// The look: 0 dark, 1 light, 2 OLED.
     pub theme: u8,
 }
@@ -56,6 +59,25 @@ pub const DEFAULT_HOTKEYS: [Hotkey; 3] =
 #[cfg(target_os = "macos")]
 pub const DEFAULT_HOTKEYS: [Hotkey; 3] =
     [Hotkey { mods: 0x0A00, vk: 21 }, Hotkey { mods: 0x0A00, vk: 20 }, Hotkey { mods: 0x0A00, vk: 23 }];
+
+/// The clipboard history's shortcut: Option+Shift+V on a Mac. On Windows Win+Alt+V (Win+V is
+/// Windows' own history, Ctrl+Shift+V pastes plain text in many programs, and Ctrl+Alt is AltGr).
+#[cfg(windows)]
+pub const DEFAULT_HISTORY_HOTKEY: Hotkey = Hotkey { mods: 1 | 8, vk: 0x56 };
+#[cfg(target_os = "macos")]
+pub const DEFAULT_HISTORY_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 9 };
+
+/// All four shortcuts, in the order of the panel's actions: capture area, full screen, record
+/// video, clipboard history.
+pub fn hotkeys() -> [Hotkey; 4] {
+    let c = get();
+    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey]
+}
+
+/// Sets the shortcut of the panel's action `i` (as `hotkeys` counts them).
+pub fn set_hotkey(i: usize, h: Hotkey) {
+    update(|c| if i < 3 { c.hotkeys[i] = h } else { c.history_hotkey = h });
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -73,6 +95,7 @@ impl Default for Config {
             videos_dir: String::new(),
             last_rect: None,
             hotkeys: DEFAULT_HOTKEYS,
+            history_hotkey: DEFAULT_HISTORY_HOTKEY,
             theme: 0,
         }
     }

@@ -2,6 +2,7 @@
 //! that put these pictures on screen are the platform's (src/win, src/mac).
 
 pub mod devices;
+pub mod history;
 pub mod note;
 pub mod overlay;
 pub mod panel;

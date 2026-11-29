@@ -171,10 +171,10 @@ enum Act {
 
 fn set_key(h: config::Hotkey) {
     let Some(i) = CAPTURING.with(|c| c.take()) else { return };
-    let old = config::get().hotkeys[i];
-    config::update(|c| c.hotkeys[i] = h);
+    let old = config::hotkeys()[i];
+    config::set_hotkey(i, h);
     if !crate::register_hotkeys() {
-        config::update(|c| c.hotkeys[i] = old);
+        config::set_hotkey(i, old);
         crate::register_hotkeys();
         crate::notify("Skyshot", "That shortcut is already in use. The old one stays.");
     }
@@ -207,6 +207,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn click(item: Item) {
     unsafe {
         match item {
+            Item::Act(3) => {
+                close();
+                crate::open_history();
+            }
             Item::Act(i) => {
                 close();
                 Sleep(170); // let the panel leave the screen before it is captured

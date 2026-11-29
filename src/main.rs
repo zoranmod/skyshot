@@ -10,6 +10,7 @@
 mod config;
 mod draw;
 mod glass;
+mod history;
 mod icon;
 mod output;
 mod sync;
