@@ -83,6 +83,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-devices" => devices(path, s),
         "--selftest-history" => history(path, s),
         "--selftest-settings" => settings(path, s),
+        "--selftest-welcome" => welcome(path, s),
         "--selftest-keychain" => keychain(path),
         "--selftest-icon" => icon::selftest(path),
         "--make-iconset" => iconset(path),
@@ -304,6 +305,37 @@ fn settings(path: &str, s: f32) {
     let t0 = std::time::Instant::now();
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
     eprintln!("backdrop {pw} x {ph} px in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw(&mut layer, ww, wh, s, &view, bd.as_ref());
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// One step of the welcome over the made-up desktop: `SKYSHOT_WELCOME_PAGE` the step,
+/// `SKYSHOT_WELCOME_TIME` the moment of its illustration in seconds, `SKYSHOT_WELCOME_ACCESS`
+/// the three permissions as letters (N needs, G granted, R needs a restart),
+/// `SKYSHOT_WELCOME_WARN` the line about Screen Recording.
+fn welcome(path: &str, s: f32) {
+    use crate::ui::welcome::{draw, pages, Access, View, H, M, W};
+    let mut view = View::new();
+    view.page = std::env::var("SKYSHOT_WELCOME_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(pages().len() - 1);
+    view.dot = view.page as f32;
+    view.time = std::env::var("SKYSHOT_WELCOME_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(100.0);
+    if let Ok(a) = std::env::var("SKYSHOT_WELCOME_ACCESS") {
+        for (i, c) in a.chars().take(3).enumerate() {
+            view.access[i] = match c {
+                'G' => Access::Granted,
+                'R' => Access::NeedsRestart,
+                _ => Access::Needs,
+            };
+            view.pop[i] = if view.access[i] == Access::Needs { 0.0 } else { 1.0 };
+        }
+    }
+    view.warn = std::env::var_os("SKYSHOT_WELCOME_WARN").is_some();
+    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+    let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     draw(&mut layer, ww, wh, s, &view, bd.as_ref());
     over(&mut base, &layer);

@@ -108,7 +108,7 @@ pub fn is_open() -> bool {
 }
 
 /// Whether macOS is set to show less motion (Accessibility > Display > Reduce motion).
-fn reduce_motion() -> bool {
+pub fn reduce_motion() -> bool {
     unsafe {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, accessibilityDisplayShouldReduceMotion]
@@ -243,6 +243,11 @@ fn perform(act: Act) {
                     crate::register_hotkeys();
                 }
                 Item::OpenDevices => super::devices::open(),
+                Item::Welcome => {
+                    close();
+                    super::welcome::open(0);
+                    return;
+                }
                 Item::Link(i) => {
                     let _ = std::process::Command::new("/usr/bin/open").arg(LINKS[i].1).spawn();
                 }

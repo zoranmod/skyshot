@@ -28,9 +28,8 @@ const ROW: f32 = 42.0;
 const FOOT_Y: f32 = H - 54.0;
 const BTN_H: f32 = 32.0;
 
-/// Whether this system has the welcome window yet. TODO (Mac): switch on when src/mac has one
-/// (src/win/welcome.rs is the model); until then Settings > About does not offer it there.
-pub const HERE: bool = cfg!(windows);
+/// Whether this system has the welcome window (src/win/welcome.rs, src/mac/welcome.rs).
+pub const HERE: bool = true;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {

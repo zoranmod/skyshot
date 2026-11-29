@@ -12,6 +12,7 @@ pub mod rec;
 pub mod scroll;
 pub mod secret;
 pub mod settings;
+pub mod welcome;
 pub mod selftest;
 pub mod setup;
 pub mod surface;
@@ -88,6 +89,9 @@ pub enum Timer {
     /// The Settings window: a slow look at what changed, and its frames while something moves.
     Settings,
     SettingsFrame,
+    /// The welcome: a slow look at the permissions, and its frames while something moves.
+    Welcome,
+    WelcomeFrame,
 }
 
 define_class!(
@@ -144,6 +148,16 @@ define_class!(
         #[unsafe(method(historyTick:))]
         fn history_tick(&self, _t: Option<&AnyObject>) {
             history::tick();
+        }
+
+        #[unsafe(method(welcomeTick:))]
+        fn welcome_tick(&self, _t: Option<&AnyObject>) {
+            welcome::watch();
+        }
+
+        #[unsafe(method(welcomeFrame:))]
+        fn welcome_frame(&self, _t: Option<&AnyObject>) {
+            welcome::frame();
         }
 
         #[unsafe(method(settingsTick:))]
@@ -255,6 +269,17 @@ pub fn update_done(ok: bool) {
 
 /// Lets go of the single-instance lock, so that the new version can start while this one is
 /// still on its way out.
+/// Asks macOS for Accessibility (for scrolling capture): it puts Skyshot on that settings
+/// page's list, and the first time it shows its own question.
+pub fn ask_accessibility() {
+    unsafe {
+        let key = kAXTrustedCheckOptionPrompt as *const AnyObject;
+        let yes: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: true];
+        let opts: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionaryWithObject: &*yes, forKey: key];
+        AXIsProcessTrustedWithOptions(Retained::as_ptr(&opts) as Ref);
+    }
+}
+
 pub fn release_instance_lock() {
     LOCK.with(|l| *l.borrow_mut() = None);
 }
@@ -355,6 +380,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Devices => devices::event(ev),
         Kind::History => history::event(ev),
         Kind::Settings => settings::event(ev),
+        Kind::Welcome => welcome::event(ev),
     }
 }
 
@@ -384,6 +410,8 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Panel => sel!(panelTick:),
         Timer::Settings => sel!(settingsTick:),
         Timer::SettingsFrame => sel!(settingsFrame:),
+        Timer::Welcome => sel!(welcomeTick:),
+        Timer::WelcomeFrame => sel!(welcomeFrame:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -624,6 +652,11 @@ fn single_instance() -> bool {
 }
 
 pub fn run() {
+    // (a fresh copy asked by the welcome what it is allowed: it answers and leaves at once)
+    if std::env::args().nth(1).as_deref() == Some("--access-probe") {
+        welcome::access_probe();
+        return;
+    }
     // (first of all: even a test render of the panel asks sharing for its view, and sharing
     // keeps the name it sees first)
     name_this_mac();
@@ -678,8 +711,20 @@ pub fn start_in_place() {
     if args.len() == 3 && args[1] == "--after-install" {
         set_autostart(args[2] == "on");
     }
+    // The first start after a fresh install: the welcome (it has the permissions as a step of
+    // its own). `--welcome N` opens it on step N (after a restart for a permission).
+    let welcome_at = if args.len() == 3 && args[1] == "--welcome" {
+        args[2].parse().ok()
+    } else if crate::ui::welcome::HERE && config::fresh() {
+        Some(0)
+    } else {
+        None
+    };
+    if let Some(page) = welcome_at {
+        later(0.8, move || welcome::open(page));
+    }
     // The first run: macOS asks whether Skyshot may see the screen.
-    if !capture::allowed() {
+    if !capture::allowed() && welcome_at.is_none() {
         later(0.6, || {
             ensure_allowed();
         });
@@ -773,6 +818,42 @@ fn tests(args: &[String]) {
         }
         if let Some(dir) = test_env("SKYSHOT_LIVE_TEST") {
             live_test(std::path::PathBuf::from(dir));
+        }
+        // `SKYSHOT_WELCOME_TEST=1` (with `--welcome 0`): Next to the permissions step, Next,
+        // Back, "Try it now" and the capture closed, then the step it came back on; the log
+        // says each one (pictures are taken from outside).
+        if test_env("SKYSHOT_WELCOME_TEST").is_some() {
+            use crate::ui::welcome::Item as WItem;
+            let say = |what: &'static str| log(&format!("welcome test: {what}: {:?}", welcome::test_state()));
+            later(2.0, move || say("opened"));
+            later(2.5, move || {
+                welcome::test_click(WItem::Next);
+                welcome::test_click(WItem::Next);
+                say("two Next");
+            });
+            later(4.0, move || {
+                welcome::test_click(WItem::Next);
+                say("Next on the permissions step");
+            });
+            later(5.5, move || {
+                welcome::test_click(WItem::Back);
+                welcome::test_click(WItem::Back);
+                welcome::test_click(WItem::Back);
+                say("Back to the first step");
+            });
+            later(7.0, move || {
+                welcome::test_click(WItem::Try);
+                say("Try it now");
+            });
+            later(9.0, move || {
+                log(&format!("welcome test: overlay open: {}", overlay::is_open()));
+                overlay::test_close();
+            });
+            later(11.5, move || say("after the capture"));
+            later(13.0, move || {
+                welcome::test_click(WItem::Close);
+                log(&format!("welcome test: closed: {}", !welcome::is_open()));
+            });
         }
         // `SKYSHOT_SETTINGS_TEST=1`: opens the panel, its Settings button, goes to Capture,
         // turns the guide lines over, and closes (pictures are taken from outside).
