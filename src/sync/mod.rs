@@ -903,9 +903,9 @@ pub fn test_main() {
         persist(&i);
     }
     // (a file stands in for the clipboard: what arrives is appended to it)
-    if std::env::var_os("SKYSHOT_SYNC_CLIP").is_some() {
+    if crate::test_env("SKYSHOT_SYNC_CLIP").is_some() {
         on_clip(|t| {
-            if let Some(f) = std::env::var_os("SKYSHOT_SYNC_CLIP") {
+            if let Some(f) = crate::test_env("SKYSHOT_SYNC_CLIP") {
                 if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
                     let _ = writeln!(out, "{t}");
                 }

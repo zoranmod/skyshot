@@ -246,7 +246,7 @@ fn copy_whole(from: &std::path::Path, to: &std::path::Path) -> bool {
 
 fn chosen(dir: &str) -> Option<PathBuf> {
     // (the test runs keep their files out of the real folders: SKYSHOT_OUT_DIR)
-    if let Some(d) = std::env::var_os("SKYSHOT_OUT_DIR") {
+    if let Some(d) = crate::test_env("SKYSHOT_OUT_DIR") {
         return Some(PathBuf::from(d));
     }
     if dir.is_empty() {

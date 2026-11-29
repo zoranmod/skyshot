@@ -153,7 +153,7 @@ pub fn check(manual: bool) {
 /// One plain request for a public page: nothing about the user or this PC goes with it.
 /// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer.)
 fn ask() -> Option<Release> {
-    let url = std::env::var("SKYSHOT_UPDATE_URL").unwrap_or_else(|_| upd::LATEST.to_string());
+    let url = crate::test_env("SKYSHOT_UPDATE_URL").unwrap_or_else(|| upd::LATEST.to_string());
     let out = curl().args(["-fsSL", "--max-time", "15", "--max-filesize", "2000000", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).args(https_only(&url)).arg(&url).output().ok()?;
     if out.stdout.len() > 2_000_000 {
         return None;
@@ -450,7 +450,7 @@ fn fetch_and_run(release: &Release) -> bool {
         return false;
     }
     // (a test only says so; SKYSHOT_UPDATE_TEST=run starts it with a harmless render instead)
-    match std::env::var("SKYSHOT_UPDATE_TEST").ok().as_deref() {
+    match crate::test_env("SKYSHOT_UPDATE_TEST").as_deref() {
         Some("run") => {
             let replaced = std::fs::write(&file, b"MZ not the program").is_ok() || std::fs::remove_file(&file).is_ok();
             log(&format!("update: could be changed or deleted while held: {replaced}"));
@@ -494,7 +494,7 @@ pub fn finished(ok: bool) {
 /// For the tests: `SKYSHOT_UPDATE_ANSWER=update|later` answers the window by itself a moment
 /// after it opens (see `found`).
 pub fn test_answer() {
-    let Ok(answer) = std::env::var("SKYSHOT_UPDATE_ANSWER") else { return };
+    let Some(answer) = crate::test_env("SKYSHOT_UPDATE_ANSWER") else { return };
     if WIN.with(|c| c.borrow().as_ref().map(|w| w.view.page == Page::Offer).unwrap_or(false)) {
         perform(if answer == "later" { Act::Later } else { Act::Work });
     }

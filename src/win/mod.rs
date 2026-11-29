@@ -172,6 +172,21 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Test switches (SKYSHOT_UPDATE_URL and the like) count only in test mode, `SKYSHOT_TESTS=1`,
+/// as on a Mac: an ordinary Skyshot is not steered by what happens to be in its environment.
+pub fn test_mode() -> bool {
+    std::env::var_os("SKYSHOT_TESTS").is_some()
+}
+
+/// A test switch's value, in test mode only.
+pub fn test_env(name: &str) -> Option<String> {
+    if test_mode() {
+        std::env::var(name).ok()
+    } else {
+        None
+    }
+}
+
 pub fn tray_hwnd() -> HWND {
     TRAY.with(|t| t.get())
 }

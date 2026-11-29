@@ -37,7 +37,7 @@ pub fn parse(json: &str, asset: &str) -> Option<Release> {
     // Skyshot at its own made-up answer with SKYSHOT_UPDATE_URL may use a file on this disk.)
     // (exactly that release's file: the tag and the file's name, nothing else on the way)
     let own = numbers(&version).is_some() && url == format!("https://github.com/zoranmod/skyshot/releases/download/v{version}/{asset}");
-    let test = std::env::var_os("SKYSHOT_UPDATE_URL").is_some() && url.starts_with("file://");
+    let test = crate::test_env("SKYSHOT_UPDATE_URL").is_some() && url.starts_with("file://");
     (own || test).then_some(Release { version, url, digest })
 }
 
