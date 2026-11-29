@@ -32,6 +32,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RESULT: std::sync::Mutex<Option<Done>> = std::sync::Mutex::new(None);
 /// Whether the last capture ended at the height limit instead of at the end of the page.
 static CUT: AtomicBool = AtomicBool::new(false);
+/// Whether it stopped before the end because a step could not be lined up with the last one
+/// (a page that changes as it scrolls), or after the most steps.
+static PART: AtomicBool = AtomicBool::new(false);
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
@@ -53,6 +56,8 @@ pub fn start(l: i32, t: i32, r: i32, b: i32) {
     if ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
+    CUT.store(false, Ordering::SeqCst);
+    PART.store(false, Ordering::SeqCst);
     crate::notify("Scrolling down the page", "Press Esc to stop early.");
     let tray = crate::tray_hwnd() as isize;
     let scale = crate::scale_at(l + w / 2, t + h / 2);
@@ -84,17 +89,28 @@ pub fn finished() {
         crate::notify("Skyshot", "The page could not be captured.");
         return;
     };
-    output::copy_with_png(crate::tray_hwnd(), &img, png.as_deref());
+    let copied = output::copy_with_png(crate::tray_hwnd(), &img, png.as_deref());
     drop(img);
     let Some(path) = output::target(false, "Screenshot", "png", 0) else {
-        // (the save dialog was cancelled: the page is still on the clipboard)
-        crate::notify("Page copied", "");
+        // (the save dialog was cancelled: the page is still on the clipboard, if it got there)
+        if copied {
+            crate::notify("Page copied", "");
+        }
         return;
     };
     let ok = png.map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
     if ok {
         // (a page taller than the limit is cut there: say so, or it looks like a fault)
-        let title = if CUT.swap(false, Ordering::SeqCst) { "Saved up to the height limit" } else { "Page saved and copied" };
+        let part = PART.swap(false, Ordering::SeqCst);
+        let title = if CUT.swap(false, Ordering::SeqCst) {
+            "Saved up to the height limit"
+        } else if part {
+            "Saved part of the page"
+        } else if copied {
+            "Page saved and copied"
+        } else {
+            "Page saved"
+        };
         crate::notify(title, &path.to_string_lossy());
     } else {
         crate::notify("Skyshot", "The page was copied, but could not be saved.");
@@ -186,7 +202,12 @@ fn run(l: i32, t: i32, w: i32, h: i32, scale: f32) -> Option<Image> {
     let mut still: (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
     let mut last_at = 0usize;
 
-    for i in 0..MAX_STEPS {
+    for i in 0..=MAX_STEPS {
+        if i == MAX_STEPS {
+            log("scroll: the most steps were taken: stopped");
+            PART.store(true, Ordering::SeqCst);
+            break;
+        }
         if esc_down() {
             log("scroll: stopped by Esc");
             break;
@@ -219,7 +240,11 @@ fn run(l: i32, t: i32, w: i32, h: i32, scale: f32) -> Option<Image> {
             "scroll: {notches} notch(es), picture {wu}x{hu}, bottom {bottom} px, expected {near} px, content moved {moved:?} px ({:.0} ms)",
             t_step.elapsed().as_secs_f64() * 1000.0
         ));
-        let Some(d) = moved else { break };
+        let Some(d) = moved else {
+            log("scroll: this step could not be lined up with the last one: stopped");
+            PART.store(true, Ordering::SeqCst);
+            break;
+        };
         // The last d rows of the new picture (above its bottom edge) are new. What stands
         // still at their sides was already shown at the top: there it is left plain.
         let content = hu - bottom;

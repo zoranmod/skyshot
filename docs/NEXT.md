@@ -108,10 +108,10 @@ zaključan fajl), istorija koja se osvježava dok je otvorena. Isprobano s Zoran
 veza i kopiranje u oba smjera, pravo ažuriranje 1.3.0 → 1.4.0.
 
 Iz pregleda koda (Codex) na Windowsu je ostalo otvoreno:
+- tačka 25 je urađena i na Windowsu ("Saved part of the page"; "copied" samo kad je stvarno
+  kopirano)
 - tačka 19: Windows overlay vraća pogrešno dug pristup memoriji prozora (rizik teoretski,
   nijedan postojeći put ga ne koristi; veća promjena koda)
-- tačka 25 na Windowsu: kod skrolajućeg snimka nema poruke "Saved part of the page" kad se
-  stane jer se stranica nije dala poravnati (Mac je ima); mala izmjena, uraditi prije 1.5.0
 - tačka 11: kad se tekst kopira na dva računara u istom trenutku, mogu završiti s različitim
   sadržajem (nema dogovorenog redoslijeda); prihvaćeno ograničenje
 - tačka 16 djelimično: instalater zaustavlja pokrenuti Skyshot silom; ako baš tada snima,
