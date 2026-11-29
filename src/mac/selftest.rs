@@ -16,6 +16,18 @@ fn scale() -> f32 {
 
 /// A made-up desktop: a soft gradient, a light window with lines of "text", a dark window.
 fn desktop(w: i32, h: i32, s: f32) -> Vec<u8> {
+    // (`SKYSHOT_SELFTEST_BACK=file.png`: a real picture behind the window instead, its top-left
+    // part, to see the glass over busy content)
+    if let Some(img) = std::env::var("SKYSHOT_SELFTEST_BACK").ok().and_then(|p| std::fs::read(p).ok()).and_then(|d| crate::output::decode_png(&d)) {
+        if img.w as i32 >= w && img.h as i32 >= h {
+            let mut px = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h as usize {
+                let row = y * img.w as usize * 4;
+                px.extend_from_slice(&img.px[row..row + w as usize * 4]);
+            }
+            return px;
+        }
+    }
     let mut px = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
@@ -289,7 +301,9 @@ fn settings(path: &str, s: f32) {
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
+    let t0 = std::time::Instant::now();
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    eprintln!("backdrop {pw} x {ph} px in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     draw(&mut layer, ww, wh, s, &view, bd.as_ref());
     over(&mut base, &layer);
