@@ -175,7 +175,8 @@ fn click(item: Item) {
             close();
             super::quit();
         }
-        Item::Install | Item::Uninstall => {}
+        // TODO (Mac): the Devices window (see src/win/devices.rs); the row is not shown yet.
+        Item::Install | Item::Uninstall | Item::Devices => {}
         Item::Key(i) => {
             // The hotkeys are off while waiting, so the keys reach this panel.
             end_capture();

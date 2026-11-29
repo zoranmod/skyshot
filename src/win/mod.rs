@@ -1,6 +1,7 @@
 //! Skyshot on Windows: the tray icon, the global hotkeys, and what they start.
 
 pub mod capture;
+pub mod devices;
 pub mod files;
 pub mod flyout;
 pub mod layer;
@@ -374,6 +375,21 @@ pub fn run() {
             setupwin::selftest(&args[2]);
             return;
         }
+        // `skyshot --devices`: only the Devices window, for tests (with SKYSHOT_CONFIG_DIR).
+        if args.len() == 2 && args[1] == "--devices" {
+            devices::open();
+            let mut msg: MSG = zeroed();
+            while devices::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            crate::sync::stop();
+            return;
+        }
+        if args.len() == 3 && args[1] == "--selftest-devices" {
+            devices::selftest(&args[2]);
+            return;
+        }
         if args.len() == 3 && args[1] == "--make-ico" {
             icon::make_ico(&args[2]);
             return;
@@ -432,6 +448,10 @@ pub fn run() {
             add_icon();
 
             update::start();
+            // Sharing between computers runs whenever this one is in a group.
+            if crate::sync::view().in_group {
+                crate::sync::start();
+            }
             if !register_hotkeys() {
                 notify(
                     "A shortcut is taken",

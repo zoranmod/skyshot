@@ -1,0 +1,356 @@
+//! The Devices window on Windows. What it shows is the shared ui/devices.rs; what it does is
+//! src/sync. Here: the window, the mouse and keys, and joining on a thread of its own.
+
+use crate::glass::{self, Layer};
+use crate::ui::devices::{draw, items, Item, Page, View, H, HEAD, M, W};
+use crate::{capture, sync, wide};
+use std::cell::RefCell;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+use std::sync::Once;
+use std::time::Instant;
+use tiny_skia::Pixmap;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Joining is over; wParam is 1 when it worked, lParam a boxed message.
+const WM_JOINED: u32 = WM_APP + 1;
+/// The timer that keeps the window current (computers, the code's time, the bar).
+const T_TICK: usize = 1;
+
+struct Win {
+    hwnd: HWND,
+    layer: Layer,
+    bd: Option<Pixmap>,
+    s: f32,
+    x: i32,
+    y: i32,
+    view: View,
+    started: Instant,
+    tracking: bool,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+}
+
+impl Win {
+    fn render(&mut self) {
+        self.view.sync = sync::view();
+        let (lw, lh) = (self.layer.w, self.layer.h);
+        draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
+        self.layer.present(self.hwnd, self.x, self.y, 255);
+    }
+
+    fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
+        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
+        items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+
+    fn go(&mut self, page: Page) {
+        self.view.page = page;
+        self.view.hover = None;
+        self.render();
+    }
+}
+
+pub fn is_open() -> bool {
+    WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Opens the window in the middle of the screen the pointer is on.
+pub fn open() {
+    if is_open() {
+        return;
+    }
+    // (sharing runs whenever this computer is in a group; opening the window starts it too)
+    sync::start();
+    unsafe {
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let wa = mi.rcWork;
+        let s = crate::scale_at((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
+        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+        let (x, y) = ((wa.left + wa.right - ww) / 2, (wa.top + wa.bottom - wh) / 2);
+        let bd = capture::capture_rect(x + m, y + m, pw, ph, false).and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
+
+        let hinst = GetModuleHandleW(null_mut());
+        let class = wide("SkyshotDevices");
+        static REG: Once = Once::new();
+        REG.call_once(|| {
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+            wc.hIcon = LoadIconW(hinst, 1 as *const u16);
+            RegisterClassW(&wc);
+        });
+        let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Devices").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
+        let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
+        let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), error: String::new(), phase: 0.0 };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false };
+        w.render();
+        WIN.with(|c| *c.borrow_mut() = Some(w));
+        SetTimer(hwnd, T_TICK, 500, None);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+fn close() {
+    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        if w.view.page == Page::Code {
+            sync::close_pairing();
+        }
+        unsafe {
+            KillTimer(w.hwnd, T_TICK);
+            DestroyWindow(w.hwnd);
+        }
+    }
+}
+
+/// Digits on the clipboard (a code copied from a message), at most six.
+fn clipboard_digits() -> String {
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return String::new();
+        }
+        let h = GetClipboardData(13 /* CF_UNICODETEXT */);
+        let mut out = String::new();
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let mut n = 0;
+                while *p.add(n) != 0 && n < 4096 {
+                    n += 1;
+                }
+                out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n)).chars().filter(|c| c.is_ascii_digit()).take(6).collect();
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+/// What a click or a key asks for; done after the window's state is let go.
+enum Act {
+    None,
+    Close,
+    Join(String),
+}
+
+fn click(w: &mut Win, item: Item) -> Act {
+    match (item, w.view.page) {
+        (Item::Close, _) => return Act::Close,
+        (Item::Primary, Page::Main) => {
+            if sync::open_pairing().is_some() {
+                w.go(Page::Code);
+            } else {
+                w.render();
+            }
+        }
+        (Item::Primary, Page::Code) => {
+            sync::close_pairing();
+            w.go(Page::Main);
+        }
+        (Item::Primary, Page::Join) if w.view.typed.len() == 6 => {
+            w.view.error.clear();
+            w.started = Instant::now();
+            w.go(Page::Joining);
+            return Act::Join(w.view.typed.clone());
+        }
+        (Item::Secondary, Page::Main) if w.view.sync.in_group => {
+            sync::leave();
+            w.render();
+        }
+        (Item::Secondary, Page::Main) => {
+            w.view.typed.clear();
+            w.view.error.clear();
+            w.go(Page::Join);
+        }
+        (Item::Secondary, Page::Join) => w.go(Page::Main),
+        _ => {}
+    }
+    Act::None
+}
+
+fn perform(act: Act) {
+    match act {
+        Act::None => {}
+        Act::Close => close(),
+        Act::Join(code) => {
+            let Some(hwnd) = WIN.with(|c| c.borrow().as_ref().map(|w| w.hwnd as isize)) else { return };
+            std::thread::spawn(move || {
+                let r = sync::join(&code);
+                let (ok, text) = match r {
+                    Ok(n) => (1usize, format!("Joined the group through {n}")),
+                    Err(e) => (0, e),
+                };
+                let ptr = Box::into_raw(Box::new(text)) as isize;
+                unsafe {
+                    PostMessageW(hwnd as HWND, WM_JOINED, ok, ptr);
+                }
+            });
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+    let act = WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return None };
+        let w = g.as_mut().filter(|w| w.hwnd == hwnd)?;
+        match msg {
+            WM_MOUSEMOVE => {
+                if !w.tracking {
+                    let mut t: TRACKMOUSEEVENT = zeroed();
+                    t.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+                    t.dwFlags = TME_LEAVE;
+                    t.hwndTrack = hwnd;
+                    TrackMouseEvent(&mut t);
+                    w.tracking = true;
+                }
+                let h = w.item_at(mx, my);
+                if h != w.view.hover {
+                    w.view.hover = h;
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            WM_MOUSELEAVE => {
+                w.tracking = false;
+                if w.view.hover.take().is_some() {
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
+                SetCursor(LoadCursorW(null_mut(), if w.view.hover.is_some() { IDC_HAND } else { IDC_ARROW }));
+                Some(Act::None)
+            }
+            WM_LBUTTONUP => Some(w.item_at(mx, my).map(|i| click(w, i)).unwrap_or(Act::None)),
+            // Typing the code: digits, Backspace, Ctrl+V; Enter joins; Esc goes back or closes.
+            WM_CHAR if w.view.page == Page::Join => {
+                let c = char::from_u32(wp as u32).unwrap_or('\0');
+                if c.is_ascii_digit() && w.view.typed.len() < 6 {
+                    w.view.typed.push(c);
+                    w.view.error.clear();
+                } else if c == '\u{8}' {
+                    w.view.typed.pop();
+                } else if c == '\u{16}' {
+                    w.view.typed = clipboard_digits();
+                }
+                w.render();
+                Some(Act::None)
+            }
+            WM_KEYDOWN if w.view.page != Page::Joining => match wp as u16 {
+                VK_RETURN => Some(click(w, Item::Primary)),
+                VK_ESCAPE if w.view.page == Page::Main => Some(Act::Close),
+                VK_ESCAPE => Some(click(w, if w.view.page == Page::Code { Item::Primary } else { Item::Secondary })),
+                _ => Some(Act::None),
+            },
+            WM_MOVE => {
+                (w.x, w.y) = (mx, my);
+                Some(Act::None)
+            }
+            WM_TIMER => {
+                w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                // (the code ran out, or someone joined with it: back to the list)
+                if w.view.page == Page::Code && sync::view().code.is_none() {
+                    w.view.page = Page::Main;
+                }
+                w.render();
+                Some(Act::None)
+            }
+            WM_JOINED => {
+                let text = *Box::from_raw(lp as *mut String);
+                if wp == 1 {
+                    w.view.page = Page::Main;
+                } else {
+                    w.view.page = Page::Join;
+                    w.view.error = text;
+                }
+                w.render();
+                Some(Act::None)
+            }
+            WM_CLOSE => Some(Act::Close),
+            _ => None,
+        }
+    });
+    match act {
+        Some(a) => {
+            perform(a);
+            0
+        }
+        None => {
+            if msg == WM_NCHITTEST {
+                let top = WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.x, w.y, w.s))));
+                if let Some((wx, wy, s)) = top {
+                    let (x, y) = ((mx - wx) as f32 / s - M, (my - wy) as f32 / s - M);
+                    // (the × is a button, not part of the header)
+                    if y < HEAD && x < W - 60.0 {
+                        return HTCAPTION as LRESULT;
+                    }
+                }
+                return HTCLIENT as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+/// Renders one page of the window to a PNG without showing it (`skyshot --selftest-devices
+/// file.png`; `SKYSHOT_DEVICES_PAGE`: 0 outside a group, 1 a group, 2 the code, 3 joining with
+/// a wrong code typed, 4 joining under way).
+pub fn selftest(path: &str) {
+    use crate::sync::{PeerView, View as Sync};
+    let n: u32 = std::env::var("SKYSHOT_DEVICES_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let peers = vec![PeerView { name: "MacBook".into(), connected: true }, PeerView { name: "OFFICE-PC".into(), connected: false }];
+    let sync = Sync {
+        running: true,
+        name: "DESKTOP-ZORAN".into(),
+        in_group: n != 0 && n != 3 && n != 4,
+        code: if n == 2 { Some(("482915".into(), 104)) } else { None },
+        peers: if n == 1 { peers } else { vec![] },
+        note: if n == 1 { "Joined through OFFICE-PC, a very long name".into() } else { String::new() },
+    };
+    let (page, typed, error) = match n {
+        2 => (Page::Code, "", ""),
+        3 => (Page::Join, "48291", "The code was not accepted"),
+        4 => (Page::Joining, "482915", ""),
+        _ => (Page::Main, "", ""),
+    };
+    let view = View { page, hover: None, sync, typed: typed.into(), error: error.into(), phase: 0.3 };
+    unsafe {
+        let s = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0;
+        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+        let Some(shot) = capture::capture_rect(300, 200, ww, wh, false) else { return };
+        let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
+        let Some(mut layer) = Layer::new(ww, wh) else { return };
+        draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
+        let mut px = shot.px.clone();
+        for (d, sp) in px.chunks_exact_mut(4).zip(layer.bytes().chunks_exact(4)) {
+            let inv = 255 - sp[3] as u32;
+            for i in 0..3 {
+                d[i] = (sp[i] as u32 + d[i] as u32 * inv / 255).min(255) as u8;
+            }
+        }
+        let img = crate::output::Image { w: ww as u32, h: wh as u32, px };
+        if let Some(d) = crate::output::encode_png(&img) {
+            let _ = std::fs::write(path, d);
+        }
+    }
+}

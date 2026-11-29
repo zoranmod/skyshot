@@ -260,6 +260,10 @@ fn click(item: Item) {
                 let d = wide(&folder(i).to_string_lossy());
                 ShellExecuteW(null_mut(), wide("open").as_ptr(), d.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
             }
+            Item::Devices => {
+                close();
+                super::devices::open();
+            }
             Item::Change(i) => {
                 close();
                 let title = if i == 0 { "Folder for screenshots" } else { "Folder for recordings" };

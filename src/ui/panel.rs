@@ -51,6 +51,9 @@ pub const TOGGLES: [&str; 6] = [
 ];
 /// Which of the switches is "Check for updates".
 pub const UPDATES: usize = 4;
+/// The Devices row under the folders (sharing between computers). Only where the system has
+/// the Devices window: TODO (Mac): switch on when src/mac has one.
+pub const DEVICES_ROW: bool = cfg!(windows);
 pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
 pub const FOLD_H: f32 = 48.0;
 pub const THEMES: [&str; 3] = ["Dark", "Light", "OLED"];
@@ -69,6 +72,8 @@ pub enum Item {
     Theme(usize),
     /// The "Check now" chip on the "Check for updates" row: looks for a newer version at once.
     CheckNow,
+    /// The Devices row: opens the Devices window.
+    Devices,
     Install,
     Uninstall,
     Quit,
@@ -112,6 +117,11 @@ pub fn fit(path: &str, max: f32, s: f32) -> String {
     String::new()
 }
 
+/// How many rows the card under the switches has: the folders, and Devices where it is.
+fn rows_below() -> usize {
+    FOLDERS.len() + DEVICES_ROW as usize
+}
+
 /// Every clickable row as (item, [x, y, w, h]) in panel coordinates, and the panel's height.
 pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
     let mut v = Vec::new();
@@ -142,7 +152,10 @@ pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
         v.push((Item::Change(i), [W - P - 10.0 - 68.0, y + i as f32 * FOLD_H + 11.0, 68.0, 26.0]));
         v.push((Item::Folder(i), [P, y + i as f32 * FOLD_H, W - 2.0 * P, FOLD_H]));
     }
-    y += FOLDERS.len() as f32 * FOLD_H + P;
+    if DEVICES_ROW {
+        v.push((Item::Devices, [P, y + FOLDERS.len() as f32 * FOLD_H, W - 2.0 * P, FOLD_H]));
+    }
+    y += rows_below() as f32 * FOLD_H + P;
     v.push((Item::Quit, [W - P - 78.0, y + 10.0, 78.0, 32.0]));
     // (a Mac app is dragged into Applications: there is nothing to install or remove)
     #[cfg(windows)]
@@ -179,6 +192,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
     buf.fill(0);
     let path_w = W - 2.0 * P - 52.0 - 68.0 - 26.0;
     let paths: Vec<String> = (0..FOLDERS.len()).map(|i| fit(&folder(i).to_string_lossy(), path_w, s)).collect();
+    let devices_line = if DEVICES_ROW { fit_end(&crate::ui::devices::summary(&crate::sync::view()), path_w, Font::Small, s) } else { String::new() };
     // An action's title and description stop 8 units short of its shortcut chip, however
     // long the shortcut is.
     let act_text: Vec<(String, String)> = (0..ACTS.len())
@@ -238,7 +252,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
         let y_fold = y_tog + (TOGGLES.len() + 1) as f32 * TOG_H + GAP;
         card(&mut pm, y_act, ACTS.len() as f32 * ACT_H);
         card(&mut pm, y_tog, (TOGGLES.len() + 1) as f32 * TOG_H);
-        card(&mut pm, y_fold, FOLDERS.len() as f32 * FOLD_H);
+        card(&mut pm, y_fold, rows_below() as f32 * FOLD_H);
         // The theme row: its label, and the track the three segments lie on.
         let y_theme = y_tog + TOGGLES.len() as f32 * TOG_H;
         labels.push(("Theme", P + 12.0, y_theme + (TOG_H - th(Font::Body)) / 2.0, Font::Body, soft()));
@@ -249,14 +263,14 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
         for i in 1..=TOGGLES.len() {
             fill_rect(&mut pm, u(P + 12.0), u(y_tog + i as f32 * TOG_H).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(16));
         }
-        for i in 1..FOLDERS.len() {
+        for i in 1..rows_below() {
             fill_rect(&mut pm, u(P + 52.0), u(y_fold + i as f32 * FOLD_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
         }
 
         for (item, r) in &items {
             let [x, y, w, h] = *r;
             let hot = hover == Some(*item);
-            if hot && matches!(item, Item::Act(_) | Item::Toggle(_) | Item::Folder(_)) {
+            if hot && matches!(item, Item::Act(_) | Item::Toggle(_) | Item::Folder(_) | Item::Devices) {
                 fill_rrect(&mut pm, u(x + 2.0), u(y + 2.0), (w - 4.0) * s, (h - 4.0) * s, 8.0 * s, layer(), la(20));
             }
             match item {
@@ -322,6 +336,16 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     draw_icon(&mut pm, icon, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
                     labels.push((title, x + 52.0, y + 7.0, Font::Body, soft()));
                     labels.push((paths[*i].as_str(), x + 52.0, y + 26.0, Font::Small, if hot { muted_hot() } else { muted() }));
+                }
+                Item::Devices => {
+                    draw_icon(&mut pm, Icon::Monitor, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
+                    labels.push(("Devices", x + 52.0, y + 7.0, Font::Body, soft()));
+                    labels.push((devices_line.as_str(), x + 52.0, y + 26.0, Font::Small, if hot { muted_hot() } else { muted() }));
+                    // (a chip that says what a click does, as the folders' Change)
+                    let (bw, bx, by) = (68.0, x + w - 10.0 - 68.0, y + 11.0);
+                    fill_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    stroke_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, 1.0, layer(), la(22));
+                    labels.push(("Open", bx + (bw - tw("Open", Font::Small)) / 2.0, by + (26.0 - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::CheckNow => {
                     // A quiet chip, as the shortcuts': a click looks for a newer version now.

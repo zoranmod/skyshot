@@ -547,7 +547,7 @@ fn pair_answer(mut s: TcpStream) -> Result<(), String> {
     let k = state.finish(&theirs).map_err(|_| "a broken joining message".to_string())?;
     let confirm = read_frame(&mut s).map_err(e)?;
     if !same(&confirm, &hmac(&k, &[b"joiner"])) {
-        note("A wrong code was typed on another computer");
+        note("A wrong code was typed");
         return Err("wrong code".into());
     }
     write_frame(&mut s, &hmac(&k, &[b"member"])).map_err(e)?;
@@ -558,7 +558,7 @@ fn pair_answer(mut s: TcpStream) -> Result<(), String> {
     payload.extend_from_slice(name.as_bytes());
     let mut sealer = Sealer::new(&hkdf(&k, b"", b"skyshot pair seal"));
     write_frame(&mut s, &sealer.seal(&payload)).map_err(e)?;
-    note("A computer joined the group");
+    note("A computer joined");
     Ok(())
 }
 
@@ -591,7 +591,7 @@ pub fn join(code: &str) -> Result<String, String> {
     for (_, addr) in found {
         match pair_ask(addr, &code) {
             Ok(name) => {
-                note(&format!("Joined the group through {name}"));
+                note(&format!("Joined through {name}"));
                 return Ok(name);
             }
             Err(e) => {

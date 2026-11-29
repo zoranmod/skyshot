@@ -1,7 +1,9 @@
 # Skyshot devices: clipboard and screenshots shared between computers
 
 Status: design, agreed with the owner on 29 Nov 2026, with the Mac session's notes added the
-same day (section "System notes"). Nothing of it is built yet.
+same day (section "System notes"). Phase 1 is built on Windows (29 Nov 2026): four instances on
+one computer form a group, a wrong code is refused, and they find each other again after a
+restart; the Devices window joined a group for real. The Mac side of phase 1 is to come.
 
 ## What the owner asked for
 
@@ -153,8 +155,7 @@ thread. A system that has not written them yet has stubs, so it still builds.
 | The window, the panel row, waking the main thread | `src/win`, `src/mac` | own |
 
 New crates: `spake2`, `chacha20poly1305`, `hkdf`, `sha2`, `hmac`, `getrandom` (all RustCrypto,
-no C code). Expect the program to grow by a few hundred kilobytes; measure it and write the
-number here.
+no C code). Measured: the Windows program grew from 1.15 MB to 1.36 MB with phase 1.
 
 ## System notes
 
