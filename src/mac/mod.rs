@@ -447,11 +447,17 @@ pub fn run() {
                 ensure_allowed();
             });
         }
-        // `SKYSHOT_SCROLL_TEST=Safari`: a scrolling capture of the page in that app's window.
+        // `SKYSHOT_SCROLL_TEST=Safari SKYSHOT_SCROLL_TITLE=words`: a scrolling capture of that
+        // app's window with those words in its title (the test's own page, nobody else's).
         if let Some(owner) = std::env::var("SKYSHOT_SCROLL_TEST").ok() {
             later(1.0, move || {
-                let win = overlay::test_window_of(&owner);
-                log(&format!("scroll test; accessibility: {}; window of {owner}: {win:?}", unsafe { AXIsProcessTrusted() }));
+                let title = std::env::var("SKYSHOT_SCROLL_TITLE").unwrap_or_default();
+                if title.is_empty() {
+                    log("scroll test: SKYSHOT_SCROLL_TITLE is needed (the title of the test's own window)");
+                    return;
+                }
+                let win = overlay::test_window_of(&owner, &title);
+                log(&format!("scroll test; accessibility: {}; window of {owner}: {win:?}", AXIsProcessTrusted()));
                 if let Some((x, y, w, h)) = win {
                     let k = capture::screen_at(x + w / 2.0, y + h / 2.0).map(|s| s.scale).unwrap_or(2.0);
                     if std::env::var_os("SKYSHOT_SCROLL_TOP").is_some() {

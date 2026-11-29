@@ -352,9 +352,10 @@ pub fn test_close() {
     perform(Action::Close);
 }
 
-/// For the scroll test: the frontmost ordinary window of the app called `owner`, in points
-/// on the screen (x, y, w, h).
-pub fn test_window_of(owner: &str) -> Option<(f64, f64, f64, f64)> {
+/// For the scroll test: the window of the app called `owner` whose title has `title` in it
+/// (the test's own page: never just whatever window is in front), in points on the screen
+/// (x, y, w, h).
+pub fn test_window_of(owner: &str, title: &str) -> Option<(f64, f64, f64, f64)> {
     unsafe {
         let list = CGWindowListCopyWindowInfo(1 | 16, 0);
         if list.is_null() {
@@ -371,6 +372,10 @@ pub fn test_window_of(owner: &str) -> Option<(f64, f64, f64, f64)> {
             }
             let mut rc = NSRect::ZERO;
             let b = CFDictionaryGetValue(d, kCGWindowBounds);
+            let wname = CFDictionaryGetValue(d, kCGWindowName) as *const objc2_foundation::NSString;
+            if wname.is_null() || !(*wname).to_string().contains(title) {
+                continue;
+            }
             if (*name).to_string() == owner && !b.is_null() && CGRectMakeWithDictionaryRepresentation(b, &mut rc) && rc.size.height > 200.0 {
                 found = Some((rc.origin.x, rc.origin.y, rc.size.width, rc.size.height));
                 break;

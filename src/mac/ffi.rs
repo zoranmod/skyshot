@@ -116,6 +116,7 @@ extern "C" {
     pub static kCGWindowLayer: Ref;
     pub static kCGWindowOwnerPID: Ref;
     pub static kCGWindowOwnerName: Ref;
+    pub static kCGWindowName: Ref;
     pub static kCGWindowAlpha: Ref;
     pub static kCGWindowNumber: Ref;
     pub fn CGRectMakeWithDictionaryRepresentation(d: Ref, r: *mut NSRect) -> bool;

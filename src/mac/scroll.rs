@@ -9,7 +9,7 @@
 use super::capture::capture_points;
 use super::ffi::*;
 use crate::output::{self, Image};
-use crate::ui::stitch::{clear_sides, row_bands, settled, shift_bands, still_bottom};
+use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, shift_bands, still_bottom, still_sides};
 use objc2_foundation::NSPoint;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -176,6 +176,13 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
     let mut prev_bands = row_bands(&prev, wu, hu);
     // (a scroll bar is at most this wide)
     let gap = (18.0 * scale) as usize;
+    // How wide the still sides were in the last step, the width they had in most steps, the
+    // last picture in which each stood still, and where the rows of the last step begin.
+    let mut sides = (0usize, 0usize);
+    let mut steady = (0usize, 0usize);
+    let mut seen: (std::collections::HashMap<usize, u32>, std::collections::HashMap<usize, u32>) = Default::default();
+    let mut still: (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+    let mut last_at = 0usize;
 
     for i in 0..MAX_STEPS {
         if esc_down() {
@@ -206,6 +213,7 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
         if i == 0 {
             bottom = bottom.max(still_bottom(&prev_bands, &cur_bands).min(hu / 3));
             out = prev[..(hu - bottom) * row].to_vec();
+            last_at = out.len();
         }
         let moved = shift_bands(&prev_bands, &cur_bands, bottom, (by as f64 * scale).round() as usize);
         super::log(&format!("scroll: step by {by} pt, picture {wu}x{hu}, bottom {bottom} px, content moved {moved:?} px ({:.0} ms to scroll and settle, {:.0} ms in all)", t_shot.as_secs_f64() * 1000.0, t_step.elapsed().as_secs_f64() * 1000.0));
@@ -222,7 +230,45 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
         let content = hu - bottom;
         let at = out.len();
         out.extend_from_slice(&cur[(content - d) * row..content * row]);
-        clear_sides(&prev, &cur, &mut out[at..], wu, content, gap);
+        let (left, right) = still_sides(&prev, &cur, wu, content, gap);
+        paint_sides(&cur, &mut out[at..], wu, content, left, right);
+        // A sidebar that only comes to rest after the first steps (it scrolls with the page
+        // until it sticks) was caught on its way by the step before, and would show a second
+        // time there. Now that it stands still, it is left plain in those rows too.
+        if left > sides.0 || right > sides.1 {
+            paint_sides(&cur, &mut out[last_at..at], wu, content, left.max(sides.0), right.max(sides.1));
+        }
+        // And one that stood still and now leaves (pushed up at the end of the page) is not
+        // shown again on its way out.
+        match &still.0 {
+            Some(pic) if left + 2 < steady.0 => clear_leaving_side(pic, &cur, &mut out[at..], wu, content, d, left, steady.0),
+            _ => {}
+        }
+        match &still.1 {
+            Some(pic) if right + 2 < steady.1 => clear_leaving_side(pic, &cur, &mut out[at..], wu, content, d, wu - steady.1, wu - right),
+            _ => {}
+        }
+        super::log(&format!("scroll: still sides {left} and {right} px (settled at {} and {})", steady.0, steady.1));
+        // (the width a side had in most steps: here and there a step finds a wider one by
+        // chance, where the page beside it was blank)
+        for (width, seen, usual) in [(left, &mut seen.0, &mut steady.0), (right, &mut seen.1, &mut steady.1)] {
+            if width > 0 {
+                *seen.entry(width / 4).or_insert(0u32) += 1;
+                let most = seen.iter().max_by_key(|(k, n)| (**n, **k)).map(|(k, _)| *k).unwrap_or(0);
+                if most == width / 4 {
+                    *usual = width;
+                }
+            }
+        }
+        // (the last picture in which each side stood still at its usual width)
+        if left > 0 && left + 2 >= steady.0 {
+            still.0 = Some(cur.clone());
+        }
+        if right > 0 && right + 2 >= steady.1 {
+            still.1 = Some(cur.clone());
+        }
+        sides = (left, right);
+        last_at = at;
         prev = cur;
         prev_bands = cur_bands;
     }
