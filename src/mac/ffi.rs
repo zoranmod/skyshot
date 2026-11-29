@@ -178,9 +178,28 @@ extern "C" {
 }
 
 /// sRGB: the colour space every buffer of Skyshot is in.
+/// (made once for the whole program, whichever thread asks first; it lives as long as Skyshot)
 pub fn srgb() -> Ref {
-    thread_local! {
-        static SPACE: Ref = unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) };
+    static SPACE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SPACE.get_or_init(|| unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) as usize }) as Ref
+}
+
+/// A Core Foundation object that this code holds one reference to: released when dropped, on
+/// whichever thread that happens, so that none is lost on an early return or a timeout.
+pub struct Owned(pub Ref);
+unsafe impl Send for Owned {}
+
+impl Owned {
+    /// Takes a reference of its own to an object that is only lent.
+    pub fn retain(r: Ref) -> Option<Owned> {
+        (!r.is_null()).then(|| Owned(unsafe { CFRetain(r) }))
     }
-    SPACE.with(|s| *s)
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) }
+        }
+    }
 }

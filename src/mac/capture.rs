@@ -87,29 +87,29 @@ pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let (tx, rx) = mpsc::channel::<usize>();
+    let (tx, rx) = mpsc::channel::<Option<Owned>>();
     let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
-        // (the picture is only lent for the length of this call: keep it)
-        let kept = if image.is_null() { 0 } else { unsafe { CFRetain(image) as usize } };
-        let _ = tx.send(kept);
+        // (the picture is only lent for the length of this call: keep it; when nobody waits
+        // for it any more, the send fails and it is let go)
+        let _ = tx.send(Owned::retain(image as Ref));
     });
     let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
     unsafe {
         let _: () = msg_send![class!(SCScreenshotManager), captureImageInRect: rect, completionHandler: &*done];
     }
-    let image = rx.recv_timeout(Duration::from_secs(3)).ok().filter(|p| *p != 0)? as Ref;
+    let held = rx.recv_timeout(Duration::from_secs(3)).ok()??;
+    let image = held.0;
     unsafe {
         let (pw, ph) = (CGImageGetWidth(image), CGImageGetHeight(image));
         let mut px = vec![0u8; pw * ph * 4];
         let ctx = CGBitmapContextCreate(px.as_mut_ptr() as *mut c_void, pw, ph, 8, pw * 4, srgb(), BGRX);
         if ctx.is_null() {
-            CGImageRelease(image);
             return None;
         }
         CGContextSetBlendMode(ctx, 17 /* copy */);
         CGContextDrawImage(ctx, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw as f64, ph as f64)), image);
         CGContextRelease(ctx);
-        CGImageRelease(image);
+        drop(held);
         // (the spare byte is the alpha channel of the buffers this goes into)
         for p in px.chunks_exact_mut(4) {
             p[3] = 255;

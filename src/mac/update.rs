@@ -66,7 +66,7 @@ pub fn check(manual: bool) {
 /// One plain request for a public page: nothing about the user or this Mac goes with it.
 /// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer.)
 fn ask() -> Option<Release> {
-    let url = std::env::var("SKYSHOT_UPDATE_URL").unwrap_or_else(|_| upd::LATEST.to_string());
+    let url = super::test_env("SKYSHOT_UPDATE_URL").ok_or(()).unwrap_or_else(|_| upd::LATEST.to_string());
     let out = Command::new("/usr/bin/curl").args(["-fsSL", "--max-time", "15", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).arg(&url).output().ok()?;
     if !out.status.success() {
         return None;
@@ -278,18 +278,36 @@ fn fetch_and_replace(release: &Release) -> bool {
             super::log("update: the download is not signed by this copy's signer: refused");
             return None;
         }
-        replace(&me, &new).then_some(())
+        // And it is the version that was offered, of this app.
+        let (id, version) = (plist(&new, "CFBundleIdentifier")?, plist(&new, "CFBundleShortVersionString")?);
+        if id != "com.zoranmod.skyshot" || version != release.version {
+            super::log(&format!("update: the download is {id} {version}, not com.zoranmod.skyshot {}: refused", release.version));
+            return None;
+        }
+        replace(&me, &new, &mine).then_some(())
     })()
     .is_some();
     let _ = std::fs::remove_dir_all(&dir);
     ok
 }
 
-/// Puts the new app where this copy is. The old one steps aside first and comes back if the
-/// new one cannot take its place.
-fn replace(me: &Path, new: &Path) -> bool {
-    let Some(parent) = me.parent() else { return false };
-    let (fresh, old) = (parent.join(".Skyshot.app.updating"), parent.join(".Skyshot.app.old"));
+/// A value from an app's Info.plist.
+fn plist(app: &Path, key: &str) -> Option<String> {
+    let out = Command::new("/usr/libexec/PlistBuddy").arg("-c").arg(format!("Print :{key}")).arg(app.join("Contents/Info.plist")).output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Where the copy that was replaced waits, beside the new one, until the new one has started.
+fn backup_of(me: &Path) -> Option<std::path::PathBuf> {
+    Some(me.parent()?.join(".Skyshot.app.old"))
+}
+
+/// Puts the new app where this copy is. The old one steps aside first and stays there (see
+/// `forget_backup`); it comes back if the new one cannot take its place or is not whole and
+/// Skyshot's own once it is there.
+fn replace(me: &Path, new: &Path, signer_of_me: &str) -> bool {
+    let (Some(parent), Some(old)) = (me.parent(), backup_of(me)) else { return false };
+    let fresh = parent.join(".Skyshot.app.updating");
     let _ = std::fs::remove_dir_all(&fresh);
     let _ = std::fs::remove_dir_all(&old);
     let copied = Command::new("/usr/bin/ditto").arg(new).arg(&fresh).status().map(|s| s.success()).unwrap_or(false);
@@ -297,13 +315,32 @@ fn replace(me: &Path, new: &Path) -> bool {
         let _ = std::fs::remove_dir_all(&fresh);
         return false;
     }
-    if std::fs::rename(&fresh, me).is_err() {
+    let back = || {
+        let _ = std::fs::remove_dir_all(me);
         let _ = std::fs::rename(&old, me);
         let _ = std::fs::remove_dir_all(&fresh);
+    };
+    if std::fs::rename(&fresh, me).is_err() {
+        back();
         return false;
     }
-    let _ = std::fs::remove_dir_all(&old);
+    // (checked again where it now is: the copy that will run)
+    let whole = Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(me).status().map(|s| s.success()).unwrap_or(false);
+    if !whole || signer(me).as_deref() != Some(signer_of_me) {
+        super::log("update: the copy in place is not whole or not Skyshot's own: put back");
+        back();
+        return false;
+    }
     true
+}
+
+/// The copy that an update replaced is thrown away once the new one has started (called when
+/// Skyshot starts).
+pub fn forget_backup() {
+    if let Some(old) = super::setup::bundle().and_then(|me| backup_of(&me)).filter(|o| o.exists()) {
+        let _ = std::fs::remove_dir_all(&old);
+        super::log("update: the replaced copy is gone now that this one runs");
+    }
 }
 
 /// The download is over (on the main thread): the new version starts, or the window says
@@ -330,7 +367,7 @@ pub fn finished(ok: bool) {
 fn restart() {
     let Some(me) = super::setup::bundle() else { return };
     // (a test only says so, unless SKYSHOT_UPDATE_RESTART asks for the real thing)
-    if std::env::var_os("SKYSHOT_UPDATE_TEST").is_some() && std::env::var_os("SKYSHOT_UPDATE_RESTART").is_none() {
+    if super::test_env("SKYSHOT_UPDATE_TEST").is_some() && super::test_env("SKYSHOT_UPDATE_RESTART").is_none() {
         super::log(&format!("update: would restart {}", me.display()));
         super::later(0.5, super::quit);
         return;
@@ -355,7 +392,7 @@ pub fn tick() {
 /// For the tests: `SKYSHOT_UPDATE_TEST=folder` answers the window by itself (Update, or Later
 /// with `SKYSHOT_UPDATE_ANSWER=later`) and saves a picture of the screen at each page.
 fn test_drive() {
-    let Some(dir) = std::env::var_os("SKYSHOT_UPDATE_TEST").map(PathBuf::from) else { return };
+    let Some(dir) = super::test_env("SKYSHOT_UPDATE_TEST").map(PathBuf::from) else { return };
     let _ = std::fs::create_dir_all(&dir);
     let snap = move |name: &str| {
         if let Some(s) = capture::screens().first() {
@@ -365,7 +402,7 @@ fn test_drive() {
             }
         }
     };
-    let later_answer = std::env::var("SKYSHOT_UPDATE_ANSWER").map(|a| a == "later").unwrap_or(false);
+    let later_answer = super::test_env("SKYSHOT_UPDATE_ANSWER").ok_or(()).map(|a| a == "later").unwrap_or(false);
     let (a, b, c) = (snap.clone(), snap.clone(), snap);
     super::later(1.2, move || {
         a("update-1-offer.png");

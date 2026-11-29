@@ -56,6 +56,22 @@ fn key_name(vk: u32) -> String {
     KEYS.iter().find(|(k, _)| *k == vk).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Key {vk}"))
 }
 
+/// The switches for trying a build without anyone at the mouse (`SKYSHOT_..._TEST`, the made-up
+/// update answer, the test pasteboard, the test install folder) work only when Skyshot is also
+/// started with `SKYSHOT_TESTS=1`: an ordinary run ignores them all.
+pub fn test_mode() -> bool {
+    std::env::var_os("SKYSHOT_TESTS").is_some()
+}
+
+/// A test switch's value, in test mode only.
+pub fn test_env(name: &str) -> Option<String> {
+    if test_mode() {
+        std::env::var(name).ok()
+    } else {
+        None
+    }
+}
+
 /// The timers Skyshot runs: the fade of a note, the clock of a recording.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Timer {
@@ -245,6 +261,17 @@ pub fn start_sharing() {
             *a.borrow_mut() = Some(token);
         }
     });
+}
+
+/// Stops sharing between computers and lets macOS nap Skyshot again.
+pub fn stop_sharing() {
+    crate::sync::stop();
+    if let Some(token) = AWAKE.with(|a| a.borrow_mut().take()) {
+        unsafe {
+            let info: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
+            let _: () = msg_send![&*info, endActivity: &*token];
+        }
+    }
 }
 
 /// The name other computers see for this Mac: the one in System Settings > General > About
@@ -616,6 +643,7 @@ pub fn start_in_place() {
     }
     // A look for a newer version: a little after starting, and then once a day.
     later(4.0, update::daily);
+    update::forget_backup();
     // Sharing between computers runs whenever this one is in a group.
     if crate::sync::view().in_group {
         start_sharing();
@@ -629,19 +657,19 @@ fn tests(args: &[String]) {
     unsafe {
         // `SKYSHOT_DEVICES_TEST=add|join|open` with `SKYSHOT_DEVICES_SHOTS=folder`: the
         // Devices window by itself (see devices::test_drive).
-        if let Some(dir) = std::env::var_os("SKYSHOT_HISTORY_TEST") {
+        if let Some(dir) = test_env("SKYSHOT_HISTORY_TEST") {
             let dir = std::path::PathBuf::from(dir);
             later(1.5, move || history::test_drive(dir));
         }
-        if let Ok(what) = std::env::var("SKYSHOT_DEVICES_TEST") {
-            let dir = std::env::var_os("SKYSHOT_DEVICES_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        if let Ok(what) = test_env("SKYSHOT_DEVICES_TEST").ok_or(()) {
+            let dir = test_env("SKYSHOT_DEVICES_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
             later(0.5, move || devices::test_drive(what, dir));
         }
         // `SKYSHOT_SCROLL_TEST=Safari SKYSHOT_SCROLL_TITLE=words`: a scrolling capture of that
         // app's window with those words in its title (the test's own page, nobody else's).
-        if let Some(owner) = std::env::var("SKYSHOT_SCROLL_TEST").ok() {
+        if let Some(owner) = test_env("SKYSHOT_SCROLL_TEST").ok_or(()).ok() {
             later(1.0, move || {
-                let title = std::env::var("SKYSHOT_SCROLL_TITLE").unwrap_or_default();
+                let title = test_env("SKYSHOT_SCROLL_TITLE").ok_or(()).unwrap_or_default();
                 if title.is_empty() {
                     log("scroll test: SKYSHOT_SCROLL_TITLE is needed (the title of the test's own window)");
                     return;
@@ -650,11 +678,11 @@ fn tests(args: &[String]) {
                 log(&format!("scroll test; accessibility: {}; window of {owner}: {win:?}", AXIsProcessTrusted()));
                 if let Some((x, y, w, h)) = win {
                     let k = capture::screen_at(x + w / 2.0, y + h / 2.0).map(|s| s.scale).unwrap_or(2.0);
-                    if std::env::var_os("SKYSHOT_SCROLL_TOP").is_some() {
+                    if test_env("SKYSHOT_SCROLL_TOP").is_some() {
                         scroll::test_to_top(x + w * 0.6, y + h / 2.0);
                     }
                     // (the whole window, as a click on it selects it; SKYSHOT_SCROLL_INSET takes a part)
-                    if std::env::var_os("SKYSHOT_SCROLL_INSET").is_some() {
+                    if test_env("SKYSHOT_SCROLL_INSET").is_some() {
                         scroll::start(x + 40.0, y + 140.0, w - 80.0, h - 180.0, k);
                     } else {
                         scroll::start(x, y, w, h, k);
@@ -665,10 +693,10 @@ fn tests(args: &[String]) {
         // `SKYSHOT_SAVE_TEST=1`: saves the full screen, a selection from the overlay and a short
         // film, one after the other, and says in the log what came of each (for trying "Ask
         // where to save each file" together with SKYSHOT_DIALOG_TEST).
-        if std::env::var_os("SKYSHOT_SAVE_TEST").is_some() {
+        if test_env("SKYSHOT_SAVE_TEST").is_some() {
             log(&format!("save test; ask where to save: {}", config::get().ask_save));
             // (`SKYSHOT_SAVE_TEST=rec` tries the film only)
-            let all = std::env::var("SKYSHOT_SAVE_TEST").map(|v| v != "rec").unwrap_or(true);
+            let all = test_env("SKYSHOT_SAVE_TEST").ok_or(()).map(|v| v != "rec").unwrap_or(true);
             later(1.0, move || {
                 if all {
                     full_save();
@@ -679,7 +707,7 @@ fn tests(args: &[String]) {
                     log(&format!("save test: overlay save done; overlay still open: {}", overlay::is_open()));
                     overlay::test_close();
                     // (`SKYSHOT_SAVE_TEST=pdf` also saves a selection as a PDF)
-                    if std::env::var("SKYSHOT_SAVE_TEST").map(|v| v == "pdf").unwrap_or(false) {
+                    if test_env("SKYSHOT_SAVE_TEST").ok_or(()).map(|v| v == "pdf").unwrap_or(false) {
                         overlay::open(false);
                         overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
                         overlay::test_save_pdf();
@@ -698,7 +726,7 @@ fn tests(args: &[String]) {
                 });
             });
         }
-        if let Some(dir) = std::env::var_os("SKYSHOT_LIVE_TEST") {
+        if let Some(dir) = test_env("SKYSHOT_LIVE_TEST") {
             live_test(std::path::PathBuf::from(dir));
         }
         // `skyshot --shot`: opens the overlay right away (for trying it out).

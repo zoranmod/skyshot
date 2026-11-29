@@ -125,7 +125,7 @@ fn save_dialog_inner(dir: &Path, name: &str, ext: &str, owner: isize) -> Option<
 /// after a moment, and first saves a picture of the screen with the dialog on it into the
 /// test's folder. Without it nothing happens here.
 fn test_answer(panel: &AnyObject) {
-    let Ok(answer) = std::env::var("SKYSHOT_DIALOG_TEST") else { return };
+    let Ok(answer) = super::test_env("SKYSHOT_DIALOG_TEST").ok_or(()) else { return };
     let _ = panel;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1800));

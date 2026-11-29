@@ -42,10 +42,12 @@ extern "C" {
     fn CVPixelBufferGetBytesPerRow(b: *mut CVBuffer) -> usize;
     fn CVPixelBufferGetWidth(b: *mut CVBuffer) -> usize;
     fn CVPixelBufferGetHeight(b: *mut CVBuffer) -> usize;
+    fn CVPixelBufferGetPixelFormatType(b: *mut CVBuffer) -> u32;
 }
 
 extern "C" {
     fn dispatch_queue_create(label: *const std::ffi::c_char, attr: *const c_void) -> *mut AnyObject;
+    fn dispatch_release(object: *mut AnyObject);
 }
 
 /// An Objective-C object that is handed between threads (the writer and its parts are made
@@ -105,16 +107,23 @@ impl Shared {
             }
             let delay = self.last_gif.map(|l| (l.elapsed().as_millis() / 10).clamp(4, 100) as u16).unwrap_or(8);
             self.last_gif = Some(Instant::now());
-            CVPixelBufferLockBaseAddress(pb, 1);
+            // (read only: 1; a buffer that cannot be locked, or is not the BGRA the stream was
+            // asked for, is skipped rather than read wrongly)
+            if CVPixelBufferLockBaseAddress(pb, 1) != 0 {
+                return;
+            }
             let (w, h, row) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetBytesPerRow(pb));
             let base = CVPixelBufferGetBaseAddress(pb);
+            let bgra = CVPixelBufferGetPixelFormatType(pb) == u32::from_be_bytes(*b"BGRA");
+            if base.is_null() || !bgra || row < w * 4 || w == 0 || h == 0 || w > 65535 || h > 65535 {
+                CVPixelBufferUnlockBaseAddress(pb, 1);
+                return;
+            }
             let mut rgba = vec![0u8; w * h * 4];
-            if !base.is_null() {
-                for y in 0..h {
-                    let src = std::slice::from_raw_parts(base.add(y * row), w * 4);
-                    for (d, s) in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                        d.copy_from_slice(&[s[2], s[1], s[0], 255]);
-                    }
+            for y in 0..h {
+                let src = std::slice::from_raw_parts(base.add(y * row), w * 4);
+                for (d, s) in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    d.copy_from_slice(&[s[2], s[1], s[0], 255]);
                 }
             }
             CVPixelBufferUnlockBaseAddress(pb, 1);
@@ -260,7 +269,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         return;
     };
     let dir = output::videos_dir();
-    let path = dir.join(output::numbered(&dir, "Recording", if gif { "gif" } else { "mp4" }));
+    let path = output::reserve(&dir, "Recording", if gif { "gif" } else { "mp4" });
     let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false };
     if gif {
         let enc = std::fs::File::create(&path).ok().and_then(|f| gif::Encoder::new(std::io::BufWriter::new(f), fw as u16, fh as u16, &[]).ok());
@@ -271,6 +280,9 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         let _ = enc.set_repeat(gif::Repeat::Infinite);
         shared.gif = Some(enc);
     } else {
+        // (AVAssetWriter makes the file itself and refuses one that is there: the empty file
+        // that kept the name goes just before)
+        let _ = std::fs::remove_file(&path);
         let Some((writer, input, adaptor)) = (unsafe { mp4_writer(&path, fw, fh) }) else {
             crate::notify("Skyshot", "The recording could not be saved.");
             return;
@@ -308,6 +320,10 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         let sink: Retained<Sink> = msg_send![super(sink), init];
         let queue = dispatch_queue_create(c"skyshot.frames".as_ptr(), std::ptr::null());
         let added: bool = msg_send![&*stream, addStreamOutput: &*sink, type: 0isize, sampleHandlerQueue: queue, error: std::ptr::null_mut::<*mut AnyObject>()];
+        // (the stream keeps the queue as long as it needs it; this code's reference goes now)
+        if !queue.is_null() {
+            dispatch_release(queue);
+        }
         if !added {
             crate::notify("Skyshot", "The recording could not be started.");
             let _ = std::fs::remove_file(&path);
@@ -374,8 +390,9 @@ pub fn stop() {
             s.done = true;
             let ok = !s.failed && s.frames > 0;
             if let Some(g) = s.gif.take() {
-                drop(g);
-                return super::rec_done(ok);
+                // (the end of the file written out and on the disk, or it is not saved)
+                let written = g.into_inner().ok().and_then(|w| w.into_inner().ok()).map(|f| f.sync_all().is_ok()).unwrap_or(false);
+                return super::rec_done(ok && written);
             }
             let (Some(writer), Some(input)) = (s.writer.take(), s.input.take()) else { return super::rec_done(false) };
             s.adaptor = None;

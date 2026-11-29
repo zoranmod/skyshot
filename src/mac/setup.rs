@@ -38,7 +38,7 @@ pub fn bundle() -> Option<PathBuf> {
 
 /// The folder Skyshot is installed into. (`SKYSHOT_INSTALL_DIR` sends a test elsewhere.)
 fn apps_dir() -> PathBuf {
-    std::env::var_os("SKYSHOT_INSTALL_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/Applications"))
+    super::test_env("SKYSHOT_INSTALL_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/Applications"))
 }
 
 fn installed_copy() -> PathBuf {
@@ -234,7 +234,7 @@ fn install() -> bool {
 /// Asks every other running Skyshot to quit and waits a moment for it. (Not in a test that
 /// installs somewhere else: the copy in Applications is left alone then.)
 fn quit_others() {
-    if std::env::var_os("SKYSHOT_INSTALL_DIR").is_some() {
+    if super::test_env("SKYSHOT_INSTALL_DIR").is_some() {
         return;
     }
     unsafe {
@@ -296,7 +296,7 @@ fn launch_installed(autostart: bool) {
     let app = installed_copy();
     super::log(&format!("setup: starting {} (start at login: {autostart})", app.display()));
     // (a test that installs somewhere else does not start anything)
-    if std::env::var_os("SKYSHOT_INSTALL_DIR").is_some() {
+    if super::test_env("SKYSHOT_INSTALL_DIR").is_some() {
         return;
     }
     let _ = std::process::Command::new("/usr/bin/open").arg("-n").arg(&app).arg("--args").arg("--after-install").arg(if autostart { "on" } else { "off" }).spawn();
@@ -305,7 +305,7 @@ fn launch_installed(autostart: bool) {
 /// For the tests: `SKYSHOT_SETUP_TEST=folder` presses the buttons by itself (Install, then
 /// Done) and saves a picture of the screen at each page into the folder.
 fn test_drive() {
-    let Some(dir) = std::env::var_os("SKYSHOT_SETUP_TEST").map(PathBuf::from) else { return };
+    let Some(dir) = super::test_env("SKYSHOT_SETUP_TEST").map(PathBuf::from) else { return };
     let _ = std::fs::create_dir_all(&dir);
     let snap = move |name: &str| {
         if let Some(s) = capture::screens().first() {
@@ -317,7 +317,7 @@ fn test_drive() {
     };
     // (`SKYSHOT_SETUP_ANSWER`: "cancel" presses Cancel, "off" switches starting at login off
     // before installing; anything else just installs)
-    let answer = std::env::var("SKYSHOT_SETUP_ANSWER").unwrap_or_default();
+    let answer = super::test_env("SKYSHOT_SETUP_ANSWER").ok_or(()).unwrap_or_default();
     let (a, b, c) = (snap.clone(), snap.clone(), snap);
     super::later(1.2, move || {
         if answer == "off" {

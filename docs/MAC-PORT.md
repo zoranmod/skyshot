@@ -121,6 +121,10 @@ scrolling capture now uses the same shared matching as the Mac. The installer wa
 Renders that need no permission and show nobody's screen (a made-up desktop behind them):
 `skyshot --selftest f.png`, `--selftest-menu`, `--selftest-note`, `--selftest-pill`.
 `SKYSHOT_LIVE_TEST=folder` runs through the real windows and saves a picture after each step.
+Every test switch (`SKYSHOT_..._TEST`, `SKYSHOT_UPDATE_URL`, `SKYSHOT_PASTEBOARD`,
+`SKYSHOT_INSTALL_DIR`, `SKYSHOT_SHOW_ALL` and the like) works only when `SKYSHOT_TESTS=1` is set as
+well (`test_mode`/`test_env` in src/mac/mod.rs); an ordinary run ignores them, and its log never
+holds a picture of the screen.
 A build opened from `target/` is outside Applications, so it shows the installer window first:
 start test runs with `SKYSHOT_NO_SETUP=1`. `SKYSHOT_INSTALL_DIR=folder` with
 `SKYSHOT_SETUP_TEST=folder` installs into that folder by itself and saves a picture of each page.

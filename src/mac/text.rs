@@ -55,8 +55,14 @@ impl Line {
             let text = NSString::from_str(s);
             let attrs: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionaryWithObject: font, forKey: kCTFontAttributeName as *const AnyObject];
             let astr = CFAttributedStringCreate(std::ptr::null(), Retained::as_ptr(&text) as Ref, Retained::as_ptr(&attrs) as Ref);
+            if astr.is_null() {
+                return Line { line: std::ptr::null(), width: 0.0, ascent: 0.0, descent: 0.0 };
+            }
             let line = CTLineCreateWithAttributedString(astr);
             CFRelease(astr);
+            if line.is_null() {
+                return Line { line, width: 0.0, ascent: 0.0, descent: 0.0 };
+            }
             let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
             let width = CTLineGetTypographicBounds(line, &mut ascent, &mut descent, &mut leading);
             Line { line, width, ascent, descent }
@@ -70,7 +76,9 @@ impl Line {
 
 impl Drop for Line {
     fn drop(&mut self) {
-        unsafe { CFRelease(self.line) }
+        if !self.line.is_null() {
+            unsafe { CFRelease(self.line) }
+        }
     }
 }
 

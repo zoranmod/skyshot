@@ -90,6 +90,10 @@ fn close() {
         }
         w.surface.close();
     }
+    // (opening the window started sharing; outside a group there is nothing to keep it for)
+    if !sync::view().in_group {
+        super::stop_sharing();
+    }
 }
 
 /// Digits on the clipboard (a code copied from a message), at most six. Only on Cmd+V: macOS
@@ -285,7 +289,7 @@ pub fn test_drive(what: String, dir: std::path::PathBuf) {
                 "add" => click(w, Item::Primary),
                 "join" => {
                     click(w, Item::Secondary);
-                    w.view.typed = std::env::var("SKYSHOT_SYNC_CODE").unwrap_or_default();
+                    w.view.typed = super::test_env("SKYSHOT_SYNC_CODE").ok_or(()).unwrap_or_default();
                     click(w, Item::Primary)
                 }
                 _ => Act::None,
@@ -297,7 +301,7 @@ pub fn test_drive(what: String, dir: std::path::PathBuf) {
     });
     super::later(6.0, move || b("devices-2.png"));
     // (`SKYSHOT_DEVICES_SWITCH_AT=seconds`: then a click on "Share copied text")
-    if let Some(at) = std::env::var("SKYSHOT_DEVICES_SWITCH_AT").ok().and_then(|v| v.parse::<f64>().ok()) {
+    if let Some(at) = super::test_env("SKYSHOT_DEVICES_SWITCH_AT").ok_or(()).ok().and_then(|v| v.parse::<f64>().ok()) {
         super::later(at, || {
             let act = WIN.with(|c| c.borrow_mut().as_mut().map(|w| click(w, Item::ShareClip)));
             if let Some(a) = act {

@@ -327,9 +327,18 @@ impl Surface {
             // The picture is the buffer itself, from the first changed pixel on: nothing is copied.
             let start = self.buf.as_ptr().add(t as usize * row + l as usize * 4);
             let len = (dh - 1) * row + dw * 4;
+            // (the provider lends the buffer without owning it: both it and the picture are
+            // let go below, before this function returns and before the buffer can change)
             let provider = CGDataProviderCreateWithData(std::ptr::null_mut(), start as *const c_void, len, None);
+            if provider.is_null() {
+                return;
+            }
             let info = if self.opaque { BGRX } else { BGRA_PREMUL };
             let image = CGImageCreate(dw, dh, 8, 32, row, srgb(), info, provider, std::ptr::null(), false, 0);
+            if image.is_null() {
+                CGDataProviderRelease(provider);
+                return;
+            }
             let (x, y, w, h) = (l as f64 / s, t as f64 / s, dw as f64 / s, dh as f64 / s);
             CGContextSaveGState(ctx);
             // (Core Graphics draws pictures bottom-up; the view counts from the top)
@@ -361,7 +370,7 @@ impl Surface {
     /// Keeps the window out of screenshots and recordings.
     pub fn hide_from_capture(&self) {
         // (the test switch lets a screen grab see them, to check their look)
-        if std::env::var_os("SKYSHOT_SHOW_ALL").is_some() {
+        if super::test_env("SKYSHOT_SHOW_ALL").is_some() {
             return;
         }
         unsafe {
@@ -380,6 +389,9 @@ pub fn image(px: &[u8], w: usize, h: usize, scale: f64) -> Option<Retained<AnyOb
     unsafe {
         let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: px.as_ptr() as *const c_void, length: px.len()];
         let provider = CGDataProviderCreateWithCFData(Retained::as_ptr(&data) as Ref);
+        if provider.is_null() {
+            return None;
+        }
         let cg = CGImageCreate(w, h, 8, 32, w * 4, srgb(), BGRA_PREMUL, provider, std::ptr::null(), true, 0);
         CGDataProviderRelease(provider);
         if cg.is_null() {

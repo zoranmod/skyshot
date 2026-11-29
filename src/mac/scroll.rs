@@ -22,6 +22,11 @@ const MAX_STEPS: usize = 400;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether the last capture ended at the height limit instead of at the end of the page.
 static CUT: AtomicBool = AtomicBool::new(false);
+/// Whether the last capture stopped because two pictures in a row could not be lined up (the
+/// page changed under it): only the part before that was saved.
+static PART: AtomicBool = AtomicBool::new(false);
+/// The most picture the capture holds, whatever the height: as on Windows.
+const MAX_BYTES: usize = 600_000_000;
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
@@ -49,6 +54,8 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
     if ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
+    CUT.store(false, Ordering::SeqCst);
+    PART.store(false, Ordering::SeqCst);
     output::PNG_SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
     crate::notify("Scrolling down the page", "Press Esc to stop early.");
     std::thread::spawn(move || {
@@ -84,7 +91,13 @@ pub fn finished(ptr: usize) {
     super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
     if written {
         // (a page taller than the limit is cut there: say so, or it looks like a fault)
-        let title = if CUT.swap(false, Ordering::SeqCst) { "Saved up to the height limit" } else { "Page saved and copied" };
+        let title = if CUT.swap(false, Ordering::SeqCst) {
+            "Saved up to the height limit"
+        } else if PART.swap(false, Ordering::SeqCst) {
+            "Saved part of the page"
+        } else {
+            "Page saved and copied"
+        };
         crate::notify(title, &path.to_string_lossy());
     } else {
         crate::notify("Skyshot", "The page was copied, but could not be saved.");
@@ -192,7 +205,7 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
             super::log("scroll: stopped by Esc");
             break;
         }
-        if out.len() / row >= (MAX_HEIGHT * scale) as usize {
+        if out.len() / row >= ((MAX_HEIGHT * scale) as usize).min(MAX_BYTES / row) {
             super::log("scroll: stopped at the height limit");
             CUT.store(true, Ordering::SeqCst);
             break;
@@ -220,14 +233,19 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
         }
         let moved = shift_bands(&prev_bands, &cur_bands, bottom, (by as f64 * scale).round() as usize);
         super::log(&format!("scroll: step by {by} pt, picture {wu}x{hu}, bottom {bottom} px, content moved {moved:?} px ({:.0} ms to scroll and settle, {:.0} ms in all)", t_shot.as_secs_f64() * 1000.0, t_step.elapsed().as_secs_f64() * 1000.0));
-        if moved.is_none() && std::env::var_os("SKYSHOT_LOG").is_some() {
-            // (the two pictures that would not line up, for looking into it)
+        // (in test mode only: the two pictures that would not line up, for looking into it; a
+        // log of an ordinary run never holds a picture of the screen)
+        if moved.is_none() && super::test_mode() {
             for (name, px) in [("scroll-a.png", &prev), ("scroll-b.png", &cur)] {
                 let img = Image { w: pw as u32, h: ph as u32, px: px.clone() };
                 let _ = std::fs::write(output::pictures_dir().join(name), output::encode_png(&img).unwrap_or_default());
             }
         }
-        let Some(d) = moved else { break };
+        let Some(d) = moved else {
+            super::log("scroll: the pictures did not line up: stopped, the part so far is kept");
+            PART.store(true, Ordering::SeqCst);
+            break;
+        };
         // The last d rows of the new picture (above its bottom edge) are new. What stands
         // still at their sides was already shown at the top: there it is left plain.
         let content = hu - bottom;
