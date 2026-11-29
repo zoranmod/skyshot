@@ -25,6 +25,8 @@ static CUT: AtomicBool = AtomicBool::new(false);
 /// Whether the last capture stopped because two pictures in a row could not be lined up (the
 /// page changed under it): only the part before that was saved.
 static PART: AtomicBool = AtomicBool::new(false);
+/// Whether the user stopped the last capture (Esc, a click, or the mouse moved).
+static STOPPED: AtomicBool = AtomicBool::new(false);
 /// The most picture the capture holds, whatever the height: as on Windows.
 const MAX_BYTES: usize = 600_000_000;
 
@@ -56,8 +58,9 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
     }
     CUT.store(false, Ordering::SeqCst);
     PART.store(false, Ordering::SeqCst);
+    STOPPED.store(false, Ordering::SeqCst);
     output::PNG_SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
-    crate::notify("Scrolling down the page", "Press Esc to stop early.");
+    crate::notify("Scrolling down the page", "Move the mouse, click or press Esc to stop here.");
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
         let png = run(x, y, w, h).and_then(|img| {
@@ -91,9 +94,12 @@ pub fn finished(ptr: usize) {
     super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
     if written {
         // (a page taller than the limit is cut there: say so, or it looks like a fault)
+        let part = PART.swap(false, Ordering::SeqCst);
         let title = if CUT.swap(false, Ordering::SeqCst) {
             "Saved up to the height limit"
-        } else if PART.swap(false, Ordering::SeqCst) {
+        } else if STOPPED.swap(false, Ordering::SeqCst) {
+            "Saved up to where you stopped"
+        } else if part {
             "Saved part of the page"
         } else {
             "Page saved and copied"
@@ -141,6 +147,23 @@ fn park(x: f64, y: f64) {
             CFRelease(e);
         }
     }
+}
+
+/// Whether the user wants it to stop: Esc, a mouse button, or the pointer moved away from where
+/// the capture put it (the middle of the area, in points) by more than a few points.
+fn user_stops(cx: f64, cy: f64) -> Option<&'static str> {
+    if esc_down() {
+        return Some("Esc");
+    }
+    // (the combined state of every source: what the user's own mouse does counts)
+    if (0..3).any(|b| unsafe { CGEventSourceButtonState(0, b) }) {
+        return Some("a click");
+    }
+    let (mx, my) = super::capture::mouse();
+    if (mx - cx).abs() > 6.0 || (my - cy).abs() > 6.0 {
+        return Some("the mouse moved");
+    }
+    None
 }
 
 fn esc_down() -> bool {
@@ -201,8 +224,10 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
     let mut last_at = 0usize;
 
     for i in 0..MAX_STEPS {
-        if esc_down() {
-            super::log("scroll: stopped by Esc");
+        // (the first look comes after the pointer was put in place)
+        if let Some(why) = user_stops(x + w / 2.0, y + h / 2.0) {
+            super::log(&format!("scroll: stopped by {why}"));
+            STOPPED.store(true, Ordering::SeqCst);
             break;
         }
         if out.len() / row >= ((MAX_HEIGHT * scale) as usize).min(MAX_BYTES / row) {

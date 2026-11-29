@@ -132,6 +132,7 @@ extern "C" {
     pub fn CGEventCreateMouseEvent(source: Ref, kind: u32, p: NSPoint, button: u32) -> Ref;
     pub fn CGWarpMouseCursorPosition(p: NSPoint) -> i32;
     pub fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    pub fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
 }
 
 #[link(name = "CoreText", kind = "framework")]

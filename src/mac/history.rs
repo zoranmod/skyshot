@@ -5,7 +5,8 @@
 use super::capture;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
 use crate::glass;
-use crate::ui::history::{draw, follow, items, Item, View, H, M, ROWS, W};
+use crate::ui::history::{draw, follow, items, Item, View, H, HEAD, M, ROWS, W};
+use objc2_foundation::NSPoint;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
@@ -23,6 +24,9 @@ struct Win {
     wheel: f64,
     /// The history's change count when the list was last read (see `tick`).
     seen: u64,
+    /// The window is being moved by its header: where the pointer and the window's corner
+    /// were when the button went down (points; the pointer from the top of the screen).
+    drag: Option<((f64, f64), NSPoint)>,
 }
 
 thread_local! {
@@ -84,7 +88,7 @@ pub fn open() {
     };
     let seen = crate::history::changes();
     let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac" };
-    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen };
+    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -158,6 +162,33 @@ pub fn event(ev: Ev) {
         match ev {
             Ev::Draw(dirty) => {
                 w.surface.blit(dirty);
+                Act::None
+            }
+            // The header moves the window (the × excepted), as a title bar would.
+            Ev::MouseDown(x, y) => {
+                let (dx, dy) = (x as f32 / w.s - M, y as f32 / w.s - M);
+                if dy >= 0.0 && dy < HEAD && dx < W - 60.0 {
+                    let frame: objc2_foundation::NSRect = unsafe { objc2::msg_send![&*w.surface.win, frame] };
+                    let origin = frame.origin;
+                    w.drag = Some((capture::mouse(), origin));
+                }
+                Act::None
+            }
+            Ev::MouseMove(_, _) if w.drag.is_some() => {
+                if let Some(((mx, my), o)) = w.drag {
+                    let (nx, ny) = capture::mouse();
+                    // (AppKit counts upwards, the pointer downwards)
+                    let to = NSPoint::new(o.x + (nx - mx), o.y - (ny - my));
+                    unsafe {
+                        let _: () = objc2::msg_send![&*w.surface.win, setFrameOrigin: to];
+                    }
+                }
+                Act::None
+            }
+            Ev::MouseUp(_, _) if w.drag.is_some() => {
+                w.drag = None;
+                let f: objc2_foundation::NSRect = unsafe { objc2::msg_send![&*w.surface.win, frame] };
+                super::log(&format!("history window moved to {:.0}, {:.0}", f.origin.x, f.origin.y));
                 Act::None
             }
             Ev::MouseMove(x, y) => {
