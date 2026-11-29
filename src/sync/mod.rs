@@ -96,9 +96,11 @@ static ANNOUNCE_NOW: AtomicBool = AtomicBool::new(false);
 /// Puts a clip that arrived on this computer's clipboard (given by the system; it hands the
 /// text over to its main thread).
 static DELIVER: OnceLock<fn(String)> = OnceLock::new();
-/// The checksum of the last copied text that went out or came in: the same text again (the
-/// clipboard change that putting a clip there causes, above all) is not sent back.
-static LAST_CLIP: Mutex<[u8; 32]> = Mutex::new([0u8; 32]);
+/// The checksum of the last copied text that came in, and when: putting it on the clipboard
+/// changes the clipboard, and that change is not sent back. (Only for a few seconds: copied
+/// again later by hand, the same text goes out like any other.)
+static LAST_CLIP: Mutex<Option<([u8; 32], Instant)>> = Mutex::new(None);
+const ECHO_FOR: Duration = Duration::from_secs(5);
 
 /// `SKYSHOT_LOG=file` appends what sharing did.
 pub fn log(line: &str) {
@@ -593,11 +595,10 @@ pub fn send_text(text: &str) -> bool {
     }
     let d = digest(&t);
     {
-        let mut last = LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == d {
+        let last = LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*last, Some((x, at)) if x == d && at.elapsed() < ECHO_FOR) {
             return false;
         }
-        *last = d;
     }
     let conns: Vec<Arc<Mutex<Conn>>> = lock().conns.values().cloned().collect();
     let msg = Msg::Clip { text: t };
@@ -618,7 +619,7 @@ fn received(text: String, from: &Id) {
     if t.is_empty() {
         return;
     }
-    *LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = digest(&t);
+    *LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((digest(&t), Instant::now()));
     log(&format!("copied text came from {} ({} bytes)", hex(from), t.len()));
     if let Some(f) = DELIVER.get() {
         f(t);
@@ -766,6 +767,8 @@ pub fn test_main() {
                     let _ = writeln!(out, "{t}");
                 }
             }
+            // (as a real clipboard would: the change this causes comes back to be sent, and must not go)
+            log(&format!("echo sent back: {}", send_text(&t)));
         });
     }
     let mut to_send = std::env::var("SKYSHOT_SYNC_TEXT").ok();
@@ -800,7 +803,7 @@ pub fn test_main() {
             std::thread::sleep(Duration::from_millis(300));
             let t = to_send.take().unwrap();
             log(&format!("sending copied text: {}", send_text(&t)));
-            log(&format!("the same again: {}", send_text(&t)));
+            log(&format!("the same again, by hand: {}", send_text(&t)));
         }
         if role == "host" && lock().pairing.is_none() {
             if let Some(c) = codes.pop() {
