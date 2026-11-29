@@ -30,6 +30,11 @@ pub const TABS: [(&str, Icon); 5] = [("General", Icon::Gear), ("Capture", Icon::
 pub const DEVICES_TAB: usize = 3;
 /// The switch for the guide lines (after the panel's six).
 pub const GUIDES: usize = 6;
+/// The two switches of sharing, on the Devices tab while in a group.
+pub const SHARE_CLIP: usize = 7;
+pub const SHARE_PICTURES: usize = 8;
+/// How many switches the window has (`View::knobs`, `switches()`).
+pub const SWITCHES: usize = 9;
 pub const LINKS: [(&str, &str); 3] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
@@ -54,6 +59,10 @@ pub enum Item {
     Link(usize),
     /// "Show welcome": the first-run welcome again.
     Welcome,
+    /// "Share copied text" on the Devices tab.
+    ShareClip,
+    /// "Share copied screenshots" on the Devices tab.
+    SharePictures,
 }
 
 /// What the window shows at this moment.
@@ -63,16 +72,18 @@ pub struct View {
     pub hover: Option<Item>,
     /// How far the hover highlight has faded in, 0 to 1.
     pub hover_a: f32,
-    /// Where each switch's knob is, 0 (off) to 1 (on): the panel's six, then guide lines.
-    pub knobs: [f32; 7],
+    /// Where each switch's knob is, 0 (off) to 1 (on): the panel's six, guide lines, then the
+    /// two of sharing.
+    pub knobs: [f32; SWITCHES],
     /// How far the tab's content is still shifted to the side (design units): it slides in.
     pub slide: f32,
 }
 
-/// How the switches stand now: the panel's six, then guide lines.
-pub fn switches() -> [bool; 7] {
+/// How the switches stand now: the panel's six, guide lines, then the two of sharing.
+pub fn switches() -> [bool; SWITCHES] {
     let t = panel::toggles();
-    [t[0], t[1], t[2], t[3], t[4], t[5], crate::config::get().guides]
+    let c = crate::config::get();
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures]
 }
 
 /// The content's left edge and width.
@@ -125,7 +136,15 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             let n = crate::sync::view();
             let rows = if n.in_group { (1 + n.peers.len()).min(5) } else { 2 };
             cards.push([TOP, rows as f32 * 38.0 + 8.0]);
-            it.push((Item::OpenDevices, [cx + cw - 132.0, TOP + rows as f32 * 38.0 + 8.0 + GAP, 132.0, 32.0]));
+            let mut y = TOP + rows as f32 * 38.0 + 8.0 + GAP;
+            // (in a group: what is shared, two switches)
+            if n.in_group {
+                cards.push([y, 2.0 * 44.0]);
+                it.push((Item::ShareClip, [cx, y, cw, 44.0]));
+                it.push((Item::SharePictures, [cx, y + 44.0, cw, 44.0]));
+                y += 2.0 * 44.0 + GAP;
+            }
+            it.push((Item::OpenDevices, [cx + cw - 132.0, y, 132.0, 32.0]));
         }
         _ => {
             cards.push([TOP + 92.0, 82.0]);
@@ -326,6 +345,18 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         labels.push((TOGGLES[*i].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     }
                     switch(&mut pm, x, y, w, h, v.knobs[*i]);
+                }
+                Item::ShareClip | Item::SharePictures => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    let (title, sub, k) = if *item == Item::ShareClip {
+                        ("Share copied text", "What you copy here can be pasted on the others", v.knobs[SHARE_CLIP])
+                    } else {
+                        ("Share copied screenshots", "Screenshots you copy go to the others too", v.knobs[SHARE_PICTURES])
+                    };
+                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    labels.push((sub.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    switch(&mut pm, x, y, w, h, k);
                 }
                 Item::Guides => {
                     line(&mut pm, y);

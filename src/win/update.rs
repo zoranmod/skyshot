@@ -53,6 +53,7 @@ struct Win {
     release: Release,
     started: Instant,
     tracking: bool,
+    fade: super::fade::Fade,
 }
 
 thread_local! {
@@ -199,7 +200,8 @@ impl Win {
     fn render(&mut self) {
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), &self.release.version);
-        self.layer.present(self.hwnd, self.x, self.y, 255);
+        let (a, dy) = self.fade.step(self.hwnd, self.s);
+        self.layer.present(self.hwnd, self.x, self.y + dy, a);
     }
 
     /// The item under a point of the window, in pixels.
@@ -240,7 +242,7 @@ fn open(release: Release) {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Update").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { page: Page::Offer, hover: None, phase: 0.0 };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, release, started: Instant::now(), tracking: false };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, release, started: Instant::now(), tracking: false, fade: super::fade::Fade::new() };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         ShowWindow(hwnd, SW_SHOW);

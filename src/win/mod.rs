@@ -3,6 +3,7 @@
 pub mod capture;
 pub mod clip;
 pub mod devices;
+pub mod fade;
 pub mod files;
 pub mod history;
 pub mod flyout;

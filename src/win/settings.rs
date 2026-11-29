@@ -52,7 +52,7 @@ thread_local! {
     static LAST_TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn knob_targets() -> [f32; 7] {
+fn knob_targets() -> [f32; crate::ui::settings::SWITCHES] {
     switches().map(|on| if on { 1.0 } else { 0.0 })
 }
 
@@ -253,6 +253,12 @@ fn perform(act: Act) {
                     }
                     config::set_hotkey(3, config::DEFAULT_HISTORY_HOTKEY);
                     crate::register_hotkeys();
+                }
+                Item::ShareClip => config::update(|c| c.share_clip = !c.share_clip),
+                Item::SharePictures => {
+                    config::update(|c| c.share_pictures = !c.share_pictures);
+                    // (off: screenshots from the others are refused here too)
+                    crate::sync::take_pictures(config::get().share_pictures);
                 }
                 Item::OpenDevices => super::devices::open(),
                 Item::Welcome => {

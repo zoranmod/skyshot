@@ -36,6 +36,7 @@ struct Win {
     view: View,
     started: Instant,
     tracking: bool,
+    fade: super::fade::Fade,
 }
 
 thread_local! {
@@ -47,7 +48,8 @@ impl Win {
         self.view.sync = sync::view();
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
-        self.layer.present(self.hwnd, self.x, self.y, 255);
+        let (a, dy) = self.fade.step(self.hwnd, self.s);
+        self.layer.present(self.hwnd, self.x, self.y + dy, a);
     }
 
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
@@ -101,7 +103,7 @@ pub fn open() {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Devices").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0 };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false, fade: super::fade::Fade::new() };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_TICK, 500, None);

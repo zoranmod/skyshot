@@ -37,6 +37,7 @@ struct Win {
     wheel: i32,
     /// The list's change count the window shows.
     seen: u64,
+    fade: super::fade::Fade,
 }
 
 thread_local! {
@@ -47,7 +48,8 @@ impl Win {
     fn render(&mut self) {
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
-        self.layer.present(self.hwnd, self.x, self.y, 255);
+        let (a, dy) = self.fade.step(self.hwnd, self.s);
+        self.layer.present(self.hwnd, self.x, self.y + dy, a);
     }
 
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
@@ -108,7 +110,7 @@ pub fn open() {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class.as_ptr(), wide("Clipboard history").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This PC" };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, before, tracking: false, wheel: 0, seen: crate::history::changes() };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, before, tracking: false, wheel: 0, seen: crate::history::changes(), fade: super::fade::Fade::new() };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         // (a look a few times a second: text from another computer shows while it is open)
@@ -243,6 +245,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 VK_ESCAPE => Some(Act::Close),
                 _ => Some(Act::None),
             },
+            WM_TIMER if wp == super::fade::T_FADE => {
+                w.render();
+                Some(Act::None)
+            }
             WM_TIMER => {
                 let now = crate::history::changes();
                 if now != w.seen {

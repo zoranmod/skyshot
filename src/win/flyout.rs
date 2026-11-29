@@ -28,6 +28,7 @@ struct Flyout {
     x: i32,
     y: i32,
     tracking: bool,
+    fade: super::fade::Fade,
 }
 
 thread_local! {
@@ -98,7 +99,7 @@ pub fn open() {
             DestroyWindow(hwnd);
             return;
         };
-        let mut f = Flyout { hwnd, layer, bd, scale: s, hover: None, x, y, tracking: false };
+        let mut f = Flyout { hwnd, layer, bd, scale: s, hover: None, x, y, tracking: false, fade: super::fade::Fade::new() };
         f.render();
         FLY.with(|c| *c.borrow_mut() = Some(f));
         ShowWindow(hwnd, SW_SHOW);
@@ -121,7 +122,7 @@ pub fn selftest(path: &str) {
         let Some(shot) = capture::capture_rect(x, y, ww, wh, false) else { return };
         let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, php);
         let Some(layer) = Layer::new(ww, wh) else { return };
-        let mut f = Flyout { hwnd: null_mut(), layer, bd, scale: s, hover: Some(Item::Act(0)), x, y, tracking: false };
+        let mut f = Flyout { hwnd: null_mut(), layer, bd, scale: s, hover: Some(Item::Act(0)), x, y, tracking: false, fade: super::fade::Fade::done() };
         f.render();
         // Over the screen behind it, as it would look.
         let mut px = shot.px.clone();
@@ -371,6 +372,10 @@ impl Flyout {
                 WM_KEYDOWN if wp as u16 == VK_ESCAPE => Some(Act::Close),
                 WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE => Some(Act::Close),
                 // (the turning mark while an update look is under way)
+                WM_TIMER if wp == super::fade::T_FADE => {
+                    self.render();
+                    Some(Act::None)
+                }
                 WM_TIMER if wp == 7 => {
                     if !crate::update::checking() {
                         KillTimer(self.hwnd, 7);
@@ -386,7 +391,8 @@ impl Flyout {
         let (lw, lh) = (self.layer.w, self.layer.h);
         panel::render(self.layer.bytes(), lw, lh, self.scale, self.hover, self.bd.as_ref());
         if !self.hwnd.is_null() {
-            self.layer.present(self.hwnd, self.x, self.y, 255);
+            let (a, dy) = self.fade.step(self.hwnd, self.scale);
+            self.layer.present(self.hwnd, self.x, self.y + dy, a);
         }
     }
 }
