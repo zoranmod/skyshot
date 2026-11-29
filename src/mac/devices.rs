@@ -122,6 +122,13 @@ fn click(w: &mut Win, item: Item) -> Act {
             w.view.share_clip = crate::config::get().share_clip;
             w.render();
         }
+        (Item::SharePictures, _) => {
+            crate::config::update(|c| c.share_pictures = !c.share_pictures);
+            w.view.share_pictures = crate::config::get().share_pictures;
+            // (off: screenshots from the others are refused here too)
+            sync::take_pictures(w.view.share_pictures);
+            w.render();
+        }
         (Item::Primary, Page::Main) => {
             if sync::open_pairing().is_some() {
                 w.go(Page::Code);
@@ -308,6 +315,16 @@ pub fn test_drive(what: String, dir: std::path::PathBuf) {
                 perform(a);
             }
             super::log(&format!("devices test: share copied text is now {}", crate::config::get().share_clip));
+        });
+    }
+    // (`SKYSHOT_DEVICES_PICTURES_AT=seconds`: then a click on "Share copied screenshots")
+    if let Some(at) = super::test_env("SKYSHOT_DEVICES_PICTURES_AT").ok_or(()).ok().and_then(|v| v.parse::<f64>().ok()) {
+        super::later(at, || {
+            let act = WIN.with(|c| c.borrow_mut().as_mut().map(|w| click(w, Item::SharePictures)));
+            if let Some(a) = act {
+                perform(a);
+            }
+            super::log(&format!("devices test: share copied screenshots is now {}", crate::config::get().share_pictures));
         });
     }
 }

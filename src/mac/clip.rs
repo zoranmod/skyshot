@@ -221,7 +221,8 @@ pub fn put_picture(ptr: usize) {
         return;
     }
     let png = unsafe { *Box::from_raw(ptr as *mut Vec<u8>) };
-    if !config::get().share_clip || !crate::sync::active() {
+    // (the switch may have been turned off while the picture was on its way)
+    if !config::get().share_pictures || !crate::sync::active() {
         return;
     }
     let pb = pasteboard();
@@ -240,9 +241,10 @@ pub fn put_picture(ptr: usize) {
     }
 }
 
-/// Whether a screenshot copied here goes to the other computers (asked on the main thread).
+/// Whether a screenshot copied here goes to the other computers ("Share copied screenshots";
+/// asked on the main thread).
 pub fn sharing_pictures() -> bool {
-    config::get().share_clip && crate::sync::active()
+    config::get().share_pictures && crate::sync::active()
 }
 
 /// Puts a clip that arrived on the pasteboard (on the main thread).
@@ -271,6 +273,7 @@ pub fn put(ptr: usize) {
 pub fn start() {
     crate::sync::on_clip(arrived);
     crate::sync::on_picture(arrived_picture);
+    crate::sync::take_pictures(config::get().share_pictures);
     SEEN.with(|s| s.set(change_count(&pasteboard())));
     super::start_timer(super::Timer::Clip, 0.5);
 }
