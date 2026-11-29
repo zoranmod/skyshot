@@ -70,6 +70,25 @@ fn save(path: &str, w: i32, h: i32, px: Vec<u8>) {
     }
 }
 
+/// The window's own layer alone, with see-through around it and its own shadow, as a PNG with
+/// an alpha channel (`SKYSHOT_SELFTEST_ALPHA=1`, for pictures on the website).
+fn save_alpha(path: &str, w: i32, h: i32, layer: &[u8]) {
+    // (the layer is premultiplied BGRA; a PNG wants straight RGBA)
+    let mut rgba = Vec::with_capacity(layer.len());
+    for p in layer.chunks_exact(4) {
+        let a = p[3] as u32;
+        let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
+        rgba.extend_from_slice(&[un(p[2]), un(p[1]), un(p[0]), p[3]]);
+    }
+    let Ok(file) = std::fs::File::create(path) else { return };
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    if let Ok(mut wr) = enc.write_header() {
+        let _ = wr.write_image_data(&rgba);
+    }
+}
+
 /// Runs the render `flag` names into `path`; false when `flag` is not one of them.
 pub fn run(flag: &str, path: &str) -> bool {
     let s = scale();
@@ -141,6 +160,10 @@ fn menu(path: &str, s: f32) {
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, php);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     panel::render(&mut layer, ww, wh, s, Some(panel::Item::Act(0)), bd.as_ref());
+    if std::env::var_os("SKYSHOT_SELFTEST_ALPHA").is_some() {
+        save_alpha(path, ww, wh, &layer);
+        return;
+    }
     over(&mut base, &layer);
     save(path, ww, wh, base);
 }
