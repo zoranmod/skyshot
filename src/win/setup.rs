@@ -175,9 +175,14 @@ pub fn install_admin() -> Option<u32> {
 /// `fresh` is the Setup download: starting with Windows is offered switched on unless an
 /// installed copy already has it off. False when it did not happen.
 pub fn install(fresh: bool) -> bool {
+    install_with(fresh, false)
+}
+
+/// The same; `now` starts the work at once, without the page that asks.
+fn install_with(fresh: bool, now: bool) -> bool {
     let had = program_dir().join("skyshot.exe").exists();
     let offer = if fresh && !had { true } else { crate::autostart_on() };
-    let super::setupwin::Outcome::Installed { autostart } = super::setupwin::run(super::setupwin::Mode::Install, offer) else { return false };
+    let super::setupwin::Outcome::Installed { autostart } = super::setupwin::run(super::setupwin::Mode::Install, offer, now) else { return false };
     let dst = program_dir().join("skyshot.exe");
     // What an earlier per-user install left behind.
     let _ = std::fs::remove_file(user_shortcut());
@@ -199,6 +204,16 @@ pub fn run_setup() {
     install(true);
 }
 
+/// Opened by a running Skyshot that downloaded this installer to update itself
+/// (`Skyshot-Setup.exe --update`): the work starts at once, and starting with Windows stays
+/// as it was. The download's folder in Temp is cleared afterwards.
+pub fn run_update() {
+    install_with(false, true);
+    if let Some(d) = exe_dir().filter(|d| d.file_name().map(|n| n == "Skyshot-Update").unwrap_or(false)) {
+        remove_dir_later(&d);
+    }
+}
+
 /// The administrator's part of removing (`--uninstall-elevated <pid of the asking process>`).
 pub fn uninstall_elevated(asker: u32) -> i32 {
     // (the asking process quits by itself right after starting this one)
@@ -215,7 +230,7 @@ pub fn uninstall_elevated(asker: u32) -> i32 {
 /// Removes Skyshot from this PC after asking: the autostart entry, the Start menu entry, the
 /// settings and the program folder. Screenshots and recordings are left alone.
 pub fn uninstall() {
-    if !matches!(super::setupwin::run(super::setupwin::Mode::Remove, false), super::setupwin::Outcome::Remove) {
+    if !matches!(super::setupwin::run(super::setupwin::Mode::Remove, false, false), super::setupwin::Outcome::Remove) {
         return;
     }
     let in_program_files = exe_dir().map(|d| same(&d, &program_dir())).unwrap_or(false);

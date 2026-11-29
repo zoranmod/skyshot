@@ -1,8 +1,6 @@
 //! The window that offers a newer version, as a picture: the offer, downloading, failed. The
 //! same on every system, in the look of the installer's window; the window that shows it and
-//! the work behind it are each system's own (src/mac/update.rs).
-// (Windows does not look for updates yet)
-#![cfg_attr(windows, allow(dead_code))]
+//! the work behind it are each system's own (src/win/update.rs, src/mac/update.rs).
 
 use crate::draw::*;
 use crate::glass;

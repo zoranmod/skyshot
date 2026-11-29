@@ -1,0 +1,448 @@
+//! Looking for a newer Skyshot on Windows, offering it, and putting it in place.
+//!
+//! What GitHub's answer means and whether a version is worth offering is the shared
+//! src/update.rs; what the window shows is the shared ui/update.rs. Here: asking GitHub (one
+//! plain request, nothing about the user or this PC goes with it), the window, and the work.
+//! The work is downloading "Skyshot-Setup.exe" of that release and opening it: the installer
+//! (setup.rs) does the rest, with its own window and Windows' permission prompt.
+
+use crate::glass::{self, Layer};
+use crate::ui::update::{draw, items, Item, Page, View, H, M, W};
+use crate::update::{self as upd, Release};
+use crate::{capture, config, wide};
+use std::cell::RefCell;
+use std::mem::{size_of, zeroed};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
+use std::time::{Duration, Instant};
+use tiny_skia::Pixmap;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// A look is over; wParam carries what it found (to the tray window).
+pub const WM_UPDATE_FOUND: u32 = WM_APP + 5;
+/// The download is over; wParam is 1 when the installer was started (to the tray window).
+pub const WM_UPDATE_DONE: u32 = WM_APP + 6;
+/// The tray window's timers: the first look, the daily one, and one more try after a look
+/// came while a capture was open.
+pub const T_FIRST: usize = 95;
+pub const T_DAILY: usize = 97;
+pub const T_AGAIN: usize = 96;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const NO_WINDOW: u32 = 0x0800_0000;
+/// The part at the top by which the window can be moved, in design units.
+const HEAD: f32 = 92.0;
+
+struct Win {
+    hwnd: HWND,
+    layer: Layer,
+    bd: Option<Pixmap>,
+    s: f32,
+    x: i32,
+    y: i32,
+    view: View,
+    release: Release,
+    started: Instant,
+    tracking: bool,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+}
+
+/// A look is under way (one at a time).
+static LOOKING: AtomicBool = AtomicBool::new(false);
+/// Whether the look put off by a capture was asked for by hand.
+static AGAIN_MANUAL: AtomicBool = AtomicBool::new(false);
+
+/// What a look came to, handed from its thread to the main one.
+struct Found {
+    manual: bool,
+    /// None when GitHub could not be asked.
+    release: Option<Release>,
+}
+
+/// Whether a look is under way or its window is open.
+pub fn busy() -> bool {
+    LOOKING.load(Ordering::SeqCst) || WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// `SKYSHOT_LOG=file` appends what the update check did.
+fn log(line: &str) {
+    if let Some(f) = std::env::var_os("SKYSHOT_LOG") {
+        use std::io::Write;
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+}
+
+/// Windows' own curl (part of Windows 10 and 11).
+fn curl() -> Command {
+    let mut c = Command::new(PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\curl.exe"));
+    c.creation_flags(NO_WINDOW);
+    c
+}
+
+/// Starts the looks Skyshot takes by itself: one a few seconds from now, then one a day.
+pub fn start() {
+    unsafe {
+        SetTimer(crate::tray_hwnd(), T_FIRST, 5_000, None);
+        SetTimer(crate::tray_hwnd(), T_DAILY, 24 * 3600 * 1000, None);
+    }
+}
+
+/// One of the tray window's update timers went off.
+pub fn timer(id: usize) {
+    unsafe {
+        match id {
+            T_FIRST => {
+                KillTimer(crate::tray_hwnd(), T_FIRST);
+            }
+            T_AGAIN => {
+                KillTimer(crate::tray_hwnd(), T_AGAIN);
+                check(AGAIN_MANUAL.load(Ordering::SeqCst));
+                return;
+            }
+            _ => {}
+        }
+    }
+    // (not with the switch off)
+    if config::get().check_updates {
+        check(false);
+    }
+}
+
+/// Asks GitHub, on a thread of its own, what the latest release is. `manual` when the user
+/// asked for it in the panel: then the answer is always said, whatever it is.
+pub fn check(manual: bool) {
+    if WIN.with(|w| w.borrow().is_some()) || LOOKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tray = crate::tray_hwnd() as isize;
+    std::thread::spawn(move || {
+        let release = ask();
+        let ptr = Box::into_raw(Box::new(Found { manual, release })) as usize;
+        unsafe {
+            PostMessageW(tray as HWND, WM_UPDATE_FOUND, ptr, 0);
+        }
+    });
+}
+
+/// One plain request for a public page: nothing about the user or this PC goes with it.
+/// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer.)
+fn ask() -> Option<Release> {
+    let url = std::env::var("SKYSHOT_UPDATE_URL").unwrap_or_else(|_| upd::LATEST.to_string());
+    let out = curl().args(["-fsSL", "--max-time", "15", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).arg(&url).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    upd::parse(&String::from_utf8_lossy(&out.stdout), "Skyshot-Setup.exe")
+}
+
+/// The look is over (on the main thread).
+pub fn found(ptr: usize) {
+    LOOKING.store(false, Ordering::SeqCst);
+    if ptr == 0 {
+        return;
+    }
+    let Found { manual, release } = unsafe { *Box::from_raw(ptr as *mut Found) };
+    log(&format!("update: found {:?} (this is {}; asked by hand: {manual})", release.as_ref().map(|r| r.version.as_str()), upd::current()));
+    match release {
+        Some(r) if upd::worth_offering(&r.version, manual) => {
+            // (not over a capture or a recording: then a little later)
+            if crate::overlay::is_open() || super::rec::active() || super::scroll::active() {
+                AGAIN_MANUAL.store(manual, Ordering::SeqCst);
+                unsafe {
+                    SetTimer(crate::tray_hwnd(), T_AGAIN, 600_000, None);
+                }
+            } else {
+                open(r);
+            }
+        }
+        // A look by hand always gets an answer; one Skyshot took by itself stays quiet.
+        Some(_) if manual => crate::notify("Skyshot is up to date", concat!("Version ", env!("CARGO_PKG_VERSION"))),
+        None if manual => crate::notify("Skyshot", "Could not check for updates."),
+        _ => {}
+    }
+}
+
+impl Win {
+    fn render(&mut self) {
+        let (lw, lh) = (self.layer.w, self.layer.h);
+        draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), &self.release.version);
+        self.layer.present(self.hwnd, self.x, self.y, 255);
+    }
+
+    /// The item under a point of the window, in pixels.
+    fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
+        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
+        items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+}
+
+/// Shows the window that offers the release, in the middle of the screen the pointer is on.
+fn open(release: Release) {
+    unsafe {
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let wa = mi.rcWork;
+        let s = crate::scale_at((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
+        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+        let (x, y) = ((wa.left + wa.right - ww) / 2, (wa.top + wa.bottom - wh) / 2);
+        let bd = capture::capture_rect(x + m, y + m, pw, ph, false)
+            .and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
+
+        let hinst = GetModuleHandleW(null_mut());
+        let class = wide("SkyshotUpdate");
+        static REG: Once = Once::new();
+        REG.call_once(|| {
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+            wc.hIcon = LoadIconW(hinst, 1 as *const u16);
+            RegisterClassW(&wc);
+        });
+        let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Update").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
+        let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
+        let view = View { page: Page::Offer, hover: None, phase: 0.0 };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, release, started: Instant::now(), tracking: false };
+        w.render();
+        WIN.with(|c| *c.borrow_mut() = Some(w));
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+enum Act {
+    None,
+    /// Download and start the installer.
+    Work,
+    /// Not this version: it is not offered again by itself.
+    Later,
+    Close,
+}
+
+fn click(w: &Win, item: Item) -> Act {
+    match (item, w.view.page) {
+        (Item::Primary, Page::Offer | Page::Failed) => Act::Work,
+        (Item::Secondary, Page::Offer) => Act::Later,
+        (Item::Secondary, _) => Act::Close,
+        _ => Act::None,
+    }
+}
+
+fn close() {
+    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        unsafe {
+            KillTimer(w.hwnd, 1);
+            DestroyWindow(w.hwnd);
+        }
+    }
+}
+
+fn perform(act: Act) {
+    match act {
+        Act::None => {}
+        Act::Work => start_work(),
+        Act::Later => {
+            if let Some(v) = WIN.with(|c| c.borrow().as_ref().map(|w| w.release.version.clone())) {
+                config::update(|c| c.skipped_version = v);
+            }
+            close();
+        }
+        Act::Close => close(),
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+    let act = WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return None };
+        let w = g.as_mut().filter(|w| w.hwnd == hwnd)?;
+        match msg {
+            WM_MOUSEMOVE => {
+                if !w.tracking {
+                    let mut t: TRACKMOUSEEVENT = zeroed();
+                    t.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+                    t.dwFlags = TME_LEAVE;
+                    t.hwndTrack = hwnd;
+                    TrackMouseEvent(&mut t);
+                    w.tracking = true;
+                }
+                let h = w.item_at(mx, my);
+                if h != w.view.hover {
+                    w.view.hover = h;
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            WM_MOUSELEAVE => {
+                w.tracking = false;
+                if w.view.hover.take().is_some() {
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
+                SetCursor(LoadCursorW(null_mut(), if w.view.hover.is_some() { IDC_HAND } else { IDC_ARROW }));
+                Some(Act::None)
+            }
+            WM_LBUTTONUP => Some(w.item_at(mx, my).map(|i| click(w, i)).unwrap_or(Act::None)),
+            // Enter is the coloured button, Esc the other one (not while it is downloading).
+            WM_KEYDOWN if w.view.page != Page::Working => match wp as u16 {
+                VK_RETURN => Some(click(w, Item::Primary)),
+                VK_ESCAPE => Some(click(w, Item::Secondary)),
+                _ => Some(Act::None),
+            },
+            // The window can be moved by its header.
+            WM_MOVE => {
+                (w.x, w.y) = (mx, my);
+                Some(Act::None)
+            }
+            WM_TIMER => {
+                w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                w.render();
+                Some(Act::None)
+            }
+            // (closing it any other way is "not now": it is offered again at the next look)
+            WM_CLOSE => Some(if w.view.page == Page::Working { Act::None } else { Act::Close }),
+            _ => None,
+        }
+    });
+    match act {
+        Some(a) => {
+            perform(a);
+            0
+        }
+        None => {
+            if msg == WM_NCHITTEST {
+                let top = WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.y, w.s)))).map(|(y, s)| ((my - y) as f32 / s - M) < HEAD);
+                return if top == Some(true) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT };
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+/// Downloads the installer on a thread of its own, while the window shows that it is working.
+fn start_work() {
+    let found = WIN.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let w = g.as_mut()?;
+        w.view.page = Page::Working;
+        w.view.hover = None;
+        w.started = Instant::now();
+        w.render();
+        unsafe {
+            SetTimer(w.hwnd, 1, 30, None);
+        }
+        Some(w.release.clone())
+    });
+    let Some(release) = found else { return };
+    let tray = crate::tray_hwnd() as isize;
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let ok = fetch_and_run(&release);
+        // (long enough to be seen, when the download takes a blink)
+        std::thread::sleep(Duration::from_millis(900).saturating_sub(t0.elapsed()));
+        unsafe {
+            PostMessageW(tray as HWND, WM_UPDATE_DONE, ok as usize, 0);
+        }
+    });
+}
+
+/// The version written into an exe (its file version), as "1.4.0".
+fn exe_version(file: &Path) -> Option<String> {
+    unsafe {
+        let name = wide(&file.to_string_lossy());
+        let size = GetFileVersionInfoSizeW(name.as_ptr(), null_mut());
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        if GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr() as *mut _) == 0 {
+            return None;
+        }
+        let (mut info, mut len): (*mut VS_FIXEDFILEINFO, u32) = (null_mut(), 0);
+        if VerQueryValueW(data.as_ptr() as *const _, wide("\\").as_ptr(), &mut info as *mut _ as *mut _, &mut len) == 0 || info.is_null() {
+            return None;
+        }
+        let (ms, ls) = ((*info).dwFileVersionMS, (*info).dwFileVersionLS);
+        Some(format!("{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16))
+    }
+}
+
+/// Downloads the release's installer into a folder of its own in Temp, makes sure it is what
+/// was asked for, and opens it. The installer (setup.rs, `--update`) stops this Skyshot,
+/// replaces the program and starts the new one.
+fn fetch_and_run(release: &Release) -> bool {
+    let dir = std::env::temp_dir().join("Skyshot-Update");
+    let _ = std::fs::remove_dir_all(&dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let file = dir.join("Skyshot-Setup.exe");
+    let got = curl().args(["-fsSL", "--max-time", "180", "-A", "Skyshot", "-o"]).arg(&file).arg(&release.url).status().map(|s| s.success()).unwrap_or(false);
+    // The address was already held to the project's own releases (update.rs). What came has
+    // to be a program, and the very version that was offered: its own version says so. (The
+    // exe is not signed, so there is no signer to compare, as there is on a Mac.)
+    let is_program = std::fs::read(&file).map(|d| d.len() > 200_000 && d.starts_with(b"MZ")).unwrap_or(false);
+    let version = exe_version(&file);
+    log(&format!("update: downloaded {got}, a program {is_program}, its version {version:?} (offered {})", release.version));
+    if !got || !is_program || version.as_deref() != Some(release.version.as_str()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return false;
+    }
+    // (a test only says so)
+    if std::env::var_os("SKYSHOT_UPDATE_TEST").is_some() {
+        log(&format!("update: would open {} --update", file.display()));
+        return true;
+    }
+    Command::new(&file).arg("--update").spawn().is_ok()
+}
+
+/// The download is over (on the main thread): the installer has taken over, or the window
+/// says that it could not be done.
+pub fn finished(ok: bool) {
+    log(&format!("update: installer started: {ok}"));
+    if ok {
+        close();
+        return;
+    }
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                unsafe {
+                    KillTimer(w.hwnd, 1);
+                }
+                w.view.page = Page::Failed;
+                w.render();
+            }
+        }
+    });
+}
+
+/// For the tests: `SKYSHOT_UPDATE_ANSWER=update|later` answers the window by itself a moment
+/// after it opens (see `found`).
+pub fn test_answer() {
+    let Ok(answer) = std::env::var("SKYSHOT_UPDATE_ANSWER") else { return };
+    if WIN.with(|c| c.borrow().as_ref().map(|w| w.view.page == Page::Offer).unwrap_or(false)) {
+        perform(if answer == "later" { Act::Later } else { Act::Work });
+    }
+}

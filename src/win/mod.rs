@@ -11,6 +11,7 @@ pub mod setup;
 pub mod setupwin;
 pub mod text;
 pub mod toast;
+pub mod update;
 
 use crate::{config, draw, icon, output};
 use std::cell::Cell;
@@ -186,13 +187,9 @@ fn nid() -> NOTIFYICONDATAW {
     d
 }
 
-/// Looks on GitHub for a newer version; `manual` when the user asked for it in the panel.
-/// TODO (Windows): not written yet. See src/mac/update.rs for the Mac's, src/update.rs for the
-/// shared reading and comparing, and src/ui/update.rs for the window's picture.
+/// Looks for a newer version (see update.rs). `manual` when asked for in the panel.
 pub fn check_updates(manual: bool) {
-    if manual {
-        notify("Skyshot", "Checking for updates is not built on Windows yet.");
-    }
+    update::check(manual);
 }
 
 /// A small note on screen, in Skyshot's own look (see toast.rs).
@@ -296,9 +293,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             scroll::finished(wp);
             0
         }
+        update::WM_UPDATE_FOUND => {
+            update::found(wp);
+            // (a test answers the window by itself)
+            SetTimer(hwnd, 94, 1500, None);
+            0
+        }
+        update::WM_UPDATE_DONE => {
+            update::finished(wp != 0);
+            0
+        }
+        WM_TIMER if wp == 94 => {
+            KillTimer(hwnd, 94);
+            update::test_answer();
+            0
+        }
+        WM_TIMER if wp == update::T_FIRST || wp == update::T_DAILY || wp == update::T_AGAIN => {
+            update::timer(wp);
+            0
+        }
         // One-shot mode: quit when the overlay, a recording and the last note are all gone.
         WM_TIMER if wp == 99 => {
-            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() {
+            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() && !update::busy() {
                 PostQuitMessage(0);
             }
             0
@@ -347,6 +363,12 @@ pub fn run() {
             setup::run_setup();
             return;
         }
+        // (the installer a running Skyshot downloaded to update itself: no question, it was
+        // answered in the window that offered the update)
+        if args.len() == 2 && args[1] == "--update" && setup::is_setup_name() {
+            setup::run_update();
+            return;
+        }
         if args.len() == 3 && args[1] == "--selftest-setup" {
             setupwin::selftest(&args[2]);
             return;
@@ -365,7 +387,9 @@ pub fn run() {
         }
 
         // `skyshot --shot`: one capture and exit, without the tray icon or hotkeys.
-        let oneshot = args.len() == 2 && args[1] == "--shot";
+        // `skyshot --check-update`: one look for a newer version, by hand, and exit (for tests).
+        let checking = args.len() == 2 && args[1] == "--check-update";
+        let oneshot = checking || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
 
         if !oneshot {
@@ -392,7 +416,10 @@ pub fn run() {
         }
         TRAY.with(|t| t.set(hwnd));
 
-        if oneshot {
+        if checking {
+            update::check(true);
+            SetTimer(hwnd, 99, 200, None);
+        } else if oneshot {
             overlay::open(false);
             if !overlay::is_open() {
                 return;
@@ -403,6 +430,7 @@ pub fn run() {
             ICON.with(|i| i.set(make_icon(GetSystemMetrics(SM_CXSMICON).max(16) as u32)));
             add_icon();
 
+            update::start();
             if !register_hotkeys() {
                 notify(
                     "A shortcut is taken",

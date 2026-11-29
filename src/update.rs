@@ -1,10 +1,8 @@
 //! Looking for a newer Skyshot: what GitHub says the latest release is, and whether that is
 //! newer than this program. Asking GitHub, downloading and putting the new program in place are
-//! each system's own (src/mac/update.rs); the window that offers it is ui/update.rs.
+//! each system's own (src/win/update.rs, src/mac/update.rs); the window that offers it is ui/update.rs.
 //!
 //! Nothing about the user is sent: the question is one plain request for a public page.
-// (Windows does not look for updates yet)
-#![cfg_attr(windows, allow(dead_code))]
 
 /// Where GitHub says what the latest release is.
 pub const LATEST: &str = "https://api.github.com/repos/zoranmod/skyshot/releases/latest";

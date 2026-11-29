@@ -197,8 +197,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Shows the window and stays until it is closed. `autostart` is how the "Start with Windows"
-/// switch stands at first.
-pub fn run(mode: Mode, autostart: bool) -> Outcome {
+/// switch stands at first; `now` skips the page that asks and starts the work at once.
+pub fn run(mode: Mode, autostart: bool, now: bool) -> Outcome {
     unsafe {
         // In the middle of the screen the pointer is on.
         let mut pt: POINT = zeroed();
@@ -238,6 +238,13 @@ pub fn run(mode: Mode, autostart: bool) -> Outcome {
         WIN.with(|c| *c.borrow_mut() = Some(w));
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+        if now {
+            WIN.with(|c| {
+                if let Some(w) = c.borrow_mut().as_mut() {
+                    start_work(w);
+                }
+            });
+        }
 
         let mut msg: MSG = zeroed();
         while WIN.with(|c| c.borrow().is_some()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
