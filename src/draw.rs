@@ -398,6 +398,8 @@ pub enum Icon {
     Step,
     Scroll,
     Move,
+    /// A page with a folded corner and the letters PDF on it.
+    Pdf,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -599,6 +601,43 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.move_to(7.0, 14.0);
             pb.line_to(10.0, 17.0);
             pb.line_to(13.0, 14.0);
+        }
+        Icon::Pdf => {
+            // The page, in the same line as the other icons...
+            pb.move_to(5.5, 2.5);
+            pb.line_to(12.0, 2.5);
+            pb.line_to(16.0, 6.5);
+            pb.line_to(16.0, 16.0);
+            pb.cubic_to(16.0, 16.8, 15.3, 17.5, 14.5, 17.5);
+            pb.line_to(5.5, 17.5);
+            pb.cubic_to(4.7, 17.5, 4.0, 16.8, 4.0, 16.0);
+            pb.line_to(4.0, 4.0);
+            pb.cubic_to(4.0, 3.2, 4.7, 2.5, 5.5, 2.5);
+            pb.close();
+            pb.move_to(12.0, 2.5);
+            pb.line_to(12.0, 6.5);
+            pb.line_to(16.0, 6.5);
+            // ...and the three letters across its lower half, in a thinner one.
+            let mut lb = PathBuilder::new();
+            lb.move_to(5.3, 15.0);
+            lb.line_to(5.3, 10.0);
+            lb.line_to(6.5, 10.0);
+            lb.cubic_to(8.0, 10.0, 8.0, 12.6, 6.5, 12.6);
+            lb.line_to(5.3, 12.6);
+            lb.move_to(8.8, 10.0);
+            lb.line_to(8.8, 15.0);
+            lb.line_to(9.8, 15.0);
+            lb.cubic_to(11.9, 15.0, 11.9, 10.0, 9.8, 10.0);
+            lb.close();
+            lb.move_to(12.6, 15.0);
+            lb.line_to(12.6, 10.0);
+            lb.line_to(14.8, 10.0);
+            lb.move_to(12.6, 12.4);
+            lb.line_to(14.3, 12.4);
+            if let Some(p) = lb.finish() {
+                let thin = Stroke { width: 1.2, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+                pm.stroke_path(&p, &paint(rgb, 255), &thin, t, None);
+            }
         }
         Icon::Check => {
             pb.move_to(4.5, 10.5);

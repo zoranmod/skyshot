@@ -1444,13 +1444,7 @@ impl Overlay {
                         }
                         Btn::Copy => draw_icon(&mut pm, Icon::Copy, cx, cy, isz, fg),
                         Btn::Save => draw_icon(&mut pm, Icon::Save, cx, cy, isz, fg),
-                        Btn::Pdf => {
-                            // The word itself in a small frame, as the GIF button has it.
-                            let (gw, gh) = text::measure("PDF", Font::Small, sc);
-                            let (fw, fh) = (gw as f32 + 8.0 * sc, gh as f32 + 2.0 * sc);
-                            stroke_rrect(&mut pm, (cx - fw / 2.0).round(), (cy - fh / 2.0).round(), fw.round(), fh.round(), 4.0 * sc, (1.4 * sc).max(1.0), fg, 255);
-                            labels.push(("PDF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, fg));
-                        }
+                        Btn::Pdf => draw_icon(&mut pm, Icon::Pdf, cx, cy, isz, fg),
                         Btn::Record => draw_icon(&mut pm, Icon::Video, cx, cy, isz, VIDEO),
                         Btn::Gif => {
                             // The word itself in a small frame, in the recording colour.
