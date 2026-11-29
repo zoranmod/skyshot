@@ -1,9 +1,7 @@
 //! The clipboard history window as a picture: the last things copied, newest first, with where
 //! each came from and how long ago; a click puts one back on the clipboard. The same on every
 //! system, in the look of the Devices window; the window itself is each system's own
-//! (src/mac/history.rs). What it shows comes from src/history.rs.
-// (Windows has no history window yet)
-#![cfg_attr(windows, allow(dead_code))]
+//! (src/mac/history.rs, src/win/history.rs). What it shows comes from src/history.rs.
 
 use crate::draw::*;
 use crate::glass;

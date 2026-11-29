@@ -2,12 +2,10 @@
 //! other computers of the group, newest first. Kept in history.json beside the settings, which
 //! only this user may read, until "Clear all". The same on every system; each system fills it
 //! from its own clipboard watching (src/mac/clip.rs, src/win/clip.rs) and has its own window
-//! (src/mac/history.rs); what the window shows is ui/history.rs.
+//! (src/mac/history.rs, src/win/history.rs); what the window shows is ui/history.rs.
 //!
 //! What a password manager marks as private never comes here: the systems leave it out before
 //! they call `add`, by the same rules as for sharing.
-// (Windows has no history window yet)
-#![cfg_attr(windows, allow(dead_code))]
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};

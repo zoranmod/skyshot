@@ -4,6 +4,7 @@ pub mod capture;
 pub mod clip;
 pub mod devices;
 pub mod files;
+pub mod history;
 pub mod flyout;
 pub mod layer;
 pub mod overlay;
@@ -199,7 +200,7 @@ pub fn check_updates(manual: bool) {
 /// TODO (Windows): the window is not written yet. See src/mac/history.rs, the shared list in
 /// src/history.rs (fill it with history::add from clip.rs) and the picture in src/ui/history.rs.
 pub fn open_history() {
-    notify("Skyshot", "The clipboard history is not built on Windows yet.");
+    history::toggle();
 }
 
 /// A small note on screen, in Skyshot's own look (see toast.rs).
@@ -402,6 +403,10 @@ pub fn run() {
                 DispatchMessageW(&msg);
             }
             crate::sync::stop();
+            return;
+        }
+        if args.len() == 3 && args[1] == "--selftest-history" {
+            history::selftest(&args[2]);
             return;
         }
         if args.len() == 3 && args[1] == "--selftest-devices" {

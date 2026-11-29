@@ -1,5 +1,6 @@
-//! The clipboard and sharing (src/sync) on Windows: copied text goes to the other computers of
-//! the group, and theirs is put on this clipboard.
+//! The clipboard on Windows: copied text goes into the clipboard history (src/history.rs) and,
+//! with sharing (src/sync), to the other computers of the group; theirs is put on this
+//! clipboard.
 //!
 //! Windows tells the tray window when the clipboard changes (WM_CLIPBOARDUPDATE). What a
 //! password manager marks as private is never sent. Text that arrives is handed from the
@@ -54,18 +55,34 @@ pub fn deliver() {
     // (the newest one: the clipboard holds one thing)
     let Some(text) = INBOX.lock().unwrap_or_else(|e| e.into_inner()).drain(..).last() else { return };
     if config::get().share_clip && sync::active() {
-        set_text(&text.replace('\n', "\r\n"));
+        set_text(&text.replace('\n', "\r\n"), false);
     }
 }
 
-/// (main thread) The clipboard changed: text goes to the other computers.
+/// (main thread) The clipboard changed: text goes into the history and to the other computers.
 pub fn changed() {
-    // (nothing is read when it would not go anywhere, nor the change Skyshot made itself)
-    if !config::get().share_clip || !sync::active() || unsafe { GetClipboardSequenceNumber() } == OURS.load(Ordering::SeqCst) {
+    // (not the change Skyshot made itself: that one is taken care of where it is made)
+    if unsafe { GetClipboardSequenceNumber() } == OURS.load(Ordering::SeqCst) {
         return;
     }
     if let Some(t) = read_text() {
-        sync::send_text(&t);
+        copied(&t);
+    }
+}
+
+/// Text copied on this computer: to the top of the history, and out to the group.
+fn copied(t: &str) {
+    crate::history::add(t, None);
+    if config::get().share_clip && sync::active() {
+        sync::send_text(t);
+    }
+}
+
+/// (main thread) Puts an entry of the clipboard history back on the clipboard, as if it was
+/// copied here.
+pub fn copy_again(text: &str) {
+    if set_text(&text.replace("\r\n", "\n").replace('\n', "\r\n"), true) {
+        copied(text);
     }
 }
 
@@ -136,7 +153,9 @@ fn read_text() -> Option<String> {
     }
 }
 
-fn set_text(text: &str) -> bool {
+/// Puts text on the clipboard. `ours` is text of this computer (from the history); text that
+/// came from the group is marked so that Windows' cloud clipboard does not take it further.
+fn set_text(text: &str, ours: bool) -> bool {
     let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
@@ -158,7 +177,7 @@ fn set_text(text: &str) -> bool {
         let ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
         // (what came from the group stays with the group: Windows' cloud clipboard is told
         // not to take it further)
-        if ok {
+        if ok && !ours {
             let no = global_dword(0);
             if !no.is_null() && SetClipboardData(format("CanUploadToCloudClipboard"), no).is_null() {
                 GlobalFree(no);

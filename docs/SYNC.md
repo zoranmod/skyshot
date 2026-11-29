@@ -1,9 +1,12 @@
 # Skyshot devices: clipboard and screenshots shared between computers
 
 Status: design, agreed with the owner on 29 Nov 2026, with the Mac session's notes added the
-same day (section "System notes"). Phase 1 is built on Windows (29 Nov 2026): four instances on
-one computer form a group, a wrong code is refused, and they find each other again after a
-restart; the Devices window joined a group for real. The Mac side of phase 1 is to come.
+same day (section "System notes"). Built on both systems: phase 1 (group, joining, finding,
+connections) and phase 2 (copied text), tried between the owner's PC and Mac on 29 Nov 2026,
+and the clipboard history (phase 4). After the independent audit of c958c58 the protocol is
+version 2: the announcement's tag covers its port and its Add device mark, and the handshake
+no longer shows the group's id; a connection counts only after a sealed Hello. Screenshots
+(phase 3) are not built.
 
 ## What the owner asked for
 
