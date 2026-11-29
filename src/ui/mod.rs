@@ -1,0 +1,17 @@
+//! What Skyshot shows, drawn into plain pixel buffers: the same on every system. The windows
+//! that put these pictures on screen are the platform's (src/win, src/mac).
+
+pub mod note;
+pub mod overlay;
+pub mod panel;
+pub mod recpill;
+pub mod stitch;
+
+/// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac.
+pub fn keys(s: &str) -> String {
+    if cfg!(target_os = "macos") {
+        s.replace("Ctrl+", "⌘")
+    } else {
+        s.to_string()
+    }
+}

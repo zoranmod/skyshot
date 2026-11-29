@@ -1,10 +1,12 @@
-//! Settings, kept in %APPDATA%\Skyshot\config.json.
+//! Settings, kept in %APPDATA%\Skyshot\config.json (on a Mac:
+//! ~/Library/Application Support/Skyshot/config.json).
 
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-/// A global shortcut: Windows' modifier flags (Alt 1, Ctrl 2, Shift 4, Win 8) and a virtual key.
+/// A global shortcut: on Windows its modifier flags (Alt 1, Ctrl 2, Shift 4, Win 8) and a
+/// virtual key.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
 pub struct Hotkey {
     pub mods: u32,
@@ -36,8 +38,16 @@ pub struct Config {
     pub theme: u8,
 }
 
+/// Print Screen, Shift+Print Screen, Ctrl+Print Screen.
+#[cfg(windows)]
 pub const DEFAULT_HOTKEYS: [Hotkey; 3] =
     [Hotkey { mods: 0, vk: 0x2C }, Hotkey { mods: 4, vk: 0x2C }, Hotkey { mods: 2, vk: 0x2C }];
+
+/// Option+Shift+4, Option+Shift+3, Option+Shift+5: beside the system's own Cmd+Shift+3/4/5.
+/// (On a Mac `mods` holds Carbon's modifier flags and `vk` a virtual key code.)
+#[cfg(target_os = "macos")]
+pub const DEFAULT_HOTKEYS: [Hotkey; 3] =
+    [Hotkey { mods: 0x0A00, vk: 21 }, Hotkey { mods: 0x0A00, vk: 20 }, Hotkey { mods: 0x0A00, vk: 23 }];
 
 impl Default for Config {
     fn default() -> Self {
@@ -60,9 +70,17 @@ thread_local! {
     static CFG: RefCell<Config> = RefCell::new(load());
 }
 
+#[cfg(windows)]
 fn path() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
         .join("Skyshot")
+        .join("config.json")
+}
+
+#[cfg(target_os = "macos")]
+fn path() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join("Library/Application Support/Skyshot")
         .join("config.json")
 }
 

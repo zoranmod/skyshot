@@ -1,0 +1,525 @@
+//! The overlay's window on Windows: one window over every monitor that shows the picture the
+//! shared overlay draws (ui/overlay.rs) and passes it the mouse and the keyboard.
+
+use crate::capture::{self, Shot};
+use crate::ui::overlay::{cross_pixmap, Action, Cursor, Key, Overlay, R, COLORS};
+use crate::draw::*;
+use crate::{config, output, wide};
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+use std::sync::Once;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// The overlay and the window and bitmap it is shown with.
+struct Host {
+    hwnd: HWND,
+    memdc: HDC,
+    dib: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u8,
+    ov: Overlay,
+}
+
+impl Host {
+    /// The bitmap the window is painted from: BGRA, the size of the shot.
+    fn frame(&self) -> &'static mut [u8] {
+        let n = self.ov.shot.w as usize * self.ov.shot.h as usize * 4;
+        unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, n)
+        }
+    }
+
+    /// Tells Windows which part needs painting after the overlay changed.
+    fn invalidate(&mut self) {
+        if let Some(d) = self.ov.take_inval() {
+            unsafe {
+                let rc = RECT { left: d.l, top: d.t, right: d.r, bottom: d.b };
+                InvalidateRect(self.hwnd, &rc, 0);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CROSS: Cell<(f32, HCURSOR)> = const { Cell::new((0.0, null_mut())) };
+}
+
+/// The selection cursor: a white cross with a dark outline, clear on any background.
+fn cross_cursor(scale: f32) -> HCURSOR {
+    let (s0, cur) = CROSS.with(|c| c.get());
+    if !cur.is_null() && (s0 - scale).abs() < 0.001 {
+        return cur;
+    }
+    let Some(pix) = cross_pixmap(scale) else { return null_mut() };
+    let n = pix.width() as i32;
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = n;
+        bi.bmiHeader.biHeight = -n;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let mut bits: *mut c_void = null_mut();
+        let color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        DeleteDC(dc);
+        if color.is_null() || bits.is_null() {
+            return null_mut();
+        }
+        std::ptr::copy_nonoverlapping(pix.data().as_ptr(), bits as *mut u8, (n * n * 4) as usize);
+        let mask = CreateBitmap(n, n, 1, 1, std::ptr::null());
+        let ii = ICONINFO { fIcon: 0, xHotspot: (n / 2) as u32, yHotspot: (n / 2) as u32, hbmMask: mask, hbmColor: color };
+        let cur = CreateIconIndirect(&ii);
+        DeleteObject(color);
+        DeleteObject(mask);
+        CROSS.with(|c| c.set((scale, cur)));
+        cur
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.memdc, self.old_bmp);
+            DeleteObject(self.dib);
+            DeleteDC(self.memdc);
+        }
+    }
+}
+
+thread_local! {
+    static OV: RefCell<Option<Host>> = const { RefCell::new(None) };
+}
+
+pub fn is_open() -> bool {
+    OV.with(|o| o.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Checks the look without anyone at the mouse: opens the overlay, sets a selection and marks
+/// and saves what would be on screen as a PNG (`skyshot --selftest file.png`).
+pub fn selftest(path: &str) {
+    open(false);
+    let img = OV.with(|o| {
+        let mut g = o.borrow_mut();
+        let host = g.as_mut()?;
+        let frame = host.frame();
+        let ov = &mut host.ov;
+        let (w, h) = (ov.shot.w.min(1400), ov.shot.h.min(900));
+        let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };
+        ov.sel = Some(s);
+        let sc = ov.scale;
+        for (i, c) in COLORS.iter().enumerate() {
+            let y = (s.t + 40 + i as i32 * 45) as f32;
+            ov.marks.push(Mark::Arrow(Arrow {
+                x1: (s.l + 60) as f32,
+                y1: y,
+                x2: (s.l + 360 + i as i32 * 40) as f32,
+                y2: y + 30.0,
+                color: *c,
+                width: [3.0, 5.0, 8.0][i % 3] * sc,
+            }));
+        }
+        ov.selected = Some(2);
+        ov.marks.push(Mark::Blur { l: (s.l + 40) as f32, t: (s.b - 130) as f32, r: (s.l + 400) as f32, b: (s.b - 30) as f32 });
+        if let Some(bar) = ov.layout() {
+            let r = bar.items[bar.items.len() - 4].1;
+            ov.mouse = ((r.l + r.r) / 2, (r.t + r.b) / 2);
+        }
+        if std::env::var_os("SKYSHOT_SELFTEST_PALETTE").is_some() {
+            ov.palette = true;
+        }
+        if std::env::var_os("SKYSHOT_SELFTEST_MENU").is_some() {
+            ov.open_menu(s.l + 470, s.t + 150);
+            ov.mouse = (s.l + 520, s.t + 150 + ov.px(55.0));
+        }
+        ov.compose(frame, ov.bounds());
+        let full = Shot { x: 0, y: 0, w: ov.shot.w, h: ov.shot.h, px: frame.to_vec() };
+        output::crop(&full, 0, 0, w, h, &[])
+    });
+    if let Some(d) = img.as_ref().and_then(output::encode_png) {
+        let _ = std::fs::write(path, d);
+    }
+}
+
+pub fn open(video: bool) {
+    if is_open() || crate::rec::active() || crate::scroll::active() {
+        return;
+    }
+    let cfg = config::get();
+    let t0 = std::time::Instant::now();
+    let Some(shot) = capture::capture(cfg.capture_cursor && !video) else { return };
+    let t_capture = t0.elapsed();
+    unsafe {
+        let hinst = GetModuleHandleW(null_mut());
+        let class = wide("SkyshotOverlay");
+        static REG: Once = Once::new();
+        REG.call_once(|| {
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            wc.hCursor = LoadCursorW(null_mut(), IDC_CROSS);
+            RegisterClassW(&wc);
+        });
+
+
+        let title = wide("Skyshot");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            shot.x,
+            shot.y,
+            shot.w,
+            shot.h,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        let screen = GetDC(null_mut());
+        let memdc = CreateCompatibleDC(screen);
+        ReleaseDC(null_mut(), screen);
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = shot.w;
+        bi.bmiHeader.biHeight = -shot.h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let mut bits: *mut c_void = null_mut();
+        let dib = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if dib.is_null() || bits.is_null() {
+            DeleteDC(memdc);
+            DestroyWindow(hwnd);
+            return;
+        }
+        let old_bmp = SelectObject(memdc, dib);
+        // Sized for the monitor the mouse is on (the tests render at the system's scaling).
+        let mut at: POINT = zeroed();
+        GetCursorPos(&mut at);
+        let scale = if crate::oneshot() { GetDpiForSystem() as f32 / 96.0 } else { crate::scale_at(at.x, at.y) };
+
+        let mut sel = None;
+        if cfg.keep_selection {
+            if let Some([l, t, r, b]) = cfg.last_rect {
+                let rc = R { l: l - shot.x, t: t - shot.y, r: r - shot.x, b: b - shot.y };
+                if rc.l >= 0 && rc.t >= 0 && rc.r <= shot.w && rc.b <= shot.h && rc.w() > 2 && rc.h() > 2 {
+                    sel = Some(rc);
+                }
+            }
+        }
+
+        let t_window = t0.elapsed();
+        let wins = windows_on_screen(hwnd, &shot);
+        let t_wins = t0.elapsed();
+        let mons = monitors(&shot);
+        let ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
+        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov };
+        host.ov.compose(host.frame(), host.ov.bounds());
+        let t_compose = t0.elapsed();
+        host.ov.prev_ext = host.ov.extent();
+        let size = (host.ov.shot.w, host.ov.shot.h);
+        OV.with(|o| *o.borrow_mut() = Some(host));
+
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        // `SKYSHOT_BENCH=file` appends how long each step of opening took.
+        if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
+            use std::io::Write;
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+                let _ = writeln!(
+                    out,
+                    "{}x{}  capture {:.1}  window+buffers {:.1}  windows list {:.1}  first frame {:.1}  shown {:.1}  (ms, running total)",
+                    size.0, size.1, ms(t_capture), ms(t_window), ms(t_wins), ms(t_compose), ms(t0.elapsed())
+                );
+            }
+        }
+    }
+}
+
+/// The visible top-level windows, front to back, as rectangles in overlay coordinates.
+fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<R> {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+    struct Ctx {
+        own: HWND,
+        out: Vec<RECT>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp as *mut Ctx);
+        if hwnd == ctx.own || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as *mut _, 4);
+        if cloaked != 0 {
+            return 1;
+        }
+        // Only real app windows: no tool or click-through helpers, nothing without a title
+        // (those are mostly invisible layers that would light up odd rectangles).
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) != 0 || GetWindowTextLengthW(hwnd) == 0 {
+            return 1;
+        }
+        // The desktop itself is not a window anyone wants to pick.
+        let mut name = [0u16; 32];
+        let n = GetClassNameW(hwnd, name.as_mut_ptr(), 32) as usize;
+        let class = String::from_utf16_lossy(&name[..n]);
+        if class == "Progman" || class == "WorkerW" {
+            return 1;
+        }
+        let mut rc: RECT = zeroed();
+        // (the frame bounds leave out the invisible resize border around a window)
+        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut rc as *mut _ as *mut _, size_of::<RECT>() as u32) != 0 {
+            GetWindowRect(hwnd, &mut rc);
+        }
+        if rc.right - rc.left >= 40 && rc.bottom - rc.top >= 40 {
+            ctx.out.push(rc);
+        }
+        1
+    }
+    let mut ctx = Ctx { own, out: Vec::new() };
+    unsafe {
+        EnumWindows(Some(each), &mut ctx as *mut _ as LPARAM);
+    }
+    ctx.out
+        .iter()
+        .map(|rc| R {
+            l: (rc.left - shot.x).clamp(0, shot.w),
+            t: (rc.top - shot.y).clamp(0, shot.h),
+            r: (rc.right - shot.x).clamp(0, shot.w),
+            b: (rc.bottom - shot.y).clamp(0, shot.h),
+        })
+        .filter(|r| r.w() >= 40 && r.h() >= 40)
+        .collect()
+}
+
+/// Every monitor as a rectangle in overlay coordinates.
+fn monitors(shot: &Shot) -> Vec<R> {
+    unsafe extern "system" fn each(_: HMONITOR, _: HDC, rc: *mut RECT, lp: LPARAM) -> BOOL {
+        (*(lp as *mut Vec<RECT>)).push(*rc);
+        1
+    }
+    let mut out: Vec<RECT> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(each), &mut out as *mut _ as LPARAM);
+    }
+    out.iter().map(|rc| R { l: rc.left - shot.x, t: rc.top - shot.y, r: rc.right - shot.x, b: rc.bottom - shot.y }).collect()
+}
+
+fn xy(lp: LPARAM) -> (i32, i32) {
+    ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_DESTROY {
+        let taken = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.take()));
+        drop(taken);
+        if crate::oneshot() {
+            // The one-shot run ends once nothing is left on screen (see main's timer).
+            SetTimer(crate::tray_hwnd(), 99, 200, None);
+        }
+        return 0;
+    }
+    let res = OV.with(|o| match o.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().filter(|h| h.hwnd == hwnd).map(|h| h.handle(msg, wp, lp)),
+        Err(_) => None,
+    });
+    match res {
+        Some((Some(r), act)) => {
+            perform(hwnd, act);
+            r
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn close(hwnd: HWND) {
+    let state = OV.with(|o| {
+        o.borrow().as_ref().map(|h| &h.ov).map(|ov| {
+            (
+                ov.color,
+                ov.width,
+                ov.sel.map(|s| [s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y]),
+            )
+        })
+    });
+    if let Some((color, width, rect)) = state {
+        config::update(|c| {
+            c.arrow_color = color;
+            c.arrow_width = width;
+            if rect.is_some() {
+                c.last_rect = rect;
+            }
+        });
+    }
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+}
+
+fn perform(hwnd: HWND, act: Action) {
+    match act {
+        Action::None => return,
+        Action::Close => {
+            close(hwnd);
+            return;
+        }
+        Action::Record | Action::Gif | Action::Scroll => {
+            let rect = OV.with(|o| {
+                o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
+                    ov.sel.map(|s| (s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y))
+                })
+            });
+            let Some((l, t, r, b)) = rect else { return };
+            close(hwnd);
+            if act == Action::Scroll {
+                crate::scroll::start(l, t, r, b);
+            } else {
+                crate::rec::start(l, t, r, b, act == Action::Gif);
+            }
+            return;
+        }
+        _ => {}
+    }
+    let img = OV.with(|o| {
+        o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
+            let s = ov.sel?;
+            output::crop(&ov.shot, s.l, s.t, s.r, s.b, &ov.marks)
+        })
+    });
+    let Some(img) = img else { return };
+    let notify = config::get().toasts;
+    match act {
+        Action::Copy => {
+            close(hwnd);
+            let ok = output::copy_to_clipboard(crate::tray_hwnd(), &img);
+            if !ok {
+                crate::notify("Skyshot", "The screenshot could not be copied.");
+            } else if notify {
+                crate::notify("Copied to the clipboard", "");
+            }
+        }
+        Action::Save => {
+            // Straight into the folder chosen in the panel, under the next free number.
+            let dir = output::pictures_dir();
+            let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
+            close(hwnd);
+            let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+            if !ok {
+                crate::notify("Skyshot", "The screenshot could not be saved.");
+            } else if notify {
+                crate::notify("Screenshot saved", &path.to_string_lossy());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The Windows cursor for what the overlay asks for.
+fn cursor_id(c: Cursor) -> *const u16 {
+    match c {
+        Cursor::Arrow => IDC_ARROW,
+        Cursor::Hand => IDC_HAND,
+        Cursor::Cross => IDC_CROSS,
+        Cursor::Move => IDC_SIZEALL,
+        Cursor::IBeam => IDC_IBEAM,
+        Cursor::SizeWE => IDC_SIZEWE,
+        Cursor::SizeNS => IDC_SIZENS,
+        Cursor::SizeNWSE => IDC_SIZENWSE,
+        Cursor::SizeNESW => IDC_SIZENESW,
+    }
+}
+
+impl Host {
+    fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Action) {
+        unsafe {
+            let res = match msg {
+                WM_ERASEBKGND => (Some(1), Action::None),
+                WM_PAINT => {
+                    self.ov.update_frame(self.frame());
+                    let mut ps: PAINTSTRUCT = zeroed();
+                    let hdc = BeginPaint(self.hwnd, &mut ps);
+                    let r = ps.rcPaint;
+                    BitBlt(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, self.memdc, r.left, r.top, SRCCOPY);
+                    EndPaint(self.hwnd, &ps);
+                    (Some(0), Action::None)
+                }
+                WM_SETCURSOR => {
+                    let id = cursor_id(self.ov.cursor());
+                    let mut cur = if id == IDC_CROSS { cross_cursor(self.ov.scale) } else { null_mut() };
+                    if cur.is_null() {
+                        cur = LoadCursorW(null_mut(), id);
+                    }
+                    SetCursor(cur);
+                    (Some(1), Action::None)
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = xy(lp);
+                    SetCapture(self.hwnd);
+                    self.ov.lbutton_down(x, y);
+                    (Some(0), Action::None)
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = xy(lp);
+                    self.ov.mouse_move(x, y);
+                    (Some(0), Action::None)
+                }
+                WM_LBUTTONUP => {
+                    let (x, y) = xy(lp);
+                    let a = self.ov.lbutton_up(x, y);
+                    ReleaseCapture();
+                    (Some(0), a)
+                }
+                WM_RBUTTONUP => {
+                    let (x, y) = xy(lp);
+                    self.ov.rbutton_up(x, y);
+                    (Some(0), Action::None)
+                }
+                WM_MOUSEWHEEL => {
+                    let d = ((wp >> 16) & 0xffff) as i16;
+                    self.ov.wheel(d > 0);
+                    (Some(0), Action::None)
+                }
+                WM_KEYDOWN => {
+                    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                    let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                    let k = match wp as u16 {
+                        VK_ESCAPE => Key::Esc,
+                        VK_RETURN => Key::Enter,
+                        VK_LEFT => Key::Left,
+                        VK_RIGHT => Key::Right,
+                        VK_UP => Key::Up,
+                        VK_DOWN => Key::Down,
+                        VK_DELETE => Key::Delete,
+                        k @ 0x41..=0x5A => Key::Letter(k as u8),
+                        _ => Key::Other,
+                    };
+                    (Some(0), self.ov.key_down(k, ctrl, shift))
+                }
+                WM_CHAR => {
+                    self.ov.type_char(wp as u32);
+                    (Some(0), Action::None)
+                }
+                _ => (None, Action::None),
+            };
+            self.invalidate();
+            res
+        }
+    }
+}

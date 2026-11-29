@@ -7,6 +7,7 @@
 
 use crate::capture::capture_rect;
 use crate::output::{self, Image};
+use crate::ui::stitch::{row_hashes, shift};
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -75,50 +76,6 @@ fn wheel(notches: i32) {
 
 fn esc_down() -> bool {
     unsafe { GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000 != 0 }
-}
-
-/// One number per row of the picture. The whole width counts except a strip at the right,
-/// where a scroll bar would be: it moves differently from the page.
-fn row_hashes(px: &[u8], w: usize, h: usize) -> Vec<u64> {
-    let (x0, x1) = (0, w - (w / 16).clamp(8, 40).min(w / 2));
-    (0..h)
-        .map(|y| {
-            let row = &px[(y * w + x0) * 4..(y * w + x1) * 4];
-            let mut hash = 0xcbf2_9ce4_8422_2325u64;
-            for p in row.chunks_exact(4) {
-                // (the alpha byte is left out)
-                hash = (hash ^ (p[0] as u64 | (p[1] as u64) << 8 | (p[2] as u64) << 16)).wrapping_mul(0x100_0000_01b3);
-            }
-            hash
-        })
-        .collect()
-}
-
-/// How many rows the content moved up between two pictures, if they line up.
-///
-/// Row y of the new picture should equal row y + d of the old one. The top fifth is left out
-/// (headers that stay in place), and rows that look like their neighbour (blank space) do not
-/// count as evidence, so an empty stretch cannot fake a match.
-fn shift(a: &[u64], b: &[u64]) -> Option<usize> {
-    let h = a.len();
-    let y0 = h / 5;
-    let mut best: Option<(usize, usize)> = None; // (d, rows of evidence)
-    for d in 1..h.saturating_sub(y0 + 16) {
-        let (mut same, mut total, mut evidence) = (0usize, 0usize, 0usize);
-        for y in y0..h - d {
-            total += 1;
-            if b[y] == a[y + d] {
-                same += 1;
-                if y > 0 && b[y] != b[y - 1] {
-                    evidence += 1;
-                }
-            }
-        }
-        if total >= 16 && same * 100 >= total * 94 && evidence >= 6 && best.map(|(_, e)| evidence > e).unwrap_or(true) {
-            best = Some((d, evidence));
-        }
-    }
-    best.map(|(d, _)| d)
 }
 
 /// Scrolls the page down a little and returns its picture once it has come to rest.

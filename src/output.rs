@@ -1,17 +1,27 @@
-//! Output: the cropped picture with its arrows, PNG, the clipboard, the Save dialog.
+//! Output: the cropped picture with its arrows, PNG, and where files go. The clipboard and the
+//! folder picker are each system's own (win/files.rs, mac/files.rs).
 
-use crate::capture::Shot;
 use crate::draw::{draw_mark, Mark};
-use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
-use std::ptr::null_mut;
-use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{GlobalFree, HWND};
-use windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER;
-use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::DataExchange::*;
-use windows_sys::Win32::System::Memory::*;
-use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_Videos, SHGetKnownFolderPath};
+
+#[cfg(target_os = "macos")]
+pub use crate::mac::files::*;
+#[cfg(windows)]
+pub use crate::win::files::*;
+
+/// A picture of part of the screen. Pixels are BGRA, top row first; (x, y) is its place on the
+/// virtual screen.
+pub struct Shot {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u8>,
+}
+
+/// How many pixels the pictures have to the point, in percent (200 on a Retina screen); it is
+/// written into the PNG. 0 leaves it out, as on Windows.
+pub static PNG_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub struct Image {
     pub w: u32,
@@ -60,56 +70,16 @@ pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
         // (lossless either way; the fast setting saves a 4K picture several times quicker for a
         // slightly larger file)
         enc.set_compression(png::Compression::Fast);
+        // (a Retina picture says so, as the Mac's own screenshots do, and shows at its real size)
+        let scale = PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+        if scale > 100 {
+            let ppm = (72.0 * scale as f64 / 100.0 / 0.0254).round() as u32;
+            enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
+        }
         let mut wr = enc.write_header().ok()?;
         wr.write_image_data(&rgb).ok()?;
     }
     Some(out)
-}
-
-pub fn copy_to_clipboard(owner: HWND, img: &Image) -> bool {
-    unsafe {
-        let (w, h) = (img.w as usize, img.h as usize);
-        let stride = (w * 3 + 3) & !3;
-        let size = size_of::<BITMAPINFOHEADER>() + stride * h;
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, size);
-        if hmem.is_null() {
-            return false;
-        }
-        let p = GlobalLock(hmem) as *mut u8;
-        if p.is_null() {
-            GlobalFree(hmem);
-            return false;
-        }
-        let mut hdr: BITMAPINFOHEADER = zeroed();
-        hdr.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        hdr.biWidth = w as i32;
-        hdr.biHeight = h as i32;
-        hdr.biPlanes = 1;
-        hdr.biBitCount = 24;
-        hdr.biSizeImage = (stride * h) as u32;
-        std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, p, hdr.biSize as usize);
-        let body = std::slice::from_raw_parts_mut(p.add(hdr.biSize as usize), stride * h);
-        for row in 0..h {
-            let src = &img.px[(h - 1 - row) * w * 4..(h - row) * w * 4];
-            let dst = &mut body[row * stride..row * stride + stride];
-            for (d, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.chunks_exact(4)) {
-                d.copy_from_slice(&s[..3]);
-            }
-        }
-        GlobalUnlock(hmem);
-
-        if OpenClipboard(owner) == 0 {
-            GlobalFree(hmem);
-            return false;
-        }
-        EmptyClipboard();
-        let ok = !SetClipboardData(8 /* CF_DIB */, hmem).is_null();
-        CloseClipboard();
-        if !ok {
-            GlobalFree(hmem);
-        }
-        ok
-    }
 }
 
 /// "Screenshot 7.png": one more than the highest number already used in the folder by files
@@ -129,27 +99,11 @@ pub fn numbered(dir: &std::path::Path, prefix: &str, ext: &str) -> String {
     format!("{} {}.{}", prefix, top + 1, ext)
 }
 
-fn known_dir(id: &GUID, fallback: &str) -> PathBuf {
-    let mut base = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(fallback);
-    unsafe {
-        let mut p: *mut u16 = null_mut();
-        if SHGetKnownFolderPath(id, 0, null_mut(), &mut p) == 0 && !p.is_null() {
-            let mut n = 0;
-            while *p.add(n) != 0 {
-                n += 1;
-            }
-            base = PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
-        }
-        if !p.is_null() {
-            CoTaskMemFree(p as *const _);
-        }
-    }
-    let dir = base.join("Skyshot");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
 fn chosen(dir: &str) -> Option<PathBuf> {
+    // (the test runs keep their files out of the real folders: SKYSHOT_OUT_DIR)
+    if let Some(d) = std::env::var_os("SKYSHOT_OUT_DIR") {
+        return Some(PathBuf::from(d));
+    }
     if dir.is_empty() {
         return None;
     }
@@ -159,33 +113,10 @@ fn chosen(dir: &str) -> Option<PathBuf> {
 
 /// Where screenshots go: the folder chosen in the panel, or Pictures\Skyshot.
 pub fn pictures_dir() -> PathBuf {
-    chosen(&crate::config::get().shots_dir).unwrap_or_else(|| known_dir(&FOLDERID_Pictures, "Pictures"))
+    chosen(&crate::config::get().shots_dir).unwrap_or_else(|| default_dir(false))
 }
 
 /// Where recordings go: the folder chosen in the panel, or Videos\Skyshot.
 pub fn videos_dir() -> PathBuf {
-    chosen(&crate::config::get().videos_dir).unwrap_or_else(|| known_dir(&FOLDERID_Videos, "Videos"))
+    chosen(&crate::config::get().videos_dir).unwrap_or_else(|| default_dir(true))
 }
-
-/// Windows' folder picker, opened at `start`.
-pub fn pick_folder(title: &str, start: &std::path::Path) -> Option<PathBuf> {
-    use windows::core::HSTRING;
-    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree as Free, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::*;
-    unsafe {
-        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let opts = dlg.GetOptions().ok()?;
-        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
-        let _ = dlg.SetTitle(&HSTRING::from(title));
-        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
-            let _ = dlg.SetFolder(&item);
-        }
-        dlg.Show(None).ok()?;
-        let item = dlg.GetResult().ok()?;
-        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = p.to_string().ok();
-        Free(Some(p.0 as *const _));
-        s.map(PathBuf::from)
-    }
-}
-

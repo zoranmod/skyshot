@@ -1,0 +1,337 @@
+//! The panel behind the tray (menu bar) icon, in Skyfold's glass look: actions, switches,
+//! folders. Here is what is on it and how it is drawn; its window is the platform's.
+
+use crate::draw::*;
+use crate::text::{self, Font};
+use crate::{config, glass, output};
+use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
+
+// Everything below is in design units (pixels at 100 %).
+pub const W: f32 = 320.0;
+pub const M: f32 = 36.0; // room around the panel for its shadow
+pub const P: f32 = 12.0;
+pub const HEAD: f32 = 52.0;
+pub const ACT_H: f32 = 54.0;
+pub const TOG_H: f32 = 40.0;
+pub const FOOT_H: f32 = 52.0;
+pub const GAP: f32 = 10.0;
+
+pub const ACTS: [(&str, &str, Icon, u32); 3] = [
+    ("Capture area", "Select, mark up, copy or save", Icon::Area, 0x7dacff),
+    ("Full screen", "Saved straight to your folder", Icon::Monitor, 0xb6a3ff),
+    ("Record video", "Select an area to record", Icon::Video, 0xf6809e),
+];
+
+thread_local! {
+    /// Which action's shortcut is waiting for new keys.
+    pub static CAPTURING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn capturing() -> Option<usize> {
+    CAPTURING.with(|c| c.get())
+}
+
+/// What the three shortcut chips say.
+pub fn key_labels() -> Vec<String> {
+    let cap = capturing();
+    config::get()
+        .hotkeys
+        .iter()
+        .enumerate()
+        .map(|(i, h)| if cap == Some(i) { "Press keys…".to_string() } else { crate::hotkey_name(*h) })
+        .collect()
+}
+pub const TOGGLES: [&str; 4] = [
+    "Capture the cursor in screenshots",
+    "Show a note after copying and saving",
+    "Keep the selected area position",
+    if cfg!(windows) { "Start with Windows" } else { "Start at login" },
+];
+pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
+pub const FOLD_H: f32 = 48.0;
+pub const THEMES: [&str; 3] = ["Dark", "Light", "OLED"];
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Item {
+    Act(usize),
+    Toggle(usize),
+    /// Opens the folder.
+    Folder(usize),
+    /// Picks another folder.
+    Change(usize),
+    /// The shortcut chip of an action: a click changes the shortcut.
+    Key(usize),
+    /// One of the three themes.
+    Theme(usize),
+    Install,
+    Uninstall,
+    Quit,
+}
+
+pub fn folder(i: usize) -> std::path::PathBuf {
+    if i == 0 {
+        output::pictures_dir()
+    } else {
+        output::videos_dir()
+    }
+}
+
+/// The start of the text that fits in `max` design units, with an ellipsis after it.
+pub fn fit_end(t: &str, max: f32, font: Font, s: f32) -> String {
+    if text::measure(t, font, s).0 as f32 / s <= max {
+        return t.to_string();
+    }
+    let chars: Vec<char> = t.chars().collect();
+    for end in (1..chars.len()).rev() {
+        let cut: String = chars[..end].iter().collect::<String>().trim_end().to_string() + "…";
+        if text::measure(&cut, font, s).0 as f32 / s <= max {
+            return cut;
+        }
+    }
+    String::new()
+}
+
+/// The end of the path that fits in `max` design units, with an ellipsis in front.
+pub fn fit(path: &str, max: f32, s: f32) -> String {
+    if text::measure(path, Font::Small, s).0 as f32 / s <= max {
+        return path.to_string();
+    }
+    let chars: Vec<char> = path.chars().collect();
+    for start in 1..chars.len() {
+        let t: String = std::iter::once('…').chain(chars[start..].iter().copied()).collect();
+        if text::measure(&t, Font::Small, s).0 as f32 / s <= max {
+            return t;
+        }
+    }
+    String::new()
+}
+
+/// Every clickable row as (item, [x, y, w, h]) in panel coordinates, and the panel's height.
+pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
+    let mut v = Vec::new();
+    let mut y = P + HEAD;
+    for (i, k) in key_labels().iter().enumerate() {
+        // (the chips first: they lie on their rows and must win the hit test)
+        let kw = text::measure(k, Font::Small, s).0 as f32 / s + 14.0;
+        v.push((Item::Key(i), [W - P - 10.0 - kw, y + i as f32 * ACT_H + (ACT_H - 20.0) / 2.0, kw, 20.0]));
+    }
+    for i in 0..ACTS.len() {
+        v.push((Item::Act(i), [P, y + i as f32 * ACT_H, W - 2.0 * P, ACT_H]));
+    }
+    y += ACTS.len() as f32 * ACT_H + GAP;
+    for i in 0..TOGGLES.len() {
+        v.push((Item::Toggle(i), [P, y + i as f32 * TOG_H, W - 2.0 * P, TOG_H]));
+    }
+    // (the theme row closes the settings card: Dark, Light, OLED side by side)
+    let ty = y + TOGGLES.len() as f32 * TOG_H;
+    for i in 0..THEMES.len() {
+        v.push((Item::Theme(i), [W - P - 12.0 - (THEMES.len() - i) as f32 * 56.0, ty + 7.0, 56.0, TOG_H - 14.0]));
+    }
+    y += (TOGGLES.len() + 1) as f32 * TOG_H + GAP;
+    for i in 0..FOLDERS.len() {
+        // (the button first: it lies on its row and must win the hit test)
+        v.push((Item::Change(i), [W - P - 10.0 - 68.0, y + i as f32 * FOLD_H + 11.0, 68.0, 26.0]));
+        v.push((Item::Folder(i), [P, y + i as f32 * FOLD_H, W - 2.0 * P, FOLD_H]));
+    }
+    y += FOLDERS.len() as f32 * FOLD_H + P;
+    v.push((Item::Quit, [W - P - 78.0, y + 10.0, 78.0, 32.0]));
+    // (a Mac app is dragged into Applications: there is nothing to install or remove)
+    #[cfg(windows)]
+    if !crate::installed() {
+        v.push((Item::Install, [W - P - 78.0 - 8.0 - 88.0, y + 10.0, 88.0, 32.0]));
+    } else {
+        v.push((Item::Uninstall, [W - P - 78.0 - 8.0 - 100.0, y + 10.0, 100.0, 32.0]));
+    }
+    (v, y + FOOT_H)
+}
+
+pub fn toggles() -> [bool; 4] {
+    let c = config::get();
+    [c.capture_cursor, c.toasts, c.keep_selection, crate::autostart_on()]
+}
+
+/// The item under a point of the panel's window (in pixels; the window has `M` of room around
+/// the panel).
+pub fn item_at(s: f32, mx: i32, my: i32) -> Option<Item> {
+    let (x, y) = (mx as f32 / s - M, my as f32 / s - M);
+    layout(s)
+        .0
+        .into_iter()
+        .find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
+        .map(|(i, _)| i)
+}
+
+/// Draws the panel into a premultiplied BGRA buffer of lw x lh pixels (the panel and the room
+/// for its shadow). `bd` is the blurred screen behind it.
+pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd: Option<&Pixmap>) {
+    let (items, ph) = layout(s);
+    let keys = key_labels();
+    let on = toggles();
+    buf.fill(0);
+    let path_w = W - 2.0 * P - 52.0 - 68.0 - 26.0;
+    let paths: Vec<String> = (0..FOLDERS.len()).map(|i| fit(&folder(i).to_string_lossy(), path_w, s)).collect();
+    // An action's title and description stop 8 units short of its shortcut chip, however
+    // long the shortcut is.
+    let act_text: Vec<(String, String)> = (0..ACTS.len())
+        .map(|i| {
+            let chip = items.iter().find(|(it, _)| *it == Item::Key(i)).map(|(_, r)| r[0]).unwrap_or(W - P);
+            let max = chip - 8.0 - (P + 52.0);
+            (fit_end(ACTS[i].0, max, Font::Strong, s), fit_end(ACTS[i].1, max, Font::Small, s))
+        })
+        .collect();
+    // Text is laid on afterwards: (text, x, y, font, colour), in design units.
+    let mut labels: Vec<(&str, f32, f32, Font, u32)> = Vec::new();
+    let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
+    let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+        let o = M * s;
+        let u = |v: f32| o + v * s;
+        // (whole pixels for the bottom edge, so it stays one sharp line at 125 % and 150 %)
+        let bottom = u(ph).round();
+        glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 12.0 * s, s, 132);
+
+        // The footer: a darker strip that follows the panel's bottom corners.
+        let y_foot = ph - FOOT_H;
+        {
+            let (x0, y0, x1, y1, r) = (u(0.0) + 1.0, u(y_foot).round(), u(W) - 1.0, bottom - 1.0, 11.0 * s);
+            let k = r * 0.5523;
+            let mut pb = PathBuilder::new();
+            pb.move_to(x0, y0);
+            pb.line_to(x1, y0);
+            pb.line_to(x1, y1 - r);
+            pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+            pb.line_to(x0 + r, y1);
+            pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pm.fill_path(&p, &paint(0x000000, la(34)), FillRule::Winding, Transform::identity(), None);
+            }
+            fill_rect(&mut pm, u(0.0) + 1.0, u(y_foot).round(), W * s - 2.0, 1.0, layer(), la(20));
+        }
+        labels.push((concat!("Skyshot ", env!("CARGO_PKG_VERSION")), P + 10.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+
+        // Header: the logo lines up with the icon tiles, the text with the row text.
+        draw_logo(&mut pm, u(P + 6.0), u(P + 6.0), 40.0 * s);
+        labels.push(("Skyshot", P + 52.0, P + 8.0, Font::Title, ink()));
+        labels.push(("Screenshots and screen recording", P + 52.0, P + 29.0, Font::Small, muted()));
+
+        // Cards behind the three groups
+        let card = |pm: &mut PixmapMut, y: f32, h: f32| {
+            // Both bounds are rounded together so the fill and its one-pixel edge line up.
+            let top = u(y).round();
+            let height = u(y + h).round() - top;
+            fill_rrect(pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, layer(), la(13));
+            stroke_rrect(pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, 1.0, layer(), la(20));
+        };
+        let y_act = P + HEAD;
+        let y_tog = y_act + ACTS.len() as f32 * ACT_H + GAP;
+        let y_fold = y_tog + (TOGGLES.len() + 1) as f32 * TOG_H + GAP;
+        card(&mut pm, y_act, ACTS.len() as f32 * ACT_H);
+        card(&mut pm, y_tog, (TOGGLES.len() + 1) as f32 * TOG_H);
+        card(&mut pm, y_fold, FOLDERS.len() as f32 * FOLD_H);
+        // The theme row: its label, and the track the three segments lie on.
+        let y_theme = y_tog + TOGGLES.len() as f32 * TOG_H;
+        labels.push(("Theme", P + 12.0, y_theme + (TOG_H - th(Font::Body)) / 2.0, Font::Body, soft()));
+        fill_rrect(&mut pm, u(W - P - 12.0 - THEMES.len() as f32 * 56.0 - 2.0), u(y_theme + 5.0), (THEMES.len() as f32 * 56.0 + 4.0) * s, (TOG_H - 10.0) * s, 8.0 * s, layer(), la(18));
+        for i in 1..ACTS.len() {
+            fill_rect(&mut pm, u(P + 52.0), u(y_act + i as f32 * ACT_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
+        }
+        for i in 1..=TOGGLES.len() {
+            fill_rect(&mut pm, u(P + 12.0), u(y_tog + i as f32 * TOG_H).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(16));
+        }
+        for i in 1..FOLDERS.len() {
+            fill_rect(&mut pm, u(P + 52.0), u(y_fold + i as f32 * FOLD_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
+        }
+
+        for (item, r) in &items {
+            let [x, y, w, h] = *r;
+            let hot = hover == Some(*item);
+            if hot && matches!(item, Item::Act(_) | Item::Toggle(_) | Item::Folder(_)) {
+                fill_rrect(&mut pm, u(x + 2.0), u(y + 2.0), (w - 4.0) * s, (h - 4.0) * s, 8.0 * s, layer(), la(20));
+            }
+            match item {
+                Item::Act(i) => {
+                    let (_, _, icon, tint) = ACTS[*i];
+                    let (title, sub) = (act_text[*i].0.as_str(), act_text[*i].1.as_str());
+                    fill_rrect(&mut pm, u(x + 10.0), u(y + 11.0), 32.0 * s, 32.0 * s, 8.0 * s, tint, 46);
+                    stroke_rrect(&mut pm, u(x + 10.0), u(y + 11.0), 32.0 * s, 32.0 * s, 8.0 * s, 1.0, tint, 60);
+                    draw_icon(&mut pm, icon, u(x + 26.0), u(y + 27.0), 18.0 * s, tint);
+                    labels.push((title, x + 52.0, y + 9.0, Font::Strong, ink()));
+                    labels.push((sub, x + 52.0, y + 29.0, Font::Small, if hot { muted_hot() } else { muted() }));
+                }
+                Item::Key(i) => {
+                    // The shortcut as a quiet chip; a click on it waits for new keys.
+                    let waiting = capturing() == Some(*i);
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(if hot || waiting { 36 } else { 16 }));
+                    if waiting {
+                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 1.0, ACCENT, 255);
+                    }
+                    labels.push((keys[*i].as_str(), x + 7.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting || hot { ink() } else { muted() }));
+                }
+                Item::Install => {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, if hot { 120 } else { 80 });
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, 0x97c0ff, 90);
+                    let lw_ = tw("Install", Font::Small);
+                    let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
+                    draw_icon(&mut pm, Icon::Install, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, ink());
+                    labels.push(("Install", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                }
+                Item::Uninstall => {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+                    let lw_ = tw("Uninstall", Font::Small);
+                    let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
+                    draw_icon(&mut pm, Icon::Trash, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, muted());
+                    labels.push(("Uninstall", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                }
+                Item::Theme(i) => {
+                    // The theme in use is a raised segment in the accent colour.
+                    let on = theme() as usize == *i;
+                    if on {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
+                    } else if hot {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(26));
+                    }
+                    labels.push((THEMES[*i], x + (w - tw(THEMES[*i], Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { 0xffffff } else { soft() }));
+                }
+                Item::Toggle(i) => {
+                    labels.push((TOGGLES[*i], x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    let (sw, sh) = (36.0, 20.0);
+                    let (sx, sy) = (x + w - 12.0 - sw, y + (h - sh) / 2.0);
+                    if on[*i] {
+                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
+                        fill_circle(&mut pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
+                    } else {
+                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+                        stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
+                        fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
+                    }
+                }
+                Item::Folder(i) => {
+                    let (title, icon) = FOLDERS[*i];
+                    draw_icon(&mut pm, icon, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
+                    labels.push((title, x + 52.0, y + 7.0, Font::Body, soft()));
+                    labels.push((paths[*i].as_str(), x + 52.0, y + 26.0, Font::Small, if hot { muted_hot() } else { muted() }));
+                }
+                Item::Change(_) => {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(22));
+                    labels.push(("Change", x + (w - tw("Change", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                }
+                Item::Quit => {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+                    let lw_ = tw("Quit", Font::Small);
+                    let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
+                    draw_icon(&mut pm, Icon::Power, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, muted());
+                    labels.push(("Quit", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                }
+            }
+        }
+    }
+    let o = M * s;
+    for (t, x, y, font, rgb) in labels {
+        text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, t, font, rgb, 255, s);
+    }
+}

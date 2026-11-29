@@ -1,0 +1,545 @@
+//! Skyshot on a Mac: the menu bar icon, the global hotkeys, and what they start.
+
+pub mod capture;
+pub mod ffi;
+pub mod files;
+pub mod flyout;
+pub mod overlay;
+pub mod rec;
+pub mod scroll;
+pub mod selftest;
+pub mod surface;
+pub mod text;
+pub mod toast;
+
+use crate::{config, draw, icon, output};
+use ffi::*;
+use objc2::rc::{Allocated, Retained};
+use objc2::runtime::AnyObject;
+use objc2::{class, define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2_foundation::{NSObject, NSRect, NSString};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use surface::{Ev, Kind};
+
+/// "⌥⇧4": a shortcut as the Mac writes it. (`mods` holds Carbon's modifier flags, `vk` a
+/// virtual key code.)
+pub fn hotkey_name(h: config::Hotkey) -> String {
+    let mut s = String::new();
+    for (bit, name) in [(0x1000, "⌃"), (0x0800, "⌥"), (0x0200, "⇧"), (0x0100, "⌘")] {
+        if h.mods & bit != 0 {
+            s.push_str(name);
+        }
+    }
+    s + &key_name(h.vk)
+}
+
+/// What is printed on a key (on the U.S. layout), by its virtual key code.
+fn key_name(vk: u32) -> String {
+    const KEYS: [(u32, &str); 76] = [
+        (0, "A"), (1, "S"), (2, "D"), (3, "F"), (4, "H"), (5, "G"), (6, "Z"), (7, "X"), (8, "C"), (9, "V"),
+        (11, "B"), (12, "Q"), (13, "W"), (14, "E"), (15, "R"), (16, "Y"), (17, "T"), (18, "1"), (19, "2"), (20, "3"),
+        (21, "4"), (22, "6"), (23, "5"), (24, "="), (25, "9"), (26, "7"), (27, "-"), (28, "8"), (29, "0"), (30, "]"),
+        (31, "O"), (32, "U"), (33, "["), (34, "I"), (35, "P"), (36, "↩"), (37, "L"), (38, "J"), (39, "'"), (40, "K"),
+        (41, ";"), (42, "\\"), (43, ","), (44, "/"), (45, "N"), (46, "M"), (47, "."), (48, "⇥"), (49, "Space"), (50, "`"),
+        (51, "⌫"), (53, "Esc"), (96, "F5"), (97, "F6"), (98, "F7"), (99, "F3"), (100, "F8"), (101, "F9"), (103, "F11"), (105, "F13"),
+        (107, "F14"), (109, "F10"), (111, "F12"), (113, "F15"), (115, "Home"), (116, "Page Up"), (117, "⌦"), (118, "F4"), (119, "End"), (120, "F2"),
+        (121, "Page Down"), (122, "F1"), (123, "←"), (124, "→"), (125, "↓"), (126, "↑"),
+    ];
+    KEYS.iter().find(|(k, _)| *k == vk).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Key {vk}"))
+}
+
+/// The timers Skyshot runs: the fade of a note, the clock of a recording.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Timer {
+    Note,
+    Rec,
+}
+
+define_class!(
+    // The one object the system calls back: the menu bar icon, timers, things put off.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SkyshotTarget"]
+    struct Target;
+
+    impl Target {
+        #[unsafe(method(statusClicked:))]
+        fn status_clicked(&self, _sender: Option<&AnyObject>) {
+            status_clicked();
+        }
+
+        #[unsafe(method(noteTick:))]
+        fn note_tick(&self, _t: Option<&AnyObject>) {
+            toast::tick();
+        }
+
+        #[unsafe(method(recTick:))]
+        fn rec_tick(&self, _t: Option<&AnyObject>) {
+            rec::tick();
+        }
+
+        #[unsafe(method(recDone:))]
+        fn rec_done(&self, ok: &AnyObject) {
+            let ok: bool = unsafe { msg_send![ok, boolValue] };
+            rec::finished(ok);
+        }
+
+        #[unsafe(method(scrollDone:))]
+        fn scroll_done(&self, ptr: &AnyObject) {
+            let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
+            scroll::finished(ptr);
+        }
+
+        #[unsafe(method(later:))]
+        fn later(&self, id: &AnyObject) {
+            let id: isize = unsafe { msg_send![id, integerValue] };
+            if let Some(f) = LATER.with(|l| l.borrow_mut().remove(&id)) {
+                f();
+            }
+        }
+    }
+);
+
+thread_local! {
+    static TARGET: RefCell<Option<Retained<Target>>> = const { RefCell::new(None) };
+    static STATUS: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    static TIMERS: RefCell<HashMap<Timer, Retained<AnyObject>>> = RefCell::new(HashMap::new());
+    static LATER: RefCell<HashMap<isize, Box<dyn FnOnce()>>> = RefCell::new(HashMap::new());
+    static NEXT: Cell<isize> = const { Cell::new(1) };
+    static HOTKEYS: RefCell<Vec<Ref>> = const { RefCell::new(Vec::new()) };
+    /// Whether the system's question about seeing the screen was already put in this run.
+    static ASKED: Cell<bool> = const { Cell::new(false) };
+    static LOCK: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
+}
+
+/// The target's address, for the threads that report back to the main one.
+static TARGET_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Calls one of the target's methods on the main thread, from any thread.
+fn on_main(sel: objc2::runtime::Sel, value: usize) {
+    let t = TARGET_PTR.load(std::sync::atomic::Ordering::SeqCst) as *const AnyObject;
+    if t.is_null() {
+        return;
+    }
+    unsafe {
+        let num: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithUnsignedLong: value];
+        let _: () = msg_send![t, performSelectorOnMainThread: sel, withObject: &*num, waitUntilDone: false];
+    }
+}
+
+/// A recording's file is written (said by the thread that wrote it).
+pub fn rec_done(ok: bool) {
+    on_main(sel!(recDone:), ok as usize);
+}
+
+/// A scrolling capture is over (said by its thread; `ptr` carries the picture).
+pub fn scroll_done(ptr: usize) {
+    on_main(sel!(scrollDone:), ptr);
+}
+
+fn target() -> Option<Retained<Target>> {
+    TARGET.with(|t| t.borrow().clone())
+}
+
+/// Sends an event of a window to the part of Skyshot the window belongs to.
+pub fn dispatch(kind: Kind, ev: Ev) {
+    match kind {
+        Kind::Overlay => overlay::event(ev),
+        Kind::Panel => flyout::event(ev),
+        Kind::Note => toast::event(ev),
+        Kind::Pill | Kind::Frame => rec::event(kind, ev),
+    }
+}
+
+/// Runs `f` on the main thread after `secs` seconds.
+pub fn later(secs: f64, f: impl FnOnce() + 'static) {
+    let Some(t) = target() else { return };
+    let id = NEXT.with(|n| n.replace(n.get() + 1));
+    LATER.with(|l| l.borrow_mut().insert(id, Box::new(f)));
+    unsafe {
+        let num: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithInteger: id];
+        let _: () = msg_send![&*t, performSelector: sel!(later:), withObject: &*num, afterDelay: secs];
+    }
+}
+
+/// Starts (or restarts) one of the timers, firing every `secs` seconds.
+pub fn start_timer(which: Timer, secs: f64) {
+    stop_timer(which);
+    let Some(t) = target() else { return };
+    let sel = match which {
+        Timer::Note => sel!(noteTick:),
+        Timer::Rec => sel!(recTick:),
+    };
+    unsafe {
+        let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
+        // (in the common modes, so it also fires while a menu or a drag is being tracked)
+        let rl: Retained<AnyObject> = msg_send![class!(NSRunLoop), mainRunLoop];
+        let _: () = msg_send![&*rl, addTimer: &*timer, forMode: objc2_foundation::NSRunLoopCommonModes];
+        TIMERS.with(|m| m.borrow_mut().insert(which, timer));
+    }
+}
+
+pub fn stop_timer(which: Timer) {
+    if let Some(t) = TIMERS.with(|m| m.borrow_mut().remove(&which)) {
+        unsafe {
+            let _: () = msg_send![&*t, invalidate];
+        }
+    }
+}
+
+/// A small note on screen, in Skyshot's own look (see toast.rs).
+pub fn notify(title: &str, text: &str) {
+    toast::show(title, text);
+}
+
+/// Whether Skyshot may see the screen; when not, asks for it and says where to allow it.
+pub fn ensure_allowed() -> bool {
+    if capture::allowed() {
+        return true;
+    }
+    // The first time, macOS puts its own question, with a button to the right settings page.
+    // After that it stays quiet, so the page is opened here.
+    if ASKED.with(|a| a.replace(true)) || !capture::ask() {
+        let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").spawn();
+    }
+    if capture::allowed() {
+        return true;
+    }
+    notify("Skyshot needs permission", "Allow it under Screen Recording, then start it again");
+    false
+}
+
+/// The whole screen the mouse is on, straight to a file.
+pub fn full_save() {
+    if !ensure_allowed() {
+        return;
+    }
+    let Some((shot, screen)) = overlay::grab_screen() else { return };
+    output::PNG_SCALE.store((screen.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+    let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
+    let dir = output::pictures_dir();
+    let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
+    let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+    // Always said, whatever the notification setting: nothing else shows that it happened.
+    if ok {
+        notify("Full screen saved", &path.to_string_lossy());
+    } else {
+        notify("Skyshot", "The screenshot could not be saved.");
+    }
+}
+
+/// One of the three global shortcuts was pressed (1 area, 2 full screen, 3 video).
+fn hotkey(id: u32) {
+    // While recording, any of the hotkeys stops it.
+    if rec::active() {
+        rec::stop();
+        return;
+    }
+    flyout::close();
+    match id {
+        1 => overlay::open(false),
+        3 => overlay::open(true),
+        2 if !overlay::is_open() => full_save(),
+        _ => {}
+    }
+}
+
+extern "C" fn hotkey_handler(_next: Ref, event: Ref, _user: *mut c_void) -> i32 {
+    let mut id = EventHotKeyID { signature: 0, id: 0 };
+    let got = unsafe {
+        GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, std::ptr::null_mut(), size_of::<EventHotKeyID>(), std::ptr::null_mut(), &mut id as *mut _ as *mut c_void)
+    };
+    if got == 0 {
+        hotkey(id.id);
+    }
+    0
+}
+
+/// (Re)registers the three global shortcuts from the settings. False when one is taken.
+pub fn register_hotkeys() -> bool {
+    unregister_hotkeys();
+    let mut ok = true;
+    for (i, h) in config::get().hotkeys.iter().enumerate() {
+        let mut out: Ref = std::ptr::null();
+        let id = EventHotKeyID { signature: u32::from_be_bytes(*b"Skys"), id: i as u32 + 1 };
+        let err = unsafe { RegisterEventHotKey(h.vk, h.mods, id, GetApplicationEventTarget(), 0, &mut out) };
+        if err == 0 && !out.is_null() {
+            HOTKEYS.with(|k| k.borrow_mut().push(out));
+        } else {
+            ok = false;
+        }
+    }
+    ok
+}
+
+pub fn unregister_hotkeys() {
+    for hk in HOTKEYS.with(|k| std::mem::take(&mut *k.borrow_mut())) {
+        unsafe {
+            UnregisterEventHotKey(hk);
+        }
+    }
+}
+
+#[link(name = "ServiceManagement", kind = "framework")]
+extern "C" {}
+
+/// Starting at login is the app's own entry under Login Items (it shows in System Settings).
+fn login_service() -> Option<Retained<AnyObject>> {
+    unsafe { msg_send![class!(SMAppService), mainAppService] }
+}
+
+pub fn autostart_on() -> bool {
+    // (1 is "enabled")
+    login_service().map(|s| unsafe { msg_send![&*s, status] }).map(|st: isize| st == 1).unwrap_or(false)
+}
+
+pub fn set_autostart(on: bool) {
+    let Some(s) = login_service() else { return };
+    let ok: bool = unsafe {
+        if on {
+            msg_send![&*s, registerAndReturnError: std::ptr::null_mut::<*mut AnyObject>()]
+        } else {
+            msg_send![&*s, unregisterAndReturnError: std::ptr::null_mut::<*mut AnyObject>()]
+        }
+    };
+    if on && !ok {
+        notify("Skyshot", "Starting at login could not be switched on.");
+    }
+}
+
+/// A click on the menu bar icon, as on Windows: the left button starts a capture, the right
+/// one (or a click with Ctrl held) opens the panel. While recording, any click stops it.
+fn status_clicked() {
+    if rec::active() {
+        rec::stop();
+        return;
+    }
+    if overlay::is_open() {
+        return;
+    }
+    // (4 is the right button let go; Ctrl is bit 18 of the modifiers)
+    let right = unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let ev: Option<Retained<AnyObject>> = msg_send![&*app, currentEvent];
+        ev.map(|e| {
+            let kind: usize = msg_send![&*e, type];
+            let flags: usize = msg_send![&*e, modifierFlags];
+            kind == 4 || flags & (1 << 18) != 0
+        })
+        .unwrap_or(false)
+    };
+    if !right {
+        flyout::close();
+        // (a moment for the icon's highlight to leave the screen before it is captured)
+        later(0.08, || overlay::open(false));
+        return;
+    }
+    if flyout::is_open() {
+        flyout::close();
+        return;
+    }
+    if flyout::just_closed() {
+        return;
+    }
+    open_panel();
+}
+
+/// Opens the panel under the menu bar icon.
+fn open_panel() {
+    // Under the icon: the middle of its button, and the bottom edge of the menu bar.
+    let at = STATUS.with(|s| {
+        let s = s.borrow();
+        let item = s.as_ref()?;
+        unsafe {
+            let button: Option<Retained<AnyObject>> = msg_send![&**item, button];
+            let win: Option<Retained<AnyObject>> = msg_send![&*button?, window];
+            let f: NSRect = msg_send![&*win?, frame];
+            let main_h = capture::screens().first().map(|s| s.h)?;
+            Some((f.origin.x + f.size.width / 2.0, main_h - f.origin.y))
+        }
+    });
+    let (x, y) = at.unwrap_or_else(capture::mouse);
+    flyout::open(x, y);
+}
+
+/// The menu bar icon: the feather, drawn in code.
+fn add_status_item() {
+    unsafe {
+        let bar: Retained<AnyObject> = msg_send![class!(NSStatusBar), systemStatusBar];
+        let item: Retained<AnyObject> = msg_send![&*bar, statusItemWithLength: -2.0f64];
+        let button: Option<Retained<AnyObject>> = msg_send![&*item, button];
+        if let (Some(button), Some(t)) = (button, target()) {
+            // 18 points high, drawn at three pixels to the point so it is sharp on any screen.
+            let (pt, k) = (18.0, 3.0);
+            let size = (pt * k) as u32;
+            if let Some(mut pix) = tiny_skia::Pixmap::new(size, size) {
+                // The feather has air around it on its grid; in the menu bar it fills the square.
+                let z = icon::ZOOM;
+                let off = -(z - 1.0) / 2.0 * size as f32;
+                draw::draw_logo(&mut pix.as_mut(), off, off, size as f32 * z);
+                if let Some(img) = surface::image(pix.data(), size as usize, size as usize, k) {
+                    let _: () = msg_send![&*button, setImage: &*img];
+                }
+            }
+            let _: () = msg_send![&*button, setTarget: &*t];
+            let _: () = msg_send![&*button, setAction: sel!(statusClicked:)];
+            // (on the left and on the right button, when it is let go)
+            let _: isize = msg_send![&*button, sendActionOn: (1usize << 2) | (1 << 4)];
+            let _: () = msg_send![&*button, setToolTip: &*NSString::from_str("Skyshot")];
+        }
+        STATUS.with(|s| *s.borrow_mut() = Some(item));
+    }
+}
+
+pub fn quit() {
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&*app, terminate: std::ptr::null::<AnyObject>()];
+    }
+}
+
+/// True when this is the only Skyshot running (a lock on a file says so).
+fn single_instance() -> bool {
+    let dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Skyshot");
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(f) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join("running.lock")) else { return true };
+    let free = f.try_lock().is_ok();
+    LOCK.with(|l| *l.borrow_mut() = Some(f));
+    free
+}
+
+pub fn run() {
+    draw::set_theme(config::get().theme);
+    // (the test renders can ask for a theme: SKYSHOT_THEME=0, 1 or 2)
+    if let Some(t) = std::env::var("SKYSHOT_THEME").ok().and_then(|v| v.parse().ok()) {
+        draw::set_theme(t);
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && selftest::run(&args[1], &args[2]) {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    if !single_instance() {
+        return;
+    }
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        // No Dock icon and no menu of its own: it lives in the menu bar.
+        let _: bool = msg_send![&*app, setActivationPolicy: 1isize];
+        let this: Allocated<Target> = Target::alloc(mtm);
+        let t: Retained<Target> = msg_send![this, init];
+        TARGET_PTR.store(Retained::as_ptr(&t) as usize, std::sync::atomic::Ordering::SeqCst);
+        TARGET.with(|c| *c.borrow_mut() = Some(t));
+
+        let spec = EventTypeSpec { class: kEventClassKeyboard, kind: kEventHotKeyPressed };
+        InstallEventHandler(GetApplicationEventTarget(), hotkey_handler, 1, &spec, std::ptr::null_mut(), std::ptr::null_mut());
+        add_status_item();
+        let keys_ok = register_hotkeys();
+        log(&format!("started; hotkeys registered: {keys_ok}; screen access: {}", capture::allowed()));
+        if !keys_ok {
+            later(0.5, || notify("A shortcut is taken", "Change it in the panel behind the menu bar icon"));
+        }
+        // The first run: macOS asks whether Skyshot may see the screen.
+        if !capture::allowed() {
+            later(0.6, || {
+                ensure_allowed();
+            });
+        }
+        // `SKYSHOT_SCROLL_TEST=Safari`: a scrolling capture of the page in that app's window.
+        if let Some(owner) = std::env::var("SKYSHOT_SCROLL_TEST").ok() {
+            later(1.0, move || {
+                let win = overlay::test_window_of(&owner);
+                log(&format!("scroll test; accessibility: {}; window of {owner}: {win:?}", unsafe { AXIsProcessTrusted() }));
+                if let Some((x, y, w, h)) = win {
+                    let k = capture::screen_at(x + w / 2.0, y + h / 2.0).map(|s| s.scale).unwrap_or(2.0);
+                    // (the whole window, as a click on it selects it; SKYSHOT_SCROLL_INSET takes a part)
+                    if std::env::var_os("SKYSHOT_SCROLL_INSET").is_some() {
+                        scroll::start(x + 40.0, y + 140.0, w - 80.0, h - 180.0, k);
+                    } else {
+                        scroll::start(x, y, w, h, k);
+                    }
+                }
+            });
+        }
+        if let Some(dir) = std::env::var_os("SKYSHOT_LIVE_TEST") {
+            live_test(std::path::PathBuf::from(dir));
+        }
+        // `skyshot --shot`: opens the overlay right away (for trying it out).
+        if args.len() == 2 && args[1] == "--shot" {
+            later(0.3, || overlay::open(false));
+        }
+        let _: () = msg_send![&*app, run];
+    }
+}
+
+/// `SKYSHOT_LOG=file` appends what Skyshot does, for looking into problems.
+pub fn log(what: &str) {
+    if let Some(f) = std::env::var_os("SKYSHOT_LOG") {
+        use std::io::Write;
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = writeln!(out, "{what}");
+        }
+    }
+}
+
+/// `SKYSHOT_LIVE_TEST=folder`: runs through the real windows on the real screen (overlay,
+/// panel, note, a short film and a short GIF), saves a picture of the screen after each step
+/// into the folder, and quits. For checking a build without anyone at the mouse.
+fn live_test(dir: std::path::PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    let snap = |dir: &std::path::Path, name: &str| {
+        let t = std::time::Instant::now();
+        let got = overlay::grab_screen();
+        log(&format!("{name}: screen captured: {} in {:.0} ms", got.is_some(), t.elapsed().as_secs_f64() * 1000.0));
+        if let Some((shot, _)) = got {
+            let img = output::Image { w: shot.w as u32, h: shot.h as u32, px: shot.px };
+            let _ = std::fs::write(dir.join(name), output::encode_png(&img).unwrap_or_default());
+        }
+    };
+    log(&format!("live test; screen access: {}", capture::allowed()));
+    let d = dir.clone();
+    later(1.0, move || {
+        overlay::open(false);
+        log(&format!("overlay open: {}", overlay::is_open()));
+        overlay::test_select(&d.join("2-crop.png"));
+    });
+    let d = dir.clone();
+    later(2.2, move || snap(&d, "1-overlay.png"));
+    later(2.8, overlay::test_close);
+    later(3.2, || open_panel());
+    let d = dir.clone();
+    later(4.2, move || {
+        log(&format!("panel open: {}", flyout::is_open()));
+        snap(&d, "3-panel.png")
+    });
+    later(4.8, flyout::close);
+    let d = dir.clone();
+    later(5.2, move || notify("Screenshot saved", &d.join("2-crop.png").to_string_lossy()));
+    let d = dir.clone();
+    later(6.2, move || snap(&d, "4-note.png"));
+    later(6.6, || {
+        let s = capture::screens()[0];
+        rec::start(s.x + 200.0, s.y + 200.0, 480.0, 300.0, s.scale, false);
+        log(&format!("film started: {}", rec::active()));
+    });
+    let d = dir.clone();
+    later(8.2, move || snap(&d, "5-recording.png"));
+    later(9.0, rec::stop);
+    later(11.0, || {
+        log(&format!("film still open: {}", rec::active()));
+        let s = capture::screens()[0];
+        rec::start(s.x + 200.0, s.y + 200.0, 480.0, 300.0, s.scale, true);
+        log(&format!("gif started: {}", rec::active()));
+    });
+    later(13.0, rec::stop);
+    let d = dir.clone();
+    later(15.0, move || {
+        log(&format!("gif still open: {}", rec::active()));
+        for f in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            log(&format!("file {} {} bytes", f.file_name().to_string_lossy(), f.metadata().map(|m| m.len()).unwrap_or(0)));
+        }
+        quit();
+    });
+}

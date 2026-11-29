@@ -1,0 +1,256 @@
+//! The window of the menu bar icon's panel (what is on it: ui/panel.rs).
+
+use super::capture;
+use super::surface::{Ev, KeyEv, Kind, Surface, LEVEL_FLOAT};
+use crate::draw::set_theme;
+use crate::glass;
+use crate::ui::panel::{self, capturing, folder, layout, Item, CAPTURING, M, W};
+use crate::{config, output};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
+use tiny_skia::Pixmap;
+
+struct Flyout {
+    surface: Surface,
+    bd: Option<Pixmap>,
+    scale: f32,
+    hover: Option<Item>,
+    /// The app that was in front, to hand the keyboard back to.
+    before: Option<Retained<AnyObject>>,
+}
+
+thread_local! {
+    static FLY: RefCell<Option<Flyout>> = const { RefCell::new(None) };
+    /// When the panel last closed: a click on the icon that closed it must not open it again.
+    static CLOSED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub fn is_open() -> bool {
+    FLY.with(|f| f.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Whether the panel closed a moment ago (by the very click that is being handled).
+pub fn just_closed() -> bool {
+    CLOSED.with(|c| c.get()).map(|t| t.elapsed().as_millis() < 300).unwrap_or(false)
+}
+
+/// Opens the panel under the menu bar icon, whose middle is at `x` and whose bottom is at
+/// `y` (points from the top-left of the main screen).
+pub fn open(x: f64, y: f64) {
+    if is_open() {
+        return;
+    }
+    let Some(screen) = capture::screen_at(x, y.max(0.0)) else { return };
+    let s = screen.scale as f32;
+    let (_, ph) = layout(s);
+    let (w, h) = (W as f64, ph as f64);
+    let edge = 10.0;
+    let px = (x - w / 2.0).min(screen.x + screen.w - edge - w).max(screen.x + edge);
+    let py = (y + 6.0).min(screen.y + screen.h - edge - h).max(screen.y + edge);
+    let (pw, php) = ((W * s) as i32, (ph * s) as i32);
+
+    let bd = capture::allowed()
+        .then(|| capture::capture_points(px, py, w, h))
+        .flatten()
+        .and_then(|(bw, bh, bpx)| glass::backdrop(&bpx, bw as usize, bh as usize, 0, 0, pw, php));
+    let m = M as f64;
+    let Some(surface) = Surface::new(Kind::Panel, px - m, py - m, w + 2.0 * m, h + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    let before: Option<Retained<AnyObject>> = unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![&*ws, frontmostApplication]
+    };
+    let mut f = Flyout { surface, bd, scale: s, hover: None, before };
+    f.render();
+    FLY.with(|c| *c.borrow_mut() = Some(f));
+    FLY.with(|c| {
+        if let Some(f) = c.borrow().as_ref() {
+            f.surface.show(true);
+        }
+    });
+}
+
+/// Stops waiting for a new shortcut and puts the hotkeys back.
+fn end_capture() {
+    if CAPTURING.with(|c| c.take()).is_some() {
+        crate::register_hotkeys();
+    }
+}
+
+pub fn close() {
+    end_capture();
+    if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        CLOSED.with(|c| c.set(Some(Instant::now())));
+        f.surface.close();
+        unsafe {
+            if let Some(app) = &f.before {
+                let _: bool = msg_send![&**app, activateWithOptions: 0usize];
+            }
+        }
+    }
+}
+
+fn rerender() {
+    FLY.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(f) = g.as_mut() {
+                f.render();
+            }
+        }
+    });
+}
+
+enum Act {
+    None,
+    Close,
+    Click(Item),
+    /// New keys for the shortcut that was waiting.
+    SetKey(config::Hotkey),
+    CancelKey,
+}
+
+fn set_key(h: config::Hotkey) {
+    let Some(i) = CAPTURING.with(|c| c.take()) else { return };
+    let old = config::get().hotkeys[i];
+    config::update(|c| c.hotkeys[i] = h);
+    if !crate::register_hotkeys() {
+        config::update(|c| c.hotkeys[i] = old);
+        crate::register_hotkeys();
+        crate::notify("Skyshot", "That shortcut is already in use. The old one stays.");
+    }
+    rerender();
+}
+
+pub fn event(ev: Ev) {
+    let act = FLY.with(|c| match c.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().map(|f| f.handle(ev)),
+        Err(_) => None,
+    });
+    match act {
+        Some(Act::Close) => close(),
+        Some(Act::Click(item)) => click(item),
+        Some(Act::SetKey(h)) => set_key(h),
+        Some(Act::CancelKey) => {
+            end_capture();
+            rerender();
+        }
+        _ => {}
+    }
+}
+
+fn click(item: Item) {
+    match item {
+        Item::Act(i) => {
+            close();
+            // (the panel has to leave the screen before it is captured)
+            super::later(0.17, move || match i {
+                0 => super::overlay::open(false),
+                1 => crate::full_save(),
+                _ => super::overlay::open(true),
+            });
+        }
+        Item::Theme(i) => {
+            config::update(|c| c.theme = i as u8);
+            set_theme(i as u8);
+            rerender();
+        }
+        Item::Toggle(i) => {
+            match i {
+                0 => config::update(|c| c.capture_cursor = !c.capture_cursor),
+                1 => config::update(|c| c.toasts = !c.toasts),
+                2 => config::update(|c| c.keep_selection = !c.keep_selection),
+                _ => crate::set_autostart(!crate::autostart_on()),
+            }
+            rerender();
+        }
+        Item::Quit => {
+            close();
+            super::quit();
+        }
+        Item::Install | Item::Uninstall => {}
+        Item::Key(i) => {
+            // The hotkeys are off while waiting, so the keys reach this panel.
+            end_capture();
+            crate::unregister_hotkeys();
+            CAPTURING.with(|c| c.set(Some(i)));
+            rerender();
+        }
+        Item::Folder(i) => {
+            close();
+            super::files::open_folder(&folder(i));
+        }
+        Item::Change(i) => {
+            close();
+            let title = if i == 0 { "Folder for screenshots" } else { "Folder for recordings" };
+            if let Some(p) = output::pick_folder(title, &folder(i)) {
+                let p = p.to_string_lossy().into_owned();
+                config::update(|c| if i == 0 { c.shots_dir = p } else { c.videos_dir = p });
+            }
+        }
+    }
+}
+
+impl Flyout {
+    fn handle(&mut self, ev: Ev) -> Act {
+        match ev {
+            Ev::Draw(dirty) => {
+                self.surface.blit(dirty);
+                Act::None
+            }
+            Ev::MouseMove(x, y) => {
+                let h = panel::item_at(self.scale, x, y);
+                if h != self.hover {
+                    self.hover = h;
+                    self.render();
+                }
+                Act::None
+            }
+            Ev::Exited => {
+                if self.hover.is_some() {
+                    self.hover = None;
+                    self.render();
+                }
+                Act::None
+            }
+            Ev::MouseUp(x, y) => panel::item_at(self.scale, x, y).map(Act::Click).unwrap_or(Act::None),
+            // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
+            // held.
+            Ev::Key(k) if capturing().is_some() => {
+                if k.code == 53 && !(k.cmd || k.ctrl || k.opt || k.shift) {
+                    Act::CancelKey
+                } else {
+                    Act::SetKey(config::Hotkey { mods: carbon_mods(&k), vk: k.code as u32 })
+                }
+            }
+            Ev::Key(k) if k.code == 53 => Act::Close,
+            Ev::ResignKey => Act::Close,
+            _ => Act::None,
+        }
+    }
+
+    fn render(&mut self) {
+        let (lw, lh) = (self.surface.w, self.surface.h);
+        panel::render(&mut self.surface.buf, lw, lh, self.scale, self.hover, self.bd.as_ref());
+        self.surface.invalidate(None);
+    }
+}
+
+/// The held modifiers as Carbon's hotkeys count them.
+fn carbon_mods(k: &KeyEv) -> u32 {
+    let mut m = 0;
+    if k.cmd {
+        m |= 0x0100;
+    }
+    if k.shift {
+        m |= 0x0200;
+    }
+    if k.opt {
+        m |= 0x0800;
+    }
+    if k.ctrl {
+        m |= 0x1000;
+    }
+    m
+}

@@ -1,0 +1,382 @@
+//! The overlay's window on a Mac: one window over the screen the mouse is on, showing the
+//! picture the shared overlay draws (ui/overlay.rs) and passing it the mouse and the keyboard.
+
+use super::capture::{self, Screen};
+use super::ffi::*;
+use super::surface::{Ev, KeyEv, Kind, Surface, LEVEL_OVERLAY};
+use crate::output::{self, Shot};
+use crate::ui::overlay::{cross_pixmap, Action, Cursor, Key, Overlay, R};
+use crate::config;
+use objc2::rc::{Allocated, Retained};
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
+use objc2_foundation::{NSPoint, NSRect};
+use std::cell::RefCell;
+
+struct Host {
+    surface: Surface,
+    ov: Overlay,
+    screen: Screen,
+    /// What the wheel has moved since the last step of the size.
+    wheel: f64,
+    /// The app that was in front, to hand the keyboard back to.
+    before: Option<Retained<AnyObject>>,
+    cross: Option<Retained<AnyObject>>,
+}
+
+thread_local! {
+    static OV: RefCell<Option<Host>> = const { RefCell::new(None) };
+}
+
+pub fn is_open() -> bool {
+    OV.with(|o| o.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// The whole screen the mouse is on, as a shot in pixels, with that screen.
+pub fn grab_screen() -> Option<(Shot, Screen)> {
+    let (mx, my) = capture::mouse();
+    let screen = capture::screen_at(mx, my)?;
+    let (w, h, px) = capture::capture_points(screen.x, screen.y, screen.w, screen.h)?;
+    Some((Shot { x: 0, y: 0, w, h, px }, Screen { scale: w as f64 / screen.w, ..screen }))
+}
+
+pub fn open(video: bool) {
+    if is_open() || super::rec::active() || super::scroll::active() {
+        return;
+    }
+    if !super::ensure_allowed() {
+        return;
+    }
+    let cfg = config::get();
+    let t0 = std::time::Instant::now();
+    let Some((shot, screen)) = grab_screen() else {
+        crate::notify("Skyshot", "The screen could not be captured.");
+        return;
+    };
+    let t_capture = t0.elapsed();
+    let scale = screen.scale as f32;
+    output::PNG_SCALE.store((screen.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+
+    let bounds = R { l: 0, t: 0, r: shot.w, b: shot.h };
+    let mut sel = None;
+    if cfg.keep_selection {
+        if let Some([l, t, r, b]) = cfg.last_rect {
+            let rc = R { l, t, r, b };
+            if rc.l >= 0 && rc.t >= 0 && rc.r <= shot.w && rc.b <= shot.h && rc.w() > 2 && rc.h() > 2 {
+                sel = Some(rc);
+            }
+        }
+    }
+    let Some(mut surface) = Surface::new(Kind::Overlay, screen.x, screen.y, screen.w, screen.h, screen.scale, LEVEL_OVERLAY, true, true) else { return };
+    let wins = windows_on_screen(&screen, surface.number(), bounds);
+    let mut ov = Overlay::new(shot, scale, video, sel, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
+    ov.compose(&mut surface.buf, bounds);
+    ov.prev_ext = ov.extent();
+    let t_compose = t0.elapsed();
+
+    let before: Option<Retained<AnyObject>> = unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![&*ws, frontmostApplication]
+    };
+    let cross = cross_cursor(scale);
+    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross }));
+    OV.with(|o| {
+        if let Some(h) = o.borrow().as_ref() {
+            h.surface.show(true);
+            h.set_cursor();
+        }
+    });
+    // `SKYSHOT_BENCH=file` appends how long each step of opening took.
+    if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
+        use std::io::Write;
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = writeln!(out, "capture {:.1}  first frame {:.1}  shown {:.1}  (ms, running total)", ms(t_capture), ms(t_compose), ms(t0.elapsed()));
+        }
+    }
+}
+
+/// The selection cursor (see `cross_pixmap`) as the system's cursor.
+fn cross_cursor(scale: f32) -> Option<Retained<AnyObject>> {
+    let pix = cross_pixmap(scale)?;
+    let n = pix.width() as usize;
+    let img = super::surface::image(pix.data(), n, n, scale as f64)?;
+    let mid = n as f64 / scale as f64 / 2.0;
+    unsafe {
+        let cur: Allocated<AnyObject> = msg_send![class!(NSCursor), alloc];
+        let cur: Retained<AnyObject> = msg_send![cur, initWithImage: &*img, hotSpot: NSPoint::new(mid, mid)];
+        Some(cur)
+    }
+}
+
+/// The ordinary windows on a screen, front to back, as rectangles in the overlay's pixels.
+fn windows_on_screen(screen: &Screen, own: isize, bounds: R) -> Vec<R> {
+    let mut out = Vec::new();
+    unsafe {
+        // On screen only, without the desktop's own elements.
+        let list = CGWindowListCopyWindowInfo(1 | 16, 0);
+        if list.is_null() {
+            return out;
+        }
+        let num = |d: Ref, key: Ref| -> Option<f64> {
+            let n = CFDictionaryGetValue(d, key);
+            let mut v = 0f64;
+            (!n.is_null() && CFNumberGetValue(n, 13 /* double */, &mut v as *mut f64 as *mut _)).then_some(v)
+        };
+        for i in 0..CFArrayGetCount(list) {
+            let d = CFArrayGetValueAtIndex(list, i);
+            // Layer 0 holds the apps' windows; the menu bar, the Dock and the like are above.
+            if num(d, kCGWindowLayer) != Some(0.0) || num(d, kCGWindowAlpha).unwrap_or(1.0) < 0.05 || num(d, kCGWindowNumber) == Some(own as f64) {
+                continue;
+            }
+            let mut rc = NSRect::ZERO;
+            let b = CFDictionaryGetValue(d, kCGWindowBounds);
+            if b.is_null() || !CGRectMakeWithDictionaryRepresentation(b, &mut rc) {
+                continue;
+            }
+            let s = screen.scale;
+            let r = R {
+                l: (((rc.origin.x - screen.x) * s).round() as i32).clamp(0, bounds.r),
+                t: (((rc.origin.y - screen.y) * s).round() as i32).clamp(0, bounds.b),
+                r: (((rc.origin.x + rc.size.width - screen.x) * s).round() as i32).clamp(0, bounds.r),
+                b: (((rc.origin.y + rc.size.height - screen.y) * s).round() as i32).clamp(0, bounds.b),
+            };
+            if r.w() as f64 >= 40.0 * s && r.h() as f64 >= 40.0 * s {
+                out.push(r);
+            }
+        }
+        CFRelease(list);
+    }
+    out
+}
+
+impl Host {
+    /// Tells the system which part needs painting after the overlay changed.
+    fn invalidate(&mut self) {
+        if let Some(d) = self.ov.take_inval() {
+            self.surface.invalidate(Some((d.l, d.t, d.r, d.b)));
+        }
+    }
+
+    fn set_cursor(&self) {
+        unsafe {
+            let c = self.ov.cursor();
+            let cur: Retained<AnyObject> = match c {
+                Cursor::Cross => match &self.cross {
+                    Some(c) => c.clone(),
+                    None => msg_send![class!(NSCursor), crosshairCursor],
+                },
+                Cursor::Arrow => msg_send![class!(NSCursor), arrowCursor],
+                Cursor::Hand => msg_send![class!(NSCursor), pointingHandCursor],
+                Cursor::Move => msg_send![class!(NSCursor), openHandCursor],
+                Cursor::IBeam => msg_send![class!(NSCursor), IBeamCursor],
+                Cursor::SizeWE => msg_send![class!(NSCursor), resizeLeftRightCursor],
+                Cursor::SizeNS => msg_send![class!(NSCursor), resizeUpDownCursor],
+                // (from a corner of a frame, both ways: the two diagonal arrows)
+                Cursor::SizeNWSE => msg_send![class!(NSCursor), frameResizeCursorFromPosition: 3usize, inDirections: 3usize],
+                Cursor::SizeNESW => msg_send![class!(NSCursor), frameResizeCursorFromPosition: 9usize, inDirections: 3usize],
+            };
+            let _: () = msg_send![&*cur, set];
+        }
+    }
+
+    fn key(&mut self, k: &KeyEv) -> Action {
+        let typing = self.ov.typing.is_some();
+        let key = match k.code {
+            53 => Key::Esc,
+            36 | 76 => Key::Enter,
+            123 => Key::Left,
+            124 => Key::Right,
+            125 => Key::Down,
+            126 => Key::Up,
+            // (on a Mac the key that deletes is the backspace key)
+            51 | 117 => Key::Delete,
+            _ => match k.plain.chars().next().map(|c| c.to_ascii_uppercase()) {
+                Some(c) if c.is_ascii_uppercase() => Key::Letter(c as u8),
+                _ => Key::Other,
+            },
+        };
+        let a = self.ov.key_down(key, k.cmd, k.shift);
+        if typing && !k.cmd && !k.ctrl {
+            if k.code == 51 {
+                self.ov.type_char(8);
+            } else if !matches!(key, Key::Esc | Key::Enter | Key::Left | Key::Right | Key::Up | Key::Down | Key::Delete) {
+                // (the function keys type characters from a private range: not text)
+                for c in k.chars.chars().filter(|c| !('\u{f700}'..='\u{f8ff}').contains(c)) {
+                    self.ov.type_char(c as u32);
+                }
+            }
+        }
+        a
+    }
+
+    fn handle(&mut self, ev: Ev) -> Action {
+        let a = match ev {
+            Ev::Draw(dirty) => {
+                self.ov.update_frame(&mut self.surface.buf);
+                self.surface.blit(dirty);
+                return Action::None;
+            }
+            Ev::MouseDown(x, y) => {
+                self.ov.lbutton_down(x, y);
+                Action::None
+            }
+            Ev::MouseMove(x, y) => {
+                self.ov.mouse_move(x, y);
+                Action::None
+            }
+            Ev::MouseUp(x, y) => self.ov.lbutton_up(x, y),
+            Ev::RightUp(x, y) => {
+                self.ov.rbutton_up(x, y);
+                Action::None
+            }
+            Ev::Wheel(dy, precise) => {
+                // A wheel's notch is one step; a trackpad's fine movement adds up to steps.
+                self.wheel += if precise { dy / 12.0 } else { dy.signum() };
+                while self.wheel.abs() >= 1.0 {
+                    self.ov.wheel(self.wheel > 0.0);
+                    self.wheel -= self.wheel.signum();
+                }
+                Action::None
+            }
+            Ev::Key(k) => self.key(&k),
+            Ev::Exited | Ev::ResignKey => Action::None,
+        };
+        self.invalidate();
+        self.set_cursor();
+        a
+    }
+}
+
+/// An event of the overlay's window.
+pub fn event(ev: Ev) {
+    let act = OV.with(|o| match o.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().map(|h| h.handle(ev)),
+        Err(_) => None,
+    });
+    if let Some(a) = act {
+        perform(a);
+    }
+}
+
+/// Takes the overlay off the screen and remembers its settings. Returns what it held.
+fn close() -> Option<Host> {
+    let host = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.take()))?;
+    let (color, width, rect) = (host.ov.color, host.ov.width, host.ov.sel.map(|s| [s.l, s.t, s.r, s.b]));
+    config::update(|c| {
+        c.arrow_color = color;
+        c.arrow_width = width;
+        if rect.is_some() {
+            c.last_rect = rect;
+        }
+    });
+    host.surface.close();
+    unsafe {
+        let arrow: Retained<AnyObject> = msg_send![class!(NSCursor), arrowCursor];
+        let _: () = msg_send![&*arrow, set];
+        // The keyboard goes back to the app that had it.
+        if let Some(app) = &host.before {
+            let _: bool = msg_send![&**app, activateWithOptions: 0usize];
+        }
+    }
+    Some(host)
+}
+
+fn perform(act: Action) {
+    match act {
+        Action::None => {}
+        Action::Close => {
+            close();
+        }
+        Action::Record | Action::Gif | Action::Scroll => {
+            let Some(host) = close() else { return };
+            let Some(s) = host.ov.sel else { return };
+            // The selection in points on the screen.
+            let (sc, k) = (host.screen, host.screen.scale);
+            let (x, y, w, h) = (sc.x + s.l as f64 / k, sc.y + s.t as f64 / k, s.w() as f64 / k, s.h() as f64 / k);
+            if act == Action::Scroll {
+                super::scroll::start(x, y, w, h, k);
+            } else {
+                super::rec::start(x, y, w, h, k, act == Action::Gif);
+            }
+        }
+        Action::Copy | Action::Save => {
+            let Some(host) = close() else { return };
+            let Some(s) = host.ov.sel else { return };
+            let Some(img) = output::crop(&host.ov.shot, s.l, s.t, s.r, s.b, &host.ov.marks) else { return };
+            let notify = config::get().toasts;
+            if act == Action::Copy {
+                if !output::copy_to_clipboard(&img) {
+                    crate::notify("Skyshot", "The screenshot could not be copied.");
+                } else if notify {
+                    crate::notify("Copied to the clipboard", "");
+                }
+            } else {
+                // Straight into the folder chosen in the panel, under the next free number.
+                let dir = output::pictures_dir();
+                let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
+                let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+                if !ok {
+                    crate::notify("Skyshot", "The screenshot could not be saved.");
+                } else if notify {
+                    crate::notify("Screenshot saved", &path.to_string_lossy());
+                }
+            }
+        }
+    }
+}
+
+/// For the live test: selects the middle of the screen, draws an arrow in it, and saves what
+/// would be copied as a PNG.
+pub fn test_select(crop_to: &std::path::Path) {
+    OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return };
+        let Some(h) = g.as_mut() else { return };
+        let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+        let s = R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 };
+        h.ov.lbutton_down(s.l, s.t);
+        h.ov.mouse_move(s.r, s.b);
+        h.ov.lbutton_up(s.r, s.b);
+        h.ov.marks.push(crate::draw::Mark::Arrow(crate::draw::Arrow { x1: (s.l + 80) as f32, y1: (s.t + 80) as f32, x2: (s.l + 500) as f32, y2: (s.t + 260) as f32, color: 0xff3b30, width: 5.0 * h.ov.scale }));
+        h.ov.mouse_move(s.l + 100, s.b + 60);
+        h.invalidate();
+        h.surface.invalidate(None);
+        if let Some(img) = output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks) {
+            let _ = std::fs::write(crop_to, output::encode_png(&img).unwrap_or_default());
+        }
+    });
+}
+
+/// For the live test: closes the overlay as Esc does.
+pub fn test_close() {
+    perform(Action::Close);
+}
+
+/// For the scroll test: the frontmost ordinary window of the app called `owner`, in points
+/// on the screen (x, y, w, h).
+pub fn test_window_of(owner: &str) -> Option<(f64, f64, f64, f64)> {
+    unsafe {
+        let list = CGWindowListCopyWindowInfo(1 | 16, 0);
+        if list.is_null() {
+            return None;
+        }
+        let mut found = None;
+        for i in 0..CFArrayGetCount(list) {
+            let d = CFArrayGetValueAtIndex(list, i);
+            let name = CFDictionaryGetValue(d, kCGWindowOwnerName) as *const objc2_foundation::NSString;
+            let layer = CFDictionaryGetValue(d, kCGWindowLayer);
+            let mut l = 1i32;
+            if name.is_null() || layer.is_null() || !CFNumberGetValue(layer, 3 /* 32-bit */, &mut l as *mut i32 as *mut _) || l != 0 {
+                continue;
+            }
+            let mut rc = NSRect::ZERO;
+            let b = CFDictionaryGetValue(d, kCGWindowBounds);
+            if (*name).to_string() == owner && !b.is_null() && CGRectMakeWithDictionaryRepresentation(b, &mut rc) && rc.size.height > 200.0 {
+                found = Some((rc.origin.x, rc.origin.y, rc.size.width, rc.size.height));
+                break;
+            }
+        }
+        CFRelease(list);
+        found
+    }
+}

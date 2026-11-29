@@ -6,15 +6,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// A picture of part of the screen. Pixels are BGRA, top row first; (x, y) is its place on the
-/// virtual screen.
-pub struct Shot {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-    pub px: Vec<u8>,
-}
+pub use crate::output::Shot;
 
 /// Draws the mouse pointer into `dc`, whose origin is (ox, oy) on the screen.
 pub unsafe fn draw_cursor(dc: HDC, ox: i32, oy: i32) {

@@ -99,3 +99,28 @@ whether he has an Apple Developer account.
 - Keep the code style: short functions, comments in plain English that say why.
 - Never commit test renders: they show the owner's screen.
 - Releases are published on GitHub only after the owner has tried the build himself.
+
+## Where the port stands (branch `macos`)
+
+The crate is still one crate; the split is by folder, not by workspace, so the Windows files
+moved without being rewritten:
+
+- `src/ui/`, `src/draw.rs`, `src/glass.rs`, `src/icon.rs`, `src/output.rs`, `src/config.rs`,
+  `src/text.rs`: shared. `ui/overlay.rs` is the overlay without its window (it takes mouse and
+  key events and draws into a buffer); `ui/panel.rs`, `ui/note.rs`, `ui/recpill.rs` draw the
+  panel, the notes and the recording control; `ui/stitch.rs` lines up scrolled pictures.
+- `src/win/`: the Win32 windows, tray, hotkeys, capture, recording, installer.
+- `src/mac/`: the same for macOS (AppKit through `objc2`, ScreenCaptureKit, AVFoundation,
+  Carbon hotkeys). `mac/bundle.sh` builds `target/Skyshot.app`.
+
+Check both halves from the Mac: `cargo build` and `cargo check --target x86_64-pc-windows-msvc`.
+The Windows half has only been type-checked since the split: run its `--selftest` renders and try
+it on Windows before merging.
+
+Renders that need no permission and show nobody's screen (a made-up desktop behind them):
+`skyshot --selftest f.png`, `--selftest-menu`, `--selftest-note`, `--selftest-pill`.
+`SKYSHOT_LIVE_TEST=folder` runs through the real windows and saves a picture after each step.
+
+Decided with the owner: shortcuts Option+Shift+4 / 3 / 5; macOS 26 or later; no Developer ID yet
+(ad hoc signature: after every rebuild macOS wants the Screen Recording permission given again).
+On a Mac the overlay covers the screen the mouse is on, not all screens at once.

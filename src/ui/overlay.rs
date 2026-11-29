@@ -1,31 +1,23 @@
-//! The overlay over every monitor: the selection, marks and the glass toolbar.
+//! The capture overlay, without its window: the selection, the marks, the glass toolbar, the
+//! right-click menu, and the picture of all of it. The window that shows it and feeds it the
+//! mouse and the keyboard is the platform's (win/overlay.rs, mac/overlay.rs).
 
-use crate::capture::{self, Shot};
 use crate::draw::*;
+use crate::glass;
+use crate::output::Shot;
 use crate::text::{self, Font};
-use crate::{config, glass, output, wide};
-use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
-use std::ptr::null_mut;
-use std::sync::Once;
 use tiny_skia::PixmapMut;
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
 
 /// The colours on the toolbar itself. White and the rest are in the palette.
-const COLORS: [u32; 5] = [0xff3b30, 0xffcc00, 0x34c759, 0x0a84ff, 0x111111];
+pub const COLORS: [u32; 5] = [0xff3b30, 0xffcc00, 0x34c759, 0x0a84ff, 0x111111];
 /// The size setting (line thickness, text height) runs from 1 to 30.
-const SIZE_MAX: f32 = 30.0;
-const VIDEO: u32 = 0xff6b81;
-const PALETTE_COLS: i32 = 10;
+pub const SIZE_MAX: f32 = 30.0;
+pub const VIDEO: u32 = 0xff6b81;
+pub const PALETTE_COLS: i32 = 10;
 
 /// The colours of the palette: a row of greys, then five rows of ten hues from light to dark.
-fn palette_colors() -> Vec<u32> {
+pub fn palette_colors() -> Vec<u32> {
     fn hsl(h: f32, s: f32, l: f32) -> u32 {
         let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
         let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
@@ -50,30 +42,30 @@ fn palette_colors() -> Vec<u32> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct R {
-    l: i32,
-    t: i32,
-    r: i32,
-    b: i32,
+pub struct R {
+    pub l: i32,
+    pub t: i32,
+    pub r: i32,
+    pub b: i32,
 }
 
 impl R {
-    fn norm(self) -> R {
+    pub fn norm(self) -> R {
         R { l: self.l.min(self.r), t: self.t.min(self.b), r: self.l.max(self.r), b: self.t.max(self.b) }
     }
-    fn w(&self) -> i32 {
+    pub fn w(&self) -> i32 {
         self.r - self.l
     }
-    fn h(&self) -> i32 {
+    pub fn h(&self) -> i32 {
         self.b - self.t
     }
-    fn has(&self, x: i32, y: i32) -> bool {
+    pub fn has(&self, x: i32, y: i32) -> bool {
         x >= self.l && x < self.r && y >= self.t && y < self.b
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tool {
+pub enum Tool {
     None,
     Arrow,
     Rect,
@@ -83,7 +75,7 @@ enum Tool {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Btn {
+pub enum Btn {
     Arrow,
     Rect,
     Text,
@@ -105,7 +97,7 @@ enum Btn {
 }
 
 impl Btn {
-    fn tip(&self) -> &'static str {
+    pub fn tip(&self) -> &'static str {
         match self {
             Btn::Arrow => "Arrow",
             Btn::Rect => "Rectangle",
@@ -128,7 +120,7 @@ impl Btn {
 
 /// The right-click menu of the overlay.
 #[derive(Clone, Copy, PartialEq)]
-enum Mi {
+pub enum Mi {
     Copy,
     Save,
     Record,
@@ -139,7 +131,7 @@ enum Mi {
     Cancel,
 }
 
-const MENU: [(Mi, &str, &str); 8] = [
+pub const MENU: [(Mi, &str, &str); 8] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),
     (Mi::Record, "Record video", "Ctrl+R"),
@@ -150,16 +142,16 @@ const MENU: [(Mi, &str, &str); 8] = [
     (Mi::Cancel, "Cancel", "Esc"),
 ];
 
-struct Bar {
-    rect: R,
-    items: Vec<(Btn, R)>,
+pub struct Bar {
+    pub rect: R,
+    pub items: Vec<(Btn, R)>,
     /// Where the separators are, along the bar.
-    seps: Vec<i32>,
+    pub seps: Vec<i32>,
     /// The bar stands upright beside the selection.
-    vertical: bool,
+    pub vertical: bool,
 }
 
-enum Drag {
+pub enum Drag {
     None,
     New { ax: i32, ay: i32 },
     Move { mx: i32, my: i32, orig: R },
@@ -177,7 +169,7 @@ enum Drag {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Action {
+pub enum Action {
     None,
     Close,
     Copy,
@@ -187,64 +179,56 @@ enum Action {
     Scroll,
 }
 
-struct Overlay {
-    hwnd: HWND,
-    shot: Shot,
-    memdc: HDC,
-    dib: HBITMAP,
-    old_bmp: HGDIOBJ,
-    bits: *mut u8,
-    scale: f32,
+pub struct Overlay {
+    pub shot: Shot,
+    pub scale: f32,
     /// Opened to record: the Record button is the main one and Enter starts recording.
-    video: bool,
-    sel: Option<R>,
-    drag: Drag,
-    marks: Vec<Mark>,
-    cur: Option<Arrow>,
-    cur_blur: Option<R>,
+    pub video: bool,
+    pub sel: Option<R>,
+    pub drag: Drag,
+    pub marks: Vec<Mark>,
+    pub cur: Option<Arrow>,
+    pub cur_blur: Option<R>,
     /// The drawing tool in use; with none, dragging inside the selection moves it.
-    tool: Tool,
+    pub tool: Tool,
     /// Text being typed with the text tool: where it starts, and what was typed so far.
-    typing: Option<(i32, i32, String)>,
+    pub typing: Option<(i32, i32, String)>,
     /// The windows that were on screen, front to back: one click selects the one under the mouse.
-    wins: Vec<R>,
-    color: u32,
-    width: f32,
-    mouse: (i32, i32),
+    pub wins: Vec<R>,
+    /// The screens, in the shot's coordinates.
+    pub monitors: Vec<R>,
+    pub color: u32,
+    pub width: f32,
+    pub mouse: (i32, i32),
     /// Top-left corner of the right-click menu while it is open.
-    menu: Option<(i32, i32)>,
+    pub menu: Option<(i32, i32)>,
     /// What the last redraw covered and showed (see `refresh`).
-    prev_ext: Option<R>,
-    prev_key: (Option<R>, Option<Btn>, Option<usize>),
+    pub prev_ext: Option<R>,
+    pub prev_key: (Option<R>, Option<Btn>, Option<usize>),
     /// The placed mark that is selected: it shows handles, and colour and size apply to it.
-    selected: Option<usize>,
+    pub selected: Option<usize>,
     /// What a click asked for; it happens when the button is let go (see WM_LBUTTONUP).
-    pending: Action,
+    pub pending: Action,
     /// The mark as it was when a move of it began.
-    drag_orig: Option<Mark>,
+    pub drag_orig: Option<Mark>,
     /// The palette with more colours is open.
-    palette: bool,
+    pub palette: bool,
     /// The marks as they were when a move of the frame began.
-    move_marks: Vec<Mark>,
+    pub move_marks: Vec<Mark>,
     /// Where the toolbar was dragged to by hand (its top-left corner, and whether it stood
     /// upright); None is its own place.
     /// Every capture starts with None.
-    bar_pos: Option<(i32, i32, bool)>,
-}
-
-thread_local! {
-    static CROSS: Cell<(f32, HCURSOR)> = const { Cell::new((0.0, null_mut())) };
+    pub bar_pos: Option<(i32, i32, bool)>,
+    /// What needs painting (see `refresh`).
+    pub inval: Option<R>,
 }
 
 /// The selection cursor: a white cross with a dark outline, clear on any background.
-fn cross_cursor(scale: f32) -> HCURSOR {
-    let (s0, cur) = CROSS.with(|c| c.get());
-    if !cur.is_null() && (s0 - scale).abs() < 0.001 {
-        return cur;
-    }
+/// A square picture with an odd side; the hot spot is its middle.
+pub fn cross_pixmap(scale: f32) -> Option<tiny_skia::Pixmap> {
     let n = ((33.0 * scale) as i32) | 1;
     let c = n as f32 / 2.0;
-    let Some(mut pix) = tiny_skia::Pixmap::new(n as u32, n as u32) else { return null_mut() };
+    let mut pix = tiny_skia::Pixmap::new(n as u32, n as u32)?;
     {
         let mut pm = pix.as_mut();
         let (gap, end) = (4.5 * scale, c - 1.5 * scale);
@@ -262,178 +246,45 @@ fn cross_cursor(scale: f32) -> HCURSOR {
         fill_circle(&mut pm, c, c, 1.4 * scale + 1.0, 0x000000, 190);
         fill_circle(&mut pm, c, c, 1.4 * scale, 0xffffff, 255);
     }
-    unsafe {
-        let dc = CreateCompatibleDC(null_mut());
-        let mut bi: BITMAPINFO = zeroed();
-        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = n;
-        bi.bmiHeader.biHeight = -n;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        let mut bits: *mut c_void = null_mut();
-        let color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        DeleteDC(dc);
-        if color.is_null() || bits.is_null() {
-            return null_mut();
-        }
-        std::ptr::copy_nonoverlapping(pix.data().as_ptr(), bits as *mut u8, (n * n * 4) as usize);
-        let mask = CreateBitmap(n, n, 1, 1, std::ptr::null());
-        let ii = ICONINFO { fIcon: 0, xHotspot: (n / 2) as u32, yHotspot: (n / 2) as u32, hbmMask: mask, hbmColor: color };
-        let cur = CreateIconIndirect(&ii);
-        DeleteObject(color);
-        DeleteObject(mask);
-        CROSS.with(|c| c.set((scale, cur)));
-        cur
-    }
+    Some(pix)
 }
 
-impl Drop for Overlay {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.memdc, self.old_bmp);
-            DeleteObject(self.dib);
-            DeleteDC(self.memdc);
-        }
-    }
+/// The mouse pointer the overlay asks for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Cursor {
+    Arrow,
+    Hand,
+    Cross,
+    Move,
+    IBeam,
+    SizeWE,
+    SizeNS,
+    SizeNWSE,
+    SizeNESW,
 }
 
-thread_local! {
-    static OV: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+/// A key press, as far as the overlay cares.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Key {
+    Esc,
+    Enter,
+    Left,
+    Right,
+    Up,
+    Down,
+    Delete,
+    /// A letter key, in upper case (for the shortcuts with Ctrl, or Cmd on a Mac).
+    Letter(u8),
+    Other,
 }
 
-pub fn is_open() -> bool {
-    OV.with(|o| o.try_borrow().map(|g| g.is_some()).unwrap_or(true))
-}
 
-/// Checks the look without anyone at the mouse: opens the overlay, sets a selection and marks
-/// and saves what would be on screen as a PNG (`skyshot --selftest file.png`).
-pub fn selftest(path: &str) {
-    open(false);
-    let img = OV.with(|o| {
-        let mut g = o.borrow_mut();
-        let ov = g.as_mut()?;
-        let (w, h) = (ov.shot.w.min(1400), ov.shot.h.min(900));
-        let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };
-        ov.sel = Some(s);
-        let sc = ov.scale;
-        for (i, c) in COLORS.iter().enumerate() {
-            let y = (s.t + 40 + i as i32 * 45) as f32;
-            ov.marks.push(Mark::Arrow(Arrow {
-                x1: (s.l + 60) as f32,
-                y1: y,
-                x2: (s.l + 360 + i as i32 * 40) as f32,
-                y2: y + 30.0,
-                color: *c,
-                width: [3.0, 5.0, 8.0][i % 3] * sc,
-            }));
-        }
-        ov.selected = Some(2);
-        ov.marks.push(Mark::Blur { l: (s.l + 40) as f32, t: (s.b - 130) as f32, r: (s.l + 400) as f32, b: (s.b - 30) as f32 });
-        if let Some(bar) = ov.layout() {
-            let r = bar.items[bar.items.len() - 4].1;
-            ov.mouse = ((r.l + r.r) / 2, (r.t + r.b) / 2);
-        }
-        if std::env::var_os("SKYSHOT_SELFTEST_PALETTE").is_some() {
-            ov.palette = true;
-        }
-        if std::env::var_os("SKYSHOT_SELFTEST_MENU").is_some() {
-            ov.open_menu(s.l + 470, s.t + 150);
-            ov.mouse = (s.l + 520, s.t + 150 + ov.px(55.0));
-        }
-        ov.compose(ov.bounds());
-        let n = ov.shot.w as usize * ov.shot.h as usize * 4;
-        let frame = unsafe { std::slice::from_raw_parts(ov.bits, n) };
-        let full = Shot { x: 0, y: 0, w: ov.shot.w, h: ov.shot.h, px: frame.to_vec() };
-        output::crop(&full, 0, 0, w, h, &[])
-    });
-    if let Some(d) = img.as_ref().and_then(output::encode_png) {
-        let _ = std::fs::write(path, d);
-    }
-}
-
-pub fn open(video: bool) {
-    if is_open() || crate::rec::active() || crate::scroll::active() {
-        return;
-    }
-    let cfg = config::get();
-    let t0 = std::time::Instant::now();
-    let Some(shot) = capture::capture(cfg.capture_cursor && !video) else { return };
-    let t_capture = t0.elapsed();
-    unsafe {
-        let hinst = GetModuleHandleW(null_mut());
-        let class = wide("SkyshotOverlay");
-        static REG: Once = Once::new();
-        REG.call_once(|| {
-            let mut wc: WNDCLASSW = zeroed();
-            wc.lpfnWndProc = Some(wndproc);
-            wc.hInstance = hinst;
-            wc.lpszClassName = class.as_ptr();
-            wc.hCursor = LoadCursorW(null_mut(), IDC_CROSS);
-            RegisterClassW(&wc);
-        });
-
-
-        let title = wide("Skyshot");
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class.as_ptr(),
-            title.as_ptr(),
-            WS_POPUP,
-            shot.x,
-            shot.y,
-            shot.w,
-            shot.h,
-            null_mut(),
-            null_mut(),
-            hinst,
-            null_mut(),
-        );
-        if hwnd.is_null() {
-            return;
-        }
-
-        let screen = GetDC(null_mut());
-        let memdc = CreateCompatibleDC(screen);
-        ReleaseDC(null_mut(), screen);
-        let mut bi: BITMAPINFO = zeroed();
-        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = shot.w;
-        bi.bmiHeader.biHeight = -shot.h;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        let mut bits: *mut c_void = null_mut();
-        let dib = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if dib.is_null() || bits.is_null() {
-            DeleteDC(memdc);
-            DestroyWindow(hwnd);
-            return;
-        }
-        let old_bmp = SelectObject(memdc, dib);
-        // Sized for the monitor the mouse is on (the tests render at the system's scaling).
-        let mut at: POINT = zeroed();
-        GetCursorPos(&mut at);
-        let scale = if crate::oneshot() { GetDpiForSystem() as f32 / 96.0 } else { crate::scale_at(at.x, at.y) };
-
-        let mut sel = None;
-        if cfg.keep_selection {
-            if let Some([l, t, r, b]) = cfg.last_rect {
-                let rc = R { l: l - shot.x, t: t - shot.y, r: r - shot.x, b: b - shot.y };
-                if rc.l >= 0 && rc.t >= 0 && rc.r <= shot.w && rc.b <= shot.h && rc.w() > 2 && rc.h() > 2 {
-                    sel = Some(rc);
-                }
-            }
-        }
-
-        let t_window = t0.elapsed();
-        let wins = windows_on_screen(hwnd, &shot);
-        let t_wins = t0.elapsed();
-        let ov = Overlay {
-            hwnd,
+impl Overlay {
+    /// A new overlay over `shot`. `monitors` are the screens in the shot's own coordinates,
+    /// `wins` the windows on them, front to back.
+    pub fn new(shot: Shot, scale: f32, video: bool, sel: Option<R>, wins: Vec<R>, monitors: Vec<R>, color: u32, width: f32) -> Overlay {
+        Overlay {
             shot,
-            memdc,
-            dib,
-            old_bmp,
-            bits: bits as *mut u8,
             scale,
             video,
             sel,
@@ -442,11 +293,12 @@ pub fn open(video: bool) {
             cur: None,
             cur_blur: None,
             wins,
+            monitors,
             // No tool is on at the start: the first drag inside the selection moves it.
             tool: Tool::None,
             typing: None,
-            color: cfg.arrow_color,
-            width: cfg.arrow_width.clamp(1.0, 20.0),
+            color,
+            width,
             mouse: (-1, -1),
             menu: None,
             prev_ext: None,
@@ -457,394 +309,174 @@ pub fn open(video: bool) {
             palette: false,
             move_marks: Vec::new(),
             bar_pos: None,
-        };
-        let mut ov = ov;
-        ov.compose(ov.bounds());
-        let t_compose = t0.elapsed();
-        ov.prev_ext = ov.extent();
-        let size = (ov.shot.w, ov.shot.h);
-        OV.with(|o| *o.borrow_mut() = Some(ov));
+            inval: None,
+        }
+    }
 
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
-        SetForegroundWindow(hwnd);
-        SetFocus(hwnd);
-        // `SKYSHOT_BENCH=file` appends how long each step of opening took.
-        if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
-            use std::io::Write;
-            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-            if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
-                let _ = writeln!(
-                    out,
-                    "{}x{}  capture {:.1}  window+buffers {:.1}  windows list {:.1}  first frame {:.1}  shown {:.1}  (ms, running total)",
-                    size.0, size.1, ms(t_capture), ms(t_window), ms(t_wins), ms(t_compose), ms(t0.elapsed())
-                );
+    pub fn lbutton_down(&mut self, x: i32, y: i32) {
+        self.mouse = (x, y);
+        // What the click asks for happens when the button is let go. Closing on the
+        // press let the release fall through to whatever lay underneath: over the
+        // tray icon that opened the overlay again.
+        self.pending = self.down(x, y);
+        self.refresh();
+    }
+
+    pub fn mouse_move(&mut self, x: i32, y: i32) {
+        self.mouse = (x, y);
+        self.moved(x, y);
+        // With no button down, nothing changes until the mouse reaches something new.
+        if !matches!(self.drag, Drag::None) || self.palette || self.hover_key() != self.prev_key {
+            self.refresh();
+        }
+    }
+
+    pub fn lbutton_up(&mut self, x: i32, y: i32) -> Action {
+        self.mouse = (x, y);
+        self.moved(x, y);
+        let picked = matches!(self.drag, Drag::New { .. });
+        self.up();
+        self.refresh();
+        // Opened to record: the recording starts as soon as the area is chosen.
+        let mut a = std::mem::replace(&mut self.pending, Action::None);
+        if a == Action::None && self.video && picked && self.sel.is_some() {
+            a = Action::Record;
+        }
+        a
+    }
+
+    pub fn rbutton_up(&mut self, x: i32, y: i32) {
+        self.mouse = (x, y);
+        if matches!(self.drag, Drag::None) {
+            // On a window that is only lit up, the right click takes it first, so
+            // Copy, Save and the rest apply to it.
+            if let Some(win) = self.hover_win() {
+                self.sel = Some(win);
             }
+            self.open_menu(x, y);
         }
+        self.refresh();
     }
-}
 
-/// The visible top-level windows, front to back, as rectangles in overlay coordinates.
-fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<R> {
-    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
-    struct Ctx {
-        own: HWND,
-        out: Vec<RECT>,
+    /// The mouse wheel: one step up or down changes the size.
+    pub fn wheel(&mut self, up: bool) {
+        self.set_size(self.width + if up { 1.0 } else { -1.0 });
+        self.refresh();
     }
-    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
-        let ctx = &mut *(lp as *mut Ctx);
-        if hwnd == ctx.own || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-            return 1;
-        }
-        let mut cloaked = 0u32;
-        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as *mut _, 4);
-        if cloaked != 0 {
-            return 1;
-        }
-        // Only real app windows: no tool or click-through helpers, nothing without a title
-        // (those are mostly invisible layers that would light up odd rectangles).
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) != 0 || GetWindowTextLengthW(hwnd) == 0 {
-            return 1;
-        }
-        // The desktop itself is not a window anyone wants to pick.
-        let mut name = [0u16; 32];
-        let n = GetClassNameW(hwnd, name.as_mut_ptr(), 32) as usize;
-        let class = String::from_utf16_lossy(&name[..n]);
-        if class == "Progman" || class == "WorkerW" {
-            return 1;
-        }
-        let mut rc: RECT = zeroed();
-        // (the frame bounds leave out the invisible resize border around a window)
-        if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut rc as *mut _ as *mut _, size_of::<RECT>() as u32) != 0 {
-            GetWindowRect(hwnd, &mut rc);
-        }
-        if rc.right - rc.left >= 40 && rc.bottom - rc.top >= 40 {
-            ctx.out.push(rc);
-        }
-        1
-    }
-    let mut ctx = Ctx { own, out: Vec::new() };
-    unsafe {
-        EnumWindows(Some(each), &mut ctx as *mut _ as LPARAM);
-    }
-    ctx.out
-        .iter()
-        .map(|rc| R {
-            l: (rc.left - shot.x).clamp(0, shot.w),
-            t: (rc.top - shot.y).clamp(0, shot.h),
-            r: (rc.right - shot.x).clamp(0, shot.w),
-            b: (rc.bottom - shot.y).clamp(0, shot.h),
-        })
-        .filter(|r| r.w() >= 40 && r.h() >= 40)
-        .collect()
-}
 
-fn xy(lp: LPARAM) -> (i32, i32) {
-    ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
-}
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_DESTROY {
-        let taken = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.take()));
-        drop(taken);
-        if crate::oneshot() {
-            // The one-shot run ends once nothing is left on screen (see main's timer).
-            SetTimer(crate::tray_hwnd(), 99, 200, None);
-        }
-        return 0;
-    }
-    let res = OV.with(|o| match o.try_borrow_mut() {
-        Ok(mut g) => g.as_mut().filter(|ov| ov.hwnd == hwnd).map(|ov| ov.handle(msg, wp, lp)),
-        Err(_) => None,
-    });
-    match res {
-        Some((Some(r), act)) => {
-            perform(hwnd, act);
-            r
-        }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
-}
-
-fn close(hwnd: HWND) {
-    let state = OV.with(|o| {
-        o.borrow().as_ref().map(|ov| {
-            (
-                ov.color,
-                ov.width,
-                ov.sel.map(|s| [s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y]),
-            )
-        })
-    });
-    if let Some((color, width, rect)) = state {
-        config::update(|c| {
-            c.arrow_color = color;
-            c.arrow_width = width;
-            if rect.is_some() {
-                c.last_rect = rect;
+    /// A key went down. `cmd` is Ctrl (Cmd on a Mac), `shift` is Shift.
+    pub fn key_down(&mut self, k: Key, cmd: bool, shift: bool) -> Action {
+        // While text is being typed: Esc drops it, Enter keeps it, and a shortcut
+        // keeps it first and then does its own thing.
+        if self.typing.is_some() {
+            if k == Key::Esc {
+                self.typing = None;
+                self.refresh();
+                return Action::None;
             }
-        });
-    }
-    unsafe {
-        DestroyWindow(hwnd);
-    }
-}
-
-fn perform(hwnd: HWND, act: Action) {
-    match act {
-        Action::None => return,
-        Action::Close => {
-            close(hwnd);
-            return;
+            if k == Key::Enter {
+                self.commit_text();
+                self.refresh();
+                return Action::None;
+            }
+            if !cmd {
+                return Action::None;
+            }
+            self.commit_text();
+            self.refresh();
         }
-        Action::Record | Action::Gif | Action::Scroll => {
-            let rect = OV.with(|o| {
-                o.borrow().as_ref().and_then(|ov| {
-                    ov.sel.map(|s| (s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y))
-                })
-            });
-            let Some((l, t, r, b)) = rect else { return };
-            close(hwnd);
-            if act == Action::Scroll {
-                crate::scroll::start(l, t, r, b);
+        if matches!(k, Key::Left | Key::Right | Key::Up | Key::Down) {
+            // One pixel at a time, ten with Shift.
+            let n = if shift { 10 } else { 1 };
+            let (dx, dy) = match k {
+                Key::Left => (-n, 0),
+                Key::Right => (n, 0),
+                Key::Up => (0, -n),
+                _ => (0, n),
+            };
+            match self.selected.and_then(|i| self.marks.get_mut(i)) {
+                Some(m) => m.translate(dx as f32, dy as f32),
+                None => self.nudge(dx, dy),
+            }
+            self.refresh();
+            return Action::None;
+        }
+        let letter = |c: u8| cmd && k == Key::Letter(c);
+        if k == Key::Esc && self.palette {
+            self.palette = false;
+            self.refresh();
+            Action::None
+        } else if k == Key::Esc {
+            if self.menu.take().is_some() {
+                self.refresh();
+                Action::None
             } else {
-                crate::rec::start(l, t, r, b, act == Action::Gif);
+                Action::Close
             }
-            return;
-        }
-        _ => {}
-    }
-    let img = OV.with(|o| {
-        o.borrow().as_ref().and_then(|ov| {
-            let s = ov.sel?;
-            output::crop(&ov.shot, s.l, s.t, s.r, s.b, &ov.marks)
-        })
-    });
-    let Some(img) = img else { return };
-    let notify = config::get().toasts;
-    match act {
-        Action::Copy => {
-            close(hwnd);
-            let ok = output::copy_to_clipboard(crate::tray_hwnd(), &img);
-            if !ok {
-                crate::notify("Skyshot", "The screenshot could not be copied.");
-            } else if notify {
-                crate::notify("Copied to the clipboard", "");
+        } else if letter(b'A') {
+            self.menu_pick(Mi::Full);
+            self.refresh();
+            Action::None
+        } else if k == Key::Enter {
+            if self.video {
+                Action::Record
+            } else {
+                Action::Copy
             }
-        }
-        Action::Save => {
-            // Straight into the folder chosen in the panel, under the next free number.
-            let dir = output::pictures_dir();
-            let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
-            close(hwnd);
-            let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
-            if !ok {
-                crate::notify("Skyshot", "The screenshot could not be saved.");
-            } else if notify {
-                crate::notify("Screenshot saved", &path.to_string_lossy());
+        } else if letter(b'C') {
+            Action::Copy
+        } else if letter(b'S') {
+            Action::Save
+        } else if letter(b'R') {
+            Action::Record
+        } else if letter(b'L') {
+            Action::Scroll
+        } else if letter(b'G') {
+            Action::Gif
+        } else if k == Key::Delete && self.selected.is_some() {
+            if let Some(i) = self.selected.take() {
+                if i < self.marks.len() {
+                    self.marks.remove(i);
+                    self.renumber();
+                }
             }
-        }
-        _ => {}
-    }
-}
-
-impl Overlay {
-    fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Action) {
-        unsafe {
-            match msg {
-                WM_ERASEBKGND => (Some(1), Action::None),
-                WM_PAINT => {
-                    self.update_frame();
-                    let mut ps: PAINTSTRUCT = zeroed();
-                    let hdc = BeginPaint(self.hwnd, &mut ps);
-                    let r = ps.rcPaint;
-                    BitBlt(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, self.memdc, r.left, r.top, SRCCOPY);
-                    EndPaint(self.hwnd, &ps);
-                    (Some(0), Action::None)
-                }
-                WM_SETCURSOR => {
-                    let id = self.cursor();
-                    let mut cur = if id == IDC_CROSS { cross_cursor(self.scale) } else { null_mut() };
-                    if cur.is_null() {
-                        cur = LoadCursorW(null_mut(), id);
-                    }
-                    SetCursor(cur);
-                    (Some(1), Action::None)
-                }
-                WM_LBUTTONDOWN => {
-                    let (x, y) = xy(lp);
-                    self.mouse = (x, y);
-                    SetCapture(self.hwnd);
-                    // What the click asks for happens when the button is let go. Closing on the
-                    // press let the release fall through to whatever lay underneath: over the
-                    // tray icon that opened the overlay again.
-                    self.pending = self.down(x, y);
-                    self.refresh();
-                    (Some(0), Action::None)
-                }
-                WM_MOUSEMOVE => {
-                    let (x, y) = xy(lp);
-                    self.mouse = (x, y);
-                    self.moved(x, y);
-                    // With no button down, nothing changes until the mouse reaches something new.
-                    if !matches!(self.drag, Drag::None) || self.palette || self.hover_key() != self.prev_key {
-                        self.refresh();
-                    }
-                    (Some(0), Action::None)
-                }
-                WM_LBUTTONUP => {
-                    let (x, y) = xy(lp);
-                    self.mouse = (x, y);
-                    self.moved(x, y);
-                    let picked = matches!(self.drag, Drag::New { .. });
-                    self.up();
-                    ReleaseCapture();
-                    self.refresh();
-                    // Opened to record: the recording starts as soon as the area is chosen.
-                    let mut a = std::mem::replace(&mut self.pending, Action::None);
-                    if a == Action::None && self.video && picked && self.sel.is_some() {
-                        a = Action::Record;
-                    }
-                    (Some(0), a)
-                }
-                WM_RBUTTONUP => {
-                    let (x, y) = xy(lp);
-                    self.mouse = (x, y);
-                    if matches!(self.drag, Drag::None) {
-                        // On a window that is only lit up, the right click takes it first, so
-                        // Copy, Save and the rest apply to it.
-                        if let Some(win) = self.hover_win() {
-                            self.sel = Some(win);
-                        }
-                        self.open_menu(x, y);
-                    }
-                    self.refresh();
-                    (Some(0), Action::None)
-                }
-                WM_MOUSEWHEEL => {
-                    let d = ((wp >> 16) & 0xffff) as i16;
-                    self.set_size(self.width + if d > 0 { 1.0 } else { -1.0 });
-                    self.refresh();
-                    (Some(0), Action::None)
-                }
-                WM_KEYDOWN => {
-                    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-                    let k = wp as u16;
-                    // While text is being typed: Esc drops it, Enter keeps it, and a shortcut
-                    // keeps it first and then does its own thing.
-                    if self.typing.is_some() {
-                        if k == VK_ESCAPE {
-                            self.typing = None;
-                            self.refresh();
-                            return (Some(0), Action::None);
-                        }
-                        if k == VK_RETURN {
-                            self.commit_text();
-                            self.refresh();
-                            return (Some(0), Action::None);
-                        }
-                        if !ctrl {
-                            return (Some(0), Action::None);
-                        }
-                        self.commit_text();
-                        self.refresh();
-                    }
-                    if matches!(k, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
-                        // One pixel at a time, ten with Shift.
-                        let n = if GetKeyState(VK_SHIFT as i32) < 0 { 10 } else { 1 };
-                        let (dx, dy) = match k {
-                            VK_LEFT => (-n, 0),
-                            VK_RIGHT => (n, 0),
-                            VK_UP => (0, -n),
-                            _ => (0, n),
-                        };
-                        match self.selected.and_then(|i| self.marks.get_mut(i)) {
-                            Some(m) => m.translate(dx as f32, dy as f32),
-                            None => self.nudge(dx, dy),
-                        }
-                        self.refresh();
-                        return (Some(0), Action::None);
-                    }
-                    let a = if k == VK_ESCAPE && self.palette {
-                        self.palette = false;
-                        self.refresh();
-                        Action::None
-                    } else if k == VK_ESCAPE {
-                        if self.menu.take().is_some() {
-                            self.refresh();
-                            Action::None
-                        } else {
-                            Action::Close
-                        }
-                    } else if ctrl && k == b'A' as u16 {
-                        self.menu_pick(Mi::Full);
-                        self.refresh();
-                        Action::None
-                    } else if k == VK_RETURN {
-                        if self.video {
-                            Action::Record
-                        } else {
-                            Action::Copy
-                        }
-                    } else if ctrl && k == b'C' as u16 {
-                        Action::Copy
-                    } else if ctrl && k == b'S' as u16 {
-                        Action::Save
-                    } else if ctrl && k == b'R' as u16 {
-                        Action::Record
-                    } else if ctrl && k == b'L' as u16 {
-                        Action::Scroll
-                    } else if ctrl && k == b'G' as u16 {
-                        Action::Gif
-                    } else if k == VK_DELETE && self.selected.is_some() {
-                        if let Some(i) = self.selected.take() {
-                            if i < self.marks.len() {
-                                self.marks.remove(i);
-                                self.renumber();
-                            }
-                        }
-                        self.refresh();
-                        Action::None
-                    } else if ctrl && k == b'Z' as u16 {
-                        self.marks.pop();
-                        self.selected = None;
-                        self.refresh();
-                        Action::None
-                    } else {
-                        Action::None
-                    };
-                    (Some(0), a)
-                }
-                WM_CHAR => {
-                    if let Some((_, _, s)) = self.typing.as_mut() {
-                        let c = wp as u32;
-                        if c == 8 {
-                            s.pop();
-                        } else if c >= 32 && s.chars().count() < 200 {
-                            if let Some(ch) = char::from_u32(c) {
-                                s.push(ch);
-                            }
-                        }
-                        self.refresh();
-                    }
-                    (Some(0), Action::None)
-                }
-                _ => (None, Action::None),
-            }
+            self.refresh();
+            Action::None
+        } else if letter(b'Z') {
+            self.marks.pop();
+            self.selected = None;
+            self.refresh();
+            Action::None
+        } else {
+            Action::None
         }
     }
 
-    fn bounds(&self) -> R {
+    /// A typed character for the text tool (8 is backspace).
+    pub fn type_char(&mut self, c: u32) {
+        if let Some((_, _, s)) = self.typing.as_mut() {
+            if c == 8 {
+                s.pop();
+            } else if c >= 32 && s.chars().count() < 200 {
+                if let Some(ch) = char::from_u32(c) {
+                    s.push(ch);
+                }
+            }
+            self.refresh();
+        }
+    }
+
+
+    pub fn bounds(&self) -> R {
         R { l: 0, t: 0, r: self.shot.w, b: self.shot.h }
     }
 
-    fn px(&self, v: f32) -> i32 {
+    pub fn px(&self, v: f32) -> i32 {
         (v * self.scale).round() as i32
     }
 
     /// Which edges of the selection are under the mouse: 1 left, 2 right, 4 top, 8 bottom.
-    fn edge_hit(&self, s: R, x: i32, y: i32) -> u8 {
+    pub fn edge_hit(&self, s: R, x: i32, y: i32) -> u8 {
         let out = self.px(7.0);
         let inn = self.px(3.0);
         if x < s.l - out || x > s.r + out || y < s.t - out || y > s.b + out {
@@ -864,7 +496,7 @@ impl Overlay {
         m
     }
 
-    fn bar_hit(&self, x: i32, y: i32) -> (Option<Btn>, bool) {
+    pub fn bar_hit(&self, x: i32, y: i32) -> (Option<Btn>, bool) {
         if let Some(bar) = self.layout() {
             for (b, r) in &bar.items {
                 if r.has(x, y) {
@@ -879,23 +511,23 @@ impl Overlay {
     }
 
     /// A hairline with its own gap sits above these items.
-    fn menu_sep(m: Mi) -> bool {
+    pub fn menu_sep(m: Mi) -> bool {
         matches!(m, Mi::Full | Mi::Cancel)
     }
 
-    fn menu_size(&self) -> (i32, i32) {
+    pub fn menu_size(&self) -> (i32, i32) {
         let seps = MENU.iter().filter(|(m, _, _)| Self::menu_sep(*m)).count() as i32;
         (self.px(214.0), self.px(30.0) * MENU.len() as i32 + seps * self.px(9.0) + 2 * self.px(4.0))
     }
 
-    fn open_menu(&mut self, x: i32, y: i32) {
+    pub fn open_menu(&mut self, x: i32, y: i32) {
         let (w, h) = self.menu_size();
         let m = self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 });
         let e = self.px(6.0);
         self.menu = Some((x.min(m.r - w - e).max(m.l + e), y.min(m.b - h - e).max(m.t + e)));
     }
 
-    fn menu_layout(&self) -> Option<(R, Vec<(Mi, R)>)> {
+    pub fn menu_layout(&self) -> Option<(R, Vec<(Mi, R)>)> {
         let (mx, my) = self.menu?;
         let (w, h) = self.menu_size();
         let (rh, pad, gap) = (self.px(30.0), self.px(4.0), self.px(9.0));
@@ -912,19 +544,19 @@ impl Overlay {
     }
 
     /// How high typed text is at the current size setting.
-    fn text_px(&self) -> f32 {
+    pub fn text_px(&self) -> f32 {
         text_px(self.width, self.scale)
     }
 
     /// Sets the size (1 to 30) for what is drawn next and for the selected mark.
-    fn set_size(&mut self, v: f32) {
+    pub fn set_size(&mut self, v: f32) {
         self.width = v.clamp(1.0, SIZE_MAX);
         if let Some(m) = self.selected.and_then(|i| self.marks.get_mut(i)) {
             m.set_size(self.width, self.scale);
         }
     }
 
-    fn set_color(&mut self, c: u32) {
+    pub fn set_color(&mut self, c: u32) {
         self.color = c;
         if let Some(m) = self.selected.and_then(|i| self.marks.get_mut(i)) {
             m.set_color(c);
@@ -932,20 +564,20 @@ impl Overlay {
     }
 
     /// The topmost placed mark under a point.
-    fn mark_at(&self, x: i32, y: i32) -> Option<usize> {
+    pub fn mark_at(&self, x: i32, y: i32) -> Option<usize> {
         let tol = 7.0 * self.scale;
         (0..self.marks.len()).rev().find(|i| self.marks[*i].hit(x as f32, y as f32, tol))
     }
 
     /// The handle of the selected mark under a point.
-    fn handle_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
+    pub fn handle_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
         let idx = self.selected?;
         let tol = 9.0 * self.scale;
         self.marks.get(idx)?.handles().iter().position(|(hx, hy)| (hx - x as f32).abs() <= tol && (hy - y as f32).abs() <= tol).map(|w| (idx, w))
     }
 
     /// Numbers the steps 1, 2, 3 in the order they were placed (after one was removed).
-    fn renumber(&mut self) {
+    pub fn renumber(&mut self) {
         let mut next = 1;
         for m in &mut self.marks {
             if let Mark::Step { n, .. } = m {
@@ -956,7 +588,7 @@ impl Overlay {
     }
 
     /// Turns the text being typed into a mark on the picture.
-    fn commit_text(&mut self) {
+    pub fn commit_text(&mut self) {
         if let Some((x, y, s)) = self.typing.take() {
             if !s.trim().is_empty() {
                 self.marks.push(Mark::Text { x: x as f32, y: y as f32, text: s, color: self.color, px: self.text_px() });
@@ -967,7 +599,7 @@ impl Overlay {
 
     /// The palette: its panel and every swatch, above the toolbar (or under it at the top of
     /// the screen).
-    fn palette_layout(&self) -> Option<(R, Vec<(u32, R)>)> {
+    pub fn palette_layout(&self) -> Option<(R, Vec<(u32, R)>)> {
         if !self.palette {
             return None;
         }
@@ -1004,15 +636,15 @@ impl Overlay {
         Some((R { l: x, t: y, r: x + w, b: y + h }, swatches))
     }
 
-    fn win_at(&self, x: i32, y: i32) -> Option<R> {
+    pub fn win_at(&self, x: i32, y: i32) -> Option<R> {
         self.wins.iter().copied().find(|r| r.has(x, y))
     }
 
-    fn menu_enabled(&self, m: Mi) -> bool {
+    pub fn menu_enabled(&self, m: Mi) -> bool {
         matches!(m, Mi::Full | Mi::Cancel) || self.sel.is_some()
     }
 
-    fn menu_pick(&mut self, m: Mi) -> Action {
+    pub fn menu_pick(&mut self, m: Mi) -> Action {
         match m {
             Mi::Copy => return Action::Copy,
             Mi::Save => return Action::Save,
@@ -1033,35 +665,35 @@ impl Overlay {
         Action::None
     }
 
-    fn cursor(&self) -> *const u16 {
+    pub fn cursor(&self) -> Cursor {
         let (x, y) = self.mouse;
         if let Some((_, items)) = self.menu_layout() {
             let on = items.iter().any(|(m, r)| r.has(x, y) && self.menu_enabled(*m));
-            return if on { IDC_HAND } else { IDC_ARROW };
+            return if on { Cursor::Hand } else { Cursor::Arrow };
         }
         match self.drag {
-            Drag::Move { .. } => return IDC_SIZEALL,
+            Drag::Move { .. } => return Cursor::Move,
             Drag::Resize { mask, .. } => return Self::size_cursor(mask),
-            Drag::New { .. } | Drag::Arrow | Drag::Blur { .. } | Drag::Handle { .. } => return IDC_CROSS,
-            Drag::Mark { .. } | Drag::Bar { .. } => return IDC_SIZEALL,
-            Drag::Slider => return IDC_HAND,
+            Drag::New { .. } | Drag::Arrow | Drag::Blur { .. } | Drag::Handle { .. } => return Cursor::Cross,
+            Drag::Mark { .. } | Drag::Bar { .. } => return Cursor::Move,
+            Drag::Slider => return Cursor::Hand,
             Drag::None => {}
         }
         if let Some((r, swatches)) = self.palette_layout() {
             if r.has(x, y) {
-                return if swatches.iter().any(|(_, s)| s.has(x, y)) { IDC_HAND } else { IDC_ARROW };
+                return if swatches.iter().any(|(_, s)| s.has(x, y)) { Cursor::Hand } else { Cursor::Arrow };
             }
         }
         let (btn, on_bar) = self.bar_hit(x, y);
         if btn.is_some() {
-            return IDC_HAND;
+            return Cursor::Hand;
         }
         if on_bar {
-            return IDC_SIZEALL;
+            return Cursor::Move;
         }
         if let Some(s) = self.sel {
             if self.label_rect(s).0.has(x, y) {
-                return IDC_SIZEALL;
+                return Cursor::Move;
             }
             let m = self.edge_hit(s, x, y);
             if m != 0 {
@@ -1069,29 +701,30 @@ impl Overlay {
             }
             if s.has(x, y) {
                 return match self.tool {
-                    Tool::None => IDC_SIZEALL,
-                    Tool::Text => IDC_IBEAM,
-                    Tool::Step => IDC_HAND,
-                    _ => IDC_CROSS,
+                    Tool::None => Cursor::Move,
+                    Tool::Text => Cursor::IBeam,
+                    Tool::Step => Cursor::Hand,
+                    _ => Cursor::Cross,
                 };
             }
             if !self.marks.is_empty() {
-                return IDC_ARROW;
+                return Cursor::Arrow;
             }
         }
-        IDC_CROSS
+        Cursor::Cross
     }
 
-    fn size_cursor(mask: u8) -> *const u16 {
+    pub fn size_cursor(mask: u8) -> Cursor {
         match mask {
-            5 | 10 => IDC_SIZENWSE,
-            6 | 9 => IDC_SIZENESW,
-            1 | 2 => IDC_SIZEWE,
-            _ => IDC_SIZENS,
+            5 | 10 => Cursor::SizeNWSE,
+            6 | 9 => Cursor::SizeNESW,
+            1 | 2 => Cursor::SizeWE,
+            _ => Cursor::SizeNS,
         }
     }
 
-    fn down(&mut self, x: i32, y: i32) -> Action {
+
+    pub fn down(&mut self, x: i32, y: i32) -> Action {
         self.commit_text();
         if let Some((_, items)) = self.menu_layout() {
             // A click picks an item or, anywhere else, just closes the menu.
@@ -1211,7 +844,7 @@ impl Overlay {
         Action::None
     }
 
-    fn moved(&mut self, x: i32, y: i32) {
+    pub fn moved(&mut self, x: i32, y: i32) {
         let bd = self.bounds();
         let cx = x.clamp(bd.l, bd.r);
         let cy = y.clamp(bd.t, bd.b);
@@ -1294,7 +927,7 @@ impl Overlay {
         }
     }
 
-    fn up(&mut self) {
+    pub fn up(&mut self) {
         match self.drag {
             Drag::New { .. } | Drag::Resize { .. } => {
                 if let Some(s) = self.sel {
@@ -1337,7 +970,7 @@ impl Overlay {
         self.drag = Drag::None;
     }
 
-    fn click(&mut self, b: Btn) -> Action {
+    pub fn click(&mut self, b: Btn) -> Action {
         match b {
             // A second click on the tool in use switches it off again.
             Btn::Arrow => self.tool = if self.tool == Tool::Arrow { Tool::None } else { Tool::Arrow },
@@ -1375,29 +1008,19 @@ impl Overlay {
         Action::None
     }
 
-    /// The monitor the selection is on, in overlay coordinates.
-    fn monitor_of(&self, s: R) -> R {
-        unsafe {
-            let rc = RECT {
-                left: s.l + self.shot.x,
-                top: s.t + self.shot.y,
-                right: s.r + self.shot.x,
-                bottom: s.b + self.shot.y,
-            };
-            let hm = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
-            let mut mi: MONITORINFO = zeroed();
-            mi.cbSize = size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(hm, &mut mi) == 0 {
-                return self.bounds();
-            }
-            R {
-                l: mi.rcMonitor.left - self.shot.x,
-                t: mi.rcMonitor.top - self.shot.y,
-                r: mi.rcMonitor.right - self.shot.x,
-                b: mi.rcMonitor.bottom - self.shot.y,
-            }
-        }
+    /// The monitor the selection is on, in overlay coordinates: the one that holds most of
+    /// it, or the nearest one when it lies on none.
+    pub fn monitor_of(&self, s: R) -> R {
+        let area = |m: &R| ((s.r.min(m.r) - s.l.max(m.l)).max(0) as i64) * ((s.b.min(m.b) - s.t.max(m.t)).max(0) as i64);
+        let far = |m: &R| {
+            let dx = (m.l - s.r).max(s.l - m.r).max(0) as i64;
+            let dy = (m.t - s.b).max(s.t - m.b).max(0) as i64;
+            dx * dx + dy * dy
+        };
+        let best = self.monitors.iter().max_by_key(|m| area(m)).filter(|m| area(m) > 0);
+        best.or_else(|| self.monitors.iter().min_by_key(|m| far(m))).copied().unwrap_or_else(|| self.bounds())
     }
+
 
     /// The toolbar and where it goes.
     ///
@@ -1406,7 +1029,7 @@ impl Overlay {
     /// on the left when the selection reaches the right edge of the screen. Only when no side
     /// has room does it lie inside the selection, at the bottom. Dragged by hand, it stays where
     /// it was put, in the direction it had.
-    fn layout(&self) -> Option<Bar> {
+    pub fn layout(&self) -> Option<Bar> {
         let sel = self.sel?;
         if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
@@ -1494,7 +1117,7 @@ impl Overlay {
 
     /// The label with the selection's size (and the move sign), and where it sits: above the
     /// top-left corner, or just inside it at the top of the screen.
-    fn label_rect(&self, s: R) -> (R, String) {
+    pub fn label_rect(&self, s: R) -> (R, String) {
         let txt = format!("{} × {}", s.w(), s.h());
         let (tw, th) = text::measure(&txt, Font::Small, self.scale);
         let (pw, ph) = (tw + self.px(36.0), th + 2 * self.px(5.0));
@@ -1507,7 +1130,7 @@ impl Overlay {
     }
 
     /// Moves the frame by (dx, dy), with everything drawn on it, as far as the screen allows.
-    fn nudge(&mut self, dx: i32, dy: i32) {
+    pub fn nudge(&mut self, dx: i32, dy: i32) {
         let Some(s) = self.sel else { return };
         let b = self.bounds();
         let dx = dx.clamp(b.l - s.l, b.r - s.r);
@@ -1519,7 +1142,7 @@ impl Overlay {
     }
 
     /// A small glass pill with text; returns where the text goes.
-    fn pill(&self, pm: &mut PixmapMut, txt: &str, x: i32, y: i32) -> (i32, i32) {
+    pub fn pill(&self, pm: &mut PixmapMut, txt: &str, x: i32, y: i32) -> (i32, i32) {
         let (w, h) = (self.shot.w as usize, self.shot.h as usize);
         let (tw, th) = text::measure(txt, Font::Small, self.scale);
         let (px_, py_) = (self.px(9.0), self.px(5.0));
@@ -1529,13 +1152,13 @@ impl Overlay {
         (x + px_, y + py_)
     }
 
-    fn pill_size(&self, txt: &str) -> (i32, i32) {
+    pub fn pill_size(&self, txt: &str) -> (i32, i32) {
         let (tw, th) = text::measure(txt, Font::Small, self.scale);
         (tw + 2 * self.px(9.0), th + 2 * self.px(5.0))
     }
 
     /// Before anything is selected, the window under the mouse lights up: a click takes it.
-    fn hover_win(&self) -> Option<R> {
+    pub fn hover_win(&self) -> Option<R> {
         if self.sel.is_none() && matches!(self.drag, Drag::None) && self.menu.is_none() {
             self.win_at(self.mouse.0, self.mouse.1)
         } else {
@@ -1544,14 +1167,14 @@ impl Overlay {
     }
 
     /// What decides the look while the mouse only moves: the lit window and the hovered items.
-    fn hover_key(&self) -> (Option<R>, Option<Btn>, Option<usize>) {
+    pub fn hover_key(&self) -> (Option<R>, Option<Btn>, Option<usize>) {
         let (x, y) = self.mouse;
         let item = self.menu_layout().and_then(|(_, items)| items.iter().position(|(_, r)| r.has(x, y)));
         (self.hover_win(), if self.menu.is_none() { self.bar_hit(x, y).0 } else { None }, item)
     }
 
     /// The part of the screen that everything drawn over the dimmed picture fits in.
-    fn extent(&self) -> Option<R> {
+    pub fn extent(&self) -> Option<R> {
         let mut e: Option<R> = None;
         let mut add = |r: R, m: i32| {
             let r = R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m };
@@ -1581,21 +1204,28 @@ impl Overlay {
     /// Redraws only the part that changed (what was drawn before, and what is drawn now), so
     /// dragging stays smooth on large screens.
     ///
-    /// This only marks the part as needing paint. The drawing itself happens in WM_PAINT, which
-    /// Windows sends once the mouse messages are dealt with: a fast mouse sends many moves
-    /// between two frames, and drawing for each of them made resizing stutter.
-    fn refresh(&mut self) {
+    /// This only notes the part as needing paint (the window picks it up with `take_inval`).
+    /// The drawing itself happens when the system asks the window to paint, once the mouse
+    /// messages are dealt with: a fast mouse sends many moves between two frames, and drawing
+    /// for each of them made resizing stutter.
+    pub fn refresh(&mut self) {
         self.prev_key = self.hover_key();
-        if let Some(dirty) = self.dirty() {
-            unsafe {
-                let rc = RECT { left: dirty.l, top: dirty.t, right: dirty.r, bottom: dirty.b };
-                InvalidateRect(self.hwnd, &rc, 0);
-            }
+        if let Some(d) = self.dirty() {
+            self.inval = Some(match self.inval {
+                Some(a) => R { l: a.l.min(d.l), t: a.t.min(d.t), r: a.r.max(d.r), b: a.b.max(d.b) },
+                None => d,
+            });
         }
     }
 
+    /// The part of the window that needs painting since the last call, if any.
+    pub fn take_inval(&mut self) -> Option<R> {
+        self.inval.take()
+    }
+
+
     /// What was drawn at the last paint together with what is to be drawn now.
-    fn dirty(&self) -> Option<R> {
+    pub fn dirty(&self) -> Option<R> {
         let b = self.bounds();
         let d = match (self.prev_ext, self.extent()) {
             (Some(a), Some(c)) => R { l: a.l.min(c.l), t: a.t.min(c.t), r: a.r.max(c.r), b: a.b.max(c.b) },
@@ -1607,20 +1237,17 @@ impl Overlay {
     }
 
     /// Brings the frame up to date before it is copied to the screen.
-    fn update_frame(&mut self) {
+    pub fn update_frame(&mut self, frame: &mut [u8]) {
         if let Some(dirty) = self.dirty() {
-            self.compose(dirty);
+            self.compose(frame, dirty);
         }
         self.prev_ext = self.extent();
     }
 
-    /// Draws the frame; only pixels inside `clip` are restored from the dimmed picture first.
-    fn compose(&self, clip: R) {
+    /// Draws the frame (BGRA, the size of the shot); only pixels inside `clip` are restored
+    /// from the dimmed picture first.
+    pub fn compose(&self, frame: &mut [u8], clip: R) {
         let (w, h) = (self.shot.w as usize, self.shot.h as usize);
-        unsafe {
-            GdiFlush();
-        }
-        let frame = unsafe { std::slice::from_raw_parts_mut(self.bits, w * h * 4) };
         let (cl, cr) = (clip.l.clamp(0, w as i32) as usize, clip.r.clamp(0, w as i32) as usize);
         let (ct, cb) = (clip.t.clamp(0, h as i32) as usize, clip.b.clamp(0, h as i32) as usize);
         if cr > cl {
@@ -1855,7 +1482,7 @@ impl Overlay {
                     }
                 }
                 if let Some(b) = hover {
-                    let txt = if sliding { format!("Size {}", self.width as i32) } else { b.tip().to_string() };
+                    let txt = if sliding { format!("Size {}", self.width as i32) } else { crate::ui::keys(b.tip()) };
                     let (pw, ph) = self.pill_size(&txt);
                     let br = bar.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r).unwrap_or(r);
                     let m = self.monitor_of(r);
@@ -1906,6 +1533,7 @@ impl Overlay {
                 let small_h = text::measure("Ag", Font::Small, sc).1;
                 for (i, (m, ir)) in items.iter().enumerate() {
                     let (_, label, key) = MENU[i];
+                    let key = crate::ui::keys(key);
                     let on = self.menu_enabled(*m);
                     if on && ir.has(self.mouse.0, self.mouse.1) {
                         fill_rrect(&mut pm, ir.l as f32, ir.t as f32, ir.w() as f32, ir.h() as f32, 6.0 * sc, layer(), la(22));
@@ -1915,8 +1543,8 @@ impl Overlay {
                     }
                     labels.push((label.to_string(), ir.l + self.px(11.0), ir.t + (ir.h() - body_h) / 2, Font::Body, if on { ink() } else { dimmed() }));
                     if !key.is_empty() {
-                        let kw = text::measure(key, Font::Small, sc).0;
-                        labels.push((key.to_string(), ir.r - self.px(11.0) - kw, ir.t + (ir.h() - small_h) / 2, Font::Small, if on { muted() } else { dimmed() }));
+                        let kw = text::measure(&key, Font::Small, sc).0;
+                        labels.push((key, ir.r - self.px(11.0) - kw, ir.t + (ir.h() - small_h) / 2, Font::Small, if on { muted() } else { dimmed() }));
                     }
                 }
             }

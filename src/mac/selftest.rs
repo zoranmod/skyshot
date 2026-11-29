@@ -1,0 +1,192 @@
+//! Renders for checking the look without anyone at the mouse, each into a PNG:
+//! `--selftest`, `--selftest-menu`, `--selftest-note`, `--selftest-pill`, `--selftest-icon`.
+//! They draw over a made-up desktop, so they need no permission and show nobody's screen.
+
+use crate::draw::*;
+use crate::output::{self, Image, Shot};
+use crate::ui::overlay::{Overlay, R, COLORS};
+use crate::ui::{note, panel, recpill};
+use crate::{glass, icon};
+use tiny_skia::PixmapMut;
+
+/// The scaling the renders are made at (2 is a Retina screen); SKYSHOT_SCALE overrides it.
+fn scale() -> f32 {
+    std::env::var("SKYSHOT_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0)
+}
+
+/// A made-up desktop: a soft gradient, a light window with lines of "text", a dark window.
+fn desktop(w: i32, h: i32, s: f32) -> Vec<u8> {
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            let i = ((y * w + x) * 4) as usize;
+            px[i] = (200.0 - 90.0 * fy + 30.0 * fx) as u8;
+            px[i + 1] = (110.0 + 60.0 * fx - 40.0 * fy) as u8;
+            px[i + 2] = (70.0 + 150.0 * fx * fy) as u8;
+            px[i + 3] = 255;
+        }
+    }
+    if let Some(mut pm) = PixmapMut::from_bytes(&mut px, w as u32, h as u32) {
+        let (ww, wh) = (w as f32 * 0.5, h as f32 * 0.62);
+        fill_rrect(&mut pm, w as f32 * 0.08, h as f32 * 0.1, ww, wh, 10.0 * s, 0xf6f7f9, 255);
+        for i in 0..14 {
+            let lw = ww * (0.35 + 0.5 * ((i * 37 % 11) as f32 / 11.0));
+            fill_rrect(&mut pm, w as f32 * 0.08 + 24.0 * s, h as f32 * 0.1 + (30.0 + i as f32 * 22.0) * s, lw, 8.0 * s, 4.0 * s, 0x2b2f36, 200);
+        }
+        fill_rrect(&mut pm, w as f32 * 0.52, h as f32 * 0.38, w as f32 * 0.4, h as f32 * 0.5, 10.0 * s, 0x1d2026, 255);
+        fill_rrect(&mut pm, w as f32 * 0.52 + 20.0 * s, h as f32 * 0.38 + 20.0 * s, 120.0 * s, 80.0 * s, 8.0 * s, 0x4a90ff, 255);
+        fill_rrect(&mut pm, w as f32 * 0.52 + 160.0 * s, h as f32 * 0.38 + 20.0 * s, 120.0 * s, 80.0 * s, 8.0 * s, 0xffcc00, 255);
+    }
+    px
+}
+
+/// Lays a premultiplied layer over an opaque picture of the same size.
+fn over(base: &mut [u8], layer: &[u8]) {
+    for (d, sp) in base.as_chunks_mut::<4>().0.iter_mut().zip(layer.chunks_exact(4)) {
+        let inv = 255 - sp[3] as u32;
+        for i in 0..3 {
+            d[i] = (sp[i] as u32 + d[i] as u32 * inv / 255).min(255) as u8;
+        }
+    }
+}
+
+fn save(path: &str, w: i32, h: i32, px: Vec<u8>) {
+    let img = Image { w: w as u32, h: h as u32, px };
+    if let Some(d) = output::encode_png(&img) {
+        let _ = std::fs::write(path, d);
+    }
+}
+
+/// Runs the render `flag` names into `path`; false when `flag` is not one of them.
+pub fn run(flag: &str, path: &str) -> bool {
+    let s = scale();
+    match flag {
+        "--selftest" => overlay(path, s),
+        "--selftest-menu" => menu(path, s),
+        "--selftest-note" => a_note(path, s),
+        "--selftest-pill" => pill(path, s),
+        "--selftest-icon" => icon::selftest(path),
+        "--make-iconset" => iconset(path),
+        _ => return false,
+    }
+    true
+}
+
+/// The overlay with a selection, marks and the toolbar (as the Windows `--selftest`).
+fn overlay(path: &str, sc: f32) {
+    let (w, h) = ((1400.0 * sc / 2.0) as i32 * 2, (900.0 * sc / 2.0) as i32 * 2);
+    let shot = Shot { x: 0, y: 0, w, h, px: desktop(w, h, sc) };
+    let screen = R { l: 0, t: 0, r: w, b: h };
+    let mut ov = Overlay::new(shot, sc, false, None, Vec::new(), vec![screen], 0xff3b30, 5.0);
+    let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };
+    ov.sel = Some(s);
+    let u = |v: f32| (v * sc) as i32;
+    for (i, c) in COLORS.iter().enumerate() {
+        let y = (s.t + u(40.0) + i as i32 * u(45.0)) as f32;
+        ov.marks.push(Mark::Arrow(Arrow {
+            x1: (s.l + u(60.0)) as f32,
+            y1: y,
+            x2: (s.l + u(360.0) + i as i32 * u(40.0)) as f32,
+            y2: y + 30.0 * sc,
+            color: *c,
+            width: [3.0, 5.0, 8.0][i % 3] * sc,
+        }));
+    }
+    ov.selected = Some(2);
+    ov.marks.push(Mark::Blur { l: (s.l + u(40.0)) as f32, t: (s.b - u(130.0)) as f32, r: (s.l + u(400.0)) as f32, b: (s.b - u(30.0)) as f32 });
+    ov.marks.push(Mark::Text { x: (s.l + u(430.0)) as f32, y: (s.b - u(120.0)) as f32, text: "Text on the picture".to_string(), color: 0xffcc00, px: text_px(5.0, sc) });
+    ov.marks.push(Mark::Step { x: (s.r - u(60.0)) as f32, y: (s.t + u(60.0)) as f32, n: 1, color: 0x0a84ff, r: step_r(5.0, sc) });
+    if let Some(bar) = ov.layout() {
+        let r = bar.items[bar.items.len() - 4].1;
+        ov.mouse = ((r.l + r.r) / 2, (r.t + r.b) / 2);
+    }
+    if std::env::var_os("SKYSHOT_SELFTEST_PALETTE").is_some() {
+        ov.palette = true;
+    }
+    if std::env::var_os("SKYSHOT_SELFTEST_MENU").is_some() {
+        ov.open_menu(s.l + u(470.0), s.t + u(150.0));
+        ov.mouse = (s.l + u(520.0), s.t + u(150.0) + ov.px(55.0));
+    }
+    let mut frame = vec![0u8; (w * h * 4) as usize];
+    ov.compose(&mut frame, ov.bounds());
+    save(path, w, h, frame);
+}
+
+/// The panel behind the menu bar icon, over the made-up desktop.
+fn menu(path: &str, s: f32) {
+    let (_, ph) = panel::layout(s);
+    let (ww, wh) = (((panel::W + 2.0 * panel::M) * s).round() as i32, ((ph + 2.0 * panel::M) * s).round() as i32);
+    let (pw, php, m) = ((panel::W * s) as i32, (ph * s) as i32, (panel::M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, php);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    panel::render(&mut layer, ww, wh, s, Some(panel::Item::Act(0)), bd.as_ref());
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// A note ("Screenshot saved").
+fn a_note(path: &str, s: f32) {
+    let title = "Screenshot saved";
+    let (detail, w) = note::measure(title, "/Users/you/Pictures/Skyshot/Screenshot 12.png", s);
+    let (ww, wh) = (((w + 2.0 * note::M) * s).round() as i32, ((note::H + 2.0 * note::M) * s).round() as i32);
+    let (pw, ph, m) = ((w * s).round() as i32, (note::H * s).round() as i32, (note::M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    note::render(&mut layer, ww, wh, s, title, &detail, bd.as_ref(), pw, ph, true);
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// The control that shows while a recording runs.
+fn pill(path: &str, s: f32) {
+    let (ww, wh) = (((recpill::PW + 2.0 * recpill::PM) * s).round() as i32, ((recpill::PH + 2.0 * recpill::PM) * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    recpill::render(&mut layer, ww, wh, s, 83, false, true, false, Some(recpill::Button::Pause));
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// The app's icon at the sizes of a Mac icon set, as PNG files in the folder `dir`
+/// (`iconutil` makes the .icns from it; see mac/bundle.sh).
+fn iconset(dir: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let shapes = icon::logo();
+    for (name, size) in [
+        ("icon_16x16", 16u32),
+        ("icon_16x16@2x", 32),
+        ("icon_32x32", 32),
+        ("icon_32x32@2x", 64),
+        ("icon_128x128", 128),
+        ("icon_128x128@2x", 256),
+        ("icon_256x256", 256),
+        ("icon_256x256@2x", 512),
+        ("icon_512x512", 512),
+        ("icon_512x512@2x", 1024),
+    ] {
+        let Some(mut pix) = tiny_skia::Pixmap::new(size, size) else { return };
+        let off = -(icon::ZOOM - 1.0) / 2.0 * size as f32;
+        icon::draw_shapes(&mut pix.as_mut(), &shapes, off, off, size as f32 * icon::ZOOM);
+        // The surface is premultiplied BGRA; PNG wants straight RGBA.
+        let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+        for p in pix.data().as_chunks::<4>().0 {
+            let a = p[3] as u32;
+            let un = |v: u8| if a == 0 { 0 } else { ((v as u32 * 255 + a / 2) / a).min(255) as u8 };
+            rgba.extend_from_slice(&[un(p[2]), un(p[1]), un(p[0]), p[3]]);
+        }
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, size, size);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let Ok(mut wr) = enc.write_header() else { return };
+            if wr.write_image_data(&rgba).is_err() {
+                return;
+            }
+        }
+        let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.png")), out);
+    }
+}

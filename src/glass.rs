@@ -1,14 +1,12 @@
 //! The see-through material from Skyfold: what is behind shows through, blurred, under a dark
-//! tint with a hairline edge and a soft shadow. Also the layered-window surface it is shown on.
+//! tint with a hairline edge and a soft shadow.
 
 use crate::draw::*;
-use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
-use std::ptr::null_mut;
 use tiny_skia::*;
-use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+
+// (the layered-window surface the glass is shown on, on Windows)
+#[cfg(windows)]
+pub use crate::win::layer::Layer;
 
 const DOWN: usize = 4;
 
@@ -131,63 +129,4 @@ pub fn blur_rect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32) {
         Transform::from_scale(DOWN as f32, DOWN as f32).post_translate(xi as f32, yi as f32),
     );
     pm.fill_rect(rect, &p, Transform::identity(), None);
-}
-
-/// A premultiplied BGRA surface for a layered (per-pixel alpha) window.
-pub struct Layer {
-    dc: HDC,
-    dib: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u8,
-    pub w: i32,
-    pub h: i32,
-}
-
-impl Layer {
-    pub fn new(w: i32, h: i32) -> Option<Layer> {
-        unsafe {
-            let dc = CreateCompatibleDC(null_mut());
-            let mut bi: BITMAPINFO = zeroed();
-            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            bi.bmiHeader.biWidth = w;
-            bi.bmiHeader.biHeight = -h;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            let mut bits: *mut c_void = null_mut();
-            let dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if dib.is_null() || bits.is_null() {
-                DeleteDC(dc);
-                return None;
-            }
-            let old = SelectObject(dc, dib);
-            Some(Layer { dc, dib, old, bits: bits as *mut u8, w, h })
-        }
-    }
-
-    pub fn bytes(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize) }
-    }
-
-    /// Shows the surface as the window's content, with the window at (x, y) on the screen.
-    /// `alpha` fades the whole surface (255 = as drawn).
-    pub fn present(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) {
-        unsafe {
-            GdiFlush();
-            let dst = POINT { x, y };
-            let size = SIZE { cx: self.w, cy: self.h };
-            let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 1 };
-            UpdateLayeredWindow(hwnd, null_mut(), &dst, &size, self.dc, &src, 0, &blend, ULW_ALPHA);
-        }
-    }
-}
-
-impl Drop for Layer {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.old);
-            DeleteObject(self.dib);
-            DeleteDC(self.dc);
-        }
-    }
 }

@@ -1,0 +1,506 @@
+//! Screen recording on a Mac: the selected area to an H.264 MP4 or an animated GIF, with a
+//! frame around the area and a small stop control while it runs. ScreenCaptureKit delivers the
+//! frames (leaving Skyshot's own windows out of them), AVFoundation writes the film.
+
+use super::capture::{self, Screen};
+use super::ffi::*;
+use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
+use crate::output;
+use crate::ui::recpill::{self, button_at, Button, PH, PM, PW};
+use block2::RcBlock;
+use objc2::rc::{Allocated, Retained};
+use objc2::runtime::{AnyObject, AnyProtocol};
+use objc2::{class, define_class, msg_send, AnyThread, ClassType, DefinedClass};
+use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const FPS: i32 = 30;
+
+#[link(name = "AVFoundation", kind = "framework")]
+extern "C" {
+    static AVVideoCodecKey: &'static NSString;
+    static AVVideoWidthKey: &'static NSString;
+    static AVVideoHeightKey: &'static NSString;
+    static AVVideoCompressionPropertiesKey: &'static NSString;
+    static AVVideoAverageBitRateKey: &'static NSString;
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    fn CMSampleBufferGetImageBuffer(buf: *mut CMSampleBuffer) -> *mut CVBuffer;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    fn CVPixelBufferLockBaseAddress(b: *mut CVBuffer, flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(b: *mut CVBuffer, flags: u64) -> i32;
+    fn CVPixelBufferGetBaseAddress(b: *mut CVBuffer) -> *const u8;
+    fn CVPixelBufferGetBytesPerRow(b: *mut CVBuffer) -> usize;
+    fn CVPixelBufferGetWidth(b: *mut CVBuffer) -> usize;
+    fn CVPixelBufferGetHeight(b: *mut CVBuffer) -> usize;
+}
+
+extern "C" {
+    fn dispatch_queue_create(label: *const std::ffi::c_char, attr: *const c_void) -> *mut AnyObject;
+}
+
+/// An Objective-C object that is handed between threads (the writer and its parts are made
+/// on the main thread and used on the frames' queue, never both at once: the lock sees to it).
+struct Obj(Retained<AnyObject>);
+unsafe impl Send for Obj {}
+
+/// What the frames' queue and the main thread share.
+struct Shared {
+    writer: Option<Obj>,
+    input: Option<Obj>,
+    adaptor: Option<Obj>,
+    gif: Option<gif::Encoder<std::io::BufWriter<std::fs::File>>>,
+    /// When the first frame came.
+    t0: Option<Instant>,
+    /// Time spent paused: cut out of the film.
+    held: Duration,
+    pause_at: Option<Instant>,
+    last_gif: Option<Instant>,
+    frames: u64,
+    failed: bool,
+    done: bool,
+}
+
+impl Shared {
+    /// Recorded time so far.
+    fn now(&self) -> Duration {
+        let Some(t0) = self.t0 else { return Duration::ZERO };
+        t0.elapsed().saturating_sub(self.held + self.pause_at.map(|p| p.elapsed()).unwrap_or_default())
+    }
+
+    /// One frame from the screen.
+    unsafe fn frame(&mut self, pb: *mut CVBuffer) {
+        if self.done || self.failed || self.pause_at.is_some() {
+            return;
+        }
+        if self.t0.is_none() {
+            self.t0 = Some(Instant::now());
+        }
+        let at = self.now();
+        if let (Some(input), Some(adaptor)) = (&self.input, &self.adaptor) {
+            // (a frame the encoder has no room for is dropped: the next one comes in a moment)
+            let ready: bool = msg_send![&*input.0, isReadyForMoreMediaData];
+            if ready {
+                let t = CMTime::millis(at.as_millis() as i64);
+                let ok: bool = msg_send![&*adaptor.0, appendPixelBuffer: pb, withPresentationTime: t];
+                if ok {
+                    self.frames += 1;
+                } else {
+                    self.failed = true;
+                }
+            }
+        } else if self.gif.is_some() {
+            // About 12 frames a second, each with its own 256-colour palette.
+            if self.last_gif.map(|l| l.elapsed() < Duration::from_millis(80)).unwrap_or(false) {
+                return;
+            }
+            let delay = self.last_gif.map(|l| (l.elapsed().as_millis() / 10).clamp(4, 100) as u16).unwrap_or(8);
+            self.last_gif = Some(Instant::now());
+            CVPixelBufferLockBaseAddress(pb, 1);
+            let (w, h, row) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetBytesPerRow(pb));
+            let base = CVPixelBufferGetBaseAddress(pb);
+            let mut rgba = vec![0u8; w * h * 4];
+            if !base.is_null() {
+                for y in 0..h {
+                    let src = std::slice::from_raw_parts(base.add(y * row), w * 4);
+                    for (d, s) in rgba[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, 1);
+            let mut frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba, 20);
+            frame.delay = delay;
+            match self.gif.as_mut().map(|g| g.write_frame(&frame)) {
+                Some(Ok(())) => self.frames += 1,
+                _ => self.failed = true,
+            }
+        }
+    }
+}
+
+pub struct SinkIvars {
+    shared: Arc<Mutex<Shared>>,
+}
+
+define_class!(
+    // Receives the frames of the stream, on the stream's own queue.
+    #[unsafe(super(NSObject))]
+    #[name = "SkyshotFrameSink"]
+    #[ivars = SinkIvars]
+    struct Sink;
+
+    impl Sink {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn output(&self, _stream: &AnyObject, buf: *mut CMSampleBuffer, kind: isize) {
+            // (kind 0 is the screen; a buffer without a picture only says "nothing changed")
+            if kind != 0 || buf.is_null() {
+                return;
+            }
+            unsafe {
+                let pb = CMSampleBufferGetImageBuffer(buf);
+                if !pb.is_null() {
+                    if let Ok(mut s) = self.ivars().shared.lock() {
+                        s.frame(pb);
+                    }
+                }
+            }
+        }
+    }
+);
+
+struct Rec {
+    shared: Arc<Mutex<Shared>>,
+    stream: Retained<AnyObject>,
+    _sink: Retained<Sink>,
+    path: PathBuf,
+    frame: Option<Surface>,
+    pill: Surface,
+    started: Instant,
+    scale: f32,
+    hover: Option<Button>,
+    stopping: bool,
+}
+
+thread_local! {
+    static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
+}
+
+pub fn active() -> bool {
+    REC.with(|r| r.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// The display of a screen and Skyshot itself, as ScreenCaptureKit knows them.
+fn shareable(screen: &Screen) -> Option<(Retained<AnyObject>, Vec<Retained<AnyObject>>)> {
+    let (tx, rx) = mpsc::channel::<Option<Obj>>();
+    let done = RcBlock::new(move |content: *mut AnyObject, _err: *mut AnyObject| {
+        let _ = tx.send(unsafe { Retained::retain(content) }.map(Obj));
+    });
+    unsafe {
+        let _: () = msg_send![class!(SCShareableContent), getShareableContentExcludingDesktopWindows: false, onScreenWindowsOnly: true, completionHandler: &*done];
+    }
+    let content = rx.recv_timeout(Duration::from_secs(3)).ok()??.0;
+    unsafe {
+        let displays: Retained<NSArray<AnyObject>> = msg_send![&*content, displays];
+        let apps: Retained<NSArray<AnyObject>> = msg_send![&*content, applications];
+        let display = displays.iter().find(|d| {
+            let id: u32 = msg_send![&**d, displayID];
+            id == screen.id
+        })?;
+        let me = std::process::id() as i32;
+        let own = apps
+            .iter()
+            .filter(|a| {
+                let pid: i32 = msg_send![&**a, processID];
+                pid == me
+            })
+            .collect();
+        Some((display, own))
+    }
+}
+
+/// The writer of the MP4, with its input and the adaptor frames are handed to.
+unsafe fn mp4_writer(path: &std::path::Path, w: i32, h: i32) -> Option<(Obj, Obj, Obj)> {
+    let url: Retained<AnyObject> = msg_send![class!(NSURL), fileURLWithPath: &*NSString::from_str(&path.to_string_lossy())];
+    let kind = NSString::from_str("public.mpeg-4");
+    let writer: Option<Retained<AnyObject>> = msg_send![class!(AVAssetWriter), assetWriterWithURL: &*url, fileType: &*kind, error: std::ptr::null_mut::<*mut AnyObject>()];
+    let writer = writer?;
+    let num = |v: i64| -> Retained<AnyObject> { msg_send![class!(NSNumber), numberWithLongLong: v] };
+    let bitrate = ((w as f64 * h as f64 * FPS as f64 * 0.18) as i64).clamp(1_500_000, 40_000_000);
+    let props: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
+    let _: () = msg_send![&*props, setObject: &*num(bitrate), forKey: AVVideoAverageBitRateKey];
+    let settings: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
+    let _: () = msg_send![&*settings, setObject: &*NSString::from_str("avc1"), forKey: AVVideoCodecKey];
+    let _: () = msg_send![&*settings, setObject: &*num(w as i64), forKey: AVVideoWidthKey];
+    let _: () = msg_send![&*settings, setObject: &*num(h as i64), forKey: AVVideoHeightKey];
+    let _: () = msg_send![&*settings, setObject: &*props, forKey: AVVideoCompressionPropertiesKey];
+    let media = NSString::from_str("vide");
+    let input: Retained<AnyObject> = msg_send![class!(AVAssetWriterInput), assetWriterInputWithMediaType: &*media, outputSettings: &*settings];
+    let _: () = msg_send![&*input, setExpectsMediaDataInRealTime: true];
+    let adaptor: Retained<AnyObject> =
+        msg_send![class!(AVAssetWriterInputPixelBufferAdaptor), assetWriterInputPixelBufferAdaptorWithAssetWriterInput: &*input, sourcePixelBufferAttributes: std::ptr::null::<AnyObject>()];
+    let can: bool = msg_send![&*writer, canAddInput: &*input];
+    if !can {
+        return None;
+    }
+    let _: () = msg_send![&*writer, addInput: &*input];
+    let started: bool = msg_send![&*writer, startWriting];
+    if !started {
+        return None;
+    }
+    let _: () = msg_send![&*writer, startSessionAtSourceTime: CMTime::millis(0)];
+    Some((Obj(writer), Obj(input), Obj(adaptor)))
+}
+
+/// Starts recording the rectangle (points on the screen), as an MP4 or as an animated GIF.
+pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
+    if active() {
+        return;
+    }
+    let Some(screen) = capture::screen_at(x + w / 2.0, y + h / 2.0) else { return };
+    let k = screen.scale;
+    // The film has the screen's own pixels; a GIF has one pixel to the point, or it gets huge.
+    let fk = if gif { 1.0 } else { k };
+    let (fw, fh) = (((w * fk).round() as i32) & !1, ((h * fk).round() as i32) & !1);
+    if w < 32.0 || h < 32.0 || fw < 32 || fh < 32 {
+        crate::notify("Skyshot", "That area is too small to record.");
+        return;
+    }
+    let Some((display, own)) = shareable(&screen) else {
+        crate::notify("Skyshot", "The recording could not be started.");
+        return;
+    };
+    let dir = output::videos_dir();
+    let path = dir.join(output::numbered(&dir, "Recording", if gif { "gif" } else { "mp4" }));
+    let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false };
+    if gif {
+        let enc = std::fs::File::create(&path).ok().and_then(|f| gif::Encoder::new(std::io::BufWriter::new(f), fw as u16, fh as u16, &[]).ok());
+        let Some(mut enc) = enc else {
+            crate::notify("Skyshot", "The recording could not be saved.");
+            return;
+        };
+        let _ = enc.set_repeat(gif::Repeat::Infinite);
+        shared.gif = Some(enc);
+    } else {
+        let Some((writer, input, adaptor)) = (unsafe { mp4_writer(&path, fw, fh) }) else {
+            crate::notify("Skyshot", "The recording could not be saved.");
+            return;
+        };
+        shared.writer = Some(writer);
+        shared.input = Some(input);
+        shared.adaptor = Some(adaptor);
+    }
+    let shared = Arc::new(Mutex::new(shared));
+
+    let (stream, sink) = unsafe {
+        let apps = NSArray::from_retained_slice(&own);
+        let none: Retained<NSArray<AnyObject>> = NSArray::new();
+        let filter: Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
+        let filter: Retained<AnyObject> = msg_send![filter, initWithDisplay: &*display, excludingApplications: &*apps, exceptingWindows: &*none];
+        let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
+        // (the part of the display to film, in points from the display's own corner)
+        let src = NSRect::new(NSPoint::new(x - screen.x, y - screen.y), NSSize::new(fw as f64 / fk, fh as f64 / fk));
+        let _: () = msg_send![&*cfg, setSourceRect: src];
+        let _: () = msg_send![&*cfg, setWidth: fw as usize];
+        let _: () = msg_send![&*cfg, setHeight: fh as usize];
+        let _: () = msg_send![&*cfg, setMinimumFrameInterval: CMTime { value: 1, timescale: FPS, flags: 1, epoch: 0 }];
+        let _: () = msg_send![&*cfg, setPixelFormat: u32::from_be_bytes(*b"BGRA")];
+        let _: () = msg_send![&*cfg, setShowsCursor: true];
+        let _: () = msg_send![&*cfg, setQueueDepth: 5isize];
+        let _: () = msg_send![&*cfg, setColorSpaceName: kCGColorSpaceSRGB as *const CFString];
+        let stream: Allocated<AnyObject> = msg_send![class!(SCStream), alloc];
+        let stream: Retained<AnyObject> = msg_send![stream, initWithFilter: &*filter, configuration: &*cfg, delegate: std::ptr::null::<AnyObject>()];
+
+        // (the class says it is a stream output, for a stream that asks)
+        if let Some(p) = AnyProtocol::get(c"SCStreamOutput") {
+            objc2::ffi::class_addProtocol(Sink::class() as *const _ as *mut _, p);
+        }
+        let sink = Sink::alloc().set_ivars(SinkIvars { shared: shared.clone() });
+        let sink: Retained<Sink> = msg_send![super(sink), init];
+        let queue = dispatch_queue_create(c"skyshot.frames".as_ptr(), std::ptr::null());
+        let added: bool = msg_send![&*stream, addStreamOutput: &*sink, type: 0isize, sampleHandlerQueue: queue, error: std::ptr::null_mut::<*mut AnyObject>()];
+        if !added {
+            crate::notify("Skyshot", "The recording could not be started.");
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let failed = shared.clone();
+        let began = RcBlock::new(move |err: *mut AnyObject| {
+            if !err.is_null() {
+                if let Ok(mut s) = failed.lock() {
+                    s.failed = true;
+                }
+            }
+        });
+        let _: () = msg_send![&*stream, startCaptureWithCompletionHandler: &*began];
+        (stream, sink)
+    };
+
+    // A red frame just outside the recorded area; the mouse goes through it.
+    let s = k as f32;
+    let g = 4.0;
+    let frame = Surface::new(Kind::Frame, x - g, y - g, w + 2.0 * g, h + 2.0 * g, k, LEVEL_FLOAT, false, false).map(|mut f| {
+        let (lw, lh) = (f.w, f.h);
+        recpill::render_frame(&mut f.buf, lw, lh, (g * k).round() as i32, (w * k).round() as i32, (h * k).round() as i32, s);
+        f.click_through();
+        f.hide_from_capture();
+        f.show(false);
+        f
+    });
+
+    // The stop control: under the area, or above it, or inside it at the bottom.
+    let (ww, wh) = ((PW + 2.0 * PM) as f64, (PH + 2.0 * PM) as f64);
+    let px = (x + w / 2.0 - ww / 2.0).min(screen.x + screen.w - ww).max(screen.x);
+    let mut py = y + h;
+    if py + wh > screen.y + screen.h {
+        py = y - wh;
+        if py < screen.y {
+            py = y + h - wh;
+        }
+    }
+    let Some(pill) = Surface::new(Kind::Pill, px, py, ww, wh, k, LEVEL_FLOAT, false, false) else { return };
+    pill.hide_from_capture();
+    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false };
+    rec.render();
+    rec.pill.show(false);
+    REC.with(|c| *c.borrow_mut() = Some(rec));
+    super::start_timer(super::Timer::Rec, 0.25);
+}
+
+/// Asks the recording to finish; `finished` follows once the file is written.
+pub fn stop() {
+    REC.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(r) = g.as_mut() else { return };
+        if r.stopping {
+            return;
+        }
+        r.stopping = true;
+        r.render();
+        let shared = r.shared.clone();
+        // Once the stream has stopped, the film is closed (on the stream's side), and the main
+        // thread hears how it went.
+        let stopped = RcBlock::new(move |_err: *mut AnyObject| {
+            let Ok(mut s) = shared.lock() else { return super::rec_done(false) };
+            s.done = true;
+            let ok = !s.failed && s.frames > 0;
+            if let Some(g) = s.gif.take() {
+                drop(g);
+                return super::rec_done(ok);
+            }
+            let (Some(writer), Some(input)) = (s.writer.take(), s.input.take()) else { return super::rec_done(false) };
+            s.adaptor = None;
+            let end = CMTime::millis(s.now().as_millis() as i64);
+            unsafe {
+                let _: () = msg_send![&*writer.0, endSessionAtSourceTime: end];
+                let _: () = msg_send![&*input.0, markAsFinished];
+                let keep = Obj(writer.0.clone());
+                let written = RcBlock::new(move || {
+                    // (1 is "writing", 2 "completed")
+                    let status: isize = msg_send![&*keep.0, status];
+                    super::rec_done(ok && status == 2);
+                });
+                let _: () = msg_send![&*writer.0, finishWritingWithCompletionHandler: &*written];
+            }
+        });
+        unsafe {
+            let _: () = msg_send![&*r.stream, stopCaptureWithCompletionHandler: &*stopped];
+        }
+    });
+}
+
+/// The film is written (or not): tidy up and say where the file is.
+pub fn finished(ok: bool) {
+    let Some(rec) = REC.with(|c| c.borrow_mut().take()) else { return };
+    super::stop_timer(super::Timer::Rec);
+    rec.pill.close();
+    if let Some(f) = &rec.frame {
+        f.close();
+    }
+    if ok {
+        crate::notify("Recording saved", &rec.path.to_string_lossy());
+    } else {
+        let _ = std::fs::remove_file(&rec.path);
+        crate::notify("Skyshot", "The recording could not be saved. Try a smaller area.");
+    }
+}
+
+/// Pauses the recording, or carries on with it. The paused time is left out of the file.
+pub fn toggle_pause() {
+    REC.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(r) = g.as_mut() else { return };
+        if r.stopping {
+            return;
+        }
+        if let Ok(mut s) = r.shared.lock() {
+            match s.pause_at.take() {
+                Some(since) => s.held += since.elapsed(),
+                None => s.pause_at = Some(Instant::now()),
+            }
+        }
+        r.render();
+    });
+}
+
+/// The clock of the control.
+pub fn tick() {
+    REC.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(r) = g.as_mut() {
+                r.render();
+            }
+        }
+    });
+}
+
+pub fn event(kind: Kind, ev: Ev) {
+    if let Ev::Draw(dirty) = ev {
+        REC.with(|c| {
+            if let Ok(g) = c.try_borrow() {
+                if let Some(r) = g.as_ref() {
+                    match kind {
+                        Kind::Frame => {
+                            if let Some(f) = &r.frame {
+                                f.blit(dirty)
+                            }
+                        }
+                        _ => r.pill.blit(dirty),
+                    }
+                }
+            }
+        });
+        return;
+    }
+    if kind != Kind::Pill {
+        return;
+    }
+    let clicked = REC.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return None };
+        let r = g.as_mut()?;
+        match ev {
+            Ev::MouseMove(x, _) => {
+                let h = button_at(x, r.scale);
+                if h != r.hover {
+                    r.hover = h;
+                    r.render();
+                }
+                None
+            }
+            Ev::Exited => {
+                if r.hover.take().is_some() {
+                    r.render();
+                }
+                None
+            }
+            Ev::MouseUp(x, _) => button_at(x, r.scale),
+            _ => None,
+        }
+    });
+    match clicked {
+        Some(Button::Stop) => stop(),
+        Some(Button::Pause) => toggle_pause(),
+        None => {}
+    }
+}
+
+impl Rec {
+    fn render(&mut self) {
+        let (lw, lh) = (self.pill.w, self.pill.h);
+        // The clock counts recorded time only.
+        let (secs, paused) = self.shared.lock().map(|s| (s.now().as_secs(), s.pause_at.is_some())).unwrap_or((0, false));
+        let blink = (self.started.elapsed().as_millis() / 500).is_multiple_of(2);
+        let (s, hover, stopping) = (self.scale, self.hover, self.stopping);
+        recpill::render(&mut self.pill.buf, lw, lh, s, secs, paused, blink, stopping, hover);
+        self.pill.invalidate(None);
+    }
+}

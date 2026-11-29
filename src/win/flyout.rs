@@ -1,0 +1,351 @@
+//! The window of the tray icon's right-click panel (what is on it: ui/panel.rs).
+
+use crate::draw::set_theme;
+use crate::glass::{self, Layer};
+use crate::ui::panel::{self, capturing, folder, layout, Item, CAPTURING, M, W};
+use crate::{capture, config, output, overlay, wide};
+use std::cell::RefCell;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+use std::sync::Once;
+use tiny_skia::Pixmap;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::Sleep;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+struct Flyout {
+    hwnd: HWND,
+    layer: Layer,
+    bd: Option<Pixmap>,
+    scale: f32,
+    hover: Option<Item>,
+    x: i32,
+    y: i32,
+    tracking: bool,
+}
+
+thread_local! {
+    static FLY: RefCell<Option<Flyout>> = const { RefCell::new(None) };
+}
+
+pub fn is_open() -> bool {
+    FLY.with(|f| f.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+pub fn open() {
+    if is_open() {
+        return;
+    }
+    unsafe {
+        // Sized for the monitor it opens on.
+        let mut at: POINT = zeroed();
+        GetCursorPos(&mut at);
+        let s = crate::scale_at(at.x, at.y);
+        let (_, ph) = layout(s);
+        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((ph + 2.0 * M) * s).round() as i32);
+        let (pw, php, m) = ((W * s) as i32, (ph * s) as i32, (M * s).round() as i32);
+
+        // Above the pointer, inside the work area of its monitor.
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let wa = mi.rcWork;
+        let edge = (10.0 * s) as i32;
+        let px = (pt.x - pw / 2).min(wa.right - edge - pw).max(wa.left + edge);
+        let py = (pt.y - (12.0 * s) as i32 - php).min(wa.bottom - edge - php).max(wa.top + edge);
+        let (x, y) = (px - m, py - m);
+
+        let bd = capture::capture_rect(px, py, pw, php, false)
+            .and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, php));
+
+        let hinst = GetModuleHandleW(null_mut());
+        let class = wide("SkyshotFlyout");
+        static REG: Once = Once::new();
+        REG.call_once(|| {
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+            RegisterClassW(&wc);
+        });
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            wide("Skyshot").as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            ww,
+            wh,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let Some(layer) = Layer::new(ww, wh) else {
+            DestroyWindow(hwnd);
+            return;
+        };
+        let mut f = Flyout { hwnd, layer, bd, scale: s, hover: None, x, y, tracking: false };
+        f.render();
+        FLY.with(|c| *c.borrow_mut() = Some(f));
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// Renders the panel to a PNG without showing it (`skyshot --selftest-menu file.png`).
+pub fn selftest(path: &str) {
+    unsafe {
+        let s = GetDpiForSystem() as f32 / 96.0;
+        let (_, ph) = layout(s);
+        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((ph + 2.0 * M) * s).round() as i32);
+        let (pw, php, m) = ((W * s) as i32, (ph * s) as i32, (M * s).round() as i32);
+        let (x, y) = (300, 200);
+        let Some(shot) = capture::capture_rect(x, y, ww, wh, false) else { return };
+        let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, php);
+        let Some(layer) = Layer::new(ww, wh) else { return };
+        let mut f = Flyout { hwnd: null_mut(), layer, bd, scale: s, hover: Some(Item::Act(0)), x, y, tracking: false };
+        f.render();
+        // Over the screen behind it, as it would look.
+        let mut px = shot.px.clone();
+        for (d, sp) in px.as_chunks_mut::<4>().0.iter_mut().zip(f.layer.bytes().chunks_exact(4)) {
+            let inv = 255 - sp[3] as u32;
+            for i in 0..3 {
+                d[i] = (sp[i] as u32 + d[i] as u32 * inv / 255).min(255) as u8;
+            }
+        }
+        let img = output::Image { w: ww as u32, h: wh as u32, px };
+        if let Some(d) = output::encode_png(&img) {
+            let _ = std::fs::write(path, d);
+        }
+    }
+}
+
+/// Stops waiting for a new shortcut and puts the hotkeys back.
+fn end_capture() {
+    if CAPTURING.with(|c| c.take()).is_some() {
+        crate::register_hotkeys();
+    }
+}
+
+pub fn close() {
+    end_capture();
+    if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        unsafe {
+            DestroyWindow(f.hwnd);
+        }
+    }
+}
+
+fn rerender() {
+    FLY.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(f) = g.as_mut() {
+                f.render();
+            }
+        }
+    });
+}
+
+enum Act {
+    None,
+    Close,
+    Click(Item),
+    /// New keys for the shortcut that was waiting.
+    SetKey(config::Hotkey),
+    CancelKey,
+}
+
+fn set_key(h: config::Hotkey) {
+    let Some(i) = CAPTURING.with(|c| c.take()) else { return };
+    let old = config::get().hotkeys[i];
+    config::update(|c| c.hotkeys[i] = h);
+    if !crate::register_hotkeys() {
+        config::update(|c| c.hotkeys[i] = old);
+        crate::register_hotkeys();
+        crate::notify("Skyshot", "That shortcut is already in use. The old one stays.");
+    }
+    rerender();
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let act = FLY.with(|c| match c.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().filter(|f| f.hwnd == hwnd).map(|f| f.handle(msg, wp, lp)),
+        Err(_) => None,
+    });
+    match act {
+        Some(Some(a)) => {
+            match a {
+                Act::None => {}
+                Act::Close => close(),
+                Act::Click(item) => click(item),
+                Act::SetKey(h) => set_key(h),
+                Act::CancelKey => {
+                    end_capture();
+                    rerender();
+                }
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn click(item: Item) {
+    unsafe {
+        match item {
+            Item::Act(i) => {
+                close();
+                Sleep(170); // let the panel leave the screen before it is captured
+                match i {
+                    0 => overlay::open(false),
+                    1 => crate::full_save(),
+                    _ => overlay::open(true),
+                }
+            }
+            Item::Theme(i) => {
+                config::update(|c| c.theme = i as u8);
+                set_theme(i as u8);
+                rerender();
+            }
+            Item::Toggle(i) => {
+                match i {
+                    0 => config::update(|c| c.capture_cursor = !c.capture_cursor),
+                    1 => config::update(|c| c.toasts = !c.toasts),
+                    2 => config::update(|c| c.keep_selection = !c.keep_selection),
+                    _ => crate::set_autostart(!crate::autostart_on()),
+                }
+                rerender();
+            }
+            Item::Quit => {
+                close();
+                DestroyWindow(crate::tray_hwnd());
+            }
+            Item::Install => {
+                close();
+                crate::install();
+            }
+            Item::Uninstall => {
+                close();
+                crate::uninstall();
+            }
+            Item::Key(i) => {
+                // The hotkeys are off while waiting, so the keys reach this panel.
+                end_capture();
+                crate::unregister_hotkeys();
+                CAPTURING.with(|c| c.set(Some(i)));
+                rerender();
+            }
+            Item::Folder(i) => {
+                close();
+                let d = wide(&folder(i).to_string_lossy());
+                ShellExecuteW(null_mut(), wide("open").as_ptr(), d.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+            }
+            Item::Change(i) => {
+                close();
+                let title = if i == 0 { "Folder for screenshots" } else { "Folder for recordings" };
+                if let Some(p) = output::pick_folder(title, &folder(i)) {
+                    let p = p.to_string_lossy().into_owned();
+                    config::update(|c| if i == 0 { c.shots_dir = p } else { c.videos_dir = p });
+                }
+            }
+        }
+    }
+}
+
+impl Flyout {
+    fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
+        panel::item_at(self.scale, mx, my)
+    }
+
+    fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Act> {
+        unsafe {
+            match msg {
+                WM_MOUSEMOVE => {
+                    if !self.tracking {
+                        let mut t: TRACKMOUSEEVENT = zeroed();
+                        t.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+                        t.dwFlags = TME_LEAVE;
+                        t.hwndTrack = self.hwnd;
+                        TrackMouseEvent(&mut t);
+                        self.tracking = true;
+                    }
+                    let h = self.item_at((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                    if h != self.hover {
+                        self.hover = h;
+                        self.render();
+                    }
+                    Some(Act::None)
+                }
+                WM_MOUSELEAVE => {
+                    self.tracking = false;
+                    if self.hover.is_some() {
+                        self.hover = None;
+                        self.render();
+                    }
+                    Some(Act::None)
+                }
+                WM_SETCURSOR => {
+                    let id = if self.hover.is_some() { IDC_HAND } else { IDC_ARROW };
+                    SetCursor(LoadCursorW(null_mut(), id));
+                    Some(Act::None)
+                }
+                WM_LBUTTONUP => {
+                    let h = self.item_at((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                    Some(h.map(Act::Click).unwrap_or(Act::None))
+                }
+                // Waiting for a shortcut: the first key that is not a modifier, with the
+                // modifiers held. Print Screen only ever sends a key-up.
+                WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if capturing().is_some() => {
+                    let vk = wp as u32;
+                    let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                    let modifier = matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
+                    if up != (vk == 0x2C) || modifier {
+                        Some(Act::None)
+                    } else if vk == VK_ESCAPE as u32 {
+                        Some(Act::CancelKey)
+                    } else {
+                        let down = |k: u16| GetKeyState(k as i32) < 0;
+                        let mut mods = 0;
+                        if down(VK_MENU) {
+                            mods |= 1;
+                        }
+                        if down(VK_CONTROL) {
+                            mods |= 2;
+                        }
+                        if down(VK_SHIFT) {
+                            mods |= 4;
+                        }
+                        if down(VK_LWIN) || down(VK_RWIN) {
+                            mods |= 8;
+                        }
+                        Some(Act::SetKey(config::Hotkey { mods, vk }))
+                    }
+                }
+                WM_KEYDOWN if wp as u16 == VK_ESCAPE => Some(Act::Close),
+                WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE => Some(Act::Close),
+                _ => None,
+            }
+        }
+    }
+    fn render(&mut self) {
+        let (lw, lh) = (self.layer.w, self.layer.h);
+        panel::render(self.layer.bytes(), lw, lh, self.scale, self.hover, self.bd.as_ref());
+        if !self.hwnd.is_null() {
+            self.layer.present(self.hwnd, self.x, self.y, 255);
+        }
+    }
+}

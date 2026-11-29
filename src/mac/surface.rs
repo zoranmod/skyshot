@@ -1,0 +1,390 @@
+//! A borderless window that shows a pixel buffer: what every Skyshot window on a Mac is. The
+//! view passes the mouse and the keyboard on as plain events (in pixels of the buffer).
+
+use super::ffi::*;
+use objc2::rc::{Allocated, Retained};
+use objc2::runtime::AnyObject;
+use objc2::{class, define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSEvent, NSView, NSWindow};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use std::cell::Cell;
+use std::ffi::c_void;
+
+/// Which part of Skyshot a window belongs to: its events go there (see `super::dispatch`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Overlay,
+    Panel,
+    Note,
+    Pill,
+    Frame,
+}
+
+/// What happened in a window. Positions are in pixels of its buffer, from the top-left.
+pub enum Ev {
+    Draw(NSRect),
+    MouseDown(i32, i32),
+    MouseMove(i32, i32),
+    MouseUp(i32, i32),
+    RightUp(i32, i32),
+    /// The wheel or two fingers: positive is up. `precise` is a trackpad's fine movement.
+    Wheel(f64, bool),
+    Key(KeyEv),
+    /// The mouse left the window.
+    Exited,
+    /// The window is no longer the one that gets the keys.
+    ResignKey,
+}
+
+pub struct KeyEv {
+    /// The virtual key code.
+    pub code: u16,
+    /// What the key types, with the modifiers held.
+    pub chars: String,
+    /// The same without Cmd, Ctrl and Option.
+    pub plain: String,
+    pub cmd: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub opt: bool,
+}
+
+pub struct ViewIvars {
+    kind: Kind,
+    scale: Cell<f64>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SkyshotView"]
+    #[ivars = ViewIvars]
+    pub struct SkyView;
+
+    impl SkyView {
+        // (the buffer's first row is the top one)
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        // A click on a window that is not active counts as a click, not just as "come forward".
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            self.send(Ev::Draw(dirty));
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, e: &NSEvent) {
+            let (x, y) = self.at(e);
+            self.send(Ev::MouseDown(x, y));
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, e: &NSEvent) {
+            let (x, y) = self.at(e);
+            self.send(Ev::MouseMove(x, y));
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, e: &NSEvent) {
+            let (x, y) = self.at(e);
+            self.send(Ev::MouseMove(x, y));
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, e: &NSEvent) {
+            let (x, y) = self.at(e);
+            self.send(Ev::MouseUp(x, y));
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, e: &NSEvent) {
+            let (x, y) = self.at(e);
+            self.send(Ev::RightUp(x, y));
+        }
+
+        // (taken here so the system does not show its own menu on a right click)
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _e: &NSEvent) {}
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _e: &NSEvent) {
+            self.send(Ev::Exited);
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, e: &NSEvent) {
+            let dy: f64 = unsafe { msg_send![e, scrollingDeltaY] };
+            let precise: bool = unsafe { msg_send![e, hasPreciseScrollingDeltas] };
+            if dy != 0.0 {
+                self.send(Ev::Wheel(dy, precise));
+            }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, e: &NSEvent) {
+            unsafe {
+                let code: u16 = msg_send![e, keyCode];
+                let flags: usize = msg_send![e, modifierFlags];
+                let chars: Option<Retained<NSString>> = msg_send![e, characters];
+                let plain: Option<Retained<NSString>> = msg_send![e, charactersIgnoringModifiers];
+                self.send(Ev::Key(KeyEv {
+                    code,
+                    chars: chars.map(|s| s.to_string()).unwrap_or_default(),
+                    plain: plain.map(|s| s.to_string()).unwrap_or_default(),
+                    cmd: flags & (1 << 20) != 0,
+                    shift: flags & (1 << 17) != 0,
+                    ctrl: flags & (1 << 18) != 0,
+                    opt: flags & (1 << 19) != 0,
+                }));
+            }
+        }
+    }
+);
+
+impl SkyView {
+    fn new(mtm: MainThreadMarker, kind: Kind, frame: NSRect, scale: f64) -> Retained<SkyView> {
+        let this = Self::alloc(mtm).set_ivars(ViewIvars { kind, scale: Cell::new(scale) });
+        let view: Retained<SkyView> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        unsafe {
+            // Mouse moves, in and out, whether or not the app is the active one.
+            let opts: usize = 0x01 | 0x02 | 0x80 | 0x200;
+            let area: Allocated<AnyObject> = msg_send![class!(NSTrackingArea), alloc];
+            let area: Retained<AnyObject> = msg_send![area, initWithRect: frame, options: opts, owner: &*view, userInfo: std::ptr::null::<AnyObject>()];
+            let _: () = msg_send![&*view, addTrackingArea: &*area];
+        }
+        view
+    }
+
+    /// Where an event happened, in pixels of the buffer.
+    fn at(&self, e: &NSEvent) -> (i32, i32) {
+        unsafe {
+            let p: NSPoint = msg_send![e, locationInWindow];
+            let p: NSPoint = msg_send![self, convertPoint: p, fromView: std::ptr::null::<AnyObject>()];
+            let s = self.ivars().scale.get();
+            ((p.x * s).floor() as i32, (p.y * s).floor() as i32)
+        }
+    }
+
+    fn send(&self, ev: Ev) {
+        super::dispatch(self.ivars().kind, ev);
+    }
+}
+
+pub struct WindowIvars {
+    kind: Kind,
+    /// Whether the window takes the keyboard.
+    key: bool,
+}
+
+define_class!(
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SkyshotWindow"]
+    #[ivars = WindowIvars]
+    pub struct SkyWindow;
+
+    impl SkyWindow {
+        // (a window without a title bar refuses the keyboard unless it says otherwise)
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key(&self) -> bool {
+            self.ivars().key
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(resignKeyWindow))]
+        fn resign_key(&self) {
+            let _: () = unsafe { msg_send![super(self), resignKeyWindow] };
+            super::dispatch(self.ivars().kind, Ev::ResignKey);
+        }
+    }
+);
+
+/// A window and the buffer it shows: BGRA, premultiplied, `w` x `h` pixels.
+pub struct Surface {
+    pub win: Retained<SkyWindow>,
+    pub view: Retained<SkyView>,
+    pub buf: Vec<u8>,
+    pub w: i32,
+    pub h: i32,
+    pub scale: f64,
+    /// Whether the buffer has no see-through parts.
+    opaque: bool,
+}
+
+/// How high a window floats: over everything (the overlay), over ordinary windows and the
+/// menu bar (panel, notes, the recording control).
+pub const LEVEL_OVERLAY: isize = 1000;
+pub const LEVEL_FLOAT: isize = 102;
+
+impl Surface {
+    /// A window at (x, y), `w` x `h` points, counted from the top-left of the main screen;
+    /// its buffer has `scale` pixels to the point.
+    pub fn new(kind: Kind, x: f64, y: f64, w: f64, h: f64, scale: f64, level: isize, key: bool, opaque: bool) -> Option<Surface> {
+        let mtm = MainThreadMarker::new()?;
+        let main_h = super::capture::screens().first().map(|s| s.h).unwrap_or(0.0);
+        // (AppKit counts from the bottom-left corner of the main screen)
+        let frame = NSRect::new(NSPoint::new(x, main_h - (y + h)), NSSize::new(w, h));
+        let (pw, ph) = ((w * scale).round() as i32, (h * scale).round() as i32);
+        unsafe {
+            let this = SkyWindow::alloc(mtm).set_ivars(WindowIvars { kind, key });
+            let win: Retained<SkyWindow> = msg_send![super(this), initWithContentRect: frame, styleMask: 0usize, backing: 2usize, defer: false];
+            let _: () = msg_send![&*win, setReleasedWhenClosed: false];
+            let _: () = msg_send![&*win, setLevel: level];
+            let _: () = msg_send![&*win, setHasShadow: false];
+            let _: () = msg_send![&*win, setOpaque: opaque];
+            if !opaque {
+                let clear: Retained<AnyObject> = msg_send![class!(NSColor), clearColor];
+                let _: () = msg_send![&*win, setBackgroundColor: &*clear];
+            }
+            // On every desktop, over full-screen apps, and left alone by Mission Control.
+            let _: () = msg_send![&*win, setCollectionBehavior: (1usize << 0) | (1 << 4) | (1 << 6) | (1 << 8)];
+            // (no slide or fade of the system's own when it shows and hides)
+            let _: () = msg_send![&*win, setAnimationBehavior: 2isize];
+            let view = SkyView::new(mtm, kind, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)), scale);
+            let _: () = msg_send![&*win, setContentView: &*view];
+            let _: () = msg_send![&*win, setFrame: frame, display: false];
+            Some(Surface { win, view, buf: vec![0u8; (pw * ph * 4) as usize], w: pw, h: ph, scale, opaque })
+        }
+    }
+
+    /// Puts the window on screen; with `key` it also takes the keyboard.
+    pub fn show(&self, key: bool) {
+        unsafe {
+            if key {
+                let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+                let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+                let _: () = msg_send![&*self.win, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+                let _: bool = msg_send![&*self.win, makeFirstResponder: &*self.view];
+            } else {
+                let _: () = msg_send![&*self.win, orderFrontRegardless];
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        unsafe {
+            let _: () = msg_send![&*self.win, orderOut: std::ptr::null::<AnyObject>()];
+            let _: () = msg_send![&*self.win, close];
+        }
+    }
+
+    /// Marks a part of the buffer (pixels: left, top, right, bottom) as changed, or all of it.
+    pub fn invalidate(&self, part: Option<(i32, i32, i32, i32)>) {
+        unsafe {
+            match part {
+                Some((l, t, r, b)) => {
+                    let s = self.scale;
+                    let (x0, y0) = ((l as f64 / s).floor(), (t as f64 / s).floor());
+                    let (x1, y1) = ((r as f64 / s).ceil(), (b as f64 / s).ceil());
+                    let rect = NSRect::new(NSPoint::new(x0, y0), NSSize::new(x1 - x0, y1 - y0));
+                    let _: () = msg_send![&*self.view, setNeedsDisplayInRect: rect];
+                }
+                None => {
+                    let _: () = msg_send![&*self.view, setNeedsDisplay: true];
+                }
+            }
+        }
+    }
+
+    /// Copies the part of the buffer under `dirty` (points) to the screen. For the view's
+    /// draw event only.
+    pub fn blit(&self, dirty: NSRect) {
+        let s = self.scale;
+        let l = ((dirty.origin.x * s).floor() as i32).clamp(0, self.w);
+        let t = ((dirty.origin.y * s).floor() as i32).clamp(0, self.h);
+        let r = (((dirty.origin.x + dirty.size.width) * s).ceil() as i32).clamp(0, self.w);
+        let b = (((dirty.origin.y + dirty.size.height) * s).ceil() as i32).clamp(0, self.h);
+        if r <= l || b <= t {
+            return;
+        }
+        let (dw, dh) = ((r - l) as usize, (b - t) as usize);
+        let row = self.w as usize * 4;
+        unsafe {
+            let gc: Option<Retained<AnyObject>> = msg_send![class!(NSGraphicsContext), currentContext];
+            let Some(gc) = gc else { return };
+            let ctx: *mut CGContext = msg_send![&*gc, CGContext];
+            let ctx = ctx as Ref;
+            // The picture is the buffer itself, from the first changed pixel on: nothing is copied.
+            let start = self.buf.as_ptr().add(t as usize * row + l as usize * 4);
+            let len = (dh - 1) * row + dw * 4;
+            let provider = CGDataProviderCreateWithData(std::ptr::null_mut(), start as *const c_void, len, None);
+            let info = if self.opaque { BGRX } else { BGRA_PREMUL };
+            let image = CGImageCreate(dw, dh, 8, 32, row, srgb(), info, provider, std::ptr::null(), false, 0);
+            let (x, y, w, h) = (l as f64 / s, t as f64 / s, dw as f64 / s, dh as f64 / s);
+            CGContextSaveGState(ctx);
+            // (Core Graphics draws pictures bottom-up; the view counts from the top)
+            CGContextTranslateCTM(ctx, 0.0, y + h);
+            CGContextScaleCTM(ctx, 1.0, -1.0);
+            CGContextSetInterpolationQuality(ctx, 1 /* none */);
+            CGContextSetBlendMode(ctx, 17 /* copy: see-through pixels replace what was there */);
+            CGContextDrawImage(ctx, NSRect::new(NSPoint::new(x, 0.0), NSSize::new(w, h)), image);
+            CGContextRestoreGState(ctx);
+            CGImageRelease(image);
+            CGDataProviderRelease(provider);
+        }
+    }
+
+    /// Fades the whole window (0 to 255).
+    pub fn set_alpha(&self, a: u8) {
+        unsafe {
+            let _: () = msg_send![&*self.win, setAlphaValue: a as f64 / 255.0];
+        }
+    }
+
+    /// Lets the mouse go through the window to what is under it.
+    pub fn click_through(&self) {
+        unsafe {
+            let _: () = msg_send![&*self.win, setIgnoresMouseEvents: true];
+        }
+    }
+
+    /// Keeps the window out of screenshots and recordings.
+    pub fn hide_from_capture(&self) {
+        // (the test switch lets a screen grab see them, to check their look)
+        if std::env::var_os("SKYSHOT_SHOW_ALL").is_some() {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![&*self.win, setSharingType: 0usize];
+        }
+    }
+
+    /// The window's number, as the window server knows it.
+    pub fn number(&self) -> isize {
+        unsafe { msg_send![&*self.win, windowNumber] }
+    }
+}
+
+/// An NSImage of a premultiplied BGRA picture of w x h pixels, `scale` pixels to the point.
+pub fn image(px: &[u8], w: usize, h: usize, scale: f64) -> Option<Retained<AnyObject>> {
+    unsafe {
+        let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: px.as_ptr() as *const c_void, length: px.len()];
+        let provider = CGDataProviderCreateWithCFData(Retained::as_ptr(&data) as Ref);
+        let cg = CGImageCreate(w, h, 8, 32, w * 4, srgb(), BGRA_PREMUL, provider, std::ptr::null(), true, 0);
+        CGDataProviderRelease(provider);
+        if cg.is_null() {
+            return None;
+        }
+        let size = NSSize::new(w as f64 / scale, h as f64 / scale);
+        let img: Allocated<AnyObject> = msg_send![class!(NSImage), alloc];
+        let img: Retained<AnyObject> = msg_send![img, initWithCGImage: cg as *const CGImage, size: size];
+        CGImageRelease(cg);
+        Some(img)
+    }
+}

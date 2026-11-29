@@ -1,9 +1,8 @@
 //! Screen recording: the selected area to an H.264 MP4 (Media Foundation), with a frame around
 //! the area and a small stop control while it runs. Both are hidden from the recording itself.
 
-use crate::draw::*;
 use crate::glass::Layer;
-use crate::text::{self, Font};
+use crate::ui::recpill::{self, button_at, Button, PH, PM, PW};
 use crate::{output, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -13,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::thread::JoinHandle;
 use std::time::Instant;
-use tiny_skia::PixmapMut;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,11 +20,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_REC_DONE: u32 = WM_APP + 2;
 const FPS: u32 = 30;
-
-// The stop control, in design units.
-const PW: f32 = 172.0;
-const PH: f32 = 40.0;
-const PM: f32 = 14.0;
 
 struct Rec {
     stop: Arc<AtomicBool>,
@@ -44,12 +37,6 @@ struct Rec {
     paused: Arc<AtomicBool>,
     paused_since: Option<Instant>,
     paused_total: std::time::Duration,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Button {
-    Pause,
-    Stop,
 }
 
 thread_local! {
@@ -107,16 +94,7 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
             SetWindowDisplayAffinity(frame, WDA_EXCLUDEFROMCAPTURE);
             if let Some(mut layer) = Layer::new(w + 2 * g, h + 2 * g) {
                 let (lw, lh) = (layer.w, layer.h);
-                let buf = layer.bytes();
-                buf.fill(0);
-                if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
-                    let bw = (2.0 * s).round().max(2.0);
-                    let (o, fw, fh) = (g as f32 - bw, w as f32 + 2.0 * bw, h as f32 + 2.0 * bw);
-                    fill_rect(&mut pm, o, o, fw, bw, RED, 255);
-                    fill_rect(&mut pm, o, o + fh - bw, fw, bw, RED, 255);
-                    fill_rect(&mut pm, o, o + bw, bw, fh - 2.0 * bw, RED, 255);
-                    fill_rect(&mut pm, o + fw - bw, o + bw, bw, fh - 2.0 * bw, RED, 255);
-                }
+                recpill::render_frame(layer.bytes(), lw, lh, g, w, h, s);
                 layer.present(frame, l - g, t - g, 255);
             }
             ShowWindow(frame, SW_SHOWNOACTIVATE);
@@ -237,7 +215,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             // Which of the two round buttons was clicked, in design units from the control's
             // left edge.
-            let over = REC.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|r| r.button_at((lp & 0xffff) as i16 as i32))));
+            let over = REC.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|r| button_at((lp & 0xffff) as i16 as i32, r.scale))));
             match over.flatten() {
                 Some(Button::Stop) => stop(),
                 Some(Button::Pause) => toggle_pause(),
@@ -250,7 +228,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Ok(mut g) = c.try_borrow_mut() {
                     if let Some(r) = g.as_mut() {
                         if msg == WM_MOUSEMOVE {
-                            r.hover = r.button_at((lp & 0xffff) as i16 as i32);
+                            r.hover = button_at((lp & 0xffff) as i16 as i32, r.scale);
                         } else if r.hover.is_some() {
                             // The pointer left when it is no longer over the control.
                             let mut pt: POINT = zeroed();
@@ -297,62 +275,14 @@ pub fn toggle_pause() {
 }
 
 impl Rec {
-    /// The button under a mouse position (window pixels, x only: the control is one row).
-    fn button_at(&self, px: i32) -> Option<Button> {
-        let x = (px as f32 - (PM * self.scale).round()) / self.scale;
-        if (x - (PW - 20.0)).abs() <= 16.0 {
-            Some(Button::Stop)
-        } else if (x - (PW - 54.0)).abs() <= 16.0 {
-            Some(Button::Pause)
-        } else {
-            None
-        }
-    }
-
     fn render(&mut self) {
-        let s = self.scale;
         let (lw, lh) = (self.layer.w, self.layer.h);
         // The clock counts recorded time only.
         let paused = self.paused_since.is_some();
         let run = self.started.elapsed().saturating_sub(self.paused_total + self.paused_since.map(|p| p.elapsed()).unwrap_or_default());
-        let secs = run.as_secs();
         let blink = (self.started.elapsed().as_millis() / 500).is_multiple_of(2);
-        let label = if self.stopping { "Saving…".to_string() } else { format!("{:02}:{:02}", secs / 60, secs % 60) };
-        let (hover, stopping) = (self.hover, self.stopping);
-        let buf = self.layer.bytes();
-        buf.fill(0);
-        {
-            let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
-            // (the control starts on a whole pixel at every scaling, so its edge stays sharp)
-            let o = (PM * s).round();
-            let u = |v: f32| o + v * s;
-            for i in (1..=8).rev() {
-                let g = i as f32 * 1.5 * s;
-                let f = 1.0 - i as f32 / 9.0;
-                fill_rrect(&mut pm, u(0.0) - g, u(0.0) - g + 3.0 * s, PW * s + 2.0 * g, PH * s + 2.0 * g, PH * s / 2.0 + g, 0x000000, (16.0 * f * f).round().max(1.0) as u8);
-            }
-            fill_rrect(&mut pm, u(0.0), u(0.0), PW * s, PH * s, PH * s / 2.0, glass_rgb(), 240);
-            stroke_rrect(&mut pm, u(0.0), u(0.0), PW * s, PH * s, PH * s / 2.0, 1.0, layer(), la(40));
-            if !stopping {
-                // A blinking red dot while it records, a steady amber one while it is paused.
-                if paused {
-                    fill_circle(&mut pm, u(20.0), u(PH / 2.0), 5.0 * s, 0xf3c969, 255);
-                } else {
-                    fill_circle(&mut pm, u(20.0), u(PH / 2.0), 5.0 * s, RED, if blink { 255 } else { 90 });
-                }
-                let (cx, cy) = (u(PW - 54.0), u(PH / 2.0));
-                fill_circle(&mut pm, cx, cy, 14.0 * s, layer(), la(if hover == Some(Button::Pause) { 60 } else { 32 }));
-                draw_icon(&mut pm, if paused { Icon::Play } else { Icon::Pause }, cx, cy, 17.0 * s, ink());
-                let (cx, cy) = (u(PW - 20.0), u(PH / 2.0));
-                fill_circle(&mut pm, cx, cy, 14.0 * s, RED, if hover == Some(Button::Stop) { 255 } else { 215 });
-                draw_icon(&mut pm, Icon::Stop, cx, cy, 17.0 * s, 0xffffff);
-            }
-        }
-        let (tw, th) = text::measure(&label, Font::Strong, s);
-        let o = (PM * s).round();
-        // "Saving…" sits in the middle; the time sits beside the red dot.
-        let tx = if stopping { o + (PW * s - tw as f32) / 2.0 } else { o + 34.0 * s };
-        text::draw(buf, lw, lh, tx.round() as i32, (o + PH * s / 2.0).round() as i32 - th / 2, &label, Font::Strong, ink(), 255, s);
+        let (s, hover, stopping) = (self.scale, self.hover, self.stopping);
+        recpill::render(self.layer.bytes(), lw, lh, s, run.as_secs(), paused, blink, stopping, hover);
         if !self.pill.is_null() {
             self.layer.present(self.pill, self.pos.0, self.pos.1, 255);
         }
