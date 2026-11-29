@@ -1,8 +1,6 @@
 //! The installer's window as a picture: install, update, working, done, failed, remove. The
 //! same on every system but for a few words; the window that shows it and the work behind
-//! it are each system's own (src/win/setupwin.rs).
-// (the Mac has no such window yet)
-#![cfg_attr(target_os = "macos", allow(dead_code))]
+//! it are each system's own (src/win/setupwin.rs, src/mac/setup.rs).
 
 use crate::draw::*;
 use crate::glass;

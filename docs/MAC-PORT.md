@@ -121,6 +121,9 @@ scrolling capture now uses the same shared matching as the Mac. The installer wa
 Renders that need no permission and show nobody's screen (a made-up desktop behind them):
 `skyshot --selftest f.png`, `--selftest-menu`, `--selftest-note`, `--selftest-pill`.
 `SKYSHOT_LIVE_TEST=folder` runs through the real windows and saves a picture after each step.
+A build opened from `target/` is outside Applications, so it shows the installer window first:
+start test runs with `SKYSHOT_NO_SETUP=1`. `SKYSHOT_INSTALL_DIR=folder` with
+`SKYSHOT_SETUP_TEST=folder` installs into that folder by itself and saves a picture of each page.
 
 Decided with the owner: shortcuts Option+Shift+4 / 3 / 5; macOS 26 or later; no Developer ID yet
 (ad hoc signature: after every rebuild macOS wants the Screen Recording permission given again).

@@ -33,8 +33,8 @@ by hand.
 | Capture the cursor in screenshots | own | yes | **not checked** |
 | Start with the system | own | yes | yes (Login Items) |
 | Overlay over every screen at once | own | yes | **no: the screen the mouse is on** |
-| Install / uninstall from the panel | own | yes | not needed (drag the app to Applications) |
-| Installer window in the app's own look (install, update, working, done, failed, remove; a switch for starting with the system) instead of message boxes. What it shows is the shared `src/ui/setup.rs` (the words differ by system); the window and the work are each system's own (`src/win/setupwin.rs`, `src/win/setup.rs`; render with `--selftest-setup`) | shared picture, own window | yes | **no: wanted by the owner, so that both look alike. Suggested: shown when the app is opened from outside Applications; it copies itself into Applications, sets starting at login, and opens the copy** |
+| Install / uninstall from the panel | own | yes | not needed (the installer window shows by itself; removing is dragging the app to the Trash) |
+| Installer window in the app's own look (install, update, working, done, failed, remove; a switch for starting with the system) instead of message boxes. What it shows is the shared `src/ui/setup.rs` (the words differ by system); the window and the work are each system's own (`src/win/setupwin.rs`, `src/win/setup.rs`; render with `--selftest-setup`) | shared picture, own window | yes | yes: shown when Skyshot.app is opened from outside Applications (`src/mac/setup.rs`). Install copies the app into Applications, replaces a copy that is there (it is asked to quit first) and starts it; the copy signs itself up for starting at login. Cancel runs Skyshot from where it is. No remove page: a Mac app goes to the Trash. The window cannot be dragged. `SKYSHOT_NO_SETUP` skips it |
 | Text font | own | Segoe UI Variable | San Francisco |
 
 ## Rules

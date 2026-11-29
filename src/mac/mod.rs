@@ -8,6 +8,7 @@ pub mod overlay;
 pub mod rec;
 pub mod scroll;
 pub mod selftest;
+pub mod setup;
 pub mod surface;
 pub mod text;
 pub mod toast;
@@ -55,6 +56,7 @@ fn key_name(vk: u32) -> String {
 pub enum Timer {
     Note,
     Rec,
+    Setup,
 }
 
 define_class!(
@@ -78,6 +80,17 @@ define_class!(
         #[unsafe(method(recTick:))]
         fn rec_tick(&self, _t: Option<&AnyObject>) {
             rec::tick();
+        }
+
+        #[unsafe(method(setupTick:))]
+        fn setup_tick(&self, _t: Option<&AnyObject>) {
+            setup::tick();
+        }
+
+        #[unsafe(method(setupDone:))]
+        fn setup_done(&self, ok: &AnyObject) {
+            let ok: bool = unsafe { msg_send![ok, boolValue] };
+            setup::finished(ok);
         }
 
         #[unsafe(method(recDone:))]
@@ -134,6 +147,11 @@ pub fn rec_done(ok: bool) {
     on_main(sel!(recDone:), ok as usize);
 }
 
+/// The installer has copied the app, or failed to (said by the thread that did it).
+pub fn setup_done(ok: bool) {
+    on_main(sel!(setupDone:), ok as usize);
+}
+
 /// A scrolling capture is over (said by its thread; `ptr` carries the picture).
 pub fn scroll_done(ptr: usize) {
     on_main(sel!(scrollDone:), ptr);
@@ -150,6 +168,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Panel => flyout::event(ev),
         Kind::Note => toast::event(ev),
         Kind::Pill | Kind::Frame => rec::event(kind, ev),
+        Kind::Setup => setup::event(ev),
     }
 }
 
@@ -171,6 +190,7 @@ pub fn start_timer(which: Timer, secs: f64) {
     let sel = match which {
         Timer::Note => sel!(noteTick:),
         Timer::Rec => sel!(recTick:),
+        Timer::Setup => sel!(setupTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -420,9 +440,6 @@ pub fn run() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
-    if !single_instance() {
-        return;
-    }
     unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
         // No Dock icon and no menu of its own: it lives in the menu bar.
@@ -431,21 +448,51 @@ pub fn run() {
         let t: Retained<Target> = msg_send![this, init];
         TARGET_PTR.store(Retained::as_ptr(&t) as usize, std::sync::atomic::Ordering::SeqCst);
         TARGET.with(|c| *c.borrow_mut() = Some(t));
+        // Opened from outside Applications: the installer's window comes first. It either
+        // starts the installed copy and quits this one, or carries on from here.
+        if setup::should_offer() {
+            setup::open();
+        } else {
+            start_in_place();
+        }
+        let _: () = msg_send![&*app, run];
+    }
+}
 
+/// Skyshot proper: the menu bar icon, the hotkeys, and what the command line asked for.
+pub fn start_in_place() {
+    let args: Vec<String> = std::env::args().collect();
+    if !single_instance() {
+        quit();
+        return;
+    }
+    unsafe {
         let spec = EventTypeSpec { class: kEventClassKeyboard, kind: kEventHotKeyPressed };
         InstallEventHandler(GetApplicationEventTarget(), hotkey_handler, 1, &spec, std::ptr::null_mut(), std::ptr::null_mut());
-        add_status_item();
-        let keys_ok = register_hotkeys();
-        log(&format!("started; hotkeys registered: {keys_ok}; screen access: {}", capture::allowed()));
-        if !keys_ok {
-            later(0.5, || notify("A shortcut is taken", "Change it in the panel behind the menu bar icon"));
-        }
-        // The first run: macOS asks whether Skyshot may see the screen.
-        if !capture::allowed() {
-            later(0.6, || {
-                ensure_allowed();
-            });
-        }
+    }
+    add_status_item();
+    let keys_ok = register_hotkeys();
+    log(&format!("started; hotkeys registered: {keys_ok}; screen access: {}", capture::allowed()));
+    if !keys_ok {
+        later(0.5, || notify("A shortcut is taken", "Change it in the panel behind the menu bar icon"));
+    }
+    // Started by the installer: it says whether Skyshot is to start at login (only the
+    // installed copy can sign itself up for that).
+    if args.len() == 3 && args[1] == "--after-install" {
+        set_autostart(args[2] == "on");
+    }
+    // The first run: macOS asks whether Skyshot may see the screen.
+    if !capture::allowed() {
+        later(0.6, || {
+            ensure_allowed();
+        });
+    }
+    tests(&args);
+}
+
+/// The switches for trying a build without anyone at the mouse (see each one).
+fn tests(args: &[String]) {
+    unsafe {
         // `SKYSHOT_SCROLL_TEST=Safari SKYSHOT_SCROLL_TITLE=words`: a scrolling capture of that
         // app's window with those words in its title (the test's own page, nobody else's).
         if let Some(owner) = std::env::var("SKYSHOT_SCROLL_TEST").ok() {
@@ -506,7 +553,6 @@ pub fn run() {
         if args.len() == 2 && args[1] == "--shot" {
             later(0.3, || overlay::open(false));
         }
-        let _: () = msg_send![&*app, run];
     }
 }
 

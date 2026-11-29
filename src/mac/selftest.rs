@@ -66,6 +66,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-menu" => menu(path, s),
         "--selftest-note" => a_note(path, s),
         "--selftest-pill" => pill(path, s),
+        "--selftest-setup" => setup(path, s),
         "--selftest-icon" => icon::selftest(path),
         "--make-iconset" => iconset(path),
         _ => return false,
@@ -189,4 +190,32 @@ fn iconset(dir: &str) {
         }
         let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.png")), out);
     }
+}
+
+/// The installer's window on the page SKYSHOT_SETUP_PAGE names (ask, update, working, done,
+/// failed), over the made-up desktop.
+fn setup(path: &str, s: f32) {
+    use crate::ui::setup::{draw, Item, Mode, Page, View, H, M, W};
+    let page = std::env::var("SKYSHOT_SETUP_PAGE").unwrap_or_default();
+    let view = View {
+        mode: Mode::Install,
+        page: match page.as_str() {
+            "working" => Page::Working,
+            "done" => Page::Done,
+            "failed" => Page::Failed,
+            _ => Page::Ask,
+        },
+        update: page == "update",
+        autostart: true,
+        hover: (page == "ask" || page.is_empty()).then_some(Item::Primary),
+        phase: 0.3,
+    };
+    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+    let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw(&mut layer, ww, wh, s, &view, bd.as_ref(), "/Applications");
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
 }

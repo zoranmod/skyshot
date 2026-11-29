@@ -1,0 +1,329 @@
+//! Installing on a Mac: when Skyshot.app is opened from anywhere but Applications (the
+//! Downloads folder, say), it shows the installer's window (what it looks like: ui/setup.rs),
+//! copies itself into Applications, and starts the copy there.
+//!
+//! There is no "remove" page: a Mac app is removed by dragging it to the Trash.
+
+use super::capture;
+use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
+use crate::glass;
+use crate::ui::setup::{draw, items, Item, Mode, Page, View, H, M, W};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
+use objc2_foundation::{NSArray, NSString};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tiny_skia::Pixmap;
+
+struct Win {
+    surface: Surface,
+    bd: Option<Pixmap>,
+    s: f32,
+    view: View,
+    started: Instant,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+}
+
+/// The app bundle this program runs from (…/Skyshot.app), if it runs from one.
+fn bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let app = exe.parent()?.parent()?.parent()?;
+    (app.extension().map(|e| e == "app").unwrap_or(false)).then(|| app.to_path_buf())
+}
+
+/// The folder Skyshot is installed into. (`SKYSHOT_INSTALL_DIR` sends a test elsewhere.)
+fn apps_dir() -> PathBuf {
+    std::env::var_os("SKYSHOT_INSTALL_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/Applications"))
+}
+
+fn installed_copy() -> PathBuf {
+    apps_dir().join("Skyshot.app")
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    a.canonicalize().ok().zip(b.canonicalize().ok()).map(|(a, b)| a == b).unwrap_or(false)
+}
+
+/// Whether to show the installer: Skyshot was opened as an app from outside Applications.
+/// (`SKYSHOT_NO_SETUP` skips it, for trying a build where it lies.)
+pub fn should_offer() -> bool {
+    if std::env::var_os("SKYSHOT_NO_SETUP").is_some() {
+        return false;
+    }
+    bundle().map(|b| !same(&b, &installed_copy())).unwrap_or(false)
+}
+
+/// The window's size and place: in the middle of the screen the pointer is on.
+fn place() -> Option<(capture::Screen, f64, f64)> {
+    let (mx, my) = capture::mouse();
+    let screen = capture::screen_at(mx, my)?;
+    let (vx, vy, vw, vh) = screen.visible;
+    Some((screen, vx + (vw - W as f64) / 2.0, vy + (vh - H as f64) / 2.0))
+}
+
+/// Shows the installer's window. The app's run loop does the rest (see `event`).
+pub fn open() {
+    let Some((screen, x, y)) = place() else { return };
+    let s = screen.scale as f32;
+    let (pw, ph) = ((W * s) as i32, (H * s) as i32);
+    let bd = capture::allowed()
+        .then(|| capture::capture_points(x, y, W as f64, H as f64))
+        .flatten()
+        .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
+    let m = M as f64;
+    let Some(surface) = Surface::new(Kind::Setup, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    let view = View { mode: Mode::Install, page: Page::Ask, update: installed_copy().exists(), autostart: true, hover: None, phase: 0.0 };
+    let mut w = Win { surface, bd, s, view, started: Instant::now() };
+    w.render();
+    WIN.with(|c| *c.borrow_mut() = Some(w));
+    WIN.with(|c| {
+        if let Some(w) = c.borrow().as_ref() {
+            w.surface.show(true);
+        }
+    });
+    test_drive();
+}
+
+impl Win {
+    fn render(&mut self) {
+        let (lw, lh) = (self.surface.w, self.surface.h);
+        draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), &apps_dir().to_string_lossy());
+        self.surface.invalidate(None);
+    }
+
+    /// The item under a point of the window, in pixels.
+    fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
+        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
+        items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+}
+
+/// What a click or a key asked for.
+enum Act {
+    None,
+    /// Copy the app into Applications.
+    Work,
+    /// Leave the installer and use Skyshot from where it is.
+    Skip,
+    /// Installed: start the copy in Applications; whether it is to start at login.
+    Launch(bool),
+}
+
+fn click(w: &mut Win, item: Item) -> Act {
+    match (item, w.view.page) {
+        (Item::Toggle, _) => {
+            w.view.autostart = !w.view.autostart;
+            w.render();
+            Act::None
+        }
+        (Item::Primary, Page::Ask | Page::Failed) => Act::Work,
+        (Item::Primary, Page::Done) => Act::Launch(w.view.autostart),
+        (Item::Secondary, _) => Act::Skip,
+        _ => Act::None,
+    }
+}
+
+pub fn event(ev: Ev) {
+    let act = WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return Act::None };
+        let Some(w) = g.as_mut() else { return Act::None };
+        match ev {
+            Ev::Draw(dirty) => {
+                w.surface.blit(dirty);
+                Act::None
+            }
+            Ev::MouseMove(x, y) => {
+                let h = w.item_at(x, y);
+                if h != w.view.hover {
+                    w.view.hover = h;
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::Exited => {
+                if w.view.hover.take().is_some() {
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i)).unwrap_or(Act::None),
+            // Return is the coloured button, Esc the other one (not while the files are copied).
+            Ev::Key(k) if w.view.page != Page::Working => match k.code {
+                36 | 76 => click(w, Item::Primary),
+                53 if w.view.page != Page::Done => Act::Skip,
+                _ => Act::None,
+            },
+            _ => Act::None,
+        }
+    });
+    perform(act);
+}
+
+fn perform(act: Act) {
+    match act {
+        Act::None => {}
+        Act::Work => start_work(),
+        Act::Skip => {
+            close();
+            // (not installed: Skyshot carries on from where it was opened)
+            super::start_in_place();
+        }
+        Act::Launch(autostart) => {
+            close();
+            launch_installed(autostart);
+            super::quit();
+        }
+    }
+}
+
+fn close() {
+    super::stop_timer(super::Timer::Setup);
+    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        w.surface.close();
+    }
+}
+
+/// Copies the app on a thread of its own, while the window shows that it is working.
+fn start_work() {
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                w.view.page = Page::Working;
+                w.view.hover = None;
+                w.started = Instant::now();
+                w.render();
+            }
+        }
+    });
+    super::start_timer(super::Timer::Setup, 0.03);
+    std::thread::spawn(|| {
+        let t0 = Instant::now();
+        let ok = install();
+        // (long enough to be seen: the copy itself takes a blink)
+        std::thread::sleep(std::time::Duration::from_millis(900).saturating_sub(t0.elapsed()));
+        super::setup_done(ok);
+    });
+}
+
+/// The work: the running copy in Applications is asked to quit, the app is copied beside it,
+/// and takes its place.
+fn install() -> bool {
+    let Some(from) = bundle() else { return false };
+    let to = installed_copy();
+    let fresh = apps_dir().join(".Skyshot.app.installing");
+    let _ = std::fs::remove_dir_all(&fresh);
+    // (ditto copies an app bundle whole: its signature and attributes stay as they are)
+    let copied = std::process::Command::new("/usr/bin/ditto").arg(&from).arg(&fresh).status().map(|s| s.success()).unwrap_or(false);
+    if !copied {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return false;
+    }
+    quit_others();
+    if to.exists() && std::fs::remove_dir_all(&to).is_err() {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return false;
+    }
+    std::fs::rename(&fresh, &to).is_ok()
+}
+
+/// Asks every other running Skyshot to quit and waits a moment for it. (Not in a test that
+/// installs somewhere else: the copy in Applications is left alone then.)
+fn quit_others() {
+    if std::env::var_os("SKYSHOT_INSTALL_DIR").is_some() {
+        return;
+    }
+    unsafe {
+        let id = NSString::from_str("com.zoranmod.skyshot");
+        let me = std::process::id() as i32;
+        let others = || -> Vec<Retained<AnyObject>> {
+            let list: Retained<NSArray<AnyObject>> = msg_send![class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: &*id];
+            list.iter()
+                .filter(|a| {
+                    let pid: i32 = msg_send![&**a, processIdentifier];
+                    pid != me
+                })
+                .collect()
+        };
+        for a in others() {
+            let _: bool = msg_send![&*a, terminate];
+        }
+        for _ in 0..30 {
+            if others().is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for a in others() {
+            let _: bool = msg_send![&*a, forceTerminate];
+        }
+    }
+}
+
+/// The copying is over (said on the main thread).
+pub fn finished(ok: bool) {
+    super::stop_timer(super::Timer::Setup);
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                w.view.page = if ok { Page::Done } else { Page::Failed };
+                w.render();
+            }
+        }
+    });
+    super::log(&format!("setup: installed: {ok}"));
+}
+
+/// The timer of the travelling bar.
+pub fn tick() {
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                w.render();
+            }
+        }
+    });
+}
+
+/// Starts the copy in Applications and tells it whether to start at login (only the copy
+/// itself can sign itself up for that).
+fn launch_installed(autostart: bool) {
+    let app = installed_copy();
+    super::log(&format!("setup: starting {} (start at login: {autostart})", app.display()));
+    // (a test that installs somewhere else does not start anything)
+    if std::env::var_os("SKYSHOT_INSTALL_DIR").is_some() {
+        return;
+    }
+    let _ = std::process::Command::new("/usr/bin/open").arg("-n").arg(&app).arg("--args").arg("--after-install").arg(if autostart { "on" } else { "off" }).spawn();
+}
+
+/// For the tests: `SKYSHOT_SETUP_TEST=folder` presses the buttons by itself (Install, then
+/// Done) and saves a picture of the screen at each page into the folder.
+fn test_drive() {
+    let Some(dir) = std::env::var_os("SKYSHOT_SETUP_TEST").map(PathBuf::from) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let snap = move |name: &str| {
+        if let Some(s) = capture::screens().first() {
+            if let Some((w, h, px)) = capture::capture_points(s.x, s.y, s.w, s.h) {
+                let img = crate::output::Image { w: w as u32, h: h as u32, px };
+                let _ = std::fs::write(dir.join(name), crate::output::encode_png(&img).unwrap_or_default());
+            }
+        }
+    };
+    let (a, b, c) = (snap.clone(), snap.clone(), snap);
+    super::later(1.2, move || {
+        a("setup-1-ask.png");
+        perform(Act::Work);
+    });
+    super::later(1.7, move || b("setup-2-working.png"));
+    super::later(3.5, move || {
+        c("setup-3-done.png");
+        let auto = WIN.with(|w| w.borrow().as_ref().map(|w| w.view.autostart).unwrap_or(false));
+        perform(Act::Launch(auto));
+    });
+}
