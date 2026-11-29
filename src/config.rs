@@ -22,6 +22,8 @@ pub struct Config {
     pub toasts: bool,
     /// Offer the same selection next time.
     pub keep_selection: bool,
+    /// Ask where to save each file, instead of putting it straight into the chosen folder.
+    pub ask_save: bool,
     /// Arrow colour, 0xRRGGBB.
     pub arrow_color: u32,
     /// Arrow thickness in pixels at 100 % scaling.
@@ -55,6 +57,7 @@ impl Default for Config {
             capture_cursor: false,
             toasts: true,
             keep_selection: false,
+            ask_save: false,
             arrow_color: 0xff3b30,
             arrow_width: 5.0,
             shots_dir: String::new(),

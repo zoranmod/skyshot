@@ -161,6 +161,7 @@ fn click(item: Item) {
                 0 => config::update(|c| c.capture_cursor = !c.capture_cursor),
                 1 => config::update(|c| c.toasts = !c.toasts),
                 2 => config::update(|c| c.keep_selection = !c.keep_selection),
+                3 => config::update(|c| c.ask_save = !c.ask_save),
                 _ => crate::set_autostart(!crate::autostart_on()),
             }
             rerender();

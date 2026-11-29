@@ -81,8 +81,11 @@ pub fn finished(ptr: usize) {
     let Done { img, png } = unsafe { *Box::from_raw(ptr as *mut Done) };
     output::copy_with_png(crate::tray_hwnd(), &img, png.as_deref());
     drop(img);
-    let dir = output::pictures_dir();
-    let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
+    let Some(path) = output::target(false, "Screenshot", "png", 0) else {
+        // (the save dialog was cancelled: the page is still on the clipboard)
+        crate::notify("Page copied", "");
+        return;
+    };
     let ok = png.map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
     if ok {
         // (a page taller than the limit is cut there: say so, or it looks like a fault)

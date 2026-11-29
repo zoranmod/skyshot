@@ -138,6 +138,39 @@ pub fn default_dir(videos: bool) -> PathBuf {
     }
 }
 
+/// Windows' save dialog, opened in `dir` with `name` filled in; None when cancelled.
+/// `owner` is the window it belongs to (0 for none).
+pub fn save_dialog(dir: &std::path::Path, name: &str, ext: &str, owner: isize) -> Option<PathBuf> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::HWND as Hwnd;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree as Free, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let dlg: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT).ok()?;
+        let kind = HSTRING::from(match ext {
+            "png" => "PNG picture",
+            "gif" => "GIF animation",
+            _ => "MP4 video",
+        });
+        let pattern = HSTRING::from(format!("*.{ext}"));
+        let _ = dlg.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kind.as_ptr()), pszSpec: PCWSTR(pattern.as_ptr()) }]);
+        let _ = dlg.SetDefaultExtension(&HSTRING::from(ext));
+        let _ = dlg.SetFileName(&HSTRING::from(name));
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(dir.as_os_str()), None) {
+            let _ = dlg.SetFolder(&item);
+        }
+        dlg.Show(Hwnd(owner as *mut _)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        Free(Some(p.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
 /// Windows' folder picker, opened at `start`.
 pub fn pick_folder(title: &str, start: &std::path::Path) -> Option<PathBuf> {
     use windows::core::HSTRING;

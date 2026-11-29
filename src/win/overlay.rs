@@ -416,9 +416,9 @@ fn perform(hwnd: HWND, act: Action) {
             }
         }
         Action::Save => {
-            // Straight into the folder chosen in the panel, under the next free number.
-            let dir = output::pictures_dir();
-            let path = dir.join(output::numbered(&dir, "Screenshot", "png"));
+            // Straight into the folder chosen in the panel, under the next free number; or
+            // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
+            let Some(path) = output::target(false, "Screenshot", "png", hwnd as isize) else { return };
             close(hwnd);
             let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
             if !ok {

@@ -41,10 +41,11 @@ pub fn key_labels() -> Vec<String> {
         .map(|(i, h)| if cap == Some(i) { "Press keys…".to_string() } else { crate::hotkey_name(*h) })
         .collect()
 }
-pub const TOGGLES: [&str; 4] = [
+pub const TOGGLES: [&str; 5] = [
     "Capture the cursor in screenshots",
     "Show a note after copying and saving",
     "Keep the selected area position",
+    "Ask where to save each file",
     if cfg!(windows) { "Start with Windows" } else { "Start at login" },
 ];
 pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
@@ -145,9 +146,9 @@ pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
     (v, y + FOOT_H)
 }
 
-pub fn toggles() -> [bool; 4] {
+pub fn toggles() -> [bool; 5] {
     let c = config::get();
-    [c.capture_cursor, c.toasts, c.keep_selection, crate::autostart_on()]
+    [c.capture_cursor, c.toasts, c.keep_selection, c.ask_save, crate::autostart_on()]
 }
 
 /// The item under a point of the panel's window (in pixels; the window has `M` of room around

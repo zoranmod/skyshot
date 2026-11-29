@@ -64,3 +64,11 @@ pub fn reveal(file: &Path) {
 pub fn open_folder(dir: &Path) {
     let _ = std::process::Command::new("open").arg(dir).spawn();
 }
+
+/// The system's save dialog, opened in `dir` with `name` filled in; None when cancelled.
+/// TODO (Mac): not written yet. Until it is, "Ask where to save each file" changes nothing
+/// here: see `save_dialog` in src/win/files.rs and how src/win uses `output::target`.
+#[allow(dead_code)]
+pub fn save_dialog(dir: &Path, name: &str, _ext: &str, _owner: isize) -> Option<PathBuf> {
+    Some(dir.join(name))
+}
