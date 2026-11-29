@@ -24,7 +24,7 @@ by hand.
 | Record MP4, with pause | own | yes | yes |
 | Record GIF | own | yes | yes (one pixel to the point) |
 | Scrolling capture | own loop, shared matching | yes | yes |
-| Scrolling capture copes with sidebars and window edges that stay in place (`shift_bands`) | shared | **no: still uses `shift`** | yes |
+| Scrolling capture copes with sidebars, window edges and a bottom bar that stay in place (`shift_bands`, `still_bottom`), takes half the area per step, packs the PNG once | shared matching, own loop | **no: still uses `shift`, a third per step** | yes |
 | Capture the cursor in screenshots | own | yes | **not checked** |
 | Start with the system | own | yes | yes (Login Items) |
 | Overlay over every screen at once | own | yes | **no: the screen the mouse is on** |

@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 
 /// Puts the picture on the clipboard, as a PNG (what the system's own screenshots are).
 pub fn copy_to_clipboard(img: &Image) -> bool {
-    let Some(png) = encode_png(img) else { return false };
+    encode_png(img).map(|png| copy_png(&png)).unwrap_or(false)
+}
+
+/// Puts an already encoded PNG on the clipboard.
+pub fn copy_png(png: &[u8]) -> bool {
     unsafe {
         let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
         let pb: Retained<AnyObject> = msg_send![class!(NSPasteboard), generalPasteboard];
