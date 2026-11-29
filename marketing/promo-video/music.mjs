@@ -7,52 +7,26 @@
 //   node music.mjs --mix      also joins each with its silent master (out/*-silent.mp4) into
 //                             out/skyshot-16x9.mp4 and out/skyshot-9x16.mp4 (the picture is copied)
 //
-// The cues below are the picture's own (README, "Sound handoff"): when the picture's
-// timeline.mjs is in this folder, check them against `eventFrames`.
+// The scene starts and the cues are the picture's own (timeline.mjs).
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const FPS = 30;
-export const BEAT = 15; // frames per beat at 120 BPM
+import { BEAT, FPS, cuts, eventFrames } from './timeline.mjs';
+
 export const RATE = 44100;
 const SPB = (BEAT / FPS) * RATE; // samples per beat (22050)
 const TAU = Math.PI * 2;
 const midi = (n) => 440 * 2 ** ((n - 69) / 12);
 
-// Scene starts in frames, and each cue as [kind, frame].
-export const CUTS = {
-  wide: {
-    frames: 1440,
-    starts: [0, 180, 390, 570, 750, 930, 1140, 1290],
-    cues: [
-      ['key', 45], ['press', 90], ['shutter', 150],
-      ['stroke', 210], ['stroke', 240], ['tap', 270], ['brush', 300], ['click', 345], ['confirm', 360],
-      ['click', 405], ['stitch', 450], ['stitch', 495], ['confirm', 540],
-      ['record', 615], ['stop', 705], ['confirm', 720],
-      ['click', 780], ['confirm', 795], ['open', 840], ['click', 900],
-      ['key', 960], ['pair', 1005], ['copy', 1020], ['paste', 1050], ['shutter', 1080], ['paste', 1110],
-      ['open', 1170], ['tab', 1200], ['switch', 1230], ['switch', 1260],
-      ['resolve', 1305],
-    ],
-  },
-  tall: {
-    frames: 960,
-    starts: [0, 120, 270, 390, 510, 630, 780, 870],
-    cues: [
-      ['key', 30], ['press', 60], ['shutter', 105],
-      ['stroke', 135], ['stroke', 165], ['tap', 180], ['brush', 210], ['click', 240], ['confirm', 255],
-      ['click', 285], ['stitch', 315], ['stitch', 345], ['confirm', 375],
-      ['record', 420], ['stop', 480], ['confirm', 495],
-      ['click', 525], ['confirm', 540], ['open', 570], ['click', 615],
-      ['key', 645], ['pair', 675], ['copy', 690], ['paste', 705], ['shutter', 735], ['paste', 765],
-      ['open', 795], ['tab', 810], ['switch', 825], ['switch', 855],
-      ['resolve', 885],
-    ],
-  },
-};
+// Each cut with its cues as [kind, frame], from the picture's own timeline.
+export const CUTS = Object.fromEntries(['wide', 'tall'].map((f) => [f, {
+  frames: cuts[f].frames,
+  starts: cuts[f].starts,
+  cues: eventFrames(cuts[f]).map((e) => [e.kind, e.frame]),
+}]));
 
 // Am, F, C, G: the root, then the chord, as MIDI notes.
 const CHORDS = [[45, [57, 60, 64]], [41, [57, 60, 65]], [48, [55, 60, 64]], [43, [55, 59, 62]]];

@@ -21,7 +21,7 @@ Two silent picture masters for the Skyshot website. The same fictional chart of 
 | scroll | 13–19 s | 9–13 s | A chart, tide levels and a depth profile scroll through the foreground window. The matching sections join into a single tall image alongside it. |
 | record | 19–25 s | 13–17 s | An area is selected. A sounding moves while the recording clock runs. Stop produces `Recording 1.mp4`. |
 | pdf-history | 25–31 s | 17–21 s | The PDF toolbar action saves the marked image as a single page. Clipboard history opens with text and image entries. A click copies an earlier image. |
-| devices | 31–38 s | 21–26 s | A PC displays a six-digit code and a Mac enters it. Copied text travels first, then the same marked image. |
+| devices | 31–38 s | 21–26 s | A PC displays a six-digit code and a Mac enters it. Copied text travels first. On Windows, Skyshot selects the chart and copies the marked screenshot with Ctrl+C. The same screenshot lands in Field notes on the Mac. |
 | polish | 38–43 s | 26–29 s | The slim tray panel opens Settings. Capture changes to General, then Dark gives way to Light and OLED. |
 | end | 43–48 s | 29–32 s | The original feather, product name, supported platforms, open-source line and repository address. |
 
@@ -50,10 +50,10 @@ The local server serves only `index.html`, `draw.mjs` and `timeline.mjs`. The re
 
 | File | Frames | Bytes | SHA-256 |
 | --- | ---: | ---: | --- |
-| `skyshot-16x9-silent.mp4` | 1,440 | 5,858,935 | `9da3de26ca76bb70eafa5c235f1ba3e107f8571aacdcb8e927fc958870cc1ef0` |
-| `skyshot-9x16-silent.mp4` | 960 | 4,726,841 | `83328ccfc65806aea903875803293bacbbcc1d2e1e44d09d815aaf65b8a99b11` |
+| `skyshot-16x9-silent.mp4` | 1,440 | 6,042,054 | `1effccb7ed1cd8e7c7cd49fd667a4274db4ad787f728b7c54e1564f78efc1b76` |
+| `skyshot-9x16-silent.mp4` | 960 | 4,884,178 | `c24bc5cc064b29b893ef61886c35d81c2e2abfb8a06257cbf39648550617bff2` |
 
-Both final encodes repeated byte for byte on Windows with Node 24.22.3, Chromium headless shell 149.0.7827.55 and FFmpeg 9.1. The encoder uses one libx264 thread to make rate control repeatable. All 110 control PNGs also matched across fresh browser processes. The local player's seek, play, pause, replay and format switch passed a browser check. The two JPG contact sheets in `out/` show frames decoded from the delivered MP4s.
+Both silent masters passed the full FFmpeg decode and file checks on Windows. The 110 control PNGs cover every scene and passed the seek test. The contact sheets in `out/` show decoded frames from these masters. The Devices copy and paste cues remain at frames 1080 and 1110 in landscape, and 735 and 765 in portrait.
 
 ## Sound handoff
 
@@ -103,7 +103,7 @@ const cues = eventFrames(cuts.tall).map(e => ({ ...e, seconds: e.frame / FPS }))
 ## Music and sound
 
 `music.mjs` makes the music and the sound on every cue in code (120 BPM, Am F C G, resolving on C;
-no samples). It carries its own copy of the scene starts and the cue table above.
+no samples). The scene starts and the cues come from `timeline.mjs`.
 
 ```powershell
 node music.mjs          # out/skyshot-16x9.wav and out/skyshot-9x16.wav
@@ -112,7 +112,3 @@ node music.mjs --mix    # also out/skyshot-16x9.mp4 and out/skyshot-9x16.mp4: th
 
 The mix copies the picture as it is and brings the sound to -16 LUFS. The website's copies are
 `site/video/skyshot-16x9.mp4` and `site/video/skyshot-9x16.mp4`.
-
-Not here yet: the picture's own sources (`timeline.mjs`, `draw.mjs`, `index.html`, `render.mjs`,
-`check.mjs`, `timeline.test.mjs`). Until they are copied into this folder, only the silent masters
-in `out/` (not kept in Git) can be remixed, not re-rendered.
