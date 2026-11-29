@@ -114,11 +114,12 @@ pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<Pat
 }
 
 /// A recording is written into the recordings folder as it goes. With "Ask where to save each
-/// file" on, the finished file is moved to where the save dialog says (cancelled: it stays
-/// where it is). Returns where the file is now.
-pub fn ask_where_recording(path: PathBuf) -> PathBuf {
+/// file" on, the finished file is moved to where the save dialog says. Cancelling the dialog
+/// means the recording is not wanted: it is deleted. Returns where the file is now, or None
+/// when it was thrown away.
+pub fn ask_where_recording(path: PathBuf) -> Option<PathBuf> {
     if !crate::config::get().ask_save {
-        return path;
+        return Some(path);
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
     let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
@@ -128,15 +129,18 @@ pub fn ask_where_recording(path: PathBuf) -> PathBuf {
     let held = dir.join(format!(".{name}.saving"));
     let parked = std::fs::rename(&path, &held).is_ok();
     let from = if parked { held } else { path.clone() };
-    let to = save_dialog(&dir, &name, &ext, 0).unwrap_or_else(|| path.clone());
+    let Some(to) = save_dialog(&dir, &name, &ext, 0) else {
+        let _ = std::fs::remove_file(&from);
+        return None;
+    };
     if to != from && (std::fs::rename(&from, &to).is_ok() || (std::fs::copy(&from, &to).is_ok() && std::fs::remove_file(&from).is_ok())) {
-        return to;
+        return Some(to);
     }
     if parked {
         // (it could not go where it was sent: back to where it was)
         let _ = std::fs::rename(&from, &path);
     }
-    path
+    Some(path)
 }
 
 fn chosen(dir: &str) -> Option<PathBuf> {

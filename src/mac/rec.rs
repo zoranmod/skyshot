@@ -407,8 +407,10 @@ pub fn finished(ok: bool) {
         f.close();
     }
     if ok {
-        rec.path = output::ask_where_recording(std::mem::take(&mut rec.path));
-        crate::notify("Recording saved", &rec.path.to_string_lossy());
+        match output::ask_where_recording(std::mem::take(&mut rec.path)) {
+            Some(path) => crate::notify("Recording saved", &path.to_string_lossy()),
+            None => crate::notify("Recording discarded", ""),
+        }
     } else {
         let _ = std::fs::remove_file(&rec.path);
         crate::notify("Skyshot", "The recording could not be saved. Try a smaller area.");
