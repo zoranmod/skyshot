@@ -177,6 +177,53 @@ pub fn wide(s: &str) -> Vec<u16> {
 
 /// Test switches (SKYSHOT_UPDATE_URL and the like) count only in test mode, `SKYSHOT_TESTS=1`,
 /// as on a Mac: an ordinary Skyshot is not steered by what happens to be in its environment.
+/// The display scaling a test render is drawn at: the system's, or `SKYSHOT_SELFTEST_SCALE`
+/// (pictures for the website are drawn at twice the size).
+pub fn selftest_scale() -> f32 {
+    std::env::var("SKYSHOT_SELFTEST_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| (0.5..=4.0).contains(v))
+        .unwrap_or_else(|| unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0 })
+}
+
+/// Saves a test render as a PNG: the window over the screen behind it, as it would look; or,
+/// with `SKYSHOT_SELFTEST_ALPHA` set, the window alone with its shadow, see-through around it.
+/// `behind` and `layer` are BGRA of w x h pixels, the layer premultiplied.
+pub fn selftest_save(path: &str, behind: &[u8], layer: &[u8], w: i32, h: i32) {
+    if std::env::var_os("SKYSHOT_SELFTEST_ALPHA").is_some() {
+        let mut rgba = Vec::with_capacity(layer.len());
+        for p in layer.chunks_exact(4) {
+            let a = p[3] as u32;
+            let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a / 2) / a).min(255) as u8 };
+            rgba.extend_from_slice(&[un(p[2]), un(p[1]), un(p[0]), p[3]]);
+        }
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let Ok(mut wr) = enc.write_header() else { return };
+            if wr.write_image_data(&rgba).is_err() {
+                return;
+            }
+        }
+        let _ = std::fs::write(path, out);
+        return;
+    }
+    let mut px = behind.to_vec();
+    for (d, sp) in px.chunks_exact_mut(4).zip(layer.chunks_exact(4)) {
+        let inv = 255 - sp[3] as u32;
+        for i in 0..3 {
+            d[i] = (sp[i] as u32 + d[i] as u32 * inv / 255).min(255) as u8;
+        }
+    }
+    let img = crate::output::Image { w: w as u32, h: h as u32, px };
+    if let Some(d) = crate::output::encode_png(&img) {
+        let _ = std::fs::write(path, d);
+    }
+}
+
 pub fn test_mode() -> bool {
     std::env::var_os("SKYSHOT_TESTS").is_some()
 }

@@ -352,3 +352,11 @@ kbd {
   .keys > div > span:nth-child(2)::before { content: "Windows  "; font-size: 12px; color: var(--muted) }
   .keys > div > span:nth-child(3)::before { content: "Mac  "; font-size: 12px; color: var(--muted) }
 }
+
+/* A picture of one of Skyshot's windows: it brings its own rounded corners and shadow (drawn at
+   twice the size, see-through around it), so the page adds no frame. */
+.win { width: 100% }
+.win.mac { filter: drop-shadow(0 18px 30px rgba(0, 0, 0, .55)) }
+.hero-shot { width: min(100%, 440px) }
+.shot.narrow { max-width: 500px }
+.shot.mid { max-width: 600px }

@@ -409,29 +409,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Renders one step of the welcome to a PNG without showing it (`skyshot --selftest-welcome
 /// file.png`; `SKYSHOT_WELCOME_PAGE` picks the step, `SKYSHOT_WELCOME_TIME` the moment of its
 /// illustration in seconds).
+#[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
     let mut view = View::new();
     view.page = std::env::var("SKYSHOT_WELCOME_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(pages().len() - 1);
     view.dot = view.page as f32;
     view.time = std::env::var("SKYSHOT_WELCOME_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(100.0);
     unsafe {
-        let s = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0;
+        let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
         let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
         let Some(shot) = capture::capture_rect(300, 200, ww, wh, false) else { return };
         let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
         let Some(mut layer) = Layer::new(ww, wh) else { return };
         draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
-        let mut px = shot.px.clone();
-        for (d, sp) in px.chunks_exact_mut(4).zip(layer.bytes().chunks_exact(4)) {
-            let inv = 255 - sp[3] as u32;
-            for i in 0..3 {
-                d[i] = (sp[i] as u32 + d[i] as u32 * inv / 255).min(255) as u8;
-            }
-        }
-        let img = crate::output::Image { w: ww as u32, h: wh as u32, px };
-        if let Some(d) = crate::output::encode_png(&img) {
-            let _ = std::fs::write(path, d);
-        }
+        crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
     }
 }

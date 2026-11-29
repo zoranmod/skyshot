@@ -13,7 +13,6 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::Sleep;
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -108,13 +107,14 @@ pub fn open() {
 }
 
 /// Renders the panel to a PNG without showing it (`skyshot --selftest-menu file.png`).
+#[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
     // (a test may show the panel while an update look is under way)
     if crate::test_env("SKYSHOT_SELFTEST_CHECKING").is_some() {
         crate::update::begin();
     }
     unsafe {
-        let s = GetDpiForSystem() as f32 / 96.0;
+        let s = crate::selftest_scale();
         let (_, ph) = layout(s);
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((ph + 2.0 * M) * s).round() as i32);
         let (pw, php, m) = ((W * s) as i32, (ph * s) as i32, (M * s).round() as i32);
@@ -125,17 +125,7 @@ pub fn selftest(path: &str) {
         let mut f = Flyout { hwnd: null_mut(), layer, bd, scale: s, hover: Some(Item::Act(0)), x, y, tracking: false, fade: super::fade::Fade::done() };
         f.render();
         // Over the screen behind it, as it would look.
-        let mut px = shot.px.clone();
-        for (d, sp) in px.as_chunks_mut::<4>().0.iter_mut().zip(f.layer.bytes().chunks_exact(4)) {
-            let inv = 255 - sp[3] as u32;
-            for i in 0..3 {
-                d[i] = (sp[i] as u32 + d[i] as u32 * inv / 255).min(255) as u8;
-            }
-        }
-        let img = output::Image { w: ww as u32, h: wh as u32, px };
-        if let Some(d) = output::encode_png(&img) {
-            let _ = std::fs::write(path, d);
-        }
+        crate::selftest_save(path, &shot.px, f.layer.bytes(), ww, wh);
     }
 }
 

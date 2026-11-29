@@ -301,6 +301,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// Renders the window to a PNG without showing it (`skyshot --selftest-history file.png`; with
 /// `SKYSHOT_HISTORY_EMPTY` set, the empty list), with made-up entries.
+#[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
     use crate::history::Entry;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -316,23 +317,13 @@ pub fn selftest(path: &str) {
     };
     let view = View { entries, scroll: 0, selected: 1, hover: None, this: "This PC" };
     unsafe {
-        let s = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0;
+        let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
         let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
         let Some(shot) = capture::capture_rect(300, 100, ww, wh, false) else { return };
         let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
         let Some(mut layer) = Layer::new(ww, wh) else { return };
         draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
-        let mut px = shot.px.clone();
-        for (d, sp) in px.chunks_exact_mut(4).zip(layer.bytes().chunks_exact(4)) {
-            let inv = 255 - sp[3] as u32;
-            for i in 0..3 {
-                d[i] = (sp[i] as u32 + d[i] as u32 * inv / 255).min(255) as u8;
-            }
-        }
-        let img = crate::output::Image { w: ww as u32, h: wh as u32, px };
-        if let Some(d) = crate::output::encode_png(&img) {
-            let _ = std::fs::write(path, d);
-        }
+        crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
     }
 }
