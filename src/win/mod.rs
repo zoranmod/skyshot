@@ -8,6 +8,7 @@ pub mod overlay;
 pub mod rec;
 pub mod scroll;
 pub mod setup;
+pub mod setupwin;
 pub mod text;
 pub mod toast;
 
@@ -335,6 +336,10 @@ pub fn run() {
         }
         if args.len() == 1 && setup::is_setup_name() {
             setup::run_setup();
+            return;
+        }
+        if args.len() == 3 && args[1] == "--selftest-setup" {
+            setupwin::selftest(&args[2]);
             return;
         }
         if args.len() == 3 && args[1] == "--make-ico" {

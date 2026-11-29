@@ -2,7 +2,7 @@
 //!
 //! There is no separate installer program: the same exe does it. Named "Skyshot-Setup.exe" it
 //! offers to install itself when it is opened; the Install button in the tray panel does the
-//! same. Writing to Program Files needs administrator rights, so that part runs in a second,
+//! same. What the user sees of it is the window in setupwin.rs. Writing to Program Files needs administrator rights, so that part runs in a second,
 //! elevated copy of the exe (Windows asks for consent), and everything that belongs to the user
 //! (settings, starting with Windows) stays in the ordinary one.
 
@@ -10,7 +10,6 @@ use crate::wide;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -54,10 +53,6 @@ pub fn is_setup_name() -> bool {
         .and_then(|e| e.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
         .map(|s| s.contains("setup"))
         .unwrap_or(false)
-}
-
-fn message(text: &str, flags: u32) -> i32 {
-    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("Skyshot").as_ptr(), flags | MB_TOPMOST) }
 }
 
 /// Runs this exe again as administrator with the given arguments and waits for it.
@@ -169,37 +164,39 @@ pub fn install_elevated(asker: u32) -> i32 {
     0
 }
 
-/// Installs into Program Files and starts the installed copy. `fresh` is the Setup download:
-/// it also switches on starting with Windows. False when it did not happen.
+/// Asks Windows for permission and runs the administrator's part; the exit code of that part
+/// (0 when it worked), or None when permission was declined. (Called from the installer
+/// window's working thread.)
+pub fn install_admin() -> Option<u32> {
+    elevated(&format!("--install-elevated {}", std::process::id()), true)
+}
+
+/// Installs into Program Files and starts the installed copy, through the installer's window.
+/// `fresh` is the Setup download: starting with Windows is offered switched on unless an
+/// installed copy already has it off. False when it did not happen.
 pub fn install(fresh: bool) -> bool {
-    let Some(code) = elevated(&format!("--install-elevated {}", std::process::id()), true) else { return false };
-    if code != 0 {
-        message("Skyshot could not be installed into Program Files.", MB_OK | MB_ICONWARNING);
-        return false;
-    }
+    let had = program_dir().join("skyshot.exe").exists();
+    let offer = if fresh && !had { true } else { crate::autostart_on() };
+    let super::setupwin::Outcome::Installed { autostart } = super::setupwin::run(super::setupwin::Mode::Install, offer) else { return false };
     let dst = program_dir().join("skyshot.exe");
     // What an earlier per-user install left behind.
     let _ = std::fs::remove_file(user_shortcut());
     if old_dir().is_dir() {
         remove_dir_later(&old_dir());
     }
-    if fresh || crate::autostart_on() {
+    if autostart {
         crate::write_autostart(&dst);
+    } else {
+        crate::remove_run_entry();
     }
     crate::release_instance_lock();
     let _ = std::process::Command::new(&dst).spawn();
     true
 }
 
-/// Opened as "Skyshot-Setup.exe": ask, install, done.
+/// Opened as "Skyshot-Setup.exe": the installer's window, and that is all.
 pub fn run_setup() {
-    let ask = message(
-        "Install Skyshot on this PC?\n\nIt goes into Program Files, gets a Start menu entry and starts with Windows (you can switch that off in its tray panel). Windows will ask for permission.",
-        MB_OKCANCEL | MB_ICONINFORMATION,
-    );
-    if ask == IDOK && install(true) {
-        message("Skyshot is installed and running. Look for the feather in the tray, or press Print Screen.", MB_OK | MB_ICONINFORMATION);
-    }
+    install(true);
 }
 
 /// The administrator's part of removing (`--uninstall-elevated <pid of the asking process>`).
@@ -218,11 +215,7 @@ pub fn uninstall_elevated(asker: u32) -> i32 {
 /// Removes Skyshot from this PC after asking: the autostart entry, the Start menu entry, the
 /// settings and the program folder. Screenshots and recordings are left alone.
 pub fn uninstall() {
-    let ask = message(
-        "Remove Skyshot from this PC?\n\nYour screenshots and recordings stay where they are.",
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-    );
-    if ask != IDYES {
+    if !matches!(super::setupwin::run(super::setupwin::Mode::Remove, false), super::setupwin::Outcome::Remove) {
         return;
     }
     let in_program_files = exe_dir().map(|d| same(&d, &program_dir())).unwrap_or(false);

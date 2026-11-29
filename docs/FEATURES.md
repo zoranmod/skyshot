@@ -34,6 +34,7 @@ by hand.
 | Start with the system | own | yes | yes (Login Items) |
 | Overlay over every screen at once | own | yes | **no: the screen the mouse is on** |
 | Install / uninstall from the panel | own | yes | not needed (drag the app to Applications) |
+| Installer window in the app's own look (install, update, working, done, failed, remove; a "Start with Windows" switch) instead of message boxes: `src/win/setupwin.rs`, render with `--selftest-setup` | own | yes | not needed |
 | Text font | own | Segoe UI Variable | San Francisco |
 
 ## Rules
