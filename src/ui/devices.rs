@@ -21,8 +21,9 @@ const CARD_Y: f32 = 92.0;
 const CARD_H: f32 = 166.0;
 const FOOT_H: f32 = 56.0;
 const ROW_H: f32 = 36.0;
-/// How many computers the card has room for.
-const ROWS: usize = 4;
+/// How many computers the card has room for (under them, the switch).
+const ROWS: usize = 3;
+const SWITCH_Y: f32 = CARD_Y + CARD_H - 44.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -44,6 +45,8 @@ pub enum Item {
     Secondary,
     /// The × at the top right.
     Close,
+    /// The "Share copied text" switch.
+    ShareClip,
 }
 
 /// What the window shows at this moment.
@@ -55,6 +58,8 @@ pub struct View {
     pub sync: Sync,
     /// The digits typed so far on the Join page.
     pub typed: String,
+    /// "Share copied text" is on.
+    pub share_clip: bool,
     /// Why joining did not work, on the Join page.
     pub error: String,
     /// Where the moving part of the progress bar is, 0..1.
@@ -86,6 +91,7 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     match v.page {
         Page::Joining => vec![close],
         Page::Code => vec![close, primary],
+        Page::Main if v.sync.in_group => vec![close, primary, secondary, (Item::ShareClip, [P, SWITCH_Y, W - 2.0 * P, 44.0])],
         _ => vec![close, primary, secondary],
     }
 }
@@ -159,10 +165,27 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 if rows.len() == 1 {
                     let t = "No other computer yet: Add device, then type its code there";
-                    labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 4.0 + ROW_H + 30.0, Font::Small, muted()));
+                    labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 4.0 + ROW_H + 22.0, Font::Small, muted()));
                 } else if more > 0 {
                     let t = format!("and {more} more");
-                    labels.push((t.clone(), mid - tw(&t, Font::Small) / 2.0, CARD_Y + CARD_H - 20.0, Font::Small, muted()));
+                    labels.push((t.clone(), W - P - 14.0 - tw(&t, Font::Small), CARD_Y + 4.0 + ROWS as f32 * ROW_H - 2.0, Font::Small, faint()));
+                }
+                // What is shared: a switch under the list.
+                line(&mut pm, SWITCH_Y);
+                if v.hover == Some(Item::ShareClip) {
+                    fill_rrect(&mut pm, u(P + 4.0), u(SWITCH_Y + 4.0), (W - 2.0 * P - 8.0) * s, 36.0 * s, 7.0 * s, layer(), la(14));
+                }
+                labels.push(("Share copied text".into(), P + 12.0, SWITCH_Y + 5.0, Font::Body, soft()));
+                labels.push(("What you copy here can be pasted on the others".into(), P + 12.0, SWITCH_Y + 24.0, Font::Small, muted()));
+                let (sw, sh) = (36.0, 20.0);
+                let (sx, sy) = (W - P - 12.0 - sw, SWITCH_Y + (44.0 - sh) / 2.0);
+                if v.share_clip {
+                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
+                    fill_circle(&mut pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
+                } else {
+                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+                    stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
+                    fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
                 }
             }
             Page::Main => {
@@ -246,6 +269,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
                     labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
+                Item::ShareClip => {}
                 Item::Close => {
                     if hot {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(26));

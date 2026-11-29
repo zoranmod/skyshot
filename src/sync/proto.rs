@@ -165,7 +165,12 @@ pub enum Msg {
     /// The first message each way.
     Hello { name: String, version: String },
     Ping,
+    /// Text that was copied on the sending computer, with LF line ends.
+    Clip { text: String },
 }
+
+/// The longest copied text that is shared, in bytes.
+pub const CLIP_MAX: usize = 1 << 20;
 
 pub fn encode(m: &Msg) -> Vec<u8> {
     match m {
@@ -175,6 +180,11 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             out
         }
         Msg::Ping => vec![2u8],
+        Msg::Clip { text } => {
+            let mut out = vec![3u8];
+            out.extend_from_slice(text.as_bytes());
+            out
+        }
     }
 }
 
@@ -187,6 +197,7 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
             Some(Msg::Hello { name: s("name"), version: s("version") })
         }
         2 => Some(Msg::Ping),
+        3 if b.len() - 1 <= CLIP_MAX => Some(Msg::Clip { text: String::from_utf8_lossy(&b[1..]).into_owned() }),
         _ => None,
     }
 }

@@ -24,6 +24,8 @@ pub struct Config {
     pub keep_selection: bool,
     /// Ask where to save each file, instead of putting it straight into the chosen folder.
     pub ask_save: bool,
+    /// Copied text goes to the other computers of the group (Devices), and theirs comes here.
+    pub share_clip: bool,
     /// Look on GitHub for a newer version when Skyshot starts and once a day (on by default).
     pub check_updates: bool,
     /// The version the user put off with "Later": it is not offered again by itself.
@@ -62,6 +64,7 @@ impl Default for Config {
             toasts: true,
             keep_selection: false,
             ask_save: false,
+            share_clip: true,
             check_updates: true,
             skipped_version: String::new(),
             arrow_color: 0xff3b30,

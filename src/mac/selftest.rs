@@ -268,7 +268,7 @@ fn devices(path: &str, s: f32) {
         4 => (Page::Joining, "482915", ""),
         _ => (Page::Main, "", ""),
     };
-    let view = View { page, hover: None, sync, typed: typed.into(), error: error.into(), phase: 0.3 };
+    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, error: error.into(), phase: 0.3 };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);

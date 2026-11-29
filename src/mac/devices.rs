@@ -69,7 +69,7 @@ pub fn open() {
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Devices, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
-    let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), error: String::new(), phase: 0.0 };
+    let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, error: String::new(), phase: 0.0 };
     let mut w = Win { surface, bd, s, view, started: Instant::now() };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -112,6 +112,12 @@ enum Act {
 fn click(w: &mut Win, item: Item) -> Act {
     match (item, w.view.page) {
         (Item::Close, _) => return Act::Close,
+        // TODO (Mac): the switch is stored, but the Mac does not watch its clipboard yet.
+        (Item::ShareClip, _) => {
+            crate::config::update(|c| c.share_clip = !c.share_clip);
+            w.view.share_clip = crate::config::get().share_clip;
+            w.render();
+        }
         (Item::Primary, Page::Main) => {
             if sync::open_pairing().is_some() {
                 w.go(Page::Code);

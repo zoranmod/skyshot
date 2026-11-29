@@ -1,6 +1,7 @@
 //! Skyshot on Windows: the tray icon, the global hotkeys, and what they start.
 
 pub mod capture;
+pub mod clip;
 pub mod devices;
 pub mod files;
 pub mod flyout;
@@ -295,6 +296,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             scroll::finished(wp);
             0
         }
+        // Sharing copied text with the other computers (clip.rs).
+        clip::WM_CLIPBOARDUPDATE => {
+            clip::changed();
+            0
+        }
+        clip::WM_SYNC_CLIP => {
+            clip::deliver(wp);
+            0
+        }
         update::WM_UPDATE_FOUND => {
             update::found(wp);
             // (a test answers the window by itself)
@@ -449,6 +459,7 @@ pub fn run() {
 
             update::start();
             // Sharing between computers runs whenever this one is in a group.
+            clip::start(hwnd);
             if crate::sync::view().in_group {
                 crate::sync::start();
             }

@@ -1,9 +1,11 @@
 //! Skyshot devices: computers in a group that find each other on the local network and keep a
 //! sealed connection to each other. (The design, and why: docs/SYNC.md.)
 //!
-//! Phase 1: the group, joining it with a six-digit code, finding and connecting. Nothing is
-//! shared yet. Everything here is the same on every system; what a system gives is in its own
-//! `secret` module (keeping the group's key) and the window that shows all this.
+//! Phase 1: the group, joining it with a six-digit code, finding and connecting. Phase 2: text
+//! that is copied on one computer is on the clipboard of the others. Everything here is the
+//! same on every system; what a system gives is its own `secret` module (keeping the group's
+//! key), watching and setting its clipboard (it calls `send_text`, and gives `on_clip` the
+//! function that puts arrived text on the clipboard), and the window that shows all this.
 
 pub mod proto;
 
@@ -91,6 +93,12 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Announce at once instead of waiting for the next round.
 static ANNOUNCE_NOW: AtomicBool = AtomicBool::new(false);
+/// Puts a clip that arrived on this computer's clipboard (given by the system; it hands the
+/// text over to its main thread).
+static DELIVER: OnceLock<fn(String)> = OnceLock::new();
+/// The checksum of the last copied text that went out or came in: the same text again (the
+/// clipboard change that putting a clip there causes, above all) is not sent back.
+static LAST_CLIP: Mutex<[u8; 32]> = Mutex::new([0u8; 32]);
 
 /// `SKYSHOT_LOG=file` appends what sharing did.
 pub fn log(line: &str) {
@@ -520,6 +528,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
                 drop(i);
                 log(&format!("{} is {name} (Skyshot {version})", hex(&them)));
             }
+            Some(Msg::Clip { text }) => received(text, &them),
             Some(Msg::Ping) | None => {}
         }
     };
@@ -552,6 +561,67 @@ fn pinger(gen: u64) {
                 }
             }
         }
+    }
+}
+
+// ---- copied text ----
+
+/// Gives the function that puts a clip that arrived on this computer's clipboard.
+pub fn on_clip(f: fn(String)) {
+    let _ = DELIVER.set(f);
+}
+
+/// Text travels with LF line ends; each system puts its own back when it sets its clipboard.
+fn lf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn digest(text: &str) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes()).into()
+}
+
+/// This computer's clipboard became this text: it goes to the other computers of the group.
+/// False when it did not go (not in a group, too long, or the very text that just came in).
+pub fn send_text(text: &str) -> bool {
+    if !RUNNING.load(Ordering::SeqCst) || lock().group.is_none() {
+        return false;
+    }
+    let t = lf(text);
+    if t.trim().is_empty() || t.len() > CLIP_MAX {
+        return false;
+    }
+    let d = digest(&t);
+    {
+        let mut last = LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == d {
+            return false;
+        }
+        *last = d;
+    }
+    let conns: Vec<Arc<Mutex<Conn>>> = lock().conns.values().cloned().collect();
+    let msg = Msg::Clip { text: t };
+    for c in &conns {
+        if send_to(c, &msg).is_err() {
+            if let Ok(c) = c.lock() {
+                let _ = c.stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+    log(&format!("copied text sent to {} computer(s)", conns.len()));
+    true
+}
+
+/// Copied text came from another computer (on that connection's thread).
+fn received(text: String, from: &Id) {
+    let t = lf(&text);
+    if t.is_empty() {
+        return;
+    }
+    *LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = digest(&t);
+    log(&format!("copied text came from {} ({} bytes)", hex(from), t.len()));
+    if let Some(f) = DELIVER.get() {
+        f(t);
     }
 }
 
@@ -688,6 +758,17 @@ pub fn test_main() {
         i.name = n;
         persist(&i);
     }
+    // (a file stands in for the clipboard: what arrives is appended to it)
+    if std::env::var_os("SKYSHOT_SYNC_CLIP").is_some() {
+        on_clip(|t| {
+            if let Some(f) = std::env::var_os("SKYSHOT_SYNC_CLIP") {
+                if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+                    let _ = writeln!(out, "{t}");
+                }
+            }
+        });
+    }
+    let mut to_send = std::env::var("SKYSHOT_SYNC_TEXT").ok();
     if !start() {
         log("could not start");
         return;
@@ -714,6 +795,13 @@ pub fn test_main() {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(secs) {
         std::thread::sleep(Duration::from_millis(500));
+        // (the text to send goes once another computer is connected)
+        if to_send.is_some() && !lock().conns.is_empty() {
+            std::thread::sleep(Duration::from_millis(300));
+            let t = to_send.take().unwrap();
+            log(&format!("sending copied text: {}", send_text(&t)));
+            log(&format!("the same again: {}", send_text(&t)));
+        }
         if role == "host" && lock().pairing.is_none() {
             if let Some(c) = codes.pop() {
                 open_pairing_with(&c);

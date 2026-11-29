@@ -98,7 +98,7 @@ pub fn open() {
         });
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Devices").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
-        let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), error: String::new(), phase: 0.0 };
+        let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, error: String::new(), phase: 0.0 };
         let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -154,6 +154,11 @@ enum Act {
 fn click(w: &mut Win, item: Item) -> Act {
     match (item, w.view.page) {
         (Item::Close, _) => return Act::Close,
+        (Item::ShareClip, _) => {
+            crate::config::update(|c| c.share_clip = !c.share_clip);
+            w.view.share_clip = crate::config::get().share_clip;
+            w.render();
+        }
         (Item::Primary, Page::Main) => {
             if sync::open_pairing().is_some() {
                 w.go(Page::Code);
@@ -332,7 +337,7 @@ pub fn selftest(path: &str) {
         4 => (Page::Joining, "482915", ""),
         _ => (Page::Main, "", ""),
     };
-    let view = View { page, hover: None, sync, typed: typed.into(), error: error.into(), phase: 0.3 };
+    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, error: error.into(), phase: 0.3 };
     unsafe {
         let s = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0;
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
