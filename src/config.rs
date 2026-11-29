@@ -26,6 +26,8 @@ pub struct Config {
     pub ask_save: bool,
     /// Copied text goes to the other computers of the group (Devices), and theirs comes here.
     pub share_clip: bool,
+    /// Screenshots Skyshot copies go to the other computers of the group, and theirs come here.
+    pub share_pictures: bool,
     /// Look on GitHub for a newer version when Skyshot starts and once a day (on by default).
     pub check_updates: bool,
     /// The version the user put off with "Later": it is not offered again by itself.
@@ -91,6 +93,7 @@ impl Default for Config {
             keep_selection: false,
             ask_save: false,
             share_clip: true,
+            share_pictures: true,
             check_updates: true,
             skipped_version: String::new(),
             arrow_color: 0xff3b30,

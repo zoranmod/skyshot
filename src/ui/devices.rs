@@ -11,19 +11,21 @@ use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
 
 // Design units (multiplied by the display scaling).
 pub const W: f32 = 420.0;
-pub const H: f32 = 330.0;
+pub const H: f32 = 364.0;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 /// The part at the top by which the window is moved.
 pub const HEAD: f32 = 84.0;
 const P: f32 = 20.0;
 const CARD_Y: f32 = 92.0;
-const CARD_H: f32 = 166.0;
+const CARD_H: f32 = 200.0;
 const FOOT_H: f32 = 56.0;
 const ROW_H: f32 = 36.0;
 /// How many computers the card has room for (under them, the switch).
 const ROWS: usize = 3;
-const SWITCH_Y: f32 = CARD_Y + CARD_H - 44.0;
+/// The two switches under the list: copied text, copied screenshots.
+const SWITCH_Y: f32 = CARD_Y + CARD_H - 88.0;
+const SWITCH_H: f32 = 44.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -47,6 +49,8 @@ pub enum Item {
     Close,
     /// The "Share copied text" switch.
     ShareClip,
+    /// The "Share copied screenshots" switch.
+    SharePictures,
 }
 
 /// What the window shows at this moment.
@@ -60,6 +64,8 @@ pub struct View {
     pub typed: String,
     /// "Share copied text" is on.
     pub share_clip: bool,
+    /// "Share copied screenshots" is on.
+    pub share_pictures: bool,
     /// Why copied text cannot go from this computer yet (on a Mac: macOS has not allowed
     /// reading what is copied); shown under the switch in place of its description.
     pub clip_note: Option<String>,
@@ -94,7 +100,7 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     match v.page {
         Page::Joining => vec![close],
         Page::Code => vec![close, primary],
-        Page::Main if v.sync.in_group => vec![close, primary, secondary, (Item::ShareClip, [P, SWITCH_Y, W - 2.0 * P, 44.0])],
+        Page::Main if v.sync.in_group => vec![close, primary, secondary, (Item::ShareClip, [P, SWITCH_Y, W - 2.0 * P, SWITCH_H]), (Item::SharePictures, [P, SWITCH_Y + SWITCH_H, W - 2.0 * P, SWITCH_H])],
         _ => vec![close, primary, secondary],
     }
 }
@@ -152,8 +158,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 // This computer first, then the others: a dot says whether each is connected.
                 let mut rows: Vec<(String, bool, bool)> = vec![(v.sync.name.clone(), true, true)];
                 rows.extend(v.sync.peers.iter().map(|p| (p.name.clone(), p.connected, false)));
-                let more = rows.len().saturating_sub(ROWS);
-                for (n, (name, on, me)) in rows.iter().take(ROWS).enumerate() {
+                // (more than fit: the last row says how many more there are)
+                let shown = if rows.len() > ROWS { ROWS - 1 } else { rows.len() };
+                let more = rows.len() - shown;
+                for (n, (name, on, me)) in rows.iter().take(shown).enumerate() {
                     let y = CARD_Y + 4.0 + n as f32 * ROW_H;
                     if n > 0 {
                         line(&mut pm, y);
@@ -171,27 +179,37 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 4.0 + ROW_H + 22.0, Font::Small, muted()));
                 } else if more > 0 {
                     let t = format!("and {more} more");
-                    labels.push((t.clone(), W - P - 14.0 - tw(&t, Font::Small), CARD_Y + 4.0 + ROWS as f32 * ROW_H - 2.0, Font::Small, faint()));
+                    let y = CARD_Y + 4.0 + shown as f32 * ROW_H;
+                    line(&mut pm, y);
+                    labels.push((t.clone(), P + 44.0, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, muted()));
                 }
-                // What is shared: a switch under the list.
-                line(&mut pm, SWITCH_Y);
-                if v.hover == Some(Item::ShareClip) {
-                    fill_rrect(&mut pm, u(P + 4.0), u(SWITCH_Y + 4.0), (W - 2.0 * P - 8.0) * s, 36.0 * s, 7.0 * s, layer(), la(14));
-                }
-                labels.push(("Share copied text".into(), P + 12.0, SWITCH_Y + 5.0, Font::Body, soft()));
-                match (&v.clip_note, v.share_clip) {
-                    (Some(n), true) => labels.push((n.clone(), P + 12.0, SWITCH_Y + 24.0, Font::Small, RED)),
-                    _ => labels.push(("What you copy here can be pasted on the others".into(), P + 12.0, SWITCH_Y + 24.0, Font::Small, muted())),
-                }
-                let (sw, sh) = (36.0, 20.0);
-                let (sx, sy) = (W - P - 12.0 - sw, SWITCH_Y + (44.0 - sh) / 2.0);
-                if v.share_clip {
-                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
-                    fill_circle(&mut pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
-                } else {
-                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
-                    stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
-                    fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
+                // What is shared: two switches under the list.
+                let text_line = match (&v.clip_note, v.share_clip) {
+                    (Some(n), true) => (n.clone(), RED),
+                    _ => ("What you copy here can be pasted on the others".to_string(), muted()),
+                };
+                let rows = [
+                    (Item::ShareClip, "Share copied text", text_line, v.share_clip),
+                    (Item::SharePictures, "Share copied screenshots", ("Screenshots you copy go to the others too".to_string(), muted()), v.share_pictures),
+                ];
+                for (k, (item, title, (sub, sub_rgb), on)) in rows.into_iter().enumerate() {
+                    let y = SWITCH_Y + k as f32 * SWITCH_H;
+                    line(&mut pm, y);
+                    if v.hover == Some(item) {
+                        fill_rrect(&mut pm, u(P + 4.0), u(y + 4.0), (W - 2.0 * P - 8.0) * s, (SWITCH_H - 8.0) * s, 7.0 * s, layer(), la(14));
+                    }
+                    labels.push((title.into(), P + 12.0, y + 5.0, Font::Body, soft()));
+                    labels.push((sub, P + 12.0, y + 24.0, Font::Small, sub_rgb));
+                    let (sw, sh) = (36.0, 20.0);
+                    let (sx, sy) = (W - P - 12.0 - sw, y + (SWITCH_H - sh) / 2.0);
+                    if on {
+                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
+                        fill_circle(&mut pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
+                    } else {
+                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+                        stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
+                        fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
+                    }
                 }
             }
             Page::Main => {
@@ -275,7 +293,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
                     labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
-                Item::ShareClip => {}
+                Item::ShareClip | Item::SharePictures => {}
                 Item::Close => {
                     if hot {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(26));

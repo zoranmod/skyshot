@@ -79,7 +79,7 @@ Redoslijed koji preporučujem (Mac sesija, 29. 11.):
 1. **OCR**: označiš dio ekrana, tekst ide u međuspremnik (oba sistema imaju ugrađeno
    prepoznavanje teksta).
 2. **Pin**: screenshot pluta iznad prozora dok radiš.
-3. **Slike između računara** (faza 3 iz docs/SYNC.md): screenshot s PC-a odmah stigne na Mac.
+3. ~~Slike između računara~~: urađeno (kopirani screenshotovi, poseban prekidač). Snimljeni fajlovi i PDF se neće dijeliti (Zoranova odluka, 29. 11.).
 4. **Rezanje videa**: odrezati početak i kraj prije spremanja.
 5. **Automatsko zamućivanje** mailova, brojeva i sličnog teksta jednim klikom.
 

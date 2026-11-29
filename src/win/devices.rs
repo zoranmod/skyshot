@@ -100,7 +100,7 @@ pub fn open() {
         });
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Devices").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
-        let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, clip_note: None, error: String::new(), phase: 0.0 };
+        let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0 };
         let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -163,6 +163,12 @@ fn click(w: &mut Win, item: Item) -> Act {
         (Item::ShareClip, _) => {
             crate::config::update(|c| c.share_clip = !c.share_clip);
             w.view.share_clip = crate::config::get().share_clip;
+            w.render();
+        }
+        (Item::SharePictures, _) => {
+            crate::config::update(|c| c.share_pictures = !c.share_pictures);
+            w.view.share_pictures = crate::config::get().share_pictures;
+            sync::take_pictures(w.view.share_pictures);
             w.render();
         }
         (Item::Primary, Page::Main) => {
@@ -343,7 +349,7 @@ pub fn selftest(path: &str) {
         4 => (Page::Joining, "482915", ""),
         _ => (Page::Main, "", ""),
     };
-    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, clip_note: None, error: error.into(), phase: 0.3 };
+    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: None, error: error.into(), phase: 0.3 };
     unsafe {
         let s = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0;
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);

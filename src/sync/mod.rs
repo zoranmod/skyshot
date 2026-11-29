@@ -120,6 +120,14 @@ enum Out {
 /// Puts a screenshot that arrived on this computer's clipboard (given by the system, as for
 /// text: it hands the PNG over to its main thread).
 static DELIVER_PICTURE: OnceLock<fn(Vec<u8>)> = OnceLock::new();
+/// Whether screenshots that come are taken ("Share copied screenshots"; the system says).
+static TAKE_PICTURES: AtomicBool = AtomicBool::new(true);
+
+/// The system tells whether "Share copied screenshots" is on (at the start and when it changes).
+pub fn take_pictures(on: bool) {
+    TAKE_PICTURES.store(on, Ordering::SeqCst);
+}
+
 /// The checksum of the last screenshot that came in, and when (see LAST_CLIP).
 static LAST_PICTURE: Mutex<Option<([u8; 32], Instant)>> = Mutex::new(None);
 /// When each address was last answered directly (at most once a second each).
@@ -782,6 +790,10 @@ fn digest_bytes(b: &[u8]) -> [u8; 32] {
 /// (on a connection's thread) A screenshot came from another computer: into the history, and
 /// onto the clipboard.
 fn received_picture(png: Vec<u8>, from: &Id) {
+    if !TAKE_PICTURES.load(Ordering::SeqCst) {
+        log("a screenshot came, and is not taken (Share copied screenshots is off)");
+        return;
+    }
     let Some(img) = crate::output::decode_png(&png) else {
         log("a picture came that is not one");
         return;

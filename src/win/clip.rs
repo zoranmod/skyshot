@@ -38,6 +38,7 @@ pub fn start(tray: HWND) {
     }
     sync::on_clip(arrived);
     sync::on_picture(arrived_picture);
+    sync::take_pictures(config::get().share_pictures);
 }
 
 /// (on a connection's thread) Hands the screenshot to the main thread.
@@ -51,7 +52,7 @@ fn arrived_picture(png: Vec<u8>) {
 /// (main thread) A screenshot that came in goes on the clipboard, as a picture and as a PNG.
 pub fn deliver_picture() {
     let Some(png) = PICTURE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    if !config::get().share_clip || !sync::active() {
+    if !config::get().share_pictures || !sync::active() {
         return;
     }
     if let Some(img) = crate::output::decode_png(&png) {
@@ -63,7 +64,7 @@ pub fn deliver_picture() {
 
 /// A screenshot Skyshot copied here: to the other computers too, when sharing is on.
 pub fn share_picture(png: Vec<u8>) {
-    if config::get().share_clip && sync::active() {
+    if config::get().share_pictures && sync::active() {
         sync::send_picture(png);
     }
 }

@@ -417,7 +417,7 @@ fn perform(hwnd: HWND, act: Action) {
                 }
                 // (into the clipboard history too, and to the other computers when sharing is
                 // on: packed on a thread of its own)
-                let share = config::get().share_clip && crate::sync::active();
+                let share = config::get().share_pictures && crate::sync::active();
                 std::thread::spawn(move || {
                     if let Some(png) = output::encode_png(&img) {
                         crate::history::add_image(&img, &png, None);

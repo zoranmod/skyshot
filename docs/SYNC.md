@@ -200,6 +200,12 @@ trying it between his real computers. Nothing is released before that.
 - Unit tests for the shared parts: frames, a wrong key, a wrong code, echo, the name rule.
 - Windows with Mac for real can only be tried by the owner; say so in every report.
 
+## Owner's decision on phase 3 (29 Nov 2026)
+
+Only screenshots that Skyshot copies travel (clipboard and history), behind their own switch
+"Share copied screenshots". Saved files (PNG, PDF, recordings in the folders) are not shared and
+will not be built; the catch-up of missed files goes with them.
+
 ## Not in this design
 
 - Sharing across the internet (needs a server; the owner does not want one for now).
