@@ -13,18 +13,43 @@ use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_Videos, SHGetKnownFolderPath};
 
 pub fn copy_to_clipboard(owner: HWND, img: &Image) -> bool {
-    unsafe {
+    copy_with_png(owner, img, None)
+}
+
+/// A block of memory for the clipboard holding these bytes.
+unsafe fn global(bytes: &[u8]) -> windows_sys::Win32::Foundation::HGLOBAL {
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    if hmem.is_null() {
+        return null_mut();
+    }
+    let p = GlobalLock(hmem) as *mut u8;
+    if p.is_null() {
+        GlobalFree(hmem);
+        return null_mut();
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    GlobalUnlock(hmem);
+    hmem
+}
+
+/// The picture as a plain bitmap for the clipboard (what every program can paste); null when
+/// it is too large for one.
+unsafe fn dib(img: &Image) -> windows_sys::Win32::Foundation::HGLOBAL {
         let (w, h) = (img.w as usize, img.h as usize);
         let stride = (w * 3 + 3) & !3;
+        // (the bitmap's own size field is 32 bits)
+        if stride.saturating_mul(h) > 3_500_000_000 {
+            return null_mut();
+        }
         let size = size_of::<BITMAPINFOHEADER>() + stride * h;
         let hmem = GlobalAlloc(GMEM_MOVEABLE, size);
         if hmem.is_null() {
-            return false;
+            return null_mut();
         }
         let p = GlobalLock(hmem) as *mut u8;
         if p.is_null() {
             GlobalFree(hmem);
-            return false;
+            return null_mut();
         }
         let mut hdr: BITMAPINFOHEADER = zeroed();
         hdr.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -43,17 +68,42 @@ pub fn copy_to_clipboard(owner: HWND, img: &Image) -> bool {
             }
         }
         GlobalUnlock(hmem);
+        hmem
+}
 
-        if OpenClipboard(owner) == 0 {
-            GlobalFree(hmem);
+/// Puts the picture on the clipboard as a bitmap and, when given, as the PNG already packed
+/// from it (programs that understand PNG take that, and a very tall page that is too large for
+/// a bitmap is still there for them).
+pub fn copy_with_png(owner: HWND, img: &Image, png: Option<&[u8]>) -> bool {
+    unsafe {
+        let bitmap = dib(img);
+        let packed = png.map(|p| global(p)).unwrap_or(null_mut());
+        if (bitmap.is_null() && packed.is_null()) || OpenClipboard(owner) == 0 {
+            for m in [bitmap, packed] {
+                if !m.is_null() {
+                    GlobalFree(m);
+                }
+            }
             return false;
         }
         EmptyClipboard();
-        let ok = !SetClipboardData(8 /* CF_DIB */, hmem).is_null();
-        CloseClipboard();
-        if !ok {
-            GlobalFree(hmem);
+        let mut ok = false;
+        if !bitmap.is_null() {
+            if SetClipboardData(8 /* CF_DIB */, bitmap).is_null() {
+                GlobalFree(bitmap);
+            } else {
+                ok = true;
+            }
         }
+        if !packed.is_null() {
+            let name: Vec<u16> = "PNG\0".encode_utf16().collect();
+            if SetClipboardData(RegisterClipboardFormatW(name.as_ptr()), packed).is_null() {
+                GlobalFree(packed);
+            } else {
+                ok = true;
+            }
+        }
+        CloseClipboard();
         ok
     }
 }

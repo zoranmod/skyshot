@@ -114,8 +114,9 @@ moved without being rewritten:
   Carbon hotkeys). `mac/bundle.sh` builds `target/Skyshot.app`.
 
 Check both halves from the Mac: `cargo build` and `cargo check --target x86_64-pc-windows-msvc`.
-The Windows half has only been type-checked since the split: run its `--selftest` renders and try
-it on Windows before merging.
+The Windows half was built and tried on Windows after the split (29 Nov 2026): its renders are
+the same as 1.1.0 in all three themes, capture, tools, copy, recording and GIF work, and the
+scrolling capture now uses the same shared matching as the Mac. The installer was not run.
 
 Renders that need no permission and show nobody's screen (a made-up desktop behind them):
 `skyshot --selftest f.png`, `--selftest-menu`, `--selftest-note`, `--selftest-pill`.

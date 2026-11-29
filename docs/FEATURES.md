@@ -24,9 +24,11 @@ by hand.
 | Record MP4, with pause | own | yes | yes |
 | Record GIF | own | yes | yes (one pixel to the point) |
 | Scrolling capture | own loop, shared matching | yes | yes |
-| Scrolling capture copes with sidebars, window edges and a bottom bar that stay in place (`shift_bands`, `still_bottom`), takes two thirds of the area per step, packs the PNG once (about 30,000 px of page in 7 to 8 s) | shared matching, own loop | **no: still uses `shift`, a third per step** | yes |
-| Scrolling capture shows a sidebar that stays in place once, at the top, not down the whole picture | own | **no** | yes |
-| Scrolling capture height limit | own | 30,000 px | 60,000 points (120,000 px on a Retina screen); a note says when it was reached |
+| Scrolling capture copes with sidebars, window edges and a bottom bar that stay in place (`shift_bands`, `still_bottom`), takes two thirds of the area per step, packs the PNG once (about 30,000 px of page in 7 to 8 s) | shared matching, own loop | yes (about 37,000 px of page in 15 s, 0.25 s per step) | yes |
+| Scrolling capture shows a sidebar that stays in place once, at the top, not down the whole picture (`still_sides`, `paint_sides`; `clear_sides` is both) | shared | yes | yes |
+| Scrolling capture: a sidebar that scrolls with the page before it sticks, or is pushed up at the end of the page (Wikipedia's contents list), does not show a piece of itself a second time (`clear_leaving_side`, and the loop also clears the rows of the step before) | shared helper, own loop | yes | **no: the loop in `src/mac/scroll.rs` does not do this yet (see `src/win/scroll.rs`)** |
+| Scrolling capture puts the packed PNG on the clipboard beside the bitmap | own | yes | check: the Mac packs the PNG once as well |
+| Scrolling capture height limit | own | 60,000 px at 100 % scaling, more with display scaling (and at most 600 MB of picture); a note says when it was reached | 60,000 points (120,000 px on a Retina screen); a note says when it was reached |
 | Capture the cursor in screenshots | own | yes | **not checked** |
 | Start with the system | own | yes | yes (Login Items) |
 | Overlay over every screen at once | own | yes | **no: the screen the mouse is on** |
