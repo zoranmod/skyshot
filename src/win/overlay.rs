@@ -466,7 +466,15 @@ impl Host {
             let res = match msg {
                 WM_ERASEBKGND => (Some(1), Action::None),
                 WM_PAINT => {
+                    let t0 = std::time::Instant::now();
                     self.ov.update_frame(self.frame());
+                    // (`SKYSHOT_BENCH=file`: how long each frame took to draw)
+                    if let Some(f) = crate::test_env("SKYSHOT_BENCH") {
+                        use std::io::Write;
+                        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+                            let _ = writeln!(out, "frame {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
                     let mut ps: PAINTSTRUCT = zeroed();
                     let hdc = BeginPaint(self.hwnd, &mut ps);
                     let r = ps.rcPaint;

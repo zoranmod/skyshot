@@ -12,6 +12,7 @@ by hand.
 | Feature | Where the code is | Windows | Mac |
 |---|---|---|---|
 | Overlay: selection, frame, size label, window under the mouse | shared | yes | yes |
+| Guide lines: dashed lines across the whole screen through the pointer while an area is chosen (before a selection, and while one is dragged), with a gap around the pointer (`Overlay::guides`, `config.guides`, on; its switch goes into Settings) | shared | yes (a frame takes about 3 ms at 2560 x 1440) | built (shared code), not tried; watch the frame time on a Retina screen, the whole screen is redrawn while the lines move |
 | Marks: arrow, rectangle, text, steps, blur; size and colours | shared | yes | yes |
 | Toolbar, palette, right-click menu | shared | yes | yes |
 | Panel behind the tray / menu bar icon | shared drawing, own window | yes | yes |

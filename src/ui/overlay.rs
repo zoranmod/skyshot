@@ -333,7 +333,7 @@ impl Overlay {
         self.mouse = (x, y);
         self.moved(x, y);
         // With no button down, nothing changes until the mouse reaches something new.
-        if !matches!(self.drag, Drag::None) || self.palette || self.hover_key() != self.prev_key {
+        if !matches!(self.drag, Drag::None) || self.palette || self.hover_key() != self.prev_key || self.guides() {
             self.refresh();
         }
     }
@@ -475,6 +475,12 @@ impl Overlay {
         }
     }
 
+
+    /// Whether the guide lines show: dashed lines across the whole screen through the pointer,
+    /// while an area is being chosen (before there is a selection, and while one is dragged).
+    pub fn guides(&self) -> bool {
+        self.menu.is_none() && !self.palette && (self.sel.is_none() || matches!(self.drag, Drag::New { .. })) && crate::config::get().guides
+    }
 
     pub fn bounds(&self) -> R {
         R { l: 0, t: 0, r: self.shot.w, b: self.shot.h }
@@ -1194,6 +1200,10 @@ impl Overlay {
                 None => r,
             });
         };
+        // (the guide lines cross the whole screen)
+        if self.guides() {
+            add(self.bounds(), 0);
+        }
         if let Some(s) = self.sel {
             add(s, self.px(130.0)); // handles, and the size label beside it
         } else if let Some(hv) = self.hover_win() {
@@ -1234,6 +1244,29 @@ impl Overlay {
         self.inval.take()
     }
 
+
+    /// Dashed lines across the screen through the pointer, with a gap around it so that the
+    /// pointer itself stays clear: light dashes on a dark line, to show on any background.
+    fn draw_guides(&self, pm: &mut PixmapMut) {
+        let (mx, my) = self.mouse;
+        let (w, h) = (self.shot.w as f32, self.shot.h as f32);
+        let (x, y) = (mx as f32 + 0.5, my as f32 + 0.5);
+        let gap = self.px(14.0) as f32;
+        let mut pb = tiny_skia::PathBuilder::new();
+        for (a, b) in [((0.0, y), (x - gap, y)), ((x + gap, y), (w, y)), ((x, 0.0), (x, y - gap)), ((x, y + gap), (x, h))] {
+            if (a.0 - b.0).abs() + (a.1 - b.1).abs() > 1.0 {
+                pb.move_to(a.0, a.1);
+                pb.line_to(b.0, b.1);
+            }
+        }
+        let Some(path) = pb.finish() else { return };
+        let sc = self.scale.max(1.0);
+        let under = tiny_skia::Stroke { width: 1.0 * sc, ..Default::default() };
+        pm.stroke_path(&path, &paint(0x000000, 90), &under, tiny_skia::Transform::identity(), None);
+        let dash = tiny_skia::StrokeDash::new(vec![5.0 * sc, 4.0 * sc], 0.0);
+        let over = tiny_skia::Stroke { width: 1.0 * sc, dash, ..Default::default() };
+        pm.stroke_path(&path, &paint(0xffffff, 200), &over, tiny_skia::Transform::identity(), None);
+    }
 
     /// What was drawn at the last paint together with what is to be drawn now.
     pub fn dirty(&self) -> Option<R> {
@@ -1315,6 +1348,9 @@ impl Overlay {
                     let (tx, ty) = self.pill(&mut pm, hint, (wr.l + wr.r) / 2 - pw / 2, wr.t + self.px(16.0));
                     labels.push((hint.to_string(), tx, ty, Font::Small, ink()));
                 }
+            }
+            if self.guides() {
+                self.draw_guides(&mut pm);
             }
             if let Some(b) = &self.cur_blur {
                 let (l, t, r, bt) = (b.l as f32, b.t as f32, b.r as f32, b.b as f32);

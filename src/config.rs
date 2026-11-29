@@ -28,6 +28,8 @@ pub struct Config {
     pub share_clip: bool,
     /// Screenshots Skyshot copies go to the other computers of the group, and theirs come here.
     pub share_pictures: bool,
+    /// Dashed guide lines through the pointer while an area is chosen.
+    pub guides: bool,
     /// Look on GitHub for a newer version when Skyshot starts and once a day (on by default).
     pub check_updates: bool,
     /// The version the user put off with "Later": it is not offered again by itself.
@@ -94,6 +96,7 @@ impl Default for Config {
             ask_save: false,
             share_clip: true,
             share_pictures: true,
+            guides: true,
             check_updates: true,
             skipped_version: String::new(),
             arrow_color: 0xff3b30,
