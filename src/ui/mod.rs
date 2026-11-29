@@ -5,6 +5,7 @@ pub mod note;
 pub mod overlay;
 pub mod panel;
 pub mod recpill;
+pub mod setup;
 pub mod stitch;
 
 /// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac.
