@@ -14,10 +14,14 @@ use objc2_foundation::NSPoint;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const MAX_HEIGHT: usize = 30_000;
-const MAX_STEPS: usize = 120;
+/// The tallest picture, in points (a Retina screen has two pixels to the point): about sixty
+/// screens of page.
+const MAX_HEIGHT: f64 = 60_000.0;
+const MAX_STEPS: usize = 400;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether the last capture ended at the height limit instead of at the end of the page.
+static CUT: AtomicBool = AtomicBool::new(false);
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
@@ -76,7 +80,9 @@ pub fn finished(ptr: usize) {
     let written = std::fs::write(&path, &png).is_ok();
     super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
     if written {
-        crate::notify("Page saved and copied", &path.to_string_lossy());
+        // (a page taller than the limit is cut there: say so, or it looks like a fault)
+        let title = if CUT.swap(false, Ordering::SeqCst) { "Saved up to the height limit" } else { "Page saved and copied" };
+        crate::notify(title, &path.to_string_lossy());
     } else {
         crate::notify("Skyshot", "The page was copied, but could not be saved.");
     }
@@ -243,7 +249,13 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
     let gap = (18.0 * scale) as usize;
 
     for i in 0..MAX_STEPS {
-        if esc_down() || out.len() / row >= MAX_HEIGHT {
+        if esc_down() {
+            super::log("scroll: stopped by Esc");
+            break;
+        }
+        if out.len() / row >= (MAX_HEIGHT * scale) as usize {
+            super::log("scroll: stopped at the height limit");
+            CUT.store(true, Ordering::SeqCst);
             break;
         }
         let t_step = std::time::Instant::now();

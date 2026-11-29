@@ -26,6 +26,7 @@ by hand.
 | Scrolling capture | own loop, shared matching | yes | yes |
 | Scrolling capture copes with sidebars, window edges and a bottom bar that stay in place (`shift_bands`, `still_bottom`), takes two thirds of the area per step, packs the PNG once (about 30,000 px of page in 7 to 8 s) | shared matching, own loop | **no: still uses `shift`, a third per step** | yes |
 | Scrolling capture shows a sidebar that stays in place once, at the top, not down the whole picture | own | **no** | yes |
+| Scrolling capture height limit | own | 30,000 px | 60,000 points (120,000 px on a Retina screen); a note says when it was reached |
 | Capture the cursor in screenshots | own | yes | **not checked** |
 | Start with the system | own | yes | yes (Login Items) |
 | Overlay over every screen at once | own | yes | **no: the screen the mouse is on** |
