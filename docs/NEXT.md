@@ -42,7 +42,19 @@ Mac:
 - poruka "Saved part of the page" (treba stranica koja se mijenja dok se skrola)
 
 Windows:
-- (Windows sesija dopisuje)
+- prečica Win+Alt+V pritisnuta rukom, Clear all klikom, i Ctrl+V odmah poslije odabira stavke
+  (fokus se vraća prozoru u kojem ste bili)
+- klik mišem na PDF dugme (Ctrl+P je isproban), i PDF uz uključen "Ask where to save each file"
+- snimak (MP4 i GIF) uz "Ask where to save each file" poslije ispravki iz pregleda koda: OK,
+  Cancel, drugo ime, drugi disk
+- kopiranje iz upravitelja lozinki (npr. Bitwarden, 1Password): ne smije otići na Mac ni u
+  istoriju
+- Devices na računaru koji ga nikad nije otvarao: Windows vatrozid pita jednom (dozvoliti za
+  privatne mreže); Leave group pa ponovno pridruživanje
+- instalacija na računaru bez Skyshota, i uklanjanje (Uninstall u panelu i u Windows
+  Settings) s novim prozorom
+- dva monitora s različitim skaliranjem (npr. 100 % i 150 %): panel, overlay, prozori
+- ažuriranje 1.4.0 → 1.5.0 kad izađe (prvi pravi prelaz preko većih izmjena)
 
 ## Distribucija i potpis
 
@@ -88,4 +100,40 @@ Redoslijed koji preporučujem (Mac sesija, 29. 11.):
 
 ## Windows
 
-(Windows sesija dopisuje: šta zna o stanju, neisprobanom i sljedećim koracima na Windowsu.)
+Stanje (Windows sesija, 29. 11.): sve s grane `macos` radi na Windowsu i instalirano je na
+Zoranovom PC-u. Isprobano automatski: pridruživanje i pogrešan kod, dva pridruživanja istim
+kodom u isto vrijeme, 40 praznih veza i okvir od 2 GB, kopiranje teksta s čćžšđ i bez
+vraćanja nazad, ažuriranje s lažnim izdanjem (dobar fajl, pogrešna verzija, pogrešan otisak,
+zaključan fajl), istorija koja se osvježava dok je otvorena. Isprobano s Zoranom: PC ↔ Mac
+veza i kopiranje u oba smjera, pravo ažuriranje 1.3.0 → 1.4.0.
+
+Iz pregleda koda (Codex) na Windowsu je ostalo otvoreno:
+- tačka 19: Windows overlay vraća pogrešno dug pristup memoriji prozora (rizik teoretski,
+  nijedan postojeći put ga ne koristi; veća promjena koda)
+- tačka 25 na Windowsu: kod skrolajućeg snimka nema poruke "Saved part of the page" kad se
+  stane jer se stranica nije dala poravnati (Mac je ima); mala izmjena, uraditi prije 1.5.0
+- tačka 11: kad se tekst kopira na dva računara u istom trenutku, mogu završiti s različitim
+  sadržajem (nema dogovorenog redoslijeda); prihvaćeno ograničenje
+- tačka 16 djelimično: instalater zaustavlja pokrenuti Skyshot silom; ako baš tada snima,
+  snimak se gubi (ažuriranje se ne nudi dok snimanje traje, pa je rijetko)
+
+Potpis i distribucija na Windowsu (prijedlog):
+- **Plavo upozorenje "Windows protected your PC"** nestaje samo s potpisanim programom. Dva
+  puta: certifikat za potpisivanje koda (godišnja pretplata kod izdavača certifikata), ili
+  Microsoftova usluga za potpisivanje (mjesečna pretplata). Cijene i uslove provjeriti na dan
+  odluke; potpisivanje se može ugraditi u GitHub izgradnju, pa se ništa ne radi ručno.
+- **Microsoft Store**: prima i obične programe s vlastitim instalaterom (.exe), a Store ih
+  sam potpisuje, pa i to rješava upozorenje za one koji instaliraju iz Storea. Treba nalog
+  Microsoft Partner Center. Uslov: instalater mora moći raditi bez pitanja (tihi način), što
+  Skyshot još nema; to je mala izmjena (npr. `Skyshot-Setup.exe --silent`). Ažuriranje u
+  Store verziji tada radi Store, pa bi Skyshotovo samoažuriranje tamo trebalo isključiti.
+- **winget**: isti uslov (tihi način instalacije) i stalna adresa instalatera po verziji, a
+  GitHub izdanja to već jesu. Prijava je pull request u Microsoftov winget repozitorij.
+- Redoslijed: 1) tihi način instalatera (treba za oba), 2) winget (besplatno), 3) potpis ili
+  Microsoft Store, zavisno od Zoranove odluke o cilju.
+
+Ideje koje je Zoran sačuvao (slike iz Shottra, 11 komada) su samo na Windows računaru, u
+folderu `ideas/` u projektu, s opisom u `ideas/IDEAS.md`; namjerno nisu na GitHubu jer su
+slike tuđe aplikacije. Najkraći put do najviše koristi od njih: isprekidane linije preko
+ekrana i pomjeranje odabira tipkama, lupa s koordinatama i bojom (#hex), prečice "ponovi
+zadnje područje" i "aktivni prozor", sličica snimka u uglu ekrana.
