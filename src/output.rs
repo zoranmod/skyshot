@@ -113,6 +113,32 @@ pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<Pat
     }
 }
 
+/// A recording is written into the recordings folder as it goes. With "Ask where to save each
+/// file" on, the finished file is moved to where the save dialog says (cancelled: it stays
+/// where it is). Returns where the file is now.
+pub fn ask_where_recording(path: PathBuf) -> PathBuf {
+    if !crate::config::get().ask_save {
+        return path;
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // (while the dialog is up the file waits under another name: offered its own name in its
+    // own folder, the dialog would ask whether to replace it)
+    let held = dir.join(format!(".{name}.saving"));
+    let parked = std::fs::rename(&path, &held).is_ok();
+    let from = if parked { held } else { path.clone() };
+    let to = save_dialog(&dir, &name, &ext, 0).unwrap_or_else(|| path.clone());
+    if to != from && (std::fs::rename(&from, &to).is_ok() || (std::fs::copy(&from, &to).is_ok() && std::fs::remove_file(&from).is_ok())) {
+        return to;
+    }
+    if parked {
+        // (it could not go where it was sent: back to where it was)
+        let _ = std::fs::rename(&from, &path);
+    }
+    path
+}
+
 fn chosen(dir: &str) -> Option<PathBuf> {
     // (the test runs keep their files out of the real folders: SKYSHOT_OUT_DIR)
     if let Some(d) = std::env::var_os("SKYSHOT_OUT_DIR") {

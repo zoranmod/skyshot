@@ -202,17 +202,7 @@ pub fn finished(ok: bool) {
         }
     }
     if ok {
-        // The recording was written into the folder as it went. With "Ask where to save each
-        // file" on it is moved to where the dialog says (cancelled: it stays where it is).
-        if crate::config::get().ask_save {
-            let ext = rec.path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-            let (dir, name) = (rec.path.parent().map(|d| d.to_path_buf()).unwrap_or_default(), rec.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-            if let Some(to) = output::save_dialog(&dir, &name, &ext, 0) {
-                if to != rec.path && (std::fs::rename(&rec.path, &to).is_ok() || (std::fs::copy(&rec.path, &to).is_ok() && std::fs::remove_file(&rec.path).is_ok())) {
-                    rec.path = to;
-                }
-            }
-        }
+        rec.path = output::ask_where_recording(std::mem::take(&mut rec.path));
         crate::notify("Recording saved", &rec.path.to_string_lossy());
     } else {
         let _ = std::fs::remove_file(&rec.path);
