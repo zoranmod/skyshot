@@ -309,8 +309,8 @@ pub fn selftest(path: &str) {
     } else {
         vec![
             Entry { text: "Meeting moved to Thursday at 10".into(), at: now - 20, from: String::new(), ..Default::default() },
-            Entry { text: "https://github.com/zoranmod/skyshot/releases".into(), at: now - 300, from: "Zoran’s MacBook Pro".into(), ..Default::default() },
-            Entry { text: "Dragi Zoran,\nhvala na poruci. Šaljem čćžšđ u prilogu.".into(), at: now - 4000, from: String::new(), ..Default::default() },
+            Entry { text: "https://github.com/zoranmod/skyshot/releases".into(), at: now - 300, from: "MacBook Pro".into(), ..Default::default() },
+            Entry { text: "Dear Ana,\nthanks for the note. The plan čćžšđ is attached.".into(), at: now - 4000, from: String::new(), ..Default::default() },
             Entry { text: "cargo build --release".into(), at: now - 90_000, from: "OFFICE-PC".into(), ..Default::default() },
         ]
     };

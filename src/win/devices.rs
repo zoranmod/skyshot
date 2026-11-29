@@ -339,7 +339,7 @@ pub fn selftest(path: &str) {
     let peers = vec![PeerView { name: "MacBook".into(), connected: true }, PeerView { name: "OFFICE-PC".into(), connected: false }];
     let sync = Sync {
         running: true,
-        name: "DESKTOP-ZORAN".into(),
+        name: "STUDIO-PC".into(),
         in_group: n != 0 && n != 3 && n != 4,
         code: if n == 2 { Some(("482915".into(), 104)) } else { None },
         peers: if n == 1 { peers } else { vec![] },

@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0d1016">
+  <title>Skyshot: fast screenshots and screen recording for Windows and macOS</title>
+  <meta name="description" content="Skyshot is a free, open-source screenshot and screen recording tool for Windows and macOS. Press one key, drag, mark it up, copy or save. Scrolling capture, video and GIF, clipboard history, and sharing between your own computers without an account.">
+  <link rel="canonical" href="https://zoranmod.github.io/skyshot/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Skyshot">
+  <meta property="og:url" content="https://zoranmod.github.io/skyshot/">
+  <meta property="og:title" content="Skyshot: screenshots, one key away">
+  <meta property="og:description" content="Fast screenshots and screen recording for Windows and macOS. Free and open source, about 1 MB, no account.">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="favicon.ico" sizes="48x48">
+  <link rel="icon" href="assets/icon-96.png" type="image/png" sizes="96x96">
+  <link rel="icon" href="assets/icon-192.png" type="image/png" sizes="192x192">
+  <link rel="apple-touch-icon" href="assets/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Skyshot",
+    "description": "A free, open-source screenshot and screen recording tool for Windows and macOS: capture an area, mark it up, copy or save; scrolling capture, video and GIF, clipboard history, sharing between your own computers.",
+    "url": "https://zoranmod.github.io/skyshot/",
+    "screenshot": "https://zoranmod.github.io/skyshot/assets/markup.webp",
+    "applicationCategory": "UtilitiesApplication",
+    "operatingSystem": "Windows 10, Windows 11, macOS",
+    "downloadUrl": "https://github.com/zoranmod/skyshot/releases/latest",
+    "softwareHelp": { "@type": "WebPage", "@id": "https://github.com/zoranmod/skyshot#readme", "url": "https://github.com/zoranmod/skyshot#readme" },
+    "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+    "isAccessibleForFree": true,
+    "inLanguage": "en",
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" },
+    "sameAs": ["https://github.com/zoranmod/skyshot"]
+  }
+  </script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02a9.6 9.6 0 0 1 5 0c1.91-1.3 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2z"/></symbol>
+    <symbol id="i-page" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="2.5"/><path d="M12 8v8M9 13l3 3 3-3"/></symbol>
+    <symbol id="i-video" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="M16 10.5l5-3v9l-5-3z"/></symbol>
+    <symbol id="i-pdf" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h7l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4M9 13h6M9 17h4"/></symbol>
+    <symbol id="i-screen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M9 20h6M12 16v4"/></symbol>
+    <symbol id="i-window" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9h18"/></symbol>
+    <symbol id="i-guides" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="2.5 3"><path d="M3 12h18M12 3v18"/></symbol>
+    <symbol id="i-update" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v5h-5"/></symbol>
+    <symbol id="i-feather" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 5c-5 0-11 3-11 10v2h2c7 0 10-6 10-11z"/><path d="M5 20l9-9"/></symbol>
+    <symbol id="i-keys" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/></symbol>
+  </defs>
+</svg>
+
+<header class="top" id="top">
+  <div class="wrap bar">
+    <a class="brand" href="#main"><img src="assets/icon-192.png" alt="" width="32" height="32">Skyshot</a>
+    <nav class="nav" aria-label="Sections">
+      <a class="wide-only" href="#how">How it works</a>
+      <a class="wide-only" href="#features">Features</a>
+      <a href="#privacy">Privacy</a>
+      <a href="#install">Install</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <a class="btn-sm" href="https://github.com/zoranmod/skyshot">GitHub</a>
+  </div>
+</header>
+
+<main id="main">
+
+  <section class="hero">
+    <div class="wrap hero-grid">
+      <div>
+        <div class="eyebrow">
+          <span class="chip">Free and open source</span>
+          <span class="chip">Windows 10 &amp; 11</span>
+          <span class="chip">macOS</span>
+        </div>
+        <h1>Screenshots, <span class="grad nobr">one key away.</span></h1>
+        <p class="lede">Press Print Screen, drag over what you want, mark it up, and copy or save. Skyshot is a small tray tool for screenshots and screen recording: about 1&nbsp;MB, no account, nothing uploaded.</p>
+        <div class="cta">
+          <a class="btn btn-primary" href="https://github.com/zoranmod/skyshot/releases/latest/download/Skyshot-Setup.exe"><svg aria-hidden="true"><use href="#i-download"/></svg>Download for Windows</a>
+          <a class="btn btn-ghost" href="https://github.com/zoranmod/skyshot/releases/latest/download/Skyshot-mac.zip"><svg aria-hidden="true"><use href="#i-download"/></svg>Download for Mac</a>
+        </div>
+        <p class="fine">GPLv3, <a href="https://github.com/zoranmod/skyshot">source on GitHub</a>. Windows 10 or 11; an Apple Silicon Mac with macOS 26 or later.</p>
+      </div>
+      <figure class="hero-shot">
+        <img class="window" src="assets/panel.webp" width="400" height="430" alt="The Skyshot tray panel: Capture area, Full screen, Record video and Clipboard history with their shortcuts, and Settings.">
+      </figure>
+    </div>
+  </section>
+
+  <!-- The video section comes here once the promo video is made (marketing/promo-video). -->
+
+  <section class="section alt" id="how">
+    <div class="wrap">
+      <p class="kicker">How it works</p>
+      <h2>Press. Drag. Done.</h2>
+      <p class="section-lede">No window to open first and nothing to set up. The screen freezes the moment you press the key, so what you saw is what you get.</p>
+      <ol class="steps">
+        <li><h3>Press Print Screen</h3><p>On a Mac, <kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>4</kbd>, or click the feather in the menu bar. Dashed guide lines follow the pointer so the corner lands where you mean it.</p></li>
+        <li><h3>Drag over what you want</h3><p>Or just click: Skyshot takes the window under the pointer. The frame can be moved and resized afterwards, and its size shows as you go.</p></li>
+        <li><h3>Copy or save</h3><p><kbd>Ctrl</kbd>+<kbd>C</kbd> copies, <kbd>Ctrl</kbd>+<kbd>S</kbd> saves a lossless PNG into your folder, <kbd>Ctrl</kbd>+<kbd>P</kbd> saves a PDF. A small note confirms it and gets out of the way.</p></li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="features" aria-labelledby="features-title">
+    <div class="wrap">
+      <h2 class="sr-only" id="features-title">Features</h2>
+
+      <div class="feature wide">
+        <div class="copy">
+          <p class="kicker">Mark it up</p>
+          <h3>Point at it, box it, number it, hide it.</h3>
+          <p>A toolbar appears under the selection: arrow, rectangle, text, numbered steps and blur. A slider (or the mouse wheel) sets the size, a palette the colour.</p>
+          <ul class="ticks">
+            <li><b>Everything stays editable.</b> Select a mark to move, reshape, recolour or delete it, and undo with <kbd>Ctrl</kbd>+<kbd>Z</kbd>.</li>
+            <li><b>Blur is beyond reading,</b> for names, addresses and numbers that should not travel with the picture.</li>
+            <li>Marks move with the frame, so you can adjust the selection after marking it up.</li>
+          </ul>
+        </div>
+        <figure class="shot gallery-shot">
+          <img class="window" src="assets/markup.webp" width="1460" height="790" loading="lazy" alt="A selected area of a made-up page with a red rectangle, two numbered steps, a text note, an arrow and a blurred row, and Skyshot's toolbar under it.">
+        </figure>
+      </div>
+
+      <div class="feature">
+        <div class="copy">
+          <p class="kicker">Clipboard history</p>
+          <h3>What you copied lately, one shortcut away.</h3>
+          <p><kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd> (<kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> on a Mac) opens the list of the text you copied and the screenshots Skyshot copied, each with a small picture. A click copies it again.</p>
+          <ul class="ticks">
+            <li>Kept on this computer only, and <b>Clear all</b> empties it.</li>
+            <li>It says where an entry came from when it arrived from another of your computers.</li>
+          </ul>
+        </div>
+        <figure class="shot narrow">
+          <img class="window" src="assets/history.webp" width="525" height="608" loading="lazy" alt="The Clipboard history window with four entries, some from this PC and some from other computers.">
+        </figure>
+      </div>
+
+      <div class="feature flip">
+        <div class="copy">
+          <p class="kicker">Devices</p>
+          <h3>Copy on one computer, paste on the other.</h3>
+          <p>Put your computers in a group and the text you copy, and the screenshots you copy with Skyshot, are there on the others. Windows and Mac together.</p>
+          <ul class="ticks">
+            <li><b>Paired with a six-digit code,</b> good for a few minutes and for one try.</li>
+            <li><b>Directly, sealed, on your own network.</b> No account, no server, nothing goes to the internet.</li>
+            <li>Text and screenshots each have their own switch. Saved files and recordings are never sent.</li>
+          </ul>
+        </div>
+        <figure class="shot narrow">
+          <img class="window" src="assets/devices.webp" width="525" height="455" loading="lazy" alt="The Devices window: three computers of a group, two of them connected, and the switches for sharing copied text and copied screenshots.">
+        </figure>
+      </div>
+
+      <div class="feature">
+        <div class="copy">
+          <p class="kicker">Made to feel finished</p>
+          <h3>A welcome on the first start, and one tidy Settings window.</h3>
+          <p>The first start walks through the few things worth choosing, and every step that is not needed can be skipped. Everything else lives in Settings.</p>
+          <ul class="ticks">
+            <li><b>Three looks:</b> Dark, Light and OLED.</li>
+            <li><b>Your own shortcuts:</b> click one and press the new keys.</li>
+            <li>Where files go, whether to ask each time, the pointer in screenshots, starting with the system.</li>
+          </ul>
+        </div>
+        <figure class="shot mid">
+          <img class="window" src="assets/welcome-yours.webp" width="700" height="525" loading="lazy" alt="The second step of the welcome: Start with Windows, a choice of the Dark, Light or OLED theme from three small previews, and the screenshots folder.">
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="section alt" id="more">
+    <div class="wrap">
+      <p class="kicker">And also</p>
+      <h2>More than a rectangle.</h2>
+      <div class="extras">
+        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-page"/></svg></span><h3>Whole pages</h3><p>Scrolling capture: select the visible part and Skyshot scrolls to the end and joins it into one tall picture. Esc stops early.</p></div>
+        <div class="extra"><span class="ico pink"><svg aria-hidden="true"><use href="#i-video"/></svg></span><h3>Video and GIF</h3><p>Drag an area and recording starts at once: MP4 (H.264, 30 fps) with pause and stop, or an animated GIF.</p></div>
+        <div class="extra"><span class="ico amber"><svg aria-hidden="true"><use href="#i-pdf"/></svg></span><h3>Save as PDF</h3><p>A screenshot as a one-page PDF, for the places that want a document and not a picture.</p></div>
+        <div class="extra"><span class="ico violet"><svg aria-hidden="true"><use href="#i-screen"/></svg></span><h3>Full screen in one key</h3><p>Shift+Print Screen saves the whole screen straight into your folder, with nothing to click.</p></div>
+        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-window"/></svg></span><h3>A window in one click</h3><p>Click without dragging and the window under the pointer is selected, exactly to its edges.</p></div>
+        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-guides"/></svg></span><h3>Guide lines</h3><p>Dashed lines through the pointer across the whole screen, for selections that start on the pixel.</p></div>
+        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-update"/></svg></span><h3>Updates itself</h3><p>Shows what is new and updates with one click. The download is checked against its published checksum first.</p></div>
+        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-feather"/></svg></span><h3>Small and quick</h3><p>About 1 MB, written in Rust with no UI toolkit. It starts at once and waits in the tray.</p></div>
+        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-keys"/></svg></span><h3>Keys for everything</h3><p>Copy, save, record, scroll, undo: each has a key, and the three global shortcuts are yours to change.</p></div>
+      </div>
+
+      <div class="keys" role="table" aria-label="Shortcuts">
+        <div role="row" class="keys-head"><span role="columnheader">What</span><span role="columnheader">Windows</span><span role="columnheader">Mac</span></div>
+        <div role="row"><span role="cell">Capture an area</span><span role="cell"><kbd>PrtSc</kbd></span><span role="cell"><kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>4</kbd></span></div>
+        <div role="row"><span role="cell">Full screen to a file</span><span role="cell"><kbd>Shift</kbd>+<kbd>PrtSc</kbd></span><span role="cell"><kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>3</kbd></span></div>
+        <div role="row"><span role="cell">Record video</span><span role="cell"><kbd>Ctrl</kbd>+<kbd>PrtSc</kbd></span><span role="cell"><kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>5</kbd></span></div>
+        <div role="row"><span role="cell">Copy / save / save as PDF</span><span role="cell"><kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>S</kbd> / <kbd>P</kbd></span><span role="cell"><kbd>Cmd</kbd>+<kbd>C</kbd> / <kbd>S</kbd> / <kbd>P</kbd></span></div>
+        <div role="row"><span role="cell">Scrolling capture</span><span role="cell"><kbd>Ctrl</kbd>+<kbd>L</kbd></span><span role="cell"><kbd>Cmd</kbd>+<kbd>L</kbd></span></div>
+        <div role="row"><span role="cell">Record MP4 / GIF</span><span role="cell"><kbd>Ctrl</kbd>+<kbd>R</kbd> / <kbd>G</kbd></span><span role="cell"><kbd>Cmd</kbd>+<kbd>R</kbd> / <kbd>G</kbd></span></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="privacy">
+    <div class="wrap">
+      <p class="kicker">Privacy</p>
+      <h2>Your pictures stay on your computer.</h2>
+      <div class="privacy">
+        <div><h3>No account, no upload</h3><p>Screenshots and recordings are files in a folder you choose. Skyshot has no server and no place to upload them to.</p></div>
+        <div><h3>What it asks the network</h3><p>When it starts and once a day, Skyshot asks GitHub whether there is a newer version. Nothing about you is sent, and Settings has a switch for it.</p></div>
+        <div><h3>Your own computers only</h3><p>If you put your computers in a group, they talk to each other directly and sealed on your local network. Without a group, Skyshot talks to no other computer.</p></div>
+        <div><h3>Open to read</h3><p>No telemetry, no analytics, no crash reporting. The whole source is on GitHub under GPLv3, and the releases are built from it.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section alt" id="install">
+    <div class="wrap">
+      <p class="kicker">Install</p>
+      <h2>Three steps to get going.</h2>
+      <ol class="steps">
+        <li><h3>Download</h3><p>Get <code>Skyshot-Setup.exe</code> for Windows or <code>Skyshot-mac.zip</code> for a Mac from the <a href="https://github.com/zoranmod/skyshot/releases/latest">latest release</a>.</p></li>
+        <li><h3>Open it</h3><p>On Windows the installer puts Skyshot into Program Files and the Start menu. On a Mac, open <b>Skyshot</b> from the zip: it offers to move itself into Applications.</p></li>
+        <li><h3>Press the key</h3><p>The welcome shows the shortcut and lets you try it at once. After that Skyshot waits in the tray, or the menu bar on a Mac.</p></li>
+      </ol>
+      <p class="reqs"><b>Windows</b> may show "Windows protected your PC", because Skyshot is not signed with a paid certificate: choose <b>More info</b>, then <b>Run anyway</b>. Prefer not to install? <code>skyshot.exe</code> from the same release runs as it is, from any folder.</p>
+      <p class="reqs"><b>On a Mac</b> the app is not signed with an Apple Developer ID, so the first time macOS refuses to open it: open System Settings &gt; Privacy &amp; Security, scroll down and choose <b>Open Anyway</b>. The welcome then asks for Screen Recording (needed), and for Accessibility if you want scrolling capture.</p>
+    </div>
+  </section>
+
+  <section class="section" id="faq">
+    <div class="wrap">
+      <p class="kicker">FAQ</p>
+      <h2>Questions people ask.</h2>
+      <div class="faq">
+        <details><summary>Print Screen opens something else. What now?</summary><div><p>Another screenshot tool (Lightshot or the Windows Snipping Tool, for example) already uses the key. Close it, or turn off "Use the Print screen key to open screen capture" in Windows Settings &gt; Accessibility &gt; Keyboard, or give Skyshot other shortcuts in Settings &gt; Shortcuts.</p></div></details>
+        <details><summary>Where do my screenshots go?</summary><div><p>Into the folder set in Settings &gt; Capture, as <code>Screenshot 1.png</code>, <code>Screenshot 2.png</code> and so on; recordings into their own folder. If you would rather be asked each time, there is a switch for that.</p></div></details>
+        <details><summary>Why does Windows or macOS warn me when I open it?</summary><div><p>Signing certificates cost money every year and Skyshot is free. The source and the build are public, and each release lists the checksum of its files.</p></div></details>
+        <details><summary>Does Skyshot send my screenshots anywhere?</summary><div><p>No. The only thing that can leave the computer is what you copy, and only to your own computers, and only after you put them in a group yourself.</p></div></details>
+        <details><summary>Does sharing between computers work over the internet?</summary><div><p>No, only between computers on the same local network. That is on purpose: there is no server in the middle.</p></div></details>
+        <details><summary>Which Macs does it run on?</summary><div><p>Apple Silicon Macs with macOS 26 or later.</p></div></details>
+        <details><summary>How do I remove it?</summary><div><p>On Windows: Settings &gt; Apps &gt; Installed apps &gt; Skyshot &gt; Uninstall, or <b>Uninstall</b> in Skyshot's Settings &gt; About. On a Mac: quit it and move it from Applications to the Bin. Your screenshots and recordings stay where they are.</p></div></details>
+      </div>
+    </div>
+  </section>
+
+  <section class="final alt section">
+    <div class="wrap">
+      <img src="assets/icon-192.png" width="88" height="88" alt="">
+      <h2>Give Skyshot a try.</h2>
+      <p class="section-lede">Free and open source. If something does not work, a report on GitHub helps the most.</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="https://github.com/zoranmod/skyshot/releases/latest/download/Skyshot-Setup.exe"><svg aria-hidden="true"><use href="#i-download"/></svg>Download for Windows</a>
+        <a class="btn btn-ghost" href="https://github.com/zoranmod/skyshot/releases/latest/download/Skyshot-mac.zip"><svg aria-hidden="true"><use href="#i-download"/></svg>Download for Mac</a>
+        <a class="btn btn-ghost" href="https://github.com/zoranmod/skyshot/issues/new">Report a problem</a>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot">
+      <a class="brand" href="#main"><img src="assets/icon-192.png" alt="" width="32" height="32">Skyshot</a>
+      <nav aria-label="Project links">
+        <a href="https://github.com/zoranmod/skyshot">GitHub</a>
+        <a href="https://github.com/zoranmod/skyshot/releases">Releases</a>
+        <a href="https://github.com/zoranmod/skyshot/blob/main/LICENSE">Licence (GPLv3)</a>
+        <a href="https://zoranmod.github.io/skyfold/">Skyfold, by the same author</a>
+      </nav>
+    </div>
+    <p class="legal">This page uses no cookies, no trackers and no outside scripts. Skyshot is provided "as is", without warranty of any kind. Windows is a trademark of Microsoft Corporation; Mac and macOS are trademarks of Apple Inc. Skyshot is not affiliated with either.</p>
+  </div>
+</footer>
+
+<script>
+  // Shows the header's bottom line once the page is scrolled.
+  (function () {
+    var top = document.getElementById("top");
+    function update() { top.classList.toggle("scrolled", window.scrollY > 8); }
+    window.addEventListener("scroll", update, { passive: true });
+    update();
+  })();
+  // Fades sections in as they come into view. Without the script (or with reduced motion) everything is simply shown.
+  (function () {
+    if (!("IntersectionObserver" in window) || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    var items = document.querySelectorAll(".feature .copy, .feature .shot, .extra, .privacy > div, .steps li, .faq details, .keys");
+    document.documentElement.classList.add("js");
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (!e.isIntersecting) return;
+        e.target.classList.add("in");
+        io.unobserve(e.target);
+      });
+    }, { rootMargin: "0px 0px -8% 0px" });
+    items.forEach(function (el) { el.classList.add("reveal"); io.observe(el); });
+  })();
+</script>
+</body>
+</html>

@@ -105,6 +105,12 @@ pub fn is_open() -> bool {
 
 /// Checks the look without anyone at the mouse: opens the overlay, sets a selection and marks
 /// and saves what would be on screen as a PNG (`skyshot --selftest file.png`).
+///
+/// `SKYSHOT_SELFTEST_MARKS` gives the selection and the marks instead (for pictures of the
+/// program over a made-up page), as parts divided by `;`, numbers in screen pixels:
+/// `sel l t r b`, `arrow x1 y1 x2 y2 colour width`, `rect l t r b colour width`,
+/// `blur l t r b`, `step x y n colour radius`, `text x y colour px words...` (colour: 0 to 4,
+/// one of the palette). The picture is then the selection with room for the toolbar.
 pub fn selftest(path: &str) {
     open(false);
     let img = OV.with(|o| {
@@ -112,6 +118,28 @@ pub fn selftest(path: &str) {
         let host = g.as_mut()?;
         let frame = host.frame();
         let ov = &mut host.ov;
+        if let Ok(spec) = std::env::var("SKYSHOT_SELFTEST_MARKS") {
+            for part in spec.split(';') {
+                let w: Vec<&str> = part.split_whitespace().collect();
+                let n = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                let col = |i: usize| COLORS[(n(i) as usize).min(COLORS.len() - 1)];
+                match w.first().copied() {
+                    Some("sel") => ov.sel = Some(R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 }),
+                    Some("arrow") => ov.marks.push(Mark::Arrow(Arrow { x1: n(1), y1: n(2), x2: n(3), y2: n(4), color: col(5), width: n(6) })),
+                    Some("rect") => ov.marks.push(Mark::Rect { l: n(1), t: n(2), r: n(3), b: n(4), color: col(5), width: n(6) }),
+                    Some("blur") => ov.marks.push(Mark::Blur { l: n(1), t: n(2), r: n(3), b: n(4) }),
+                    Some("step") => ov.marks.push(Mark::Step { x: n(1), y: n(2), n: n(3) as u32, color: col(4), r: n(5) }),
+                    Some("text") => ov.marks.push(Mark::Text { x: n(1), y: n(2), color: col(3), px: n(4), text: w[5.min(w.len())..].join(" ") }),
+                    _ => {}
+                }
+            }
+            let s = ov.sel?;
+            ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
+            ov.compose(frame, ov.bounds());
+            let full = Shot { x: 0, y: 0, w: ov.shot.w, h: ov.shot.h, px: frame.to_vec() };
+            let (l, t) = ((s.l - 60).max(0), (s.t - 70).max(0));
+            return output::crop(&full, l, t, (s.r + 60).min(ov.shot.w), (s.b + 110).min(ov.shot.h), &[]);
+        }
         let (w, h) = (ov.shot.w.min(1400), ov.shot.h.min(900));
         let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };
         ov.sel = Some(s);
