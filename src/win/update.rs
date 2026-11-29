@@ -388,6 +388,14 @@ fn exe_version(file: &Path) -> Option<String> {
     }
 }
 
+/// The SHA-256 of a file, worked out by Windows' own certutil.
+fn sha256(file: &Path) -> Option<String> {
+    let mut c = Command::new(PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\certutil.exe"));
+    let out = c.creation_flags(NO_WINDOW).arg("-hashfile").arg(file).arg("SHA256").output().ok()?;
+    // (the line that is nothing but 64 hexadecimal digits)
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().replace(' ', "")).find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// Downloads the release's installer into a folder of its own in Temp, makes sure it is what
 /// was asked for, and opens it. The installer (setup.rs, `--update`) stops this Skyshot,
 /// replaces the program and starts the new one.
@@ -404,8 +412,10 @@ fn fetch_and_run(release: &Release) -> bool {
     // exe is not signed, so there is no signer to compare, as there is on a Mac.)
     let is_program = std::fs::read(&file).map(|d| d.len() > 200_000 && d.starts_with(b"MZ")).unwrap_or(false);
     let version = exe_version(&file);
-    log(&format!("update: downloaded {got}, a program {is_program}, its version {version:?} (offered {})", release.version));
-    if !got || !is_program || version.as_deref() != Some(release.version.as_str()) {
+    // And, when GitHub's answer gave the file's checksum, the very file it described.
+    let whole = upd::digest_matches(release, sha256(&file).as_deref());
+    log(&format!("update: downloaded {got}, a program {is_program}, its version {version:?} (offered {}), checksum as described {whole} (described: {})", release.version, release.digest.is_some()));
+    if !got || !is_program || !whole || version.as_deref() != Some(release.version.as_str()) {
         let _ = std::fs::remove_dir_all(&dir);
         return false;
     }

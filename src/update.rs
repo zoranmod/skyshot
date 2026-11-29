@@ -14,6 +14,9 @@ pub struct Release {
     pub version: String,
     /// Where this system's file of it is downloaded from.
     pub url: String,
+    /// The SHA-256 of that file as GitHub gives it (hexadecimal, lower case); None when the
+    /// answer has none.
+    pub digest: Option<String>,
 }
 
 /// The version of this program.
@@ -26,12 +29,25 @@ pub fn current() -> &'static str {
 pub fn parse(json: &str, asset: &str) -> Option<Release> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let version = v.get("tag_name")?.as_str()?.trim_start_matches('v').to_string();
-    let url = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset))?.get("browser_download_url")?.as_str()?.to_string();
+    let file = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset))?;
+    let url = file.get("browser_download_url")?.as_str()?.to_string();
+    // ("sha256:34fa…": only that kind is understood)
+    let digest = file.get("digest").and_then(|d| d.as_str()).and_then(|d| d.strip_prefix("sha256:")).map(|d| d.trim().to_lowercase()).filter(|d| d.len() == 64);
     // Only from the project's own releases, whatever the answer says. (A test that points
     // Skyshot at its own made-up answer with SKYSHOT_UPDATE_URL may use a file on this disk.)
     let own = url.starts_with("https://github.com/zoranmod/skyshot/releases/download/");
     let test = std::env::var_os("SKYSHOT_UPDATE_URL").is_some() && url.starts_with("file://");
-    (own || test).then_some(Release { version, url })
+    (own || test).then_some(Release { version, url, digest })
+}
+
+/// Whether a downloaded file is the one GitHub described: `sha256` is the file's SHA-256 as
+/// each system worked it out (hexadecimal; None when it could not). A release whose answer
+/// carries no checksum is not held to one.
+pub fn digest_matches(release: &Release, sha256: Option<&str>) -> bool {
+    match &release.digest {
+        None => true,
+        Some(want) => sha256.map(|got| got.trim().eq_ignore_ascii_case(want)).unwrap_or(false),
+    }
 }
 
 /// "1.4.0" as numbers, for comparing; None when it is not a version.
