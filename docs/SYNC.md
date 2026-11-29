@@ -1,0 +1,164 @@
+# Skyshot devices: clipboard and screenshots shared between computers
+
+Status: design, agreed with the owner on 29 Nov 2026. Nothing of it is built yet.
+
+## What the owner asked for
+
+- Several computers in any mix (two PCs and a Mac, two Macs and a PC, more), not just a pair.
+- No account and no server. The computers talk to each other directly on the same network
+  (home or office Wi-Fi or cable). Away from that network nothing is shared; that is accepted.
+- Everything copied as text on one computer is on the clipboard of the others, by itself.
+- Screenshots (and, if switched on, recordings) saved on one computer appear in the
+  screenshots folder chosen on each of the others.
+- A folder that OneDrive or iCloud already keeps in step stays a fine way to share pictures and
+  needs no code: choose it in the panel on every computer. The two ways must not fight
+  (see "File names").
+
+## How it works, in one paragraph
+
+The computers form a group. A group is one secret key that every member holds. A new computer
+joins by typing a six-digit code that a member shows; the code is good for one try and two
+minutes. Members find each other with small announcements on the local network, connect to each
+other directly, prove that they hold the group's key, and from then on send each other what was
+copied and what was saved, encrypted. There is no computer in the middle.
+
+## Parts
+
+### 1. Identity and the group
+
+- Each computer has a random 16-byte id and a name (the computer's name at first, editable).
+- The group is a random 32-byte key plus a random 8-byte group id. The first computer makes it
+  when the owner switches sharing on.
+- The key is kept by the system, not in `config.json`: DPAPI (`CryptProtectData`) on Windows,
+  the Keychain on a Mac. `config.json` holds the device id and name, the switches, and the list
+  of known devices (id, name, last seen).
+- "Leave group" forgets the key. Removing one computer from the others means: leave on that
+  computer; if it was lost, make a new group on the rest (a new key) and join them again.
+
+### 2. Joining (pairing)
+
+- A member chooses "Add device": it shows six digits and, for two minutes, answers joining
+  requests. A newcomer chooses "Join" and types the digits.
+- The digits never cross the network. Both sides run SPAKE2 (a password-authenticated key
+  exchange, crate `spake2`) with the digits as the password. Someone listening or in the middle
+  gets one guess in a million per code, and a wrong guess ends that code.
+- With the key the exchange gives, the member sends the group id and the group key
+  (ChaCha20-Poly1305). The newcomer stores them and is a member.
+
+### 3. Finding each other
+
+- Shared code with `std::net::UdpSocket`, the same on both systems: every member sends a small
+  datagram to the local broadcast address and to one multicast group every few seconds and when
+  it starts, on a fixed port.
+- It carries: a magic word, the protocol version, the device id, the TCP port it listens on, a
+  random salt, and a tag = the first 8 bytes of HMAC-SHA256(group key, salt and device id). Only
+  members can tell that the sender is one of them; nobody else learns which group it is.
+- While "Add device" is open, the datagram also says so, so that a newcomer finds the member.
+- If a network drops broadcasts, a member's address can be typed by hand (later, if needed).
+- First use asks the system for permission: Windows Firewall asks once to allow Skyshot on
+  private networks; macOS asks for "Local Network" access.
+
+### 4. The connection
+
+- TCP, one connection per pair of members (the one with the lower device id connects).
+- Both sides send 32 random bytes. The two session keys (one per direction) are
+  HKDF-SHA256(group key, both randoms, a label). Every message is a frame: length, then
+  ChaCha20-Poly1305 with a counter as the nonce. A side that does not hold the group key cannot
+  produce one valid frame, and the connection is dropped at the first bad one.
+- The first frame each way is Hello (device id, name, Skyshot version, protocol version).
+- Known limit: no forward secrecy (a stolen group key reads recorded traffic). Accepted for a
+  home network; noted here so it is a choice, not an accident.
+
+### 5. What is sent
+
+| Message | When | Limits |
+|---|---|---|
+| Clip (text) | the clipboard changed to text | up to 1 MB |
+| Clip (picture, PNG) | the clipboard changed to a picture (phase 3) | up to 25 MB |
+| File (screenshot) | Skyshot saved a screenshot | whole file, with its SHA-256 |
+| File (recording) | Skyshot saved a recording, if switched on | whole file, in pieces |
+| List / Want | on connecting: what each side has from the last 30 days, and what it lacks (phase 3) | names, sizes, checksums |
+| Ping | keeping the connection alive | |
+
+Clipboard rules:
+
+- Watching: `AddClipboardFormatListener` on Windows; the pasteboard's change count, looked at
+  twice a second, on a Mac.
+- Never sent: what a password manager marked as private
+  (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0 on
+  Windows; `org.nspasteboard.ConcealedType` and `TransientType` on a Mac).
+- No echo: a clip that arrived is remembered by its checksum, and the change it causes on this
+  computer's clipboard is not sent back.
+- Two computers copy at once: the later one wins on all.
+- "Pause sharing" in the panel stops sending and receiving at once.
+
+File names:
+
+- A received file keeps its name and goes into this computer's own screenshots (or recordings)
+  folder. If a different file of that name is already there, the sender's name is added:
+  `Screenshot 7 (MacBook).png`. The same content is never stored twice (checksum).
+- If the folder is one that OneDrive or iCloud already keeps in step, the checksum rule makes
+  the two ways harmless together; the panel still says that one of them is enough.
+- Deleting a file on one computer does not delete it on the others.
+
+### 6. What the owner sees
+
+- Panel: one new row, "Devices", with how many are connected. It opens a window in the look of
+  the installer's window (`src/ui/devices.rs`, shared picture):
+  - the list of computers with a dot (connected or not) and their names;
+  - "Add device" (shows the six digits) and "Join a group" (six boxes to type them);
+  - switches: "Share the clipboard", "Share screenshots", "Share recordings" (off at first),
+    "Pause sharing";
+  - "Leave group".
+- A note on screen the first time something arrives from another computer, then silence.
+- README and the panel say plainly what is sent and that it stays on the local network.
+
+## Where the code goes
+
+| Part | Where | Shared? |
+|---|---|---|
+| Messages, frames, keys, checksums | `src/sync/proto.rs` | shared |
+| Announcements, connections, threads | `src/sync/net.rs` | shared (`std::net`) |
+| Joining (SPAKE2) | `src/sync/pair.rs` | shared |
+| What to do with a clip or a file; rules above | `src/sync/mod.rs` | shared |
+| The window's picture | `src/ui/devices.rs` | shared |
+| Watching and setting the clipboard | `src/win/clip.rs`, `src/mac/clip.rs` | own |
+| Keeping the group key (DPAPI, Keychain) | `src/win/secret.rs`, `src/mac/secret.rs` | own |
+| The window, the panel row, waking the main thread | `src/win`, `src/mac` | own |
+
+New crates: `spake2`, `chacha20poly1305`, `hkdf`, `sha2`, `hmac`, `getrandom` (all RustCrypto,
+no C code). Expect the program to grow by a few hundred kilobytes; measure it and write the
+number here.
+
+## Phases
+
+Each phase ends with both systems built, tried, `docs/FEATURES.md` updated, and the owner
+trying it between his real computers. Nothing is released before that.
+
+0. **Pictures through OneDrive or iCloud (no network code).** README says how. Done when the
+   owner has the same folder chosen on two computers and sees a screenshot arrive.
+1. **Group, joining, finding, connection.** The Devices window with "Add device" and "Join";
+   computers show as connected. Nothing is shared yet. Done when three instances (see Testing)
+   form a group and reconnect after a restart.
+2. **Clipboard text.** The switch, the private-content rule, no echo, pause. Done when text
+   copied on one computer can be pasted on the others within a second, and a password copied
+   from a password manager does not arrive.
+3. **Screenshots and clipboard pictures.** Files on save, the 30-day catch-up on connecting,
+   the name rule; then recordings behind their switch. Done when a screenshot taken while one
+   computer was off arrives after it comes on.
+4. **Clipboard history in the panel** (the last ten). Optional.
+
+## Testing
+
+- Two or three instances on one computer: `SKYSHOT_CONFIG_DIR=folder` gives each its own
+  settings, key and folders, and `SKYSHOT_SYNC_PORT` its own port. This lets each session test
+  the shared code alone, without the other system. (A fake clipboard for these runs:
+  `SKYSHOT_SYNC_CLIP=file`, so that tests do not touch the owner's clipboard.)
+- Unit tests for the shared parts: frames, a wrong key, a wrong code, echo, the name rule.
+- Windows with Mac for real can only be tried by the owner; say so in every report.
+
+## Not in this design
+
+- Sharing across the internet (needs a server; the owner does not want one for now).
+- Phones.
+- Deleting or renaming files across computers.
