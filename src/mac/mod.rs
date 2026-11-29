@@ -11,6 +11,7 @@ pub mod overlay;
 pub mod rec;
 pub mod scroll;
 pub mod secret;
+pub mod settings;
 pub mod selftest;
 pub mod setup;
 pub mod surface;
@@ -84,6 +85,9 @@ pub enum Timer {
     History,
     /// The panel's turning mark while an update look is under way.
     Panel,
+    /// The Settings window: a slow look at what changed, and its frames while something moves.
+    Settings,
+    SettingsFrame,
 }
 
 define_class!(
@@ -140,6 +144,16 @@ define_class!(
         #[unsafe(method(historyTick:))]
         fn history_tick(&self, _t: Option<&AnyObject>) {
             history::tick();
+        }
+
+        #[unsafe(method(settingsTick:))]
+        fn settings_tick(&self, _t: Option<&AnyObject>) {
+            settings::watch();
+        }
+
+        #[unsafe(method(settingsFrame:))]
+        fn settings_frame(&self, _t: Option<&AnyObject>) {
+            settings::frame();
         }
 
         #[unsafe(method(panelTick:))]
@@ -340,6 +354,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Update => update::event(ev),
         Kind::Devices => devices::event(ev),
         Kind::History => history::event(ev),
+        Kind::Settings => settings::event(ev),
     }
 }
 
@@ -367,6 +382,8 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Clip => sel!(clipTick:),
         Timer::History => sel!(historyTick:),
         Timer::Panel => sel!(panelTick:),
+        Timer::Settings => sel!(settingsTick:),
+        Timer::SettingsFrame => sel!(settingsFrame:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -756,6 +773,24 @@ fn tests(args: &[String]) {
         }
         if let Some(dir) = test_env("SKYSHOT_LIVE_TEST") {
             live_test(std::path::PathBuf::from(dir));
+        }
+        // `SKYSHOT_SETTINGS_TEST=1`: opens the panel, its Settings button, goes to Capture,
+        // turns the guide lines over, and closes (pictures are taken from outside).
+        if test_env("SKYSHOT_SETTINGS_TEST").is_some() {
+            use crate::ui::settings::Item as SItem;
+            later(1.0, open_panel);
+            later(2.0, || flyout::test_click(crate::ui::panel::Item::Settings));
+            later(4.0, || settings::test_click(SItem::Tab(1)));
+            later(6.0, || {
+                let before = config::get().guides;
+                settings::test_click(SItem::Guides);
+                log(&format!("settings test: guide lines {before} -> {}; window open {}", config::get().guides, settings::is_open()));
+            });
+            later(8.0, || {
+                settings::test_click(SItem::Guides);
+                settings::test_click(SItem::Close);
+                log(&format!("settings test: closed: {}", !settings::is_open()));
+            });
         }
         // `SKYSHOT_CHECKNOW_TEST=folder`: opens the panel, clicks "Check now", and saves a
         // picture of the screen while it looks and after the answer (with SKYSHOT_UPDATE_URL).

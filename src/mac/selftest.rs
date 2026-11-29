@@ -70,6 +70,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-update" => update(path, s),
         "--selftest-devices" => devices(path, s),
         "--selftest-history" => history(path, s),
+        "--selftest-settings" => settings(path, s),
         "--selftest-keychain" => keychain(path),
         "--selftest-icon" => icon::selftest(path),
         "--make-iconset" => iconset(path),
@@ -270,6 +271,21 @@ fn devices(path: &str, s: f32) {
         _ => (Page::Main, "", ""),
     };
     let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: (std::env::var_os("SKYSHOT_DEVICES_NOTE").is_some()).then(|| crate::mac::clip::NOT_ALLOWED.to_string()), error: error.into(), phase: 0.3 };
+    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+    let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw(&mut layer, ww, wh, s, &view, bd.as_ref());
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// The Settings window over the made-up desktop (`SKYSHOT_SETTINGS_TAB`: the tab, 0 to 4).
+fn settings(path: &str, s: f32) {
+    use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
+    let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0 };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);

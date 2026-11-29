@@ -22,6 +22,7 @@ pub enum Kind {
     Update,
     Devices,
     History,
+    Settings,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.

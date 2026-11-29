@@ -1,0 +1,350 @@
+//! The Settings window on a Mac. What it shows is the shared ui/settings.rs; what its rows do
+//! is what the panel's rows did (flyout.rs). Here: the window, the mouse and keys, and its
+//! motion: it fades in, switches slide, the highlight under the pointer fades, and a tab's
+//! content slides in over the old one. It is moved by its header.
+
+use super::capture;
+use super::flyout;
+use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
+use crate::glass;
+use crate::ui::anim;
+use crate::ui::panel::{capturing, Item as PItem};
+use crate::ui::settings::{draw, items, switches, Item, View, DEVICES_TAB, H, HEAD, LINKS, M, TABS, W};
+use crate::config;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
+use objc2_foundation::{NSPoint, NSRect};
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
+use tiny_skia::Pixmap;
+
+struct Win {
+    surface: Surface,
+    bd: Option<Pixmap>,
+    s: f32,
+    view: View,
+    last: Instant,
+    /// How far the window has faded in, 0 to 1.
+    shown: f32,
+    /// The picture before the tab changed, and how far the new one has come over it.
+    old: Option<Vec<u8>>,
+    cross: f32,
+    ticking: bool,
+    /// Dragging by the header: where the pointer and the window were when it began.
+    drag: Option<((f64, f64), NSPoint)>,
+}
+
+thread_local! {
+    static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+    /// The tab the window was on when it was last closed.
+    static LAST_TAB: Cell<usize> = const { Cell::new(0) };
+}
+
+fn knob_targets() -> [f32; 7] {
+    switches().map(|on| if on { 1.0 } else { 0.0 })
+}
+
+impl Win {
+    /// Moves what is moving by the time since the last frame, draws, and shows. Asks for
+    /// frames while anything still moves.
+    fn render(&mut self) {
+        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        self.last = Instant::now();
+        let mut moving = false;
+        for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
+            moving |= anim::approach(k, t, dt, 0.14);
+        }
+        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, 0.09);
+        moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
+        moving |= anim::approach(&mut self.cross, 1.0, dt, 0.18);
+        self.view.slide = 10.0 * (1.0 - anim::ease_out(self.cross));
+        moving |= crate::update::checking();
+        let (lw, lh) = (self.surface.w, self.surface.h);
+        draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
+        if self.cross < 1.0 {
+            if let Some(old) = &self.old {
+                anim::blend_from(&mut self.surface.buf, old, anim::ease_out(self.cross));
+            }
+        } else {
+            self.old = None;
+        }
+        unsafe {
+            let _: () = msg_send![&*self.surface.win, setAlphaValue: anim::ease_out(self.shown) as f64];
+        }
+        self.surface.invalidate(None);
+        if moving && !self.ticking {
+            super::start_timer(super::Timer::SettingsFrame, 0.015);
+            self.ticking = true;
+        } else if !moving && self.ticking {
+            super::stop_timer(super::Timer::SettingsFrame);
+            self.ticking = false;
+        }
+    }
+
+    fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
+        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
+        // (the content may still be sliding: its items are where they will be)
+        let mut v = self.view.clone();
+        v.slide = 0.0;
+        items(&v, self.s).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+
+    fn go(&mut self, tab: usize) {
+        if tab == self.view.tab {
+            return;
+        }
+        // (the picture as it is now stays under the new tab while that comes in)
+        self.old = Some(self.surface.buf.clone());
+        self.cross = 0.0;
+        self.view.tab = tab;
+        self.view.hover = None;
+        self.render();
+    }
+}
+
+pub fn is_open() -> bool {
+    WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Whether macOS is set to show less motion (Accessibility > Display > Reduce motion).
+fn reduce_motion() -> bool {
+    unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![&*ws, accessibilityDisplayShouldReduceMotion]
+    }
+}
+
+/// Opens the window in the middle of the screen the pointer is on, on `tab` (or the one it was
+/// last on). Open already, it comes to the front.
+pub fn open(tab: Option<usize>) {
+    if is_open() {
+        WIN.with(|c| {
+            if let Ok(mut g) = c.try_borrow_mut() {
+                if let Some(w) = g.as_mut() {
+                    w.surface.show(true);
+                    if let Some(t) = tab {
+                        w.go(t);
+                    }
+                }
+            }
+        });
+        return;
+    }
+    anim::set_reduced(reduce_motion());
+    let (mx, my) = capture::mouse();
+    let Some(screen) = capture::screen_at(mx, my) else { return };
+    let (vx, vy, vw, vh) = screen.visible;
+    let (x, y) = (vx + (vw - W as f64) / 2.0, vy + (vh - H as f64) / 2.0);
+    let s = screen.scale as f32;
+    let (pw, ph) = ((W * s) as i32, (H * s) as i32);
+    let bd = capture::allowed()
+        .then(|| capture::capture_points(x, y, W as f64, H as f64))
+        .flatten()
+        .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
+    let m = M as f64;
+    let Some(surface) = Surface::new(Kind::Settings, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
+    let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0 };
+    let shown = if anim::reduced() { 1.0 } else { 0.0 };
+    let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, old: None, cross: 1.0, ticking: false, drag: None };
+    w.render();
+    w.surface.show(true);
+    WIN.with(|c| *c.borrow_mut() = Some(w));
+    // (a slow look at what may change outside: the devices, the switches)
+    super::start_timer(super::Timer::Settings, 0.5);
+}
+
+pub fn close() {
+    super::stop_timer(super::Timer::Settings);
+    super::stop_timer(super::Timer::SettingsFrame);
+    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        LAST_TAB.with(|t| t.set(w.view.tab));
+        if capturing().is_some() {
+            flyout::end_capture();
+        }
+        w.surface.close();
+    }
+}
+
+/// Draws the window again, when it is open (something outside changed).
+pub fn refresh() {
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                w.render();
+            }
+        }
+    });
+}
+
+/// The frame timer: draws while something moves.
+pub fn frame() {
+    refresh();
+}
+
+/// The slow timer: draws when the devices or the switches may show something new.
+pub fn watch() {
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                if w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() || crate::update::checking() {
+                    w.render();
+                }
+            }
+        }
+    });
+}
+
+/// What a click or a key asks for; done after the window's state is let go (a folder picker
+/// or another window may open, and this window must be free to draw meanwhile).
+enum Act {
+    None,
+    Close,
+    Tab(usize),
+    Do(Item),
+    SetKey(config::Hotkey),
+    CancelKey,
+}
+
+fn perform(act: Act) {
+    match act {
+        Act::None => {}
+        Act::Close => close(),
+        Act::Tab(t) => WIN.with(|c| {
+            if let Some(w) = c.borrow_mut().as_mut() {
+                w.go(t);
+            }
+        }),
+        Act::SetKey(h) => {
+            flyout::set_key(h);
+            refresh();
+        }
+        Act::CancelKey => {
+            flyout::end_capture();
+            refresh();
+        }
+        Act::Do(item) => {
+            match item {
+                // (a folder picker is an ordinary window: this one steps down under it meanwhile)
+                Item::P(p @ PItem::Change(_)) => {
+                    set_level(0);
+                    flyout::click(p);
+                    set_level(LEVEL_FLOAT);
+                }
+                Item::P(p) => flyout::click(p),
+                Item::Guides => config::update(|c| c.guides = !c.guides),
+                Item::ResetKeys => {
+                    flyout::end_capture();
+                    for (i, h) in config::DEFAULT_HOTKEYS.iter().enumerate() {
+                        config::set_hotkey(i, *h);
+                    }
+                    config::set_hotkey(3, config::DEFAULT_HISTORY_HOTKEY);
+                    crate::register_hotkeys();
+                }
+                Item::OpenDevices => super::devices::open(),
+                Item::Link(i) => {
+                    let _ = std::process::Command::new("/usr/bin/open").arg(LINKS[i].1).spawn();
+                }
+                _ => {}
+            }
+            refresh();
+        }
+    }
+}
+
+fn set_level(level: isize) {
+    WIN.with(|c| {
+        if let Ok(g) = c.try_borrow() {
+            if let Some(w) = g.as_ref() {
+                unsafe {
+                    let _: () = msg_send![&*w.surface.win, setLevel: level];
+                }
+            }
+        }
+    });
+}
+
+pub fn event(ev: Ev) {
+    let act = WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return Act::None };
+        let Some(w) = g.as_mut() else { return Act::None };
+        match ev {
+            Ev::Draw(dirty) => {
+                w.surface.blit(dirty);
+                Act::None
+            }
+            Ev::MouseDown(x, y) => {
+                // (the header moves the window; the × is left to its click)
+                let (dx, dy) = (x as f32 / w.s - M, y as f32 / w.s - M);
+                if (0.0..HEAD).contains(&dy) && (0.0..W - 60.0).contains(&dx) {
+                    let frame: NSRect = unsafe { msg_send![&*w.surface.win, frame] };
+                    w.drag = Some((capture::mouse(), frame.origin));
+                }
+                Act::None
+            }
+            Ev::MouseMove(_, _) if w.drag.is_some() => {
+                if let Some(((mx, my), o)) = w.drag {
+                    let (nx, ny) = capture::mouse();
+                    let p = NSPoint::new(o.x + (nx - mx), o.y - (ny - my));
+                    unsafe {
+                        let _: () = msg_send![&*w.surface.win, setFrameOrigin: p];
+                    }
+                }
+                Act::None
+            }
+            Ev::MouseUp(_, _) if w.drag.take().map(|((mx, my), _)| capture::mouse() != (mx, my)).unwrap_or(false) => Act::None,
+            Ev::MouseMove(x, y) => {
+                let h = w.item_at(x, y);
+                if h != w.view.hover {
+                    w.view.hover = h;
+                    w.view.hover_a = 0.0;
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::Exited => {
+                if w.view.hover.take().is_some() {
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::MouseUp(x, y) => match w.item_at(x, y) {
+                Some(Item::Close) => Act::Close,
+                Some(Item::Tab(t)) => Act::Tab(t),
+                Some(i) => Act::Do(i),
+                None => Act::None,
+            },
+            // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
+            // held.
+            Ev::Key(k) if capturing().is_some() => {
+                if k.code == 53 && !(k.cmd || k.ctrl || k.opt || k.shift) {
+                    Act::CancelKey
+                } else {
+                    Act::SetKey(config::Hotkey { mods: flyout::carbon_mods(&k), vk: k.code as u32 })
+                }
+            }
+            // Esc and Cmd+W close; the arrows and Ctrl+Tab go through the tabs.
+            Ev::Key(k) => match k.code {
+                53 => Act::Close,
+                13 if k.cmd => Act::Close,
+                125 => Act::Tab((w.view.tab + 1) % TABS.len()),
+                48 if k.ctrl && k.shift => Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len()),
+                48 if k.ctrl => Act::Tab((w.view.tab + 1) % TABS.len()),
+                126 => Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len()),
+                _ => Act::None,
+            },
+            _ => Act::None,
+        }
+    });
+    perform(act);
+}
+
+/// For the tests: as if that part of the open window was clicked.
+pub fn test_click(item: Item) {
+    perform(match item {
+        Item::Close => Act::Close,
+        Item::Tab(t) => Act::Tab(t),
+        i => Act::Do(i),
+    });
+}

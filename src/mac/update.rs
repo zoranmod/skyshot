@@ -83,9 +83,11 @@ pub fn found(ptr: usize) {
     }
     let Found { manual, release } = unsafe { *Box::from_raw(ptr as *mut Found) };
     upd::done(release.is_some());
-    let quiet = super::flyout::is_open();
+    // (an open panel or Settings window shows the answer itself)
+    let quiet = super::flyout::is_open() || super::settings::is_open();
     if quiet {
         super::flyout::refresh();
+        super::settings::refresh();
     }
     super::log(&format!("update: found {:?} (this is {}; asked by hand: {manual})", release.as_ref().map(|r| r.version.as_str()), upd::current()));
     match release {

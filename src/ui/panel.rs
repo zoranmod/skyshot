@@ -58,7 +58,7 @@ pub const DEVICES_ROW: bool = true;
 /// computer is in a group, and Settings and Quit. Everything else is in the Settings window
 /// (ui/settings.rs). Only where the system has that window: TODO (Mac): switch on when
 /// src/mac has one.
-pub const SLIM: bool = cfg!(windows);
+pub const SLIM: bool = true;
 pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
 pub const FOLD_H: f32 = 48.0;
 pub const THEMES: [&str; 3] = ["Dark", "Light", "OLED"];

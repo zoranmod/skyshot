@@ -73,7 +73,7 @@ pub fn open(x: f64, y: f64) {
 }
 
 /// Stops waiting for a new shortcut and puts the hotkeys back.
-fn end_capture() {
+pub fn end_capture() {
     if CAPTURING.with(|c| c.take()).is_some() {
         crate::register_hotkeys();
     }
@@ -124,7 +124,7 @@ enum Act {
     CancelKey,
 }
 
-fn set_key(h: config::Hotkey) {
+pub fn set_key(h: config::Hotkey) {
     let Some(i) = CAPTURING.with(|c| c.take()) else { return };
     let old = config::hotkeys()[i];
     config::set_hotkey(i, h);
@@ -158,7 +158,7 @@ pub fn test_click(item: Item) {
     click(item);
 }
 
-fn click(item: Item) {
+pub fn click(item: Item) {
     match item {
         Item::Act(3) => {
             close();
@@ -201,14 +201,15 @@ fn click(item: Item) {
             close();
             super::quit();
         }
-        // TODO (Mac): the Devices window (see src/win/devices.rs); the row is not shown yet.
         Item::Devices => {
             close();
             super::devices::open();
         }
-        // TODO (Mac): Settings opens the Settings window (src/win/settings.rs is the model); the
-        // slim panel that has this button is off on a Mac until then (panel::SLIM).
-        Item::Install | Item::Uninstall | Item::Settings => {}
+        Item::Settings => {
+            close();
+            super::settings::open(None);
+        }
+        Item::Install | Item::Uninstall => {}
         Item::Key(i) => {
             // The hotkeys are off while waiting, so the keys reach this panel.
             end_capture();
@@ -264,6 +265,8 @@ impl Flyout {
                 }
             }
             Ev::Key(k) if k.code == 53 => Act::Close,
+            // (Cmd+, opens Settings, as in any Mac app)
+            Ev::Key(k) if k.cmd && k.plain == "," => Act::Click(Item::Settings),
             Ev::ResignKey => Act::Close,
             _ => Act::None,
         }
@@ -277,7 +280,7 @@ impl Flyout {
 }
 
 /// The held modifiers as Carbon's hotkeys count them.
-fn carbon_mods(k: &KeyEv) -> u32 {
+pub fn carbon_mods(k: &KeyEv) -> u32 {
     let mut m = 0;
     if k.cmd {
         m |= 0x0100;
