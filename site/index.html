@@ -62,6 +62,7 @@
   <div class="wrap bar">
     <a class="brand" href="#main"><img src="assets/icon-192.png" alt="" width="32" height="32">Skyshot</a>
     <nav class="nav" aria-label="Sections">
+      <a class="wide-only" href="#video">Video</a>
       <a class="wide-only" href="#how">How it works</a>
       <a class="wide-only" href="#features">Features</a>
       <a href="#privacy">Privacy</a>
@@ -96,7 +97,21 @@
     </div>
   </section>
 
-  <!-- The video section comes here once the promo video is made (marketing/promo-video). -->
+  <section class="section video-sec" id="video" aria-labelledby="video-title">
+    <div class="wrap">
+      <p class="kicker">See it in 48 seconds</p>
+      <h2 id="video-title">From one key to a marked-up picture on your other computer.</h2>
+      <figure class="video">
+        <video controls playsinline preload="none" width="1920" height="1080" poster="assets/video-wide.webp"
+          aria-label="Skyshot in 48 seconds: capturing an area, marking it up, a whole page, recording, PDF and clipboard history, sharing between a PC and a Mac, Settings and themes."
+          data-wide="video/skyshot-16x9.mp4" data-tall="video/skyshot-9x16.mp4"
+          data-poster-wide="assets/video-wide.webp" data-poster-tall="assets/video-tall.webp">
+          <source src="video/skyshot-16x9.mp4" type="video/mp4">
+        </video>
+        <figcaption>A made-up chart and notes. With music: turn the sound on.</figcaption>
+      </figure>
+    </div>
+  </section>
 
   <section class="section alt" id="how">
     <div class="wrap">
@@ -319,6 +334,24 @@
       });
     }, { rootMargin: "0px 0px -8% 0px" });
     items.forEach(function (el) { el.classList.add("reveal"); io.observe(el); });
+  })();
+</script>
+<script>
+  // The video: the tall cut on a phone, the wide one elsewhere (chosen again on resize until it plays).
+  (function () {
+    var v = document.querySelector("#video video");
+    if (!v || !window.matchMedia) return;
+    var phone = matchMedia("(max-width: 600px)");
+    function choose() {
+      if (!v.paused || v.currentTime > 0) return;
+      var d = v.dataset, src = phone.matches ? d.tall : d.wide;
+      v.poster = phone.matches ? d.posterTall : d.posterWide;
+      v.width = phone.matches ? 1080 : 1920;
+      v.height = phone.matches ? 1920 : 1080;
+      if (v.currentSrc.indexOf(src) < 0) { v.src = src; }
+    }
+    if (phone.addEventListener) phone.addEventListener("change", choose); else phone.addListener(choose);
+    choose();
   })();
 </script>
 </body>
