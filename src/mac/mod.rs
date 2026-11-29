@@ -476,14 +476,18 @@ pub fn run() {
         // where to save each file" together with SKYSHOT_DIALOG_TEST).
         if std::env::var_os("SKYSHOT_SAVE_TEST").is_some() {
             log(&format!("save test; ask where to save: {}", config::get().ask_save));
-            later(1.0, || {
-                full_save();
-                log("save test: full screen done");
-                overlay::open(false);
-                overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
-                overlay::test_save();
-                log(&format!("save test: overlay save done; overlay still open: {}", overlay::is_open()));
-                overlay::test_close();
+            // (`SKYSHOT_SAVE_TEST=rec` tries the film only)
+            let all = std::env::var("SKYSHOT_SAVE_TEST").map(|v| v != "rec").unwrap_or(true);
+            later(1.0, move || {
+                if all {
+                    full_save();
+                    log("save test: full screen done");
+                    overlay::open(false);
+                    overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
+                    overlay::test_save();
+                    log(&format!("save test: overlay save done; overlay still open: {}", overlay::is_open()));
+                    overlay::test_close();
+                }
                 let s = capture::screens()[0];
                 rec::start(s.x + 200.0, s.y + 200.0, 480.0, 300.0, s.scale, false);
                 later(2.0, rec::stop);

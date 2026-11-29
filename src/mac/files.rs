@@ -111,7 +111,7 @@ pub fn save_dialog(dir: &Path, name: &str, ext: &str, owner: isize) -> Option<Pa
     }
 }
 
-/// For the tests: `SKYSHOT_DIALOG_TEST=ok` (or `cancel`) answers the save dialog by itself
+/// For the tests: `SKYSHOT_DIALOG_TEST=ok` (or `cancel`, or `rename`) answers the save dialog by itself
 /// after a moment, and first saves a picture of the screen with the dialog on it into the
 /// test's folder. Without it nothing happens here.
 fn test_answer(panel: &AnyObject) {
@@ -129,8 +129,13 @@ fn test_answer(panel: &AnyObject) {
         }
         unsafe {
             // The answer is a key press, as a person gives it: Return for Save, Esc for Cancel.
-            let key: u16 = if answer == "ok" { 36 } else { 53 };
-            for down in [true, false] {
+            // ("rename" types another name first: X, then Return)
+            let keys: &[u16] = match answer.as_str() {
+                "ok" => &[36],
+                "rename" => &[7, 36],
+                _ => &[53],
+            };
+            for (key, down) in keys.iter().flat_map(|k| [(*k, true), (*k, false)]) {
                 let e = super::ffi::CGEventCreateKeyboardEvent(std::ptr::null(), key, down);
                 if !e.is_null() {
                     super::ffi::CGEventPost(1, e);
