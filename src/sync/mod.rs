@@ -186,7 +186,29 @@ fn targets() -> Vec<SocketAddr> {
     if let Some(ports) = test_ports() {
         return ports.into_iter().map(|p| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)).collect();
     }
-    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), PORT), SocketAddr::new(IpAddr::V4(MULTICAST), PORT)]
+    let mut out = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), PORT), SocketAddr::new(IpAddr::V4(MULTICAST), PORT)];
+    // (a computer with more than one network, a virtual one for instance, sends the general
+    // broadcast out of one of them only: the network it reaches the world through gets its
+    // own broadcast too)
+    if let Some(b) = home_broadcast() {
+        out.push(SocketAddr::new(IpAddr::V4(b), PORT));
+    }
+    out
+}
+
+/// The broadcast address of the network this computer reaches the world through, taken as a
+/// /24 (home and office networks nearly always are). Nothing is sent to find it: connecting a
+/// UDP socket only asks the system which way it would go.
+fn home_broadcast() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if ip.is_private() => {
+            let o = ip.octets();
+            Some(Ipv4Addr::new(o[0], o[1], o[2], 255))
+        }
+        _ => None,
+    }
 }
 
 fn core() -> &'static Core {
@@ -349,23 +371,33 @@ fn announcer(udp: UdpSocket, gen: u64) {
             last = Some(Instant::now());
         }
         if let Ok((n, from)) = udp.recv_from(&mut buf) {
-            heard(&buf[..n], from, gen);
+            // (a computer that is not in the group yet, heard while "Add device" is open, is
+            // answered straight away: its broadcast got here, ours may not get there)
+            if let Some(to) = heard(&buf[..n], from, gen) {
+                let pkt = {
+                    let i = lock();
+                    announce(&i.me, i.port, i.pairing.is_some(), i.group.as_ref())
+                };
+                let _ = udp.send_to(&pkt, to);
+            }
         }
     }
 }
 
-fn heard(b: &[u8], from: SocketAddr, gen: u64) {
+/// Takes in an announcement. Returns where to answer it directly, when it should be.
+fn heard(b: &[u8], from: SocketAddr, gen: u64) -> Option<SocketAddr> {
     let mut i = lock();
-    let Some(a) = read_announce(b, i.group.as_ref()) else { return };
+    let a = read_announce(b, i.group.as_ref())?;
     if a.id == i.me {
-        return;
+        return None;
     }
     let addr = SocketAddr::new(from.ip(), a.port);
     if a.pairing && i.group.is_none() {
         i.joinable.insert(a.id, (addr, Instant::now()));
     }
     if !a.member {
-        return;
+        let open = i.pairing.as_ref().map(|(_, until)| Instant::now() < *until).unwrap_or(false);
+        return open.then_some(addr);
     }
     let me = i.me;
     let p = i.peers.entry(a.id).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None });
@@ -384,6 +416,7 @@ fn heard(b: &[u8], from: SocketAddr, gen: u64) {
             }
         });
     }
+    None
 }
 
 // ---- connections ----
