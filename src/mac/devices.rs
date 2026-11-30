@@ -120,6 +120,8 @@ fn click(w: &mut Win, item: Item) -> Act {
         (Item::ShareClip, _) => {
             crate::config::update(|c| c.share_clip = !c.share_clip);
             w.view.share_clip = crate::config::get().share_clip;
+            // (off: text from the others is refused here too)
+            crate::sync::take_text(w.view.share_clip);
             w.render();
         }
         (Item::SharePictures, _) => {

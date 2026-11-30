@@ -92,13 +92,30 @@ fn stop_others(keep: u32) {
     std::thread::sleep(std::time::Duration::from_millis(400));
 }
 
-/// Deletes a folder a moment from now, once the programs in it have quit.
+/// Deletes a folder with everything in it a moment from now, once the programs in it have
+/// quit (the installed program's own folder, when Skyshot is removed).
 fn remove_dir_later(dir: &Path) {
     // (every program by its full path, and the system folder as the working folder: cmd looks
     // for "ping" in its working folder first)
     let sys = crate::output::system_tool("");
     let _ = std::process::Command::new(crate::output::system_tool("cmd.exe"))
         .raw_arg(format!("/c \"\"{}\" -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"\"", crate::output::system_tool("PING.EXE").display(), dir.display()))
+        .creation_flags(NO_WINDOW)
+        .current_dir(&sys)
+        .spawn();
+}
+
+/// Deletes this installer a moment from now, once it has quit, and its folder if nothing else
+/// is in it (the folder an update was downloaded into). Nothing else there is touched.
+fn remove_download_later(file: &Path, dir: &Path) {
+    let sys = crate::output::system_tool("");
+    let _ = std::process::Command::new(crate::output::system_tool("cmd.exe"))
+        .raw_arg(format!(
+            "/c \"\"{}\" -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\"\"",
+            crate::output::system_tool("PING.EXE").display(),
+            file.display(),
+            dir.display()
+        ))
         .creation_flags(NO_WINDOW)
         .current_dir(&sys)
         .spawn();
@@ -218,8 +235,19 @@ pub fn run_setup() {
 /// as it was. The download's folder in Temp is cleared afterwards.
 pub fn run_update() {
     install_with(false, true);
-    if let Some(d) = exe_dir().filter(|d| d.file_name().map(|n| n.to_string_lossy().starts_with("Skyshot-Update")).unwrap_or(false)) {
-        remove_dir_later(&d);
+    // Only a download of Skyshot's own: a folder "Skyshot-Update-<16 hex digits>" straight in
+    // this user's Temp (update.rs makes it so), and only the installer in it.
+    let own = |d: &PathBuf| {
+        let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let tail = name.strip_prefix("Skyshot-Update-").unwrap_or("");
+        let in_temp = match (d.parent().and_then(|p| p.canonicalize().ok()), std::env::temp_dir().canonicalize().ok()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_hexdigit()) && in_temp
+    };
+    if let (Some(d), Ok(exe)) = (exe_dir().filter(own), std::env::current_exe()) {
+        remove_download_later(&exe, &d);
     }
 }
 

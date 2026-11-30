@@ -242,7 +242,11 @@ fn perform(act: Act) {
                     config::set_hotkey(3, config::DEFAULT_HISTORY_HOTKEY);
                     crate::register_hotkeys();
                 }
-                Item::ShareClip => config::update(|c| c.share_clip = !c.share_clip),
+                Item::ShareClip => {
+                    config::update(|c| c.share_clip = !c.share_clip);
+                    // (off: text from the others is refused here too)
+                    crate::sync::take_text(config::get().share_clip);
+                }
                 Item::SharePictures => {
                     config::update(|c| c.share_pictures = !c.share_pictures);
                     // (off: screenshots from the others are refused here too)

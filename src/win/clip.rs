@@ -39,6 +39,7 @@ pub fn start(tray: HWND) {
     sync::on_clip(arrived);
     sync::on_picture(arrived_picture);
     sync::take_pictures(config::get().share_pictures);
+    crate::sync::take_text(config::get().share_clip);
 }
 
 /// (on a connection's thread) Hands the screenshot to the main thread.

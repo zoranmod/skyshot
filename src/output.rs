@@ -82,25 +82,44 @@ pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A PNG back to a picture (BGRA); None when it is not one this can read.
+/// The width and height a PNG says it has, without unpacking it.
+pub fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    let reader = png::Decoder::new(std::io::Cursor::new(data)).read_info().ok()?;
+    let info = reader.info();
+    Some((info.width, info.height))
+}
+
+/// A PNG back to a picture (BGRA); None when it is not one this can read. Unpacked a row at
+/// a time, so that only the picture itself is held, not a second copy in the file's own layout.
 pub fn decode_png(data: &[u8]) -> Option<Image> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(data));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let (w, h) = (info.width, info.height);
-    let mut px = Vec::with_capacity(w as usize * h as usize * 4);
-    let n = match info.color_type {
+    let (w, h) = (reader.info().width, reader.info().height);
+    if reader.info().interlaced {
+        // (rows of an interlaced picture do not come in order; Skyshot never writes one)
+        return None;
+    }
+    let (color, _) = reader.output_color_type();
+    let n = match color {
         png::ColorType::Rgb => 3,
         png::ColorType::Rgba => 4,
         png::ColorType::Grayscale => 1,
         png::ColorType::GrayscaleAlpha => 2,
         _ => return None,
     };
-    for p in buf[..info.buffer_size()].chunks_exact(n) {
-        let (r, g, b) = if n >= 3 { (p[0], p[1], p[2]) } else { (p[0], p[0], p[0]) };
-        px.extend_from_slice(&[b, g, r, 255]);
+    let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut px = Vec::new();
+    px.try_reserve_exact(bytes).ok()?;
+    for _ in 0..h {
+        let row = reader.next_row().ok()??;
+        for p in row.data().chunks_exact(n).take(w as usize) {
+            let (r, g, b) = if n >= 3 { (p[0], p[1], p[2]) } else { (p[0], p[0], p[0]) };
+            px.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    if px.len() != bytes {
+        return None;
     }
     Some(Image { w, h, px })
 }

@@ -128,6 +128,21 @@ pub fn take_pictures(on: bool) {
     TAKE_PICTURES.store(on, Ordering::SeqCst);
 }
 
+/// Whether copied text that comes is taken ("Share copied text"; the system says).
+static TAKE_TEXT: AtomicBool = AtomicBool::new(true);
+
+/// The system tells whether "Share copied text" is on (at the start and when it changes).
+pub fn take_text(on: bool) {
+    TAKE_TEXT.store(on, Ordering::SeqCst);
+}
+
+/// One picture is unpacked at a time: several arriving together would each need the memory
+/// of a whole picture.
+static UNPACKING: Mutex<()> = Mutex::new(());
+/// The largest picture taken from another computer, in pixels (unpacked it needs four bytes
+/// for each).
+const MAX_PICTURE_PIXELS: u64 = 100_000_000;
+
 /// The checksum of the last screenshot that came in, and when (see LAST_CLIP).
 static LAST_PICTURE: Mutex<Option<([u8; 32], Instant)>> = Mutex::new(None);
 /// When each address was last answered directly (at most once a second each).
@@ -794,6 +809,19 @@ fn received_picture(png: Vec<u8>, from: &Id) {
         log("a screenshot came, and is not taken (Share copied screenshots is off)");
         return;
     }
+    // (its size is read first: a small file can describe a picture too large to unpack)
+    match crate::output::png_size(&png) {
+        Some((w, h)) if w as u64 * h as u64 <= MAX_PICTURE_PIXELS => {}
+        Some((w, h)) => {
+            log(&format!("a screenshot came that is too large to take ({w} x {h})"));
+            return;
+        }
+        None => {
+            log("a picture came that is not one");
+            return;
+        }
+    }
+    let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(img) = crate::output::decode_png(&png) else {
         log("a picture came that is not one");
         return;
@@ -831,6 +859,11 @@ fn deliver_out(o: Out) {
 
 /// Copied text came from another computer (on that connection's thread).
 fn received(text: String, from: &Id) {
+    // (before anything is kept of it: not into the history either)
+    if !TAKE_TEXT.load(Ordering::SeqCst) {
+        log("copied text came, and is not taken (Share copied text is off)");
+        return;
+    }
     let t = lf(&text);
     if t.is_empty() {
         return;
@@ -992,6 +1025,10 @@ pub fn test_main() {
             // (as a real clipboard would: the change this causes comes back to be sent, and must not go)
             log(&format!("echo sent back: {}", send_text(&t)));
         });
+    }
+    // (`SKYSHOT_SYNC_TAKE_TEXT=0`: this instance has "Share copied text" off)
+    if crate::test_env("SKYSHOT_SYNC_TAKE_TEXT").as_deref() == Some("0") {
+        take_text(false);
     }
     let mut to_send = std::env::var("SKYSHOT_SYNC_TEXT").ok();
     let mut picture = crate::test_env("SKYSHOT_SYNC_PICTURE").and_then(|p| std::fs::read(p).ok());

@@ -341,6 +341,13 @@ mod gif_rec {
                         continue;
                     }
                     let last = stop.load(Ordering::SeqCst);
+                    if last && paused.load(Ordering::SeqCst) {
+                        // Stopped while paused: what is on the screen now was not meant to be
+                        // recorded. The file ends with the frames it has.
+                        let file = enc.into_inner().ok()?.into_inner().ok()?;
+                        file.sync_all().ok()?;
+                        return Some(());
+                    }
                     let tick = Instant::now();
                     gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT);
                     crate::capture::draw_cursor(mem, x, y);
@@ -461,6 +468,11 @@ mod mf {
                     continue;
                 }
                 let last = stop.load(Ordering::SeqCst);
+                if last && paused.load(Ordering::SeqCst) {
+                    // Stopped while paused: what is on the screen now was not meant to be
+                    // recorded. The film ends with the frames it has.
+                    break;
+                }
                 gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT);
                 crate::capture::draw_cursor(mem, x, y);
                 gdi::GdiFlush();

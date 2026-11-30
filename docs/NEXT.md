@@ -25,6 +25,33 @@ za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj 
 - U toku: novi nezavisni pregled cijelog programa (Codex, novi razgovor); nalazi se provjeravaju
   u kodu prije popravke.
 
+## Drugi nezavisni pregled (Codex, 30. 11. 2026., na 1.6.0): 74 nalaza
+
+Izvještaj je kod Zorana (`Skyshot-1.6.0-audit.md`); nije u repozitoriju dok nalazi nisu
+popravljeni. Svaki nalaz se prvo provjeri u kodu. Brojevi su iz izvještaja.
+
+Visoki (7), stanje na grani `macos`:
+
+- 01 Tekst koji stigne dok je "Share copied text" isključen više se ne uzima i ne ide u istoriju
+  (`sync::take_text`, zajednički kod; oba sistema ga zovu pri startu i pri promjeni prekidača).
+  Windows: isprobano s tri probne kopije. Mac: napisano s Windows strane, izgrađeno, nije isprobano.
+- 02 Windows: Stop dok je snimanje pauzirano više ne snimi novi kadar (MP4 i GIF). Nije isprobano
+  rukom.
+- 03 Skrolanje i snimanje ne čuvaju oznake: kad oznake postoje, prvi klik (ili tipka, ili meni)
+  samo upozori na dugmetu trake, drugi nastavlja (`Overlay::gate`, zajednički kod). Nije isprobano
+  rukom ni na jednom sistemu.
+- 04 Windows: ažuriranje vjeruje onome ko upravlja izdanjem na GitHubu (nema potpisa). Nije
+  popravljeno: traži ključ za potpisivanje koji drži Zoran; čeka njegovu odluku.
+- 05 Istorija briše samo vlastite fajlove (24 heks. cifre + `.png` / `-t.png`); folder se uklanja
+  samo ako je prazan (zajednički kod).
+- 06 Windows: nakon ažuriranja briše se samo preuzeti instalater i njegov folder ako je prazan,
+  i to samo za `Skyshot-Update-<16 heks.>` direktno u Temp.
+- 07 Slika s drugog računara: veličina se čita prije raspakivanja (najviše 100 MP), raspakuje se
+  red po red i jedna po jedna (zajednički kod). Isprobano: slika između tri probne kopije.
+
+Ostalo (35 srednjih, 30 niskih, 2 napomene): još nije pregledano. Za Mac sesiju: nalazi označeni
+"Mac" i "Both" u izvještaju; počni od 12, 20, 24, 26, 27, 32, 33.
+
 ## Gdje smo
 
 - Objavljeno: **1.4.0** (Windows i Mac), s automatskim ažuriranjem. `main` je na 1.4.0.

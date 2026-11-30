@@ -254,6 +254,9 @@ pub struct Overlay {
     pub selected: Option<usize>,
     /// What a click asked for; it happens when the button is let go (see WM_LBUTTONUP).
     pub pending: Action,
+    /// Scrolling capture or a recording was asked for while marks are placed, which it does
+    /// not keep: that button now says so, and asked for again it goes on.
+    pub warned: Option<Btn>,
     /// The mark as it was when a move of it began.
     pub drag_orig: Option<Mark>,
     /// The palette with more colours is open.
@@ -360,6 +363,7 @@ impl Overlay {
             prev_key: (None, None, None),
             selected: None,
             pending: Action::None,
+            warned: None,
             drag_orig: None,
             palette: false,
             move_marks: Vec::new(),
@@ -376,8 +380,37 @@ impl Overlay {
         // What the click asks for happens when the button is let go. Closing on the
         // press let the release fall through to whatever lay underneath: over the
         // tray icon that opened the overlay again.
+        // (a click anywhere else takes the warning about the marks back)
+        if self.warned.is_some() && self.bar_hit(x, y).0 != self.warned {
+            self.warned = None;
+        }
         self.pending = self.down(x, y);
         self.refresh();
+    }
+
+    /// Scrolling capture and recordings take the screen afresh and keep none of the marks: a
+    /// blur over something private would be gone from the result. With marks placed, the
+    /// first asking only says so (on the toolbar's button); the second goes on.
+    fn gate(&mut self, a: Action) -> Action {
+        let live = match a {
+            Action::Scroll => Some(Btn::Scroll),
+            Action::Record => Some(Btn::Record),
+            Action::Gif => Some(Btn::Gif),
+            _ => None,
+        };
+        match live {
+            Some(b) if !self.marks.is_empty() && self.warned != Some(b) => {
+                self.warned = Some(b);
+                self.refresh();
+                Action::None
+            }
+            _ => {
+                if a != Action::None {
+                    self.warned = None;
+                }
+                a
+            }
+        }
     }
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
@@ -400,7 +433,7 @@ impl Overlay {
         if a == Action::None && self.video && picked && self.sel.is_some() {
             a = Action::Record;
         }
-        a
+        self.gate(a)
     }
 
     pub fn rbutton_up(&mut self, x: i32, y: i32) {
@@ -424,6 +457,11 @@ impl Overlay {
 
     /// A key went down. `cmd` is Ctrl (Cmd on a Mac), `shift` is Shift.
     pub fn key_down(&mut self, k: Key, cmd: bool, shift: bool) -> Action {
+        let a = self.key_action(k, cmd, shift);
+        self.gate(a)
+    }
+
+    fn key_action(&mut self, k: Key, cmd: bool, shift: bool) -> Action {
         // While text is being typed: Esc drops it, Enter keeps it, and a shortcut
         // keeps it first and then does its own thing.
         if self.typing.is_some() {
@@ -1757,8 +1795,14 @@ impl Overlay {
                         }
                     }
                 }
-                if let Some(b) = hover {
-                    let txt = if sliding { format!("Size {}", self.width as i32) } else { crate::ui::keys(b.tip()) };
+                if let Some(b) = self.warned.or(hover) {
+                    let txt = if self.warned == Some(b) {
+                        "Marks are not kept in this. Click again to go on without them".to_string()
+                    } else if sliding {
+                        format!("Size {}", self.width as i32)
+                    } else {
+                        crate::ui::keys(b.tip())
+                    };
                     let (pw, ph) = self.pill_size(&txt);
                     let br = bar.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r).unwrap_or(r);
                     let m = self.monitor_of(r);

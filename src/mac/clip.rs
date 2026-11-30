@@ -274,6 +274,7 @@ pub fn start() {
     crate::sync::on_clip(arrived);
     crate::sync::on_picture(arrived_picture);
     crate::sync::take_pictures(config::get().share_pictures);
+    crate::sync::take_text(config::get().share_clip);
     SEEN.with(|s| s.set(change_count(&pasteboard())));
     super::start_timer(super::Timer::Clip, 0.5);
 }

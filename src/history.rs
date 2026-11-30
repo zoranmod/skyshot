@@ -92,15 +92,24 @@ pub fn thumb(e: &Entry) -> Option<(u32, u32, Vec<u8>)> {
     Some((img.w, img.h, img.px))
 }
 
-/// Deletes the files of picture entries that are no longer in the list.
+/// The name of a picture entry (see `add_image`) if `file` is one of this folder's own files:
+/// 24 hex digits, then ".png" or "-t.png". Anything else in the folder is not Skyshot's.
+fn own_file(file: &str) -> Option<&str> {
+    let stem = file.strip_suffix("-t.png").or_else(|| file.strip_suffix(".png"))?;
+    (stem.len() == 24 && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).then_some(stem)
+}
+
+/// Deletes the files of picture entries that are no longer in the list: only files with a
+/// picture entry's kind of name; whatever else someone put in the folder stays.
 fn tidy(l: &[Entry]) {
     let keep: std::collections::HashSet<&str> = l.iter().filter(|e| e.is_image()).map(|e| e.image.as_str()).collect();
     if let Ok(dir) = std::fs::read_dir(folder()) {
         for f in dir.flatten() {
             let name = f.file_name().to_string_lossy().to_string();
-            let stem = name.trim_end_matches(".png").trim_end_matches("-t");
-            if !keep.contains(stem) {
-                let _ = std::fs::remove_file(f.path());
+            if let Some(stem) = own_file(&name) {
+                if !keep.contains(stem) && f.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    let _ = std::fs::remove_file(f.path());
+                }
             }
         }
     }
@@ -198,7 +207,9 @@ pub fn clear() {
     let mut l = list();
     l.clear();
     save(&l);
-    let _ = std::fs::remove_dir_all(folder());
+    // (its own pictures go; the folder itself only when nothing else is in it)
+    tidy(&l);
+    let _ = std::fs::remove_dir(folder());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
