@@ -284,6 +284,16 @@ pub fn test_drive(dir: std::path::PathBuf) {
                 let _ = std::fs::write(dir.join("history.png"), crate::output::encode_png(&img).unwrap_or_default());
             }
         }
+        // (`SKYSHOT_HISTORY_CLEAR=1`: Clear all is clicked, and the window stays)
+        if super::test_env("SKYSHOT_HISTORY_CLEAR").is_some() {
+            WIN.with(|c| {
+                if let Some(w) = c.borrow_mut().as_mut() {
+                    click(w, Item::Clear);
+                }
+            });
+            super::log(&format!("history test: cleared; entries now {}", crate::history::entries().len()));
+            return;
+        }
         if super::test_env("SKYSHOT_HISTORY_STAY").is_some() {
             return;
         }

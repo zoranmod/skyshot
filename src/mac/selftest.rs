@@ -104,6 +104,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-settings" => settings(path, s),
         "--selftest-welcome" => welcome(path, s),
         "--selftest-guides-time" => guides_time(path),
+        "--selftest-cursor" => cursor_shots(path),
         "--selftest-keychain" => keychain(path),
         "--selftest-icon" => icon::selftest(path),
         "--make-iconset" => iconset(path),
@@ -396,6 +397,41 @@ fn guides_time(path: &str) {
         out.push_str(&format!("guides {on}: {avg:.2} ms a frame on average, {worst:.2} ms at worst, {:.0} % of the screen redrawn a frame\n", area as f64 / n as f64 / (w as f64 * h as f64) * 100.0));
     }
     let _ = std::fs::write(path, out);
+}
+
+/// The screen under the pointer taken three ways (the plain rectangle, and through a filter
+/// with and without the pointer), each cut to 120 points around the pointer and written as
+/// `path`-rect.png, -on.png, -off.png; how long each took goes into `path`.txt.
+fn cursor_shots(path: &str) {
+    use crate::mac::capture;
+    let (mx, my) = capture::mouse();
+    let Some(sc) = capture::screen_at(mx, my) else { return };
+    let mut times = String::new();
+    let mut cut = |name: &str, got: Option<(i32, i32, Vec<u8>)>, ms: f64| {
+        times.push_str(&format!("{name}: {} in {ms:.0} ms\n", got.as_ref().map(|g| format!("{} x {}", g.0, g.1)).unwrap_or("nothing".into())));
+        let Some((w, h, px)) = got else { return };
+        let k = w as f64 / sc.w;
+        let (cx, cy) = (((mx - sc.x) * k) as i32, ((my - sc.y) * k) as i32);
+        let half = (60.0 * k) as i32;
+        let (l, t) = ((cx - half).max(0), (cy - half).max(0));
+        let (r, b) = ((cx + half).min(w), (cy + half).min(h));
+        let mut out = Vec::new();
+        for y in t..b {
+            let a = ((y * w + l) * 4) as usize;
+            out.extend_from_slice(&px[a..a + ((r - l) * 4) as usize]);
+        }
+        save(&format!("{path}-{name}.png"), r - l, b - t, out);
+    };
+    let t = std::time::Instant::now();
+    let a = capture::capture_points(sc.x, sc.y, sc.w, sc.h);
+    cut("rect", a, t.elapsed().as_secs_f64() * 1000.0);
+    let t = std::time::Instant::now();
+    let b = capture::capture_screen(&sc, true);
+    cut("on", b, t.elapsed().as_secs_f64() * 1000.0);
+    let t = std::time::Instant::now();
+    let c = capture::capture_screen(&sc, false);
+    cut("off", c, t.elapsed().as_secs_f64() * 1000.0);
+    let _ = std::fs::write(format!("{path}.txt"), times);
 }
 
 /// Stores a made-up key in `group.key`, reads it back (and checks that only this user may read

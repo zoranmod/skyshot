@@ -38,7 +38,13 @@ pub fn is_open() -> bool {
 pub fn grab_screen() -> Option<(Shot, Screen)> {
     let (mx, my) = capture::mouse();
     let screen = capture::screen_at(mx, my)?;
-    let (w, h, px) = capture::capture_points(screen.x, screen.y, screen.w, screen.h)?;
+    // With "Capture the cursor in screenshots" on, the screen is taken through a filter that
+    // draws the pointer; otherwise as a plain rectangle, which never has it (and is quicker).
+    let got = if config::get().capture_cursor { capture::capture_screen(&screen, true) } else { None };
+    let (w, h, px) = match got {
+        Some(g) => g,
+        None => capture::capture_points(screen.x, screen.y, screen.w, screen.h)?,
+    };
     Some((Shot { x: 0, y: 0, w, h, px }, Screen { scale: w as f64 / screen.w, ..screen }))
 }
 
