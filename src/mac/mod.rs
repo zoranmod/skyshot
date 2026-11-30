@@ -94,6 +94,8 @@ pub enum Timer {
     WelcomeFrame,
     /// The overlay's frames while its toolbar glides.
     OverlayFrame,
+    /// The history window's frames (turning solid, the sign of a paste).
+    HistoryFrame,
 }
 
 define_class!(
@@ -150,6 +152,11 @@ define_class!(
         #[unsafe(method(historyTick:))]
         fn history_tick(&self, _t: Option<&AnyObject>) {
             history::tick();
+        }
+
+        #[unsafe(method(historyFrame:))]
+        fn history_frame(&self, _t: Option<&AnyObject>) {
+            history::frame();
         }
 
         #[unsafe(method(overlayFrame:))]
@@ -436,6 +443,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Welcome => sel!(welcomeTick:),
         Timer::WelcomeFrame => sel!(welcomeFrame:),
         Timer::OverlayFrame => sel!(overlayFrame:),
+        Timer::HistoryFrame => sel!(historyFrame:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];

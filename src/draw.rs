@@ -404,6 +404,8 @@ pub enum Icon {
     Gear,
     /// A keyboard: shortcuts.
     Keys,
+    /// A push pin: keeps a window open, or an entry in the list.
+    Pin,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -672,6 +674,18 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             }
             pb.move_to(7.0, 11.8);
             pb.line_to(13.0, 11.8);
+        }
+        Icon::Pin => {
+            pb.move_to(6.8, 3.4);
+            pb.line_to(13.2, 3.4);
+            pb.move_to(8.0, 3.4);
+            pb.line_to(8.0, 8.4);
+            pb.line_to(5.4, 11.6);
+            pb.line_to(14.6, 11.6);
+            pb.line_to(12.0, 8.4);
+            pb.line_to(12.0, 3.4);
+            pb.move_to(10.0, 11.6);
+            pb.line_to(10.0, 17.0);
         }
         Icon::Check => {
             pb.move_to(4.5, 10.5);

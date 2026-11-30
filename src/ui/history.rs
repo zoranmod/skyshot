@@ -1,7 +1,9 @@
-//! The clipboard history window as a picture: the last things copied, newest first, with where
-//! each came from and how long ago; a click puts one back on the clipboard. The same on every
-//! system, in the look of the Devices window; the window itself is each system's own
-//! (src/mac/history.rs, src/win/history.rs). What it shows comes from src/history.rs.
+//! The clipboard history window as a picture: the pinned entries, then the last things copied,
+//! newest first, with where each came from and how long ago. A click pastes an entry where the
+//! user was typing; a right click only copies it. The window can be pinned (it then stays open
+//! above everything), and so can entries. The same on every system, in the look of the Devices
+//! window; the window itself is each system's own (src/mac/history.rs, src/win/history.rs).
+//! What it shows comes from src/history.rs.
 
 use crate::draw::*;
 use crate::glass;
@@ -42,8 +44,16 @@ pub const ROWS: usize = 8;
 const CARD_H: f32 = ROWS as f32 * ROW_H + 8.0;
 const FOOT_H: f32 = 56.0;
 
+/// Whether this system's window can be pinned, pins entries and pastes on a click (both do:
+/// src/win/history.rs, src/mac/history.rs).
+pub const PINS: bool = true;
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Item {
+    /// The pin at the top right: keeps the window open, above everything.
+    Pin,
+    /// The pin at the right of an entry (by its place in the whole list): keeps the entry.
+    RowPin(usize),
     /// An entry, by its place in the whole list.
     Row(usize),
     /// "Clear all".
@@ -63,16 +73,29 @@ pub struct View {
     pub hover: Option<Item>,
     /// What this computer is called in the list ("This Mac", "This PC").
     pub this: &'static str,
+    /// The window is pinned: it stays open, above everything.
+    pub pinned: bool,
+    /// An entry was just pasted (true) or copied (false): which one, and how far the sign of
+    /// it has faded, 0 to 1.
+    pub flash: Option<(usize, f32, bool)>,
 }
 
 /// Every clickable part as (item, [x, y, w, h]) in design units.
 pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     let mut out = vec![(Item::Close, [W - P - 26.0, P - 4.0, 28.0, 28.0])];
-    if !v.entries.is_empty() {
+    if PINS {
+        out.push((Item::Pin, [W - P - 26.0 - 32.0, P - 4.0, 28.0, 28.0]));
+    }
+    if v.entries.iter().any(|e| !e.pinned) {
         out.push((Item::Clear, [W - P - 104.0, H - FOOT_H + 12.0, 104.0, 32.0]));
     }
     for (k, i) in (v.scroll..v.entries.len().min(v.scroll + ROWS)).enumerate() {
-        out.push((Item::Row(i), [P + 4.0, CARD_Y + 4.0 + k as f32 * ROW_H, W - 2.0 * P - 8.0, ROW_H]));
+        let (x, y, w) = (P + 4.0, CARD_Y + 4.0 + k as f32 * ROW_H, W - 2.0 * P - 8.0);
+        // (the pin first: it lies on its row and must win the hit test)
+        if PINS {
+            out.push((Item::RowPin(i), [x + w - 30.0, y + 8.0, 24.0, ROW_H - 16.0]));
+        }
+        out.push((Item::Row(i), [x, y, w, ROW_H]));
     }
     out
 }
@@ -123,11 +146,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 
         // Header: the feather, the title, what it is.
         draw_logo(&mut pm, u(P + 2.0), u(P + 2.0), 44.0 * s);
-        labels.push(("What you copied lately; a click copies it again".into(), P + 62.0, P + 32.0, Font::Small, muted()));
+        let what = if PINS { "A click pastes it; a right click only copies" } else { "What you copied lately; a click copies it again" };
+        labels.push((what.into(), P + 62.0, P + 32.0, Font::Small, muted()));
         if v.hover == Some(Item::Close) {
             fill_rrect(&mut pm, u(W - P - 26.0), u(P - 4.0), 28.0 * s, 28.0 * s, 7.0 * s, layer(), la(20));
         }
         draw_icon(&mut pm, Icon::Close, u(W - P - 12.0), u(P + 10.0), 14.0 * s, muted());
+        if PINS {
+            // The window's pin: coloured while the window is pinned.
+            let (x, y) = (W - P - 26.0 - 32.0, P - 4.0);
+            if v.pinned {
+                fill_rrect(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, ACCENT, 60);
+            } else if v.hover == Some(Item::Pin) {
+                fill_rrect(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, layer(), la(20));
+            }
+            draw_icon(&mut pm, Icon::Pin, u(x + 14.0), u(y + 14.0), 15.0 * s, if v.pinned { ACCENT } else { muted() });
+        }
 
         // The card with the entries.
         let top = u(CARD_Y).round();
@@ -149,14 +183,38 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             if k > 0 {
                 fill_rect(&mut pm, u(P + 12.0), u(y).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(14));
             }
-            if v.hover == Some(item) || (v.hover.is_none() && v.selected == i) {
+            let on_row = v.hover == Some(item) || v.hover == Some(Item::RowPin(i));
+            if on_row || (v.hover.is_none() && v.selected == i && !v.pinned) {
                 fill_rrect(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, layer(), la(20));
             }
-            // Right: where it came from and how long ago; left: the text, up to them.
-            let meta = format!("{} · {}", if e.from.is_empty() { v.this } else { e.from.as_str() }, age(e.at));
-            let meta = crate::ui::panel::fit_end(&meta, 150.0, Font::Small, s);
+            // Just pasted or copied: the row lights up and says so, and both fade.
+            let flash = v.flash.filter(|(row, _, _)| *row == i).map(|(_, p, pasted)| (1.0 - p.clamp(0.0, 1.0), pasted));
+            if let Some((a, _)) = flash {
+                fill_rrect(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, ACCENT, (70.0 * a) as u8);
+            }
+            // The entry's pin, at the far right: coloured on a pinned entry, faint under the
+            // pointer on the others.
+            let side = if PINS { 26.0 } else { 0.0 };
+            if PINS && (e.pinned || on_row) {
+                let hot = v.hover == Some(Item::RowPin(i));
+                if hot {
+                    fill_rrect(&mut pm, u(x + w - 30.0), u(y + 8.0), 24.0 * s, (h - 16.0) * s, 6.0 * s, layer(), la(26));
+                }
+                draw_icon(&mut pm, Icon::Pin, u(x + w - 18.0), u(y + h / 2.0), 13.0 * s, if e.pinned { ACCENT } else if hot { soft() } else { faint() });
+            }
+            // Right: where it came from and how long ago (or what was just done with it);
+            // left: the text, up to them.
+            let (meta, meta_rgb) = match flash {
+                Some((a, pasted)) if a > 0.25 => (if pasted { "Pasted".to_string() } else { "Copied".to_string() }, ACCENT),
+                _ => (format!("{} · {}", if e.from.is_empty() { v.this } else { e.from.as_str() }, age(e.at)), muted()),
+            };
+            let meta = crate::ui::panel::fit_end(&meta, 150.0 - side, Font::Small, s);
             let mw = tw(&meta, Font::Small);
-            labels.push((meta, x + w - 10.0 - mw, y + (h - th(Font::Small)) / 2.0, Font::Small, muted()));
+            if let Some((a, _)) = flash.filter(|(a, _)| *a > 0.25) {
+                draw_icon(&mut pm, Icon::Check, u(x + w - 10.0 - side - mw - 12.0), u(y + h / 2.0), 13.0 * s * (0.7 + 0.3 * a.min(1.0)), ACCENT);
+            }
+            let (x, w) = (x, w - side);
+            labels.push((meta, x + w - 10.0 - mw, y + (h - th(Font::Small)) / 2.0, Font::Small, meta_rgb));
             let mut left = x + 10.0;
             if e.is_image() {
                 // A picture: its thumbnail in a box at the left, then its size.
@@ -187,7 +245,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
 
         // The footer: how much is kept, and "Clear all".
-        let t = format!("{} of {} kept on this computer", v.entries.len(), crate::history::MAX_ITEMS);
+        let pins = v.entries.iter().filter(|e| e.pinned).count();
+        let t = if pins > 0 {
+            format!("{} of {} kept on this computer · {} pinned", v.entries.len() - pins, crate::history::MAX_ITEMS, pins)
+        } else {
+            format!("{} of {} kept on this computer", v.entries.len(), crate::history::MAX_ITEMS)
+        };
         labels.push((t, P + 4.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
         for (item, [x, y, w, h]) in items(v) {
             if item != Item::Clear {

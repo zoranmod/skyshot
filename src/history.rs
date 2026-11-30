@@ -14,8 +14,10 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 
-/// How many entries are kept.
+/// How many entries are kept (pinned ones apart: they stay until they are unpinned).
 pub const MAX_ITEMS: usize = 50;
+/// How many entries can be pinned.
+pub const MAX_PINNED: usize = 30;
 /// Longer text is not kept (the same limit as for sharing).
 pub const MAX_BYTES: usize = 1024 * 1024;
 /// A larger picture (as a PNG) is not kept: a very long scrolling capture.
@@ -39,12 +41,50 @@ pub struct Entry {
     /// The picture's size in pixels.
     #[serde(default)]
     pub size: (u32, u32),
+    /// Pinned: it stands above the rest, does not fall off the list and stays through "Clear
+    /// all", on every computer of the group.
+    #[serde(default)]
+    pub pinned: bool,
+    /// When it was last pinned or unpinned (seconds since 1970; 0: never): between two
+    /// computers the later choice counts.
+    #[serde(default)]
+    pub pin_at: u64,
 }
 
 impl Entry {
     pub fn is_image(&self) -> bool {
         !self.image.is_empty()
     }
+
+    /// Whether it is a picture, and its name (the same on every computer: see `id_of`).
+    pub fn id(&self) -> (bool, String) {
+        if self.is_image() {
+            (true, self.image.clone())
+        } else {
+            (false, text_id(&self.text))
+        }
+    }
+}
+
+/// Puts the list in its order: the pinned entries first (the last pinned on top), then the
+/// rest, newest first; and keeps no more of either than there is room for.
+fn order(l: &mut Vec<Entry>) {
+    l.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(if a.pinned { b.pin_at.cmp(&a.pin_at) } else { b.at.cmp(&a.at) }));
+    let mut pinned = 0;
+    for e in l.iter_mut() {
+        if e.pinned {
+            pinned += 1;
+            // (more than can be pinned: the ones pinned longest ago go back among the rest)
+            if pinned > MAX_PINNED {
+                e.pinned = false;
+            }
+        }
+    }
+    if pinned > MAX_PINNED {
+        l.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(if a.pinned { b.pin_at.cmp(&a.pin_at) } else { b.at.cmp(&a.at) }));
+    }
+    let keep = l.iter().filter(|e| e.pinned).count() + MAX_ITEMS;
+    l.truncate(keep);
 }
 
 static LIST: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
@@ -67,7 +107,7 @@ fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
         // (the file may have been restored or edited: a picture's name has to be one of this
         // folder's own, never a path to somewhere else; and no more entries than are kept)
         l.retain(|e| e.image.is_empty() || own_name(&e.image));
-        l.truncate(MAX_ITEMS);
+        order(&mut l);
         Mutex::new(l)
     })
     .lock()
@@ -157,10 +197,169 @@ pub fn text_id(text: &str) -> String {
     id_of(text.replace("\r\n", "\n").as_bytes())
 }
 
-/// What the history holds, for another computer to see what it lacks: for each entry whether
-/// it is a picture, its name, and when it was copied.
-pub fn summary() -> Vec<(bool, String, u64)> {
-    list().iter().map(|e| if e.is_image() { (true, e.image.clone(), e.at) } else { (false, text_id(&e.text), e.at) }).collect()
+/// One entry as another computer is told of it: whether it is a picture, its name, when it was
+/// copied, whether it is pinned and since when that is so.
+pub type Held = (bool, String, u64, bool, u64);
+
+/// What the history holds, for another computer to see what it lacks.
+pub fn summary() -> Vec<Held> {
+    list()
+        .iter()
+        .map(|e| {
+            let (pic, id) = e.id();
+            (pic, id, e.at, e.pinned, e.pin_at)
+        })
+        .collect()
+}
+
+// ---- pinned entries ----
+
+/// The entries that were unpinned here and are no longer in the list, with when: a computer
+/// that still has one pinned from before learns that it was unpinned since. Kept in
+/// `history-unpinned.json` beside the list; (picture, name) -> when.
+static UNPINNED: OnceLock<Mutex<Vec<(bool, String, u64)>>> = OnceLock::new();
+
+fn unpinned_file() -> std::path::PathBuf {
+    crate::config::dir().join("history-unpinned.json")
+}
+
+fn unpinned_list() -> std::sync::MutexGuard<'static, Vec<(bool, String, u64)>> {
+    UNPINNED
+        .get_or_init(|| Mutex::new(std::fs::read_to_string(unpinned_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// What was unpinned here, for another computer (see `UNPINNED`).
+pub fn unpinned() -> Vec<(bool, String, u64)> {
+    unpinned_list().clone()
+}
+
+fn note_unpinned(pic: bool, id: &str, at: u64) {
+    let mut u = unpinned_list();
+    u.retain(|(p, i, _)| !(*p == pic && i == id));
+    u.insert(0, (pic, id.to_string(), at));
+    // (few enough that what is told of the history stays a small message)
+    u.truncate(100);
+    if let Ok(json) = serde_json::to_string(&*u) {
+        crate::config::write_safely(&unpinned_file(), json.as_bytes());
+    }
+}
+
+/// When this was unpinned here, if it was (0: never).
+fn unpinned_at(pic: bool, id: &str) -> u64 {
+    unpinned_list().iter().find(|(p, i, _)| *p == pic && i == id).map(|(_, _, at)| *at).unwrap_or(0)
+}
+
+/// Pins or unpins the entry with this name, by hand on this computer. Returns the entry as it
+/// is now (to tell the other computers), or None when there is no such entry or no room.
+pub fn set_pin(pic: bool, id: &str, on: bool) -> Option<Entry> {
+    let mut l = list();
+    if on && l.iter().filter(|e| e.pinned).count() >= MAX_PINNED {
+        return None;
+    }
+    let i = l.iter().position(|e| e.id() == (pic, id.to_string()))?;
+    l[i].pinned = on;
+    l[i].pin_at = now();
+    let e = l[i].clone();
+    if !on {
+        note_unpinned(pic, id, e.pin_at);
+    }
+    order(&mut l);
+    save(&l);
+    tidy(&l);
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Some(e)
+}
+
+/// Another computer says this entry was pinned or unpinned at `at`: the later choice counts.
+/// (An entry this history does not hold: an unpinning is remembered all the same, so that it
+/// is not taken as pinned from a third computer that has not heard yet.)
+pub fn apply_pin(pic: bool, id: &str, on: bool, at: u64) {
+    let at = at.min(now());
+    let mut l = list();
+    match l.iter().position(|e| e.id() == (pic, id.to_string())) {
+        Some(i) if l[i].pin_at < at && l[i].pinned != on => {
+            l[i].pinned = on;
+            l[i].pin_at = at;
+            if !on {
+                note_unpinned(pic, id, at);
+            }
+            order(&mut l);
+            save(&l);
+            tidy(&l);
+            CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some(i) if l[i].pin_at < at => l[i].pin_at = at,
+        Some(_) => {}
+        None if !on && unpinned_at(pic, id) < at => note_unpinned(pic, id, at),
+        None => {}
+    }
+}
+
+/// This computer's pinned entries that the other one's history (`theirs`) does not hold.
+pub fn pinned_lacking(theirs: &[Held]) -> Vec<Entry> {
+    let has: std::collections::HashSet<(bool, &str)> = theirs.iter().map(|(p, id, ..)| (*p, id.as_str())).collect();
+    list().iter().filter(|e| e.pinned).filter(|e| { let (pic, id) = e.id(); !has.contains(&(pic, id.as_str())) }).cloned().collect()
+}
+
+/// A pinned text from another computer (pinned there at `pin_at`): into this history, pinned,
+/// whatever its age and whenever this history was cleared. Not when it was unpinned here later.
+pub fn merge_pinned_text(text: &str, at: u64, pin_at: u64, from: &str) -> bool {
+    if text.trim().is_empty() || text.len() > MAX_BYTES {
+        return false;
+    }
+    let id = text_id(text);
+    let pin_at = pin_at.min(now());
+    if unpinned_at(false, &id) >= pin_at {
+        return false;
+    }
+    let mut l = list();
+    match l.iter().position(|e| !e.is_image() && same(&e.text, text)) {
+        Some(i) if l[i].pin_at >= pin_at => return false,
+        Some(i) => {
+            l[i].pinned = true;
+            l[i].pin_at = pin_at;
+        }
+        None => l.push(Entry { text: text.to_string(), at: at.min(now()), from: from.chars().take(64).collect(), pinned: true, pin_at, ..Default::default() }),
+    }
+    order(&mut l);
+    save(&l);
+    tidy(&l);
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+/// A pinned picture from another computer: as `merge_pinned_text`.
+pub fn merge_pinned_image(img: &crate::output::Image, png: &[u8], at: u64, pin_at: u64, from: &str) -> bool {
+    if png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 {
+        return false;
+    }
+    let name = id_of(png);
+    let pin_at = pin_at.min(now());
+    if unpinned_at(true, &name) >= pin_at {
+        return false;
+    }
+    let mut l = list();
+    match l.iter().position(|e| e.image == name) {
+        Some(i) if l[i].pin_at >= pin_at => return false,
+        Some(i) => {
+            l[i].pinned = true;
+            l[i].pin_at = pin_at;
+        }
+        None => {
+            let e = Entry { at: at.min(now()), from: from.chars().take(64).collect(), image: name, size: (img.w, img.h), pinned: true, pin_at, ..Default::default() };
+            if !store_image(&e, img, png) {
+                return false;
+            }
+            l.push(e);
+        }
+    }
+    order(&mut l);
+    save(&l);
+    tidy(&l);
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    true
 }
 
 /// The entries of this history that the other computer's (`theirs`, its `summary`) lacks,
@@ -169,23 +368,26 @@ pub fn summary() -> Vec<(bool, String, u64)> {
 ///
 /// `since` is when the other computer last cleared its history (0: never): nothing copied up
 /// to then, which it would not take.
-pub fn lacking(theirs: &[(bool, String, u64)], since: u64) -> Vec<Entry> {
-    let has: std::collections::HashSet<(bool, &str)> = theirs.iter().map(|(p, id, _)| (*p, id.as_str())).collect();
-    let floor = if theirs.len() >= MAX_ITEMS { theirs.iter().map(|(_, _, at)| *at).min().unwrap_or(0) } else { 0 };
+///
+/// Pinned entries are not among them: they go their own way (`pinned_lacking`).
+pub fn lacking(theirs: &[Held], since: u64) -> Vec<Entry> {
+    let has: std::collections::HashSet<(bool, &str)> = theirs.iter().map(|(p, id, ..)| (*p, id.as_str())).collect();
+    let plain: Vec<u64> = theirs.iter().filter(|h| !h.3).map(|h| h.2).collect();
+    let floor = if plain.len() >= MAX_ITEMS { plain.iter().copied().min().unwrap_or(0) } else { 0 };
     let floor = floor.max(since);
     list()
         .iter()
+        .filter(|e| !e.pinned)
         .filter(|e| e.at > floor || floor == 0)
-        .filter(|e| if e.is_image() { !has.contains(&(true, e.image.as_str())) } else { !has.contains(&(false, text_id(&e.text).as_str())) })
+        .filter(|e| { let (pic, id) = e.id(); !has.contains(&(pic, id.as_str())) })
         .cloned()
         .collect()
 }
 
-/// Where an entry copied at `at` goes in the list (newest first), or None when the list is
-/// full of newer ones.
-fn place(l: &[Entry], at: u64) -> Option<usize> {
-    let i = l.iter().position(|e| e.at < at).unwrap_or(l.len());
-    (i < MAX_ITEMS).then_some(i)
+/// Whether an entry copied at `at` has a place among the unpinned ones (the list is not full
+/// of newer ones).
+fn has_place(l: &[Entry], at: u64) -> bool {
+    l.iter().filter(|e| !e.pinned && e.at >= at).count() < MAX_ITEMS
 }
 
 /// Text from another computer's history (copied there at `at`, by `from`): it goes in at its
@@ -201,9 +403,11 @@ pub fn merge_text(text: &str, at: u64, from: &str) -> bool {
         return false;
     }
     let at = at.min(now());
-    let Some(i) = place(&l, at) else { return false };
-    l.insert(i, Entry { text: text.to_string(), at, from: from.chars().take(64).collect(), image: String::new(), size: (0, 0) });
-    l.truncate(MAX_ITEMS);
+    if !has_place(&l, at) {
+        return false;
+    }
+    l.push(Entry { text: text.to_string(), at, from: from.chars().take(64).collect(), ..Default::default() });
+    order(&mut l);
     save(&l);
     tidy(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -222,13 +426,15 @@ pub fn merge_image(img: &crate::output::Image, png: &[u8], at: u64, from: &str) 
         return false;
     }
     let at = at.min(now());
-    let Some(i) = place(&l, at) else { return false };
-    let e = Entry { text: String::new(), at, from: from.chars().take(64).collect(), image: name, size: (img.w, img.h) };
+    if !has_place(&l, at) {
+        return false;
+    }
+    let e = Entry { at, from: from.chars().take(64).collect(), image: name, size: (img.w, img.h), ..Default::default() };
     if !store_image(&e, img, png) {
         return false;
     }
-    l.insert(i, e);
-    l.truncate(MAX_ITEMS);
+    l.push(e);
+    order(&mut l);
     save(&l);
     tidy(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -268,13 +474,14 @@ pub fn add_image(img: &crate::output::Image, png: &[u8], from: Option<&str>) {
         e.from = from.unwrap_or_default().to_string();
         l.insert(0, e);
     } else {
-        let e = Entry { text: String::new(), at: now(), from: from.unwrap_or_default().to_string(), image: name, size: (img.w, img.h) };
+        let e = Entry { at: now(), from: from.unwrap_or_default().to_string(), image: name, size: (img.w, img.h), ..Default::default() };
         if !store_image(&e, img, png) {
             return;
         }
         l.insert(0, e);
-        l.truncate(MAX_ITEMS);
     }
+    // (a pinned one stays among the pinned)
+    order(&mut l);
     save(&l);
     tidy(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -309,18 +516,22 @@ pub fn add(text: &str, from: Option<&str>) {
         return;
     }
     let mut l = list();
-    if l.first().map(|e| !e.is_image() && same(&e.text, text)).unwrap_or(false) {
-        // (copied again, or the clipboard change that a clip from another computer caused)
-        if let Some(f) = from {
-            l[0].from = f.to_string();
-            save(&l);
-            CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(i) = l.iter().position(|e| !e.is_image() && same(&e.text, text)) {
+        // A pinned text stays where it is, pinned. The newest unpinned one copied again (or
+        // the clipboard change that a clip from another computer caused) stays too.
+        let newest = l.iter().position(|e| !e.pinned) == Some(i);
+        if l[i].pinned || newest {
+            if let Some(f) = from {
+                l[i].from = f.to_string();
+                save(&l);
+                CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return;
         }
-        return;
+        l.remove(i);
     }
-    l.retain(|e| e.is_image() || !same(&e.text, text));
-    l.insert(0, Entry { text: text.to_string(), at: now(), from: from.unwrap_or_default().to_string(), image: String::new(), size: (0, 0) });
-    l.truncate(MAX_ITEMS);
+    l.push(Entry { text: text.to_string(), at: now(), from: from.unwrap_or_default().to_string(), ..Default::default() });
+    order(&mut l);
     save(&l);
     tidy(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -331,10 +542,11 @@ pub fn entries() -> Vec<Entry> {
     list().clone()
 }
 
-/// "Clear all": the list and its file are emptied.
+/// "Clear all": the list is emptied of everything but the pinned entries, which stay until
+/// they are unpinned.
 pub fn clear() {
     let mut l = list();
-    l.clear();
+    l.retain(|e| e.pinned);
     save(&l);
     // (remembered: what was in it, and anything as old, is not brought back from the other
     // computers when they connect)

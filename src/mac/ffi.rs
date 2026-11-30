@@ -129,6 +129,7 @@ extern "C" {
     pub fn CGRequestPostEventAccess() -> bool;
     pub fn CGEventSetLocation(e: Ref, p: NSPoint);
     pub fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
+    pub fn CGEventSetFlags(e: Ref, flags: u64);
     pub fn CGEventCreateMouseEvent(source: Ref, kind: u32, p: NSPoint, button: u32) -> Ref;
     pub fn CGWarpMouseCursorPosition(p: NSPoint) -> i32;
     pub fn CGEventSourceKeyState(state: i32, key: u16) -> bool;

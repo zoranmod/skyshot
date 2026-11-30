@@ -670,7 +670,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     // holds, and gets what it lacks (an older Skyshot does not know this message and lets it be).
     let (takes_text, takes_pictures) = (TAKE_TEXT.load(Ordering::SeqCst), TAKE_PICTURES.load(Ordering::SeqCst));
     if takes_text || takes_pictures {
-        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), items: crate::history::summary() });
+        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), pins: true, items: crate::history::summary(), unpinned: crate::history::unpinned() });
     }
     let mut caught_up = false;
 
@@ -690,12 +690,37 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         match decode(&plain) {
             // (a second Hello says nothing new)
             Some(Msg::Hello { .. }) => {}
-            Some(Msg::Have { text, pictures, since, items }) => {
+            Some(Msg::Have { text, pictures, since, pins, items, unpinned }) => {
                 // (once for each connection, on a thread of its own: pictures take a while)
                 if !caught_up {
                     caught_up = true;
+                    // What it holds pinned, and what it unpinned, counts here too where it is
+                    // the later choice (for the kinds this computer shares).
+                    for (pic, id, at) in &unpinned {
+                        if takes(*pic) {
+                            crate::history::apply_pin(*pic, id, false, *at);
+                        }
+                    }
+                    for (pic, id, _, pinned, pin_at) in &items {
+                        if *pinned && takes(*pic) {
+                            crate::history::apply_pin(*pic, id, true, *pin_at);
+                        }
+                    }
                     let (conn, g) = (conn.clone(), g.clone());
-                    std::thread::spawn(move || send_past(conn, g, gen, text, pictures, since, items));
+                    std::thread::spawn(move || send_past(conn, g, gen, text, pictures, since, pins, items));
+                }
+            }
+            Some(Msg::PinnedText { at, pin_at, from, text }) => {
+                let t = lf(&text);
+                if takes(false) && t.len() <= CLIP_MAX && crate::history::merge_pinned_text(&t, at, pin_at, &from) {
+                    log(&format!("a pinned text came into the history ({} bytes)", t.len()));
+                }
+            }
+            Some(Msg::PinnedPicture { at, pin_at, from, png }) => received_pinned_picture(png, at, pin_at, &from),
+            Some(Msg::Unpin { picture, id, at }) => {
+                if takes(picture) {
+                    crate::history::apply_pin(picture, &id, false, at);
+                    log("an entry was unpinned on another computer");
                 }
             }
             Some(Msg::Past { at, from, text }) => {
@@ -876,11 +901,13 @@ const PAST_PICTURES_MAX: usize = 150 * 1024 * 1024;
 
 /// (a thread of its own) Sends the other computer what its history lacks of this one's:
 /// text if both share text, screenshots if both share screenshots; newest first.
-fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: bool, since: u64, theirs: Vec<(bool, String, u64)>) {
+fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: bool, since: u64, pins: bool, theirs: Vec<crate::history::Held>) {
     let my_name = lock().name.clone();
     let mut sent = (0usize, 0usize);
     let mut bytes = 0usize;
-    for e in crate::history::lacking(&theirs, since) {
+    // The pinned entries first (they are the ones meant to be kept), then the rest.
+    let pinned = if pins { crate::history::pinned_lacking(&theirs) } else { Vec::new() };
+    for e in pinned.into_iter().chain(crate::history::lacking(&theirs, since)) {
         if !alive(gen) || lock().group.as_ref() != Some(&g) {
             return;
         }
@@ -895,13 +922,21 @@ fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: b
             }
             bytes += png.len();
             sent.1 += 1;
-            Msg::PastPicture { at: e.at, from, png }
+            if e.pinned {
+                Msg::PinnedPicture { at: e.at, pin_at: e.pin_at, from, png }
+            } else {
+                Msg::PastPicture { at: e.at, from, png }
+            }
         } else {
             if !text || !TAKE_TEXT.load(Ordering::SeqCst) || e.text.len() > CLIP_MAX {
                 continue;
             }
             sent.0 += 1;
-            Msg::Past { at: e.at, from, text: lf(&e.text) }
+            if e.pinned {
+                Msg::PinnedText { at: e.at, pin_at: e.pin_at, from, text: lf(&e.text) }
+            } else {
+                Msg::Past { at: e.at, from, text: lf(&e.text) }
+            }
         };
         if send_to(&conn, &msg).is_err() {
             return;
@@ -910,6 +945,62 @@ fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: b
     if sent != (0, 0) {
         log(&format!("history brought up to date there: {} text(s) and {} screenshot(s) sent", sent.0, sent.1));
     }
+}
+
+/// Whether this computer shares that kind (pictures, or text) now.
+fn takes(picture: bool) -> bool {
+    if picture {
+        TAKE_PICTURES.load(Ordering::SeqCst)
+    } else {
+        TAKE_TEXT.load(Ordering::SeqCst)
+    }
+}
+
+/// (on a connection's thread) A pinned screenshot from another computer: into this history,
+/// pinned. The clipboard is not touched.
+fn received_pinned_picture(png: Vec<u8>, at: u64, pin_at: u64, from: &str) {
+    if !takes(true) {
+        return;
+    }
+    match crate::output::png_size(&png) {
+        Some((w, h)) if w as u64 * h as u64 <= MAX_PICTURE_PIXELS => {}
+        _ => return,
+    }
+    let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(img) = crate::output::decode_png(&png) else { return };
+    if crate::history::merge_pinned_image(&img, &png, at, pin_at, from) {
+        log(&format!("a pinned screenshot came into the history ({} x {})", img.w, img.h));
+    }
+}
+
+/// An entry was pinned or unpinned by hand on this computer: the connected computers of the
+/// group are told at once (those that are not connected learn it when they next connect).
+pub fn pin_changed(e: &crate::history::Entry) {
+    if !active() || !takes(e.is_image()) {
+        return;
+    }
+    let e = e.clone();
+    std::thread::spawn(move || {
+        let (conns, my_name): (Vec<Arc<Mutex<Conn>>>, String) = {
+            let i = lock();
+            let picture = e.is_image();
+            (i.conns.iter().filter(|(id, _)| i.peers.get(*id).map(|p| p.connected && (p.pictures || !picture)).unwrap_or(false)).map(|(_, c)| c.clone()).collect(), i.name.clone())
+        };
+        let from = if e.from.is_empty() { my_name } else { e.from.clone() };
+        let msg = if !e.pinned {
+            let (picture, id) = e.id();
+            Msg::Unpin { picture, id, at: e.pin_at }
+        } else if e.is_image() {
+            let Some(png) = crate::history::image_path(&e).and_then(|p| std::fs::read(p).ok()).filter(|p| p.len() <= PICTURE_MAX) else { return };
+            Msg::PinnedPicture { at: e.at, pin_at: e.pin_at, from, png }
+        } else {
+            Msg::PinnedText { at: e.at, pin_at: e.pin_at, from, text: lf(&e.text) }
+        };
+        for c in &conns {
+            let _ = send_to(c, &msg);
+        }
+        log(&format!("{} told to {} computer(s)", if e.pinned { "a pin" } else { "an unpin" }, conns.len()));
+    });
 }
 
 /// (on a connection's thread) A screenshot from another computer's history: into this one's,

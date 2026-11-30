@@ -5,7 +5,7 @@ use super::ffi::*;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{class, define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSEvent, NSView, NSWindow};
+use objc2_app_kit::{NSEvent, NSPanel, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -194,8 +194,10 @@ pub struct WindowIvars {
     key: bool,
 }
 
+// (a panel, so that a window can be one that a click does not bring Skyshot forward with:
+// see `NONACTIVATING`; otherwise it behaves as a plain window)
 define_class!(
-    #[unsafe(super(NSWindow))]
+    #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
     #[name = "SkyshotWindow"]
     #[ivars = WindowIvars]
@@ -238,10 +240,21 @@ pub struct Surface {
 pub const LEVEL_OVERLAY: isize = 1000;
 pub const LEVEL_FLOAT: isize = 102;
 
+/// A window style: clicks on the window leave the app that is in front, and its keyboard, as
+/// they are (NSWindowStyleMaskNonactivatingPanel).
+pub const NONACTIVATING: usize = 1 << 7;
+
 impl Surface {
     /// A window at (x, y), `w` x `h` points, counted from the top-left of the main screen;
     /// its buffer has `scale` pixels to the point.
     pub fn new(kind: Kind, x: f64, y: f64, w: f64, h: f64, scale: f64, level: isize, key: bool, opaque: bool) -> Option<Surface> {
+        Self::new_styled(kind, x, y, w, h, scale, level, key, opaque, 0)
+    }
+
+    /// As `new`, with a window style (`NONACTIVATING`: a click on it leaves the app in front
+    /// where it is, with its keyboard).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_styled(kind: Kind, x: f64, y: f64, w: f64, h: f64, scale: f64, level: isize, key: bool, opaque: bool, style: usize) -> Option<Surface> {
         let mtm = MainThreadMarker::new()?;
         let main_h = super::capture::screens().first().map(|s| s.h).unwrap_or(0.0);
         // (AppKit counts from the bottom-left corner of the main screen)
@@ -249,7 +262,9 @@ impl Surface {
         let (pw, ph) = ((w * scale).round() as i32, (h * scale).round() as i32);
         unsafe {
             let this = SkyWindow::alloc(mtm).set_ivars(WindowIvars { kind, key });
-            let win: Retained<SkyWindow> = msg_send![super(this), initWithContentRect: frame, styleMask: 0usize, backing: 2usize, defer: false];
+            let win: Retained<SkyWindow> = msg_send![super(this), initWithContentRect: frame, styleMask: style, backing: 2usize, defer: false];
+            // (a panel would hide while Skyshot is not the active app: Skyshot's windows stay)
+            let _: () = msg_send![&*win, setHidesOnDeactivate: false];
             let _: () = msg_send![&*win, setReleasedWhenClosed: false];
             let _: () = msg_send![&*win, setLevel: level];
             let _: () = msg_send![&*win, setHasShadow: false];

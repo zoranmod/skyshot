@@ -74,7 +74,9 @@ has a **Restart** button.
 Everything below works the same, with these keys instead: Option+Shift+4 captures an area,
 Option+Shift+3 saves the full screen, Option+Shift+5 records video, Option+Shift+V opens the
 clipboard history, and Cmd takes the place of Ctrl. A click on the feather in the menu bar
-captures; a right click opens the panel, where Cmd+, opens Settings.
+captures; a right click opens the panel, where Cmd+, opens Settings. A click in the clipboard
+history pastes when Skyshot is allowed under **Accessibility** (as for scrolling capture);
+without it, a click copies and you paste with Cmd+V.
 
 To remove it, turn off **Start at login** in Settings > General, quit Skyshot and move it from
 Applications to the Bin.
@@ -90,7 +92,7 @@ Applications to the Bin.
 | **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
 | **Record video** | Ctrl+Print Screen, then drag: recording starts at once. MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. |
 | **Save as PDF** | Ctrl+P saves the screenshot as a one-page PDF. |
-| **Clipboard history** | Win+Alt+V (Option+Shift+V on a Mac): the last 50 things: the text you copied and the screenshots Skyshot copied, each with a small picture. A click copies it again. Computers in a group bring each other's list up to date when they connect. |
+| **Clipboard history** | Win+Alt+V (Option+Shift+V on a Mac): the last 50 things: the text you copied and the screenshots Skyshot copied, each with a small picture. A click pastes an entry where you are typing; a right click only copies it. The window can be pinned (it stays open above everything, see-through until the pointer is on it), and so can entries you use often: they stay at the top, through Clear all too. Computers in a group bring each other's list, and its pins, up to date. |
 | **Devices** | Put your computers in a group with a six-digit code: copied text, and screenshots copied with Skyshot, are there on the others. Directly on your network, no account. |
 | **Tray panel** | Right-click the feather: the four actions with their shortcuts, and Settings. |
 | **Settings** | One window with tabs: starting with the system, the theme (Dark, Light or OLED), updates, guide lines, where files go and whether to ask each time, your own shortcuts, devices. |
