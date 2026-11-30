@@ -1560,7 +1560,9 @@ impl Overlay {
                 if let Some(idx) = self.mark_at(x, y) {
                     let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::Pixel { .. });
                     if !large || matches!(self.tool, Tool::None | Tool::Hide) {
-                        return Cursor::Move;
+                        // (a hand on both systems: the Mac's move pointer is an open hand,
+                        // while Windows' is four small arrows that say much less)
+                        return if cfg!(windows) { Cursor::Hand } else { Cursor::Move };
                     }
                 }
                 return match self.tool {
