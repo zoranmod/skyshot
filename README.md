@@ -87,7 +87,7 @@ Applications to the Bin.
 
 | | |
 |---|---|
-| **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. |
+| **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. A magnifier beside the pointer shows the pixels around it, where it is and its colour (C copies the colour). Clicked the tray icon by mistake? Click the same spot again and the capture closes. |
 | **Mark it up** | Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur. A slider (or the mouse wheel) sets the size, a palette the colour. Anything already placed can be selected, moved, reshaped, recoloured or deleted, and it all travels with the frame when you move it. |
 | **Copy or save** | Ctrl+C copies, Ctrl+S saves a lossless PNG as `Screenshot 1.png`, `Screenshot 2.png`, ... in your folder. |
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |
@@ -99,7 +99,7 @@ Applications to the Bin.
 | **Clipboard history** | Win+Alt+V (Option+Shift+V on a Mac): the last 50 things: the text you copied and the screenshots Skyshot copied, each with a small picture. A click pastes an entry where you are typing; a right click only copies it. The window can be pinned (it stays open above everything, see-through until the pointer is on it), and so can entries you use often: they stay at the top, through Clear all too. Computers in a group bring each other's list, and its pins, up to date. |
 | **Devices** | Put your computers in a group with a six-digit code: copied text, and screenshots copied with Skyshot, are there on the others. Directly on your network, no account. |
 | **Tray panel** | Right-click the feather: the five actions with their shortcuts, and Settings. |
-| **Settings** | One window with tabs: starting with the system, the theme (Dark, Light or OLED), updates, guide lines, where files go and whether to ask each time, your own shortcuts, devices. |
+| **Settings** | One window with tabs: starting with the system, the theme (Dark, Light or OLED), updates, guide lines and the magnifier, where files go and whether to ask each time, your own shortcuts, devices. |
 | **Welcome** | The first start shows a few steps with the things worth choosing; every step that is not needed can be skipped. Settings > About shows it again. |
 
 ### Shortcuts
