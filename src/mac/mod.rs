@@ -927,7 +927,10 @@ fn tests(args: &[String]) {
             later(1.0, move || {
                 overlay::open(false);
                 overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
-                if what == "pin" {
+                if what == "text" {
+                    overlay::close_for_test();
+                    overlay::test_text_drag();
+                } else if what == "pin" {
                     overlay::test_pin();
                     log(&format!("ocr test: pinned {}, overlay still open {}", pin::count(), overlay::is_open()));
                 } else {

@@ -617,6 +617,30 @@ pub fn test_ocr() {
     perform(Action::Ocr);
 }
 
+/// For the tests: "Copy text" as the shortcut opens it, an area dragged in the middle of the
+/// screen, and what letting the button go asks for done.
+pub fn test_text_drag() {
+    open_text();
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+        let s = R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 };
+        h.ov.lbutton_down(s.l, s.t);
+        h.ov.mouse_move(s.r, s.b);
+        let a = h.ov.lbutton_up(s.r, s.b);
+        h.invalidate();
+        a
+    });
+    super::log(&format!("ocr test: letting go asked for Ocr: {}", act == Action::Ocr));
+    perform(act);
+}
+
+/// For the tests: closes the overlay (to open it again another way).
+pub fn close_for_test() {
+    close();
+}
+
 /// For the tests: as if "Pin" was clicked.
 pub fn test_pin() {
     perform(Action::Pin);
