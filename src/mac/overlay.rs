@@ -658,6 +658,13 @@ pub fn test_text_drag() {
     perform(act);
 }
 
+/// For the tests: what an empty area gives (nothing read), while the overlay is open.
+pub fn test_nothing_read() {
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::ocr::Read::Nothing);
+    READING.store(true, std::sync::atomic::Ordering::SeqCst);
+    ocr_wait();
+}
+
 /// For the tests: whether words read are shown on the picture.
 pub fn test_words() -> usize {
     OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.words.as_ref().map(|(w, _)| w.list.len())).unwrap_or(0))

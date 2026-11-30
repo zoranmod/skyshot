@@ -3,7 +3,7 @@
 //! out. A click shows the file it names in the Finder.
 
 use super::capture;
-use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
+use super::surface::{Ev, Kind, Surface, LEVEL_OVERLAY};
 use crate::glass;
 use crate::ui::note::{self, H, M};
 use std::cell::RefCell;
@@ -43,7 +43,8 @@ pub fn show(title: &str, detail: &str) {
         .flatten()
         .and_then(|(bw, bh, bpx)| glass::backdrop(&bpx, bw as usize, bh as usize, 0, 0, pw, ph));
 
-    let Some(mut surface) = Surface::new(Kind::Note, px - M as f64, py - M as f64, ww, wh, screen.scale, LEVEL_FLOAT, false, false) else { return };
+    // (above the overlay too: a note such as "No text found" is said while it stays open)
+    let Some(mut surface) = Surface::new(Kind::Note, px - M as f64, py - M as f64, ww, wh, screen.scale, LEVEL_OVERLAY + 1, false, false) else { return };
     // A note never shows up in a screenshot or a recording.
     surface.hide_from_capture();
     let good = file.is_some() || title.starts_with("Copied");

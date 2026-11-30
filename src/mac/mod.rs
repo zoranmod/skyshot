@@ -927,7 +927,10 @@ fn tests(args: &[String]) {
             later(1.0, move || {
                 overlay::open(false);
                 overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
-                if what == "text" || what == "pick" {
+                if what == "empty" {
+                    overlay::test_nothing_read();
+                    log(&format!("ocr test: nothing read; overlay open {}", overlay::is_open()));
+                } else if what == "text" || what == "pick" {
                     overlay::close_for_test();
                     overlay::test_text_drag();
                     // (once the words are shown: all of them copied, or the first two picked)
