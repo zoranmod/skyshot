@@ -11,10 +11,13 @@ za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj 
 - Stranica je uživo: https://zoranmod.github.io/skyshot/ (GitHub Pages, workflow "Deploy
   website" na `main`, pokreće se ručno nakon izmjena u `site/`).
 - `main` je ispred oznake samo za tekst i stranicu; program je isti kao u izdanju.
-- Nije isprobano: ažuriranje s 1.5.0 na 1.6.0 kroz sam program (na Zoranovim računarima je 1.6.0
-  već bio instaliran), i prvi start nakon stvarno svježe instalacije (dobrodošlica sama).
-- Sitnica za Mac sesiju: slika Mac panela na stranici (`site/assets/panel-mac.webp`) još pokazuje
-  "Skyshot 1.5.0"; napravi novu iz 1.6.0 kao prošli put (PNG s alfa kanalom) i javi.
+- Ažuriranje 1.5.0 → 1.6.0 kroz sam program: na Macu isprobano od početka do kraja (kopija
+  izgrađena iz v1.5.0 našla je 1.6.0, zamijenila se, potpis prolazi, izvršni fajl isti kao u
+  objavljenom zipu). Na Windowsu nije isprobano.
+- Nije isprobano: prvi start nakon stvarno svježe instalacije (dobrodošlica sama).
+- Slike panela na stranici (Windows i Mac) i slika za dijeljenje pokazuju 1.6.0.
+- U toku: novi nezavisni pregled cijelog programa (Codex, novi razgovor); nalazi se provjeravaju
+  u kodu prije popravke.
 
 ## Gdje smo
 
