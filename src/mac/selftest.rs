@@ -489,6 +489,18 @@ fn history(path: &str, s: f32) {
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     draw(&mut layer, ww, wh, s, &view, bd.as_ref());
+    // (`SKYSHOT_BENCH=file`: how long a frame of scrolling takes to draw, on average)
+    if let Some(f) = super::test_env("SKYSHOT_BENCH") {
+        let mut v = View { entries: (0..50).map(|i| Entry { text: format!("Entry number {i} with some text"), at: now - i * 60, ..Default::default() }).collect(), ..view };
+        let mut l = vec![0u8; layer.len()];
+        let t0 = std::time::Instant::now();
+        for k in 0..40 {
+            v.scroll = k % 40;
+            draw(&mut l, ww, wh, s, &v, bd.as_ref());
+        }
+        let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
+        return;
+    }
     over(&mut base, &layer);
     save(path, ww, wh, base);
 }

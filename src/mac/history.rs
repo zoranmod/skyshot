@@ -32,6 +32,8 @@ use tiny_skia::Pixmap;
 
 /// How see-through the pinned window is while the pointer is elsewhere (its opacity, 0 to 1).
 const IDLE: f32 = 0.5;
+/// The time of a frame while something moves (seconds).
+const FRAME: f32 = 0.015;
 
 struct Win {
     surface: Surface,
@@ -61,6 +63,8 @@ thread_local! {
     static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
     /// Said once in this run: a click copies, but pasting needs Accessibility.
     static TOLD: Cell<bool> = const { Cell::new(false) };
+    /// How many times the window was drawn (for the tests).
+    static DRAWN: Cell<u32> = const { Cell::new(0) };
 }
 
 impl Win {
@@ -78,6 +82,7 @@ impl Win {
         }
         // (the sign follows its entry, wherever that went in the list)
         self.view.flash = self.flash.as_ref().and_then(|(id, p, pasted)| self.view.entries.iter().position(|e| e.id() == *id).map(|row| (row, *p, *pasted)));
+        DRAWN.with(|d| d.set(d.get() + 1));
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
@@ -88,7 +93,7 @@ impl Win {
             }
         }
         if moving && !self.ticking {
-            super::start_timer(super::Timer::HistoryFrame, 0.015);
+            super::start_timer(super::Timer::HistoryFrame, FRAME as f64);
             self.ticking = true;
         } else if !moving && self.ticking {
             super::stop_timer(super::Timer::HistoryFrame);
@@ -101,10 +106,25 @@ impl Win {
         items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
     }
 
+    /// Moves the list by some rows. It is drawn at once if the last frame is a frame's time
+    /// old, otherwise on the next frame: a trackpad sends many small movements, and each is not
+    /// drawn on its own.
     fn scroll(&mut self, by: isize) {
         let max = self.view.entries.len().saturating_sub(ROWS) as isize;
-        self.view.scroll = (self.view.scroll as isize + by).clamp(0, max) as usize;
-        self.render();
+        let to = (self.view.scroll as isize + by).clamp(0, max) as usize;
+        if to == self.view.scroll {
+            return;
+        }
+        self.view.scroll = to;
+        if self.ticking {
+            return;
+        }
+        if self.last.elapsed().as_secs_f32() >= FRAME {
+            self.render();
+        } else {
+            super::start_timer(super::Timer::HistoryFrame, FRAME as f64);
+            self.ticking = true;
+        }
     }
 
     /// Reads the list again, keeping the chosen entry chosen wherever it went.
@@ -449,10 +469,10 @@ pub fn event(ev: Ev) {
             Ev::RightUp(x, y) => w.item_at(x, y).map(|i| click(w, i, true)).unwrap_or(Act::None),
             Ev::Wheel(dy, precise) => {
                 w.wheel += if precise { dy / 20.0 } else { dy.signum() };
-                while w.wheel.abs() >= 1.0 {
-                    let by = if w.wheel > 0.0 { -1 } else { 1 };
-                    w.wheel -= w.wheel.signum();
-                    w.scroll(by);
+                let rows = w.wheel.trunc();
+                if rows != 0.0 {
+                    w.wheel -= rows;
+                    w.scroll(-rows as isize);
                 }
                 Act::None
             }
@@ -525,6 +545,28 @@ pub fn test_drive(dir: std::path::PathBuf) {
             return;
         }
         if super::test_env("SKYSHOT_HISTORY_STAY").is_some() {
+            return;
+        }
+        // (`SKYSHOT_HISTORY_SCROLL=1`: a trackpad's stream of small movements, one every 4 ms
+        // for a second, down and then back up; `=fast`: a quick flick, 15 movements of three
+        // rows each down and 15 up. The log says how often the window was drawn.)
+        if let Some(how) = super::test_env("SKYSHOT_HISTORY_SCROLL") {
+            DRAWN.with(|d| d.set(0));
+            let (n, by) = if how == "fast" { (30u32, 60.0) } else { (250, 3.0) };
+            for i in 0..n {
+                let dy = if i < n / 2 { -by } else { by };
+                super::later(i as f64 * 0.004, move || {
+                    event(Ev::Wheel(dy, true));
+                    if i == n / 2 - 1 {
+                        let at = WIN.with(|c| c.borrow().as_ref().map(|w| w.view.scroll).unwrap_or(0));
+                        super::log(&format!("history test: halfway, scrolled to row {at}"));
+                    }
+                });
+            }
+            super::later(1.5, move || {
+                let at = WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.scroll, w.view.entries.len())).unwrap_or((0, 0)));
+                super::log(&format!("history test: {n} movements, drawn {} times; back at row {} of {}", DRAWN.with(|d| d.get()), at.0, at.1));
+            });
             return;
         }
         let act = WIN.with(|c| {
