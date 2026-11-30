@@ -258,6 +258,28 @@ pub fn lens_circle(l: f32, t: f32, r: f32, b: f32) -> (f32, f32, f32) {
     ((l + r) / 2.0, (t + b) / 2.0, ((r - l).abs().min((b - t).abs()) / 2.0).max(1.0))
 }
 
+/// The corners of a shape's outline in its box (an ellipse as many short stretches), and
+/// whether the outline closes.
+fn shape_points(kind: ShapeKind, l: f32, t: f32, r: f32, b: f32) -> (Vec<(f32, f32)>, bool) {
+    let (cx, cy, rx, ry) = ((l + r) / 2.0, (t + b) / 2.0, (r - l) / 2.0, (b - t) / 2.0);
+    match kind {
+        ShapeKind::Ellipse => ((0..40).map(|i| (i as f32 / 40.0 * std::f32::consts::TAU).sin_cos()).map(|(s, c)| (cx + rx * c, cy + ry * s)).collect(), true),
+        ShapeKind::Triangle => (vec![(cx, t), (r, b), (l, b)], true),
+        ShapeKind::Star => (
+            (0..10)
+                .map(|i| {
+                    let k = if i % 2 == 1 { 0.45 } else { 1.0 };
+                    let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                    (cx + rx * k * a.cos(), cy + ry * k * a.sin())
+                })
+                .collect(),
+            true,
+        ),
+        ShapeKind::Check => (vec![(l + (r - l) * 0.06, t + (b - t) * 0.55), (l + (r - l) * 0.38, t + (b - t) * 0.92), (l + (r - l) * 0.94, t + (b - t) * 0.08)], false),
+        ShapeKind::Filled => (vec![(l, t), (r, t), (r, b), (l, b)], true),
+    }
+}
+
 /// How near (x, y) is to the stretch from a to b.
 fn seg_dist(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -349,7 +371,19 @@ impl Mark {
                 let (cx, cy, rad) = lens_circle(*l, *t, *r, *b);
                 ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() <= rad + tol * 0.5
             }
-            Mark::Rect { .. } | Mark::Spot { .. } | Mark::Shape { kind: ShapeKind::Ellipse | ShapeKind::Triangle | ShapeKind::Star | ShapeKind::Check, .. } => {
+            Mark::Shape { kind: kind @ (ShapeKind::Ellipse | ShapeKind::Triangle | ShapeKind::Star | ShapeKind::Check), width, .. } => {
+                // (its own lines, not the box around it: a star's box is mostly empty. A small
+                // one is taken anywhere in its box.)
+                let (l, t, r, b) = self.bbox();
+                if (r - l).min(b - t) < 4.0 * tol {
+                    return x >= l - tol && x <= r + tol && y >= t - tol && y <= b + tol;
+                }
+                let (pts, closed) = shape_points(*kind, l, t, r, b);
+                let near = tol.max(width * 0.6);
+                let n = pts.len();
+                (0..if closed { n } else { n - 1 }).any(|i| seg_dist(x, y, pts[i], pts[(i + 1) % n]) <= near)
+            }
+            Mark::Rect { .. } | Mark::Spot { .. } => {
                 // (the outline only: the inside stays free for other things)
                 let (l, t, r, b) = self.bbox();
                 let width = match self {

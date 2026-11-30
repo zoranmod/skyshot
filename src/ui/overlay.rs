@@ -1110,8 +1110,27 @@ impl Overlay {
 
     /// The topmost placed mark under a point.
     pub fn mark_at(&self, x: i32, y: i32) -> Option<usize> {
-        let tol = 7.0 * self.scale;
-        (0..self.marks.len()).rev().find(|i| self.marks[*i].hit(x as f32, y as f32, tol))
+        // (a generous reach: a thin line is hard to hit. With a drawing tool on, a blurred
+        // area lets the click through to what is under it, or nothing could be drawn over it)
+        let tol = 11.0 * self.scale;
+        let through = !matches!(self.tool, Tool::None | Tool::Hide);
+        (0..self.marks.len()).rev().find(|i| {
+            let m = &self.marks[*i];
+            !(through && matches!(m, Mark::Blur { .. } | Mark::Pixel { .. })) && m.hit(x as f32, y as f32, tol)
+        })
+    }
+
+    /// The mark the mouse is over and a drag would take hold of (not the selected one, which
+    /// shows that already): it gets a frame, so that it is plain what will move.
+    fn hot_mark(&self) -> Option<usize> {
+        let (x, y) = self.mouse;
+        if !matches!(self.drag, Drag::None) || self.menu.is_some() || self.palette || self.words.is_some() || self.typing.is_some() {
+            return None;
+        }
+        if !self.sel.map(|s| s.has(x, y)).unwrap_or(false) || self.bar_hit(x, y).1 || self.handle_at(x, y).is_some() {
+            return None;
+        }
+        self.mark_at(x, y).filter(|i| Some(*i) != self.selected)
     }
 
     /// The handle of the selected mark under a point.
@@ -2270,6 +2289,8 @@ impl Overlay {
     pub fn hover_key(&self) -> (Option<R>, Option<Btn>, Option<usize>) {
         let (x, y) = self.mouse;
         let item = self.menu_layout().and_then(|(_, items)| items.iter().position(|(_, r)| r.has(x, y)));
+        // (the mark under the mouse counts too: its frame shows and goes with it)
+        let item = item.or_else(|| self.hot_mark().map(|i| i + 1000));
         (self.hover_win(), if self.menu.is_none() { self.bar_hit(x, y).0 } else { None }, item)
     }
 
@@ -2663,6 +2684,18 @@ impl Overlay {
                             fill_circle(&mut pm, hx, hy, 2.5 * sc, ACCENT, 255);
                         }
                     }
+                }
+            }
+            // The mark the mouse is over: a dashed frame says that a drag will move it.
+            if let Some(m) = self.hot_mark().and_then(|i| self.marks.get(i)) {
+                let (l, t, r, b) = m.bbox();
+                let p = 5.0 * sc;
+                if let Some(path) = rrect(l - p, t - p, r - l + 2.0 * p, b - t + 2.0 * p, 5.0 * sc) {
+                    let wide = sc.max(1.0);
+                    let under = tiny_skia::Stroke { width: wide + 2.0, ..Default::default() };
+                    pm.stroke_path(&path, &paint(0x000000, 70), &under, tiny_skia::Transform::identity(), None);
+                    let over = tiny_skia::Stroke { width: wide, dash: tiny_skia::StrokeDash::new(vec![5.0 * sc, 4.0 * sc], 0.0), ..Default::default() };
+                    pm.stroke_path(&path, &paint(0xffffff, 235), &over, tiny_skia::Transform::identity(), None);
                 }
             }
             if let Some(wr) = hov {
