@@ -40,8 +40,9 @@ Visoki (7), stanje na grani `macos`:
 - 03 Skrolanje i snimanje ne čuvaju oznake: kad oznake postoje, prvi klik (ili tipka, ili meni)
   samo upozori na dugmetu trake, drugi nastavlja (`Overlay::gate`, zajednički kod). Nije isprobano
   rukom ni na jednom sistemu.
-- 04 Windows: ažuriranje vjeruje onome ko upravlja izdanjem na GitHubu (nema potpisa). Nije
-  popravljeno: traži ključ za potpisivanje koji drži Zoran; čeka njegovu odluku.
+- 04 Windows: ažuriranje vjeruje onome ko upravlja izdanjem na GitHubu (nema potpisa). Zoran je
+  30. 11. 2026. odlučio da se potpisivanje NE uvodi. Ostaje kako jeste (provjera adrese,
+  kontrolnog zbira i verzije).
 - 05 Istorija briše samo vlastite fajlove (24 heks. cifre + `.png` / `-t.png`); folder se uklanja
   samo ako je prazan (zajednički kod).
 - 06 Windows: nakon ažuriranja briše se samo preuzeti instalater i njegov folder ako je prazan,
@@ -129,8 +130,9 @@ Nije popravljeno, s razlogom:
   stabilnom. Ostaje zapisano.
 - 61 Putanja u naredbi za čišćenje: putanje su Skyshotove vlastite (Temp i Program Files).
 - 62, 71 Instalater ne prijavljuje svaki neuspjeli sporedni korak; spora instalacija: uz 21.
-- 69 Istorija kopiranog teksta se vodi i bez grupe: to je odluka o funkciji (prekidač "Keep
-  clipboard history"), čeka Zorana.
+- 69 Istorija kopiranog teksta se vodi i bez grupe: Zoran je 30. 11. 2026. odlučio da istorija
+  ostaje uvijek uključena, bez prekidača, i da čuva 50 unosa umjesto 25 (urađeno). Pitao je i
+  da se istorije usklade kad se računari spoje: prijedlog čeka njegovu potvrdu (vidi razgovor).
 - 70 Prenosiva kopija se ažurira instaliranjem: tako je zamišljeno; čeka Zorana ako želi drugačije.
 - 74 Porijeklo objavljenih datoteka: ide zajedno s 04 (potpisivanje).
 

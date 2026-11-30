@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 
 /// How many entries are kept.
-pub const MAX_ITEMS: usize = 25;
+pub const MAX_ITEMS: usize = 50;
 /// Longer text is not kept (the same limit as for sharing).
 pub const MAX_BYTES: usize = 1024 * 1024;
 /// A larger picture (as a PNG) is not kept: a very long scrolling capture.
