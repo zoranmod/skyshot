@@ -16,6 +16,20 @@ thread_local! {
     static THUMBS: std::cell::RefCell<std::collections::HashMap<String, Option<Pixmap>>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+thread_local! {
+    /// The part of the window that does not change while it is open (its shadow, the glass,
+    /// the footer strip, the feather, the card), drawn once: what it was drawn for, and the
+    /// pixels. Scrolling then only draws the rows over a copy of it.
+    static CHROME: std::cell::RefCell<Option<((i32, i32, u32, u8, u64), Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What the unchanging part depends on: the size, the scaling, the theme and what is behind
+/// the window (a quick sum of its blurred picture).
+fn chrome_key(lw: i32, lh: i32, s: f32, bd: Option<&Pixmap>) -> (i32, i32, u32, u8, u64) {
+    let behind = bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0);
+    (lw, lh, s.to_bits(), theme(), behind)
+}
+
 /// A picture entry's thumbnail, ready to draw (read once, then kept).
 fn thumb(e: &Entry) -> Option<Pixmap> {
     THUMBS.with(|t| {
@@ -111,17 +125,11 @@ fn first_line(t: &str) -> String {
     }
 }
 
-/// Draws the window into a premultiplied BGRA buffer of lw x lh pixels (the window and the
-/// room for its shadow). `bd` is the blurred screen behind it.
-pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
-    buf.fill(0);
-    let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
-    let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
-    let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
-    {
-        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
-        let o = M * s;
-        let u = |x: f32| o + x * s;
+/// The part of the window that does not change while it is open (see `CHROME`).
+fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, bd: Option<&Pixmap>) {
+    let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+    let o = M * s;
+    let u = |x: f32| o + x * s;
         let bottom = u(H).round();
         glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 14.0 * s, s, 132);
 
@@ -146,6 +154,36 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 
         // Header: the feather, the title, what it is.
         draw_logo(&mut pm, u(P + 2.0), u(P + 2.0), 44.0 * s);
+        // The card with the entries.
+        let top = u(CARD_Y).round();
+        let height = u(CARD_Y + CARD_H).round() - top;
+        fill_rrect(&mut pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, layer(), la(13));
+        stroke_rrect(&mut pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, 1.0, layer(), la(20));
+}
+
+/// Draws the window into a premultiplied BGRA buffer of lw x lh pixels (the window and the
+/// room for its shadow). `bd` is the blurred screen behind it.
+pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
+    let key = chrome_key(lw, lh, s, bd);
+    let cached = CHROME.with(|c| match c.borrow().as_ref() {
+        Some((k, px)) if *k == key && px.len() == buf.len() => {
+            buf.copy_from_slice(px);
+            true
+        }
+        _ => false,
+    });
+    if !cached {
+        buf.fill(0);
+        draw_chrome(buf, lw, lh, s, bd);
+        CHROME.with(|c| *c.borrow_mut() = Some((key, buf.to_vec())));
+    }
+    let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
+    let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
+    let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+        let o = M * s;
+        let u = |x: f32| o + x * s;
         let what = if PINS { "A click pastes it; a right click only copies" } else { "What you copied lately; a click copies it again" };
         labels.push((what.into(), P + 62.0, P + 32.0, Font::Small, muted()));
         if v.hover == Some(Item::Close) {
@@ -163,11 +201,6 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             draw_icon(&mut pm, Icon::Pin, u(x + 14.0), u(y + 14.0), 15.0 * s, if v.pinned { ACCENT } else { muted() });
         }
 
-        // The card with the entries.
-        let top = u(CARD_Y).round();
-        let height = u(CARD_Y + CARD_H).round() - top;
-        fill_rrect(&mut pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, layer(), la(13));
-        stroke_rrect(&mut pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, 1.0, layer(), la(20));
         if v.entries.is_empty() {
             let mid = W / 2.0;
             draw_icon(&mut pm, Icon::Copy, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint());
@@ -245,6 +278,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
 
         // The footer: how much is kept, and "Clear all".
+        let y_foot = H - FOOT_H;
         let pins = v.entries.iter().filter(|e| e.pinned).count();
         let t = if pins > 0 {
             format!("{} of {} kept on this computer · {} pinned", v.entries.len() - pins, crate::history::MAX_ITEMS, pins)

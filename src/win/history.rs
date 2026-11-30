@@ -538,6 +538,17 @@ pub fn selftest(path: &str) {
         let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
         let Some(mut layer) = Layer::new(ww, wh) else { return };
         draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
+        // (`SKYSHOT_BENCH=file`: how long a frame of scrolling takes to draw, on average)
+        if let Some(f) = crate::test_env("SKYSHOT_BENCH") {
+            let mut v = view;
+            v.entries = (0..50).map(|i| Entry { text: format!("Entry number {i} with some text"), at: now - i * 60, ..Default::default() }).collect();
+            let t0 = std::time::Instant::now();
+            for k in 0..40 {
+                v.scroll = k % 40;
+                draw(layer.bytes(), ww, wh, s, &v, bd.as_ref());
+            }
+            let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
+        }
         crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
     }
 }
