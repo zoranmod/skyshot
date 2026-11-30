@@ -18,8 +18,19 @@ premještaju i mijenjaju; animacije "brzo i meko" svuda; sve u JEDNOJ probnoj ko
 - Mac: urađeno. `ov.shift` iz modifierFlags (i kad se pritisne samo Shift), proba svih alata
   `SKYSHOT_TOOLS_TEST` na Retini s ležećom i uspravnom trakom: svih 18 varijanti radi, Shift
   drži liniju vodoravnom, Delete briše. Nije probano rukom.
-- Ostalo: animirani meni ikone u traci (`ui/panel.rs`), animacije u postavkama i čarobnjaku,
-  proba rukom, stranica i slike s novom trakom, pa tek onda probna kopija za Zorana.
+- Stanje 1. 12. 2026.: Zoran je probao rukom na oba računara i kaže "za sada mi je dobro"
+  (probna kopija cef4d33 na PC-u i na Macu). Poslije prve probe još ugrađeno: red centriran uz
+  uspravnu traku, ruka iznad oznake, pomjeranje teksta, tekst na pločici, rep oblačića, jačina
+  zamućenja i pikselizacije, lupa koja se prevlači preko detalja, zakačena slika bez kašnjenja,
+  animacije u meniju ikone i u istoriji, lakše hvatanje oblika (isprekidani okvir je izbačen).
+- Prije objave 1.11.0: Codex pregleda cijeli kod, traži greške, pravi tri slike za stranicu s
+  novom trakom i daje ocjenu (prompt: `dist/codex/PROMPT.txt`, rezultat u `dist/codex/out/`).
+  Zatim ispravke nalaza, nove slike na stranici, pa 1.11.0 kad Zoran kaže.
+- Optimizacija veličine i brzine: poslije Codexovog pregleda i mjerenja, ne naslijepo.
+  Program je 2.016.768 bajta (1.10.0: 1.915.392).
+- Sve ostalo s liste (prečice "ponovi zadnje područje" i "aktivni prozor", sličica u uglu,
+  skraćivanje videa, automatsko zamućenje, tiha instalacija i winget, potpisivanje, Zoranove
+  odluke) ostaje za drugi dan, po Zoranovoj želji.
 
 ## Objavljeno: 1.10.0 (30. 11. 2026.)
 
