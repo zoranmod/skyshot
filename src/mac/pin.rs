@@ -72,6 +72,15 @@ impl Pin {
         self.surface.invalidate(None);
     }
 
+    /// Only puts the window where the picture stands, as it is drawn: while it is dragged the
+    /// picture is not drawn again, so it keeps up with the mouse.
+    fn place(&mut self) {
+        let (pw, ph) = self.size();
+        let m = self.m();
+        let k = self.k;
+        self.surface.resize(self.x - m as f64 / k, self.y - m as f64 / k, (pw + 2 * m) as f64 / k, (ph + 2 * m) as f64 / k);
+    }
+
     /// The button at a point of the window (pixels of its buffer).
     fn item_at(&self, cx: i32, cy: i32) -> Option<Item> {
         let (pw, ph) = self.size();
@@ -172,7 +181,7 @@ pub fn event(id: u32, ev: Ev) {
                     let (mx, my) = capture::mouse();
                     (p.x, p.y) = (mx - dx, my - dy);
                     p.drag = Some(((dx, dy), true));
-                    p.show();
+                    p.place();
                     return Act::None;
                 }
                 let over = p.on_picture(cx, cy);
@@ -275,8 +284,22 @@ pub fn test_drive() {
                 event(id, Ev::Wheel(1.0, false));
             }
             PINS.with(|p| {
-                if let Some(p) = p.borrow().iter().find(|p| p.id == id) {
+                if let Some(p) = p.borrow_mut().iter_mut().find(|p| p.id == id) {
                     super::log(&format!("pin test: zoom {:.2}, window {} x {} px", p.zoom, p.surface.w, p.surface.h));
+                    // (what a step of dragging costs: drawn again before, only moved now)
+                    let t0 = Instant::now();
+                    p.show();
+                    let drawn = t0.elapsed().as_secs_f64() * 1000.0;
+                    let (x0, y0) = (p.x, p.y);
+                    let t0 = Instant::now();
+                    for i in 0..10 {
+                        p.x = x0 + i as f64 * 3.0;
+                        p.y = y0 + i as f64 * 2.0;
+                        p.place();
+                    }
+                    let moved = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+                    let f: objc2_foundation::NSRect = unsafe { objc2::msg_send![&*p.surface.win, frame] };
+                    super::log(&format!("pin test: a step of dragging: drawing again {drawn:.1} ms, only moving {moved:.2} ms; window now at x {:.0} (moved {:.0} points)", f.origin.x, p.x - x0));
                 }
             });
         }

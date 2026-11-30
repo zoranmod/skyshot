@@ -86,6 +86,8 @@ impl Win {
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
+        // (the highlight gliding from row to row, the rows arriving)
+        moving |= crate::ui::history::animating();
         if self.view.pinned {
             let a = IDLE + (1.0 - IDLE) * anim::ease_out(self.solid);
             unsafe {
@@ -207,6 +209,7 @@ fn open_at(at: Option<(f64, f64)>) {
     };
     let seen = crate::history::changes();
     let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
+    crate::ui::history::opened();
     let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -264,6 +267,7 @@ fn close(back: bool) {
     super::stop_timer(super::Timer::HistoryFrame);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         w.surface.close();
+        crate::ui::history::closed();
         if back && !w.view.pinned {
             if let Some(app) = &w.before {
                 let _: bool = unsafe { msg_send![&**app, activateWithOptions: 0usize] };
@@ -515,6 +519,7 @@ pub fn test_drive(dir: std::path::PathBuf) {
     }
     open();
     super::later(1.0, move || {
+        super::log(&format!("history test: drawn {} times in the first second; still moving {}", DRAWN.with(|d| d.get()), crate::ui::history::animating()));
         if let Some(n) = super::test_env("SKYSHOT_HISTORY_PIN_ROW").and_then(|n| n.parse::<usize>().ok()) {
             WIN.with(|c| {
                 if let Some(w) = c.borrow_mut().as_mut() {
