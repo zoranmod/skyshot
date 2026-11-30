@@ -228,6 +228,11 @@ impl Host {
     }
 
     fn handle(&mut self, ev: Ev) -> Action {
+        // (Shift held while dragging keeps a mark straight or even: the overlay is told before
+        // each movement of the mouse, and again when Shift alone is pressed or let go)
+        if matches!(ev, Ev::MouseDown(..) | Ev::MouseMove(..) | Ev::MouseUp(..)) {
+            self.ov.shift = shift_held();
+        }
         let a = match ev {
             Ev::Draw(dirty) => {
                 self.ov.update_frame(&mut self.surface.buf);
@@ -257,6 +262,14 @@ impl Host {
                 Action::None
             }
             Ev::Key(k) => self.key(&k),
+            Ev::Flags(shift) => {
+                if shift != self.ov.shift {
+                    self.ov.shift = shift;
+                    let (x, y) = self.ov.mouse;
+                    self.ov.mouse_move(x, y);
+                }
+                Action::None
+            }
             Ev::Exited | Ev::ResignKey | Ev::MiddleUp => Action::None,
         };
         self.invalidate();
@@ -267,6 +280,12 @@ impl Host {
         }
         a
     }
+}
+
+/// Whether Shift is held now.
+fn shift_held() -> bool {
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    flags & (1 << 17) != 0
 }
 
 /// One frame while the toolbar glides; the last one puts it in its place and stops the timer.
@@ -774,12 +793,14 @@ pub fn test_pick_and_copy(pick: bool) {
     perform(act);
 }
 
-/// For the tests (`SKYSHOT_SHAPES_TEST=folder`): the middle of the screen selected, then for
-/// each shape the chevron beside the rectangle clicked, the shape picked from its row and one
-/// drawn. Saves the overlay with the row open (`menu.png`), with the toolbar after the last
-/// pick (`bar.png`), and the selection with the shapes (`shapes.png`); says in the log what
-/// each click did.
-pub fn test_shapes(dir: &std::path::Path) {
+/// For the tests (`SKYSHOT_TOOLS_TEST=folder`): the middle of the screen selected, then every
+/// tool of the toolbar with every one of its variants picked (the variant from the tool's row)
+/// and one mark made with it, each in its own cell of the selection (text: "Hi" typed). Then a
+/// line dragged with Shift held, and Delete pressed. Saves the overlay with the shapes' row
+/// open (`row.png`), at the end (`bar.png`), and the selection as it would be copied
+/// (`tools.png`); the log says what each step did.
+pub fn test_tools(dir: &std::path::Path) {
+    use crate::draw::Mark;
     use crate::ui::overlay::{Btn, Tool};
     let _ = std::fs::create_dir_all(dir);
     let snap = |h: &Host, name: &str| {
@@ -795,56 +816,89 @@ pub fn test_shapes(dir: &std::path::Path) {
         h.ov.lbutton_down(x, y);
         h.ov.lbutton_up(x, y)
     };
+    let drag = |h: &mut Host, (x1, y1): (i32, i32), (x2, y2): (i32, i32)| {
+        h.ov.mouse_move(x1, y1);
+        h.ov.lbutton_down(x1, y1);
+        for i in 1..=6 {
+            // (a little wave, so a pen's line is not straight)
+            let f = i as f32 / 6.0;
+            let wave = ((f * 6.0).sin() * (y2 - y1) as f32 * 0.15) as i32;
+            h.ov.mouse_move(x1 + ((x2 - x1) as f32 * f) as i32, y1 + ((y2 - y1) as f32 * f) as i32 + if i < 6 { wave } else { 0 });
+        }
+        h.ov.lbutton_up(x2, y2)
+    };
     OV.with(|o| {
         let Ok(mut g) = o.try_borrow_mut() else { return };
         let Some(h) = g.as_mut() else { return };
         h.ov.animate = false;
         let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
         let s = R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 };
-        h.ov.lbutton_down(s.l, s.t);
-        h.ov.mouse_move(s.r, s.b);
-        h.ov.lbutton_up(s.r, s.b);
+        drag(h, (s.l, s.t), (s.r, s.b));
         let vertical = h.ov.layout().map(|b| b.vertical).unwrap_or(false);
-        super::log(&format!("shapes test: toolbar standing {vertical}"));
-        for (n, shape) in [1u8, 2, 3, 4, 5, 0].into_iter().enumerate() {
-            // (the shape tool on: its row of variants opens beside the toolbar)
-            if h.ov.tool != Tool::Shape {
-                let Some(btn) = h.ov.layout().and_then(|b| b.items.iter().find(|(b, _)| *b == Btn::Tool(Tool::Shape)).map(|(_, r)| mid(r))) else {
-                    super::log("shapes test: no shape tool on the toolbar");
-                    return;
-                };
-                click(h, btn);
+        super::log(&format!("tools test: toolbar standing {vertical}"));
+        // (a grid of cells over the selection: six across, four down)
+        let (cw, ch) = ((s.r - s.l) / 6, (s.b - s.t) / 4);
+        let mut k = 0;
+        for t in Tool::ALL {
+            for v in 0..t.count() {
+                if h.ov.tool != t {
+                    let Some(btn) = h.ov.layout().and_then(|b| b.items.iter().find(|(b, _)| *b == Btn::Tool(t)).map(|(_, r)| mid(r))) else {
+                        super::log(&format!("tools test: no {} on the toolbar", t.name()));
+                        return;
+                    };
+                    click(h, btn);
+                }
+                if let Some(row) = h.ov.row_layout() {
+                    if t == Tool::Shape && v == 0 {
+                        let (panel, bar) = (row.rect, h.ov.layout().map(|b| b.rect).unwrap_or(R { l: 0, t: 0, r: 0, b: 0 }));
+                        let apart = panel.r <= bar.l || panel.l >= bar.r || panel.b <= bar.t || panel.t >= bar.b;
+                        let on_screen = panel.l >= 0 && panel.t >= 0 && panel.r <= w && panel.b <= hh;
+                        super::log(&format!("tools test: the shapes' row {} x {} px at {}, {}, standing {}; clear of the toolbar {apart}; on the screen {on_screen}", panel.r - panel.l, panel.b - panel.t, panel.l, panel.t, row.vertical));
+                        snap(h, "row.png");
+                    }
+                    if let Some(cell) = row.items.iter().find(|(b, _)| *b == Btn::Var(v)).map(|(_, r)| mid(r)) {
+                        click(h, cell);
+                    }
+                } else if t.count() > 1 {
+                    super::log(&format!("tools test: {} opened no row", t.name()));
+                }
+                let before = h.ov.marks.len();
+                let (cx, cy) = (s.l + (k % 6) * cw, s.t + (k / 6) * ch);
+                let (a, b) = ((cx + cw / 6, cy + ch / 6), (cx + cw * 5 / 6, cy + ch * 5 / 6));
+                if t == Tool::Text {
+                    click(h, a);
+                    for c in "Hi".chars() {
+                        h.ov.type_char(c as u32);
+                    }
+                    let _ = h.ov.key_down(Key::Enter, false, false);
+                } else {
+                    drag(h, a, b);
+                }
+                k += 1;
+                let i = t.idx();
+                super::log(&format!("tools test: {} {v} ({}): chosen {}, remembered {}, marks {before} -> {}", t.name(), t.var(v).1, h.ov.vars[i], config::get().vars[i], h.ov.marks.len()));
             }
-            let Some(row) = h.ov.row_layout() else {
-                super::log("shapes test: the shape tool opened no row");
-                return;
-            };
-            let panel = row.rect;
-            if n == 0 {
-                let bar = h.ov.layout().map(|b| b.rect).unwrap_or(R { l: 0, t: 0, r: 0, b: 0 });
-                let apart = panel.r <= bar.l || panel.l >= bar.r || panel.b <= bar.t || panel.t >= bar.b;
-                let on_screen = panel.l >= 0 && panel.t >= 0 && panel.r <= w && panel.b <= hh;
-                super::log(&format!("shapes test: row {} x {} px at {}, {}; clear of the toolbar {apart}; on the screen {on_screen}", panel.r - panel.l, panel.b - panel.t, panel.l, panel.t));
-                snap(h, "menu.png");
+        }
+        // A line with Shift held: it keeps to the nearest of the straight and slanting ways.
+        if let Some(btn) = h.ov.layout().and_then(|b| b.items.iter().find(|(b, _)| *b == Btn::Tool(Tool::Arrow)).map(|(_, r)| mid(r))) {
+            click(h, btn);
+            if let Some(cell) = h.ov.row_layout().and_then(|r| r.items.iter().find(|(b, _)| *b == Btn::Var(2)).map(|(_, r)| mid(r))) {
+                click(h, cell);
             }
-            let Some(cell) = row.items.iter().find(|(b, _)| *b == Btn::Var(shape)).map(|(_, r)| mid(r)) else { return };
-            click(h, cell);
-            let before = h.ov.marks.len();
-            // (each shape in its own part of the selection)
-            let (cw, ch) = ((s.r - s.l) / 6, (s.b - s.t) / 2);
-            let (x1, y1) = (s.l + n as i32 * cw + cw / 6, s.t + ch / 3);
-            let (x2, y2) = (x1 + cw * 2 / 3, y1 + ch);
-            h.ov.mouse_move(x1, y1);
-            h.ov.lbutton_down(x1, y1);
-            h.ov.mouse_move((x1 + x2) / 2, (y1 + y2) / 2);
-            h.ov.mouse_move(x2, y2);
-            let _ = h.ov.lbutton_up(x2, y2);
-            let i = Tool::Shape.idx();
-            super::log(&format!("shapes test: picked {shape}: chosen {}, remembered {}, marks {} -> {}", h.ov.vars[i], config::get().vars[i], before, h.ov.marks.len()));
+            let (cx, cy) = (s.l + (k % 6) * cw, s.t + (k / 6) * ch);
+            h.ov.shift = true;
+            drag(h, (cx + 10, cy + ch / 2), (cx + cw - 10, cy + ch / 2 + ch / 5));
+            h.ov.shift = false;
+            if let Some(Mark::Arrow(a)) = h.ov.marks.last() {
+                super::log(&format!("tools test: with Shift the line went from {:.0}, {:.0} to {:.0}, {:.0} (level: {})", a.x1, a.y1, a.x2, a.y2, (a.y1 - a.y2).abs() < 0.5));
+            }
+            let n = h.ov.marks.len();
+            let _ = h.ov.key_down(Key::Delete, false, false);
+            super::log(&format!("tools test: Delete: marks {n} -> {}", h.ov.marks.len()));
         }
         snap(h, "bar.png");
         if let Some(img) = output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks) {
-            let _ = std::fs::write(dir.join("shapes.png"), output::encode_png(&img).unwrap_or_default());
+            let _ = std::fs::write(dir.join("tools.png"), output::encode_png(&img).unwrap_or_default());
         }
         h.invalidate();
     });

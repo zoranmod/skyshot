@@ -15,7 +15,9 @@ premještaju i mijenjaju; animacije "brzo i meko" svuda; sve u JEDNOJ probnoj ko
 - Urađeno u zajedničkom kodu i na Windowsu: traka, drugi red, svi novi alati, savijanje,
   premještanje, Shift, "sjedanje" oznake, poništavanje koje izblijedi, novi meni na desni klik
   s ikonama i animacijom, ikone na 20 jedinica.
-- Mac: treba `ov.shift` iz modifierFlags, proba na Retini, proširenje `SKYSHOT_SHAPES_TEST`.
+- Mac: urađeno. `ov.shift` iz modifierFlags (i kad se pritisne samo Shift), proba svih alata
+  `SKYSHOT_TOOLS_TEST` na Retini s ležećom i uspravnom trakom: svih 18 varijanti radi, Shift
+  drži liniju vodoravnom, Delete briše. Nije probano rukom.
 - Ostalo: animirani meni ikone u traci (`ui/panel.rs`), animacije u postavkama i čarobnjaku,
   proba rukom, stranica i slike s novom trakom, pa tek onda probna kopija za Zorana.
 

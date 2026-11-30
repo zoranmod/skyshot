@@ -44,6 +44,8 @@ pub enum Ev {
     Exited,
     /// The window is no longer the one that gets the keys.
     ResignKey,
+    /// Shift (or another modifier) was pressed or let go; whether Shift is now held.
+    Flags(bool),
 }
 
 pub struct KeyEv {
@@ -145,6 +147,12 @@ define_class!(
             if dy != 0.0 {
                 self.send(Ev::Wheel(dy, precise));
             }
+        }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, e: &NSEvent) {
+            let flags: usize = unsafe { msg_send![e, modifierFlags] };
+            self.send(Ev::Flags(flags & (1 << 17) != 0));
         }
 
         #[unsafe(method(keyDown:))]

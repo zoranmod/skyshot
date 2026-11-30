@@ -983,12 +983,12 @@ fn tests(args: &[String]) {
                 later(4.0, || log(&format!("loupe test: C asked to copy the colour: {}; overlay open {}", overlay::test_copy_colour(), overlay::is_open())));
             }
         }
-        // `SKYSHOT_SHAPES_TEST=folder`: each shape picked from the rectangle's row and drawn
-        // (see overlay::test_shapes), then the overlay closed.
-        if let Some(dir) = test_env("SKYSHOT_SHAPES_TEST") {
+        // `SKYSHOT_TOOLS_TEST=folder`: every tool and variant picked and used (see
+        // overlay::test_tools), then the overlay closed.
+        if let Some(dir) = test_env("SKYSHOT_TOOLS_TEST") {
             later(1.0, move || {
                 overlay::open(false);
-                overlay::test_shapes(std::path::Path::new(&dir));
+                overlay::test_tools(std::path::Path::new(&dir));
             });
             later(4.0, overlay::test_close);
         }
