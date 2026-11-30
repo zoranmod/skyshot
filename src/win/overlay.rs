@@ -132,7 +132,45 @@ pub fn selftest(path: &str) {
                 let col = |i: usize| COLORS[(n(i) as usize).min(COLORS.len() - 1)];
                 match w.first().copied() {
                     Some("sel") => ov.sel = Some(R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 }),
-                    Some("arrow") => ov.marks.push(Mark::Arrow(Arrow { x1: n(1), y1: n(2), x2: n(3), y2: n(4), color: col(5), width: n(6) })),
+                    Some("arrow") => ov.marks.push(Mark::Arrow(Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6)))),
+                    // (the newer marks: a double arrow, a line, an arrow bent by its middle; a
+                    // pen and a marker through points; shapes; a callout; pixels; a spotlight;
+                    // a lens over a box that shows the place at the last two numbers)
+                    Some("double") | Some("line") => {
+                        let mut a = Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6));
+                        a.heads = if w[0] == "double" { 2 } else { 0 };
+                        ov.marks.push(Mark::Arrow(a))
+                    }
+                    Some("bent") => {
+                        let mut a = Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6));
+                        (a.bx, a.by) = (n(7), n(8));
+                        ov.marks.push(Mark::Arrow(a))
+                    }
+                    Some("pen") | Some("marker") => {
+                        let mut pts: Vec<(f32, f32)> = (3..w.len()).step_by(2).map(|i| (n(i), n(i + 1))).collect();
+                        smooth(&mut pts);
+                        ov.marks.push(Mark::Pen { pts, color: col(1), width: n(2), marker: w[0] == "marker" })
+                    }
+                    Some(k @ ("ellipse" | "filled" | "triangle" | "star" | "check")) => {
+                        let kind = match k {
+                            "ellipse" => ShapeKind::Ellipse,
+                            "filled" => ShapeKind::Filled,
+                            "triangle" => ShapeKind::Triangle,
+                            "star" => ShapeKind::Star,
+                            _ => ShapeKind::Check,
+                        };
+                        ov.marks.push(Mark::Shape { l: n(1), t: n(2), r: n(3), b: n(4), color: col(5), width: n(6), kind })
+                    }
+                    Some("callout") => ov.marks.push(Mark::Callout { x: n(1), y: n(2), color: col(3), px: n(4), text: w[5.min(w.len())..].join(" ") }),
+                    Some("pixel") => ov.marks.push(Mark::Pixel { l: n(1), t: n(2), r: n(3), b: n(4) }),
+                    Some("spot") => ov.marks.push(Mark::Spot { l: n(1), t: n(2), r: n(3), b: n(4) }),
+                    Some("lens") => ov.marks.push(Mark::Lens { l: n(1), t: n(2), r: n(3), b: n(4), sx: n(5), sy: n(6) }),
+                    // (`tool N V`: tool N of the toolbar in use, drawing its variant V)
+                    Some("tool") => {
+                        let t = crate::ui::overlay::Tool::ALL[(n(1) as usize).min(6)];
+                        ov.vars[t.idx()] = (n(2) as u8).min(t.count() - 1);
+                        ov.tool = t;
+                    }
                     Some("rect") => ov.marks.push(Mark::Rect { l: n(1), t: n(2), r: n(3), b: n(4), color: col(5), width: n(6) }),
                     Some("blur") => ov.marks.push(Mark::Blur { l: n(1), t: n(2), r: n(3), b: n(4) }),
                     Some("step") => ov.marks.push(Mark::Step { x: n(1), y: n(2), n: n(3) as u32, color: col(4), r: n(5) }),
@@ -142,6 +180,8 @@ pub fn selftest(path: &str) {
             }
             let s = ov.sel?;
             ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
+            // (the toolbar's row and the tile of the tool in use, as they are once open)
+            ov.refresh();
             // (`SKYSHOT_SELFTEST_TURN=0..1`: that moment of the toolbar turning from under the
             // selection to its right side; over 1, of gliding from under it to above it)
             if let Some(t) = std::env::var("SKYSHOT_SELFTEST_TURN").ok().and_then(|v| v.parse::<f32>().ok()) {
@@ -165,14 +205,7 @@ pub fn selftest(path: &str) {
         let sc = ov.scale;
         for (i, c) in COLORS.iter().enumerate() {
             let y = (s.t + 40 + i as i32 * 45) as f32;
-            ov.marks.push(Mark::Arrow(Arrow {
-                x1: (s.l + 60) as f32,
-                y1: y,
-                x2: (s.l + 360 + i as i32 * 40) as f32,
-                y2: y + 30.0,
-                color: *c,
-                width: [3.0, 5.0, 8.0][i % 3] * sc,
-            }));
+            ov.marks.push(Mark::Arrow(Arrow::new((s.l + 60) as f32, y, (s.l + 360 + i as i32 * 40) as f32, y + 30.0, *c, [3.0, 5.0, 8.0][i % 3] * sc)));
         }
         ov.selected = Some(2);
         ov.marks.push(Mark::Blur { l: (s.l + 40) as f32, t: (s.b - 130) as f32, r: (s.l + 400) as f32, b: (s.b - 30) as f32 });
@@ -672,16 +705,19 @@ impl Host {
                 WM_LBUTTONDOWN => {
                     let (x, y) = xy(lp);
                     SetCapture(self.hwnd);
+                    self.ov.shift = wp & 0x4 != 0;
                     self.ov.lbutton_down(x, y);
                     (Some(0), Action::None)
                 }
                 WM_MOUSEMOVE => {
                     let (x, y) = xy(lp);
+                    self.ov.shift = wp & 0x4 != 0;
                     self.ov.mouse_move(x, y);
                     (Some(0), Action::None)
                 }
                 WM_LBUTTONUP => {
                     let (x, y) = xy(lp);
+                    self.ov.shift = wp & 0x4 != 0;
                     let a = self.ov.lbutton_up(x, y);
                     ReleaseCapture();
                     // (a test reads where the toolbar's buttons and the shapes menu are:
@@ -694,10 +730,10 @@ impl Host {
 ", self.ov.btn_name(*b), (r.l + r.r) / 2, (r.t + r.b) / 2));
                             }
                         }
-                        if let Some((_, cells)) = self.ov.shapes_layout() {
-                            for (i, r) in cells {
-                                out.push_str(&format!("shape{} {} {}
-", i, (r.l + r.r) / 2, (r.t + r.b) / 2));
+                        if let Some(row) = self.ov.row_layout() {
+                            for (b, r) in &row.items {
+                                out.push_str(&format!("{} {} {}
+", self.ov.btn_name(*b), (r.l + r.r) / 2, (r.t + r.b) / 2));
                             }
                         }
                         let _ = std::fs::write(f, out);
@@ -712,6 +748,14 @@ impl Host {
                 WM_MOUSEWHEEL => {
                     let d = ((wp >> 16) & 0xffff) as i16;
                     self.ov.wheel(d > 0);
+                    (Some(0), Action::None)
+                }
+                // Shift pressed or let go in the middle of a drag: what is being drawn is
+                // straightened (or freed) at once, not only at the next move of the mouse.
+                WM_KEYDOWN | WM_KEYUP if wp as u16 == VK_SHIFT => {
+                    self.ov.shift = msg == WM_KEYDOWN;
+                    let (x, y) = self.ov.mouse;
+                    self.ov.mouse_move(x, y);
                     (Some(0), Action::None)
                 }
                 WM_KEYDOWN => {

@@ -596,7 +596,7 @@ pub fn test_select(crop_to: &std::path::Path) {
         h.ov.lbutton_down(s.l, s.t);
         h.ov.mouse_move(s.r, s.b);
         h.ov.lbutton_up(s.r, s.b);
-        h.ov.marks.push(crate::draw::Mark::Arrow(crate::draw::Arrow { x1: (s.l + 80) as f32, y1: (s.t + 80) as f32, x2: (s.l + 500) as f32, y2: (s.t + 260) as f32, color: 0xff3b30, width: 5.0 * h.ov.scale }));
+        h.ov.marks.push(crate::draw::Mark::Arrow(crate::draw::Arrow::new((s.l + 80) as f32, (s.t + 80) as f32, (s.l + 500) as f32, (s.t + 260) as f32, 0xff3b30, 5.0 * h.ov.scale)));
         h.ov.mouse_move(s.l + 100, s.b + 60);
         h.invalidate();
         h.surface.invalidate(None);
@@ -780,7 +780,7 @@ pub fn test_pick_and_copy(pick: bool) {
 /// pick (`bar.png`), and the selection with the shapes (`shapes.png`); says in the log what
 /// each click did.
 pub fn test_shapes(dir: &std::path::Path) {
-    use crate::ui::overlay::Btn;
+    use crate::ui::overlay::{Btn, Tool};
     let _ = std::fs::create_dir_all(dir);
     let snap = |h: &Host, name: &str| {
         let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
@@ -806,16 +806,20 @@ pub fn test_shapes(dir: &std::path::Path) {
         h.ov.lbutton_up(s.r, s.b);
         let vertical = h.ov.layout().map(|b| b.vertical).unwrap_or(false);
         super::log(&format!("shapes test: toolbar standing {vertical}"));
-        for (n, shape) in [1u8, 2, 3, 4, 0].into_iter().enumerate() {
-            let Some(chev) = h.ov.layout().and_then(|b| b.items.iter().find(|(b, _)| *b == Btn::Shapes).map(|(_, r)| mid(r))) else {
-                super::log("shapes test: no chevron on the toolbar");
+        for (n, shape) in [1u8, 2, 3, 4, 5, 0].into_iter().enumerate() {
+            // (the shape tool on: its row of variants opens beside the toolbar)
+            if h.ov.tool != Tool::Shape {
+                let Some(btn) = h.ov.layout().and_then(|b| b.items.iter().find(|(b, _)| *b == Btn::Tool(Tool::Shape)).map(|(_, r)| mid(r))) else {
+                    super::log("shapes test: no shape tool on the toolbar");
+                    return;
+                };
+                click(h, btn);
+            }
+            let Some(row) = h.ov.row_layout() else {
+                super::log("shapes test: the shape tool opened no row");
                 return;
             };
-            click(h, chev);
-            let Some((panel, cells)) = h.ov.shapes_layout() else {
-                super::log("shapes test: the chevron opened no row");
-                return;
-            };
+            let panel = row.rect;
             if n == 0 {
                 let bar = h.ov.layout().map(|b| b.rect).unwrap_or(R { l: 0, t: 0, r: 0, b: 0 });
                 let apart = panel.r <= bar.l || panel.l >= bar.r || panel.b <= bar.t || panel.t >= bar.b;
@@ -823,11 +827,11 @@ pub fn test_shapes(dir: &std::path::Path) {
                 super::log(&format!("shapes test: row {} x {} px at {}, {}; clear of the toolbar {apart}; on the screen {on_screen}", panel.r - panel.l, panel.b - panel.t, panel.l, panel.t));
                 snap(h, "menu.png");
             }
-            let Some(cell) = cells.iter().find(|(i, _)| *i == shape).map(|(_, r)| mid(r)) else { return };
+            let Some(cell) = row.items.iter().find(|(b, _)| *b == Btn::Var(shape)).map(|(_, r)| mid(r)) else { return };
             click(h, cell);
             let before = h.ov.marks.len();
             // (each shape in its own part of the selection)
-            let (cw, ch) = ((s.r - s.l) / 5, (s.b - s.t) / 2);
+            let (cw, ch) = ((s.r - s.l) / 6, (s.b - s.t) / 2);
             let (x1, y1) = (s.l + n as i32 * cw + cw / 6, s.t + ch / 3);
             let (x2, y2) = (x1 + cw * 2 / 3, y1 + ch);
             h.ov.mouse_move(x1, y1);
@@ -835,7 +839,8 @@ pub fn test_shapes(dir: &std::path::Path) {
             h.ov.mouse_move((x1 + x2) / 2, (y1 + y2) / 2);
             h.ov.mouse_move(x2, y2);
             let _ = h.ov.lbutton_up(x2, y2);
-            super::log(&format!("shapes test: picked {shape}: chosen {}, row closed {}, remembered {}, marks {} -> {}", h.ov.shape, !h.ov.shapes, config::get().shape, before, h.ov.marks.len()));
+            let i = Tool::Shape.idx();
+            super::log(&format!("shapes test: picked {shape}: chosen {}, remembered {}, marks {} -> {}", h.ov.vars[i], config::get().vars[i], before, h.ov.marks.len()));
         }
         snap(h, "bar.png");
         if let Some(img) = output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks) {

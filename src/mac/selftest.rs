@@ -125,14 +125,7 @@ fn overlay(path: &str, sc: f32) {
     let u = |v: f32| (v * sc) as i32;
     for (i, c) in COLORS.iter().enumerate() {
         let y = (s.t + u(40.0) + i as i32 * u(45.0)) as f32;
-        ov.marks.push(Mark::Arrow(Arrow {
-            x1: (s.l + u(60.0)) as f32,
-            y1: y,
-            x2: (s.l + u(360.0) + i as i32 * u(40.0)) as f32,
-            y2: y + 30.0 * sc,
-            color: *c,
-            width: [3.0, 5.0, 8.0][i % 3] * sc,
-        }));
+        ov.marks.push(Mark::Arrow(Arrow::new((s.l + u(60.0)) as f32, y, (s.l + u(360.0) + i as i32 * u(40.0)) as f32, y + 30.0 * sc, *c, [3.0, 5.0, 8.0][i % 3] * sc)));
     }
     ov.selected = Some(2);
     ov.marks.push(Mark::Blur { l: (s.l + u(40.0)) as f32, t: (s.b - u(130.0)) as f32, r: (s.l + u(400.0)) as f32, b: (s.b - u(30.0)) as f32 });

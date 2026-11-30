@@ -64,25 +64,94 @@ impl R {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// The drawing tools on the toolbar. Each is a family: its variants are in the row that opens
+/// beside the toolbar, and the one chosen last stays (also for the next capture).
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tool {
     None,
+    /// An arrow, a double arrow, a line.
     Arrow,
-    Rect,
+    /// A rectangle, an ellipse, a filled box, a triangle, a star, a check mark.
+    Shape,
+    /// A pen, a highlighter: drawn by hand.
+    Pen,
+    /// Text, or text in a bubble.
     Text,
     Step,
-    Blur,
+    /// Blur, or large squares.
+    Hide,
+    /// A spotlight, or a lens that enlarges.
+    Focus,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 7] = [Tool::Arrow, Tool::Shape, Tool::Pen, Tool::Text, Tool::Step, Tool::Hide, Tool::Focus];
+
+    /// Where the tool is among `ALL` (and in `Overlay::vars`).
+    pub fn idx(self) -> usize {
+        match self {
+            Tool::None | Tool::Arrow => 0,
+            Tool::Shape => 1,
+            Tool::Pen => 2,
+            Tool::Text => 3,
+            Tool::Step => 4,
+            Tool::Hide => 5,
+            Tool::Focus => 6,
+        }
+    }
+
+    /// How many variants it has.
+    pub fn count(self) -> u8 {
+        match self {
+            Tool::None => 0,
+            Tool::Arrow => 3,
+            Tool::Shape => 6,
+            Tool::Step => 1,
+            _ => 2,
+        }
+    }
+
+    /// Its name, for the tests.
+    pub fn name(self) -> &'static str {
+        ["arrow", "shape", "pen", "text", "step", "hide", "focus"][self.idx()]
+    }
+
+    /// The icon and the tooltip of a variant.
+    pub fn var(self, v: u8) -> (Icon, &'static str) {
+        match (self, v) {
+            (Tool::Arrow, 1) => (Icon::Double, "Double arrow"),
+            (Tool::Arrow, 2) => (Icon::Line, "Line"),
+            (Tool::Arrow, _) | (Tool::None, _) => (Icon::Arrow, "Arrow"),
+            (Tool::Shape, 1) => (Icon::Ellipse, "Ellipse"),
+            (Tool::Shape, 2) => (Icon::Filled, "Filled box"),
+            (Tool::Shape, 3) => (Icon::Triangle, "Triangle"),
+            (Tool::Shape, 4) => (Icon::Star, "Star"),
+            (Tool::Shape, 5) => (Icon::Check, "Check mark"),
+            (Tool::Shape, _) => (Icon::Rect, "Rectangle"),
+            (Tool::Pen, 1) => (Icon::Marker, "Highlighter"),
+            (Tool::Pen, _) => (Icon::Pen, "Pen"),
+            (Tool::Text, 1) => (Icon::Callout, "Callout (click, then type)"),
+            (Tool::Text, _) => (Icon::Text, "Text (click, then type)"),
+            (Tool::Step, _) => (Icon::Step, "Numbered step (click to place 1, 2, 3...)"),
+            (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area"),
+            (Tool::Hide, _) => (Icon::Blur, "Blur an area"),
+            (Tool::Focus, 1) => (Icon::Lens, "Magnifier: shows a detail larger"),
+            (Tool::Focus, _) => (Icon::Spot, "Spotlight: dims everything else"),
+        }
+    }
+
+    /// Whether what it draws has a colour and a size.
+    pub fn styled(self) -> bool {
+        !matches!(self, Tool::None | Tool::Hide | Tool::Focus)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Btn {
-    Arrow,
-    Rect,
-    /// The small chevron beside the rectangle: opens the menu of shapes.
-    Shapes,
-    Text,
-    Step,
-    Blur,
+    /// A drawing tool (a family; it shows the variant chosen last).
+    Tool(Tool),
+    /// A variant of the tool in use, in the row beside the toolbar.
+    Var(u8),
     /// Captures a whole page by scrolling it.
     Scroll,
     Color(usize),
@@ -105,14 +174,10 @@ pub enum Btn {
 }
 
 impl Btn {
+    /// The tooltip (a tool's and a variant's come from `Overlay::tip`).
     pub fn tip(&self) -> &'static str {
         match self {
-            Btn::Arrow => "Arrow",
-            Btn::Rect => "Shape",
-            Btn::Shapes => "More shapes",
-            Btn::Text => "Text (click, then type)",
-            Btn::Step => "Numbered step (click to place 1, 2, 3...)",
-            Btn::Blur => "Blur an area",
+            Btn::Tool(_) | Btn::Var(_) => "",
             Btn::Scroll => "Scrolling capture: the whole page (Ctrl+L)",
             Btn::Color(_) => "Colour",
             Btn::Slider => "Size (drag, or use the mouse wheel)",
@@ -126,6 +191,95 @@ impl Btn {
             Btn::Gif => "Record a GIF (Ctrl+G)",
             Btn::Palette => "More colours",
             Btn::Close => "Close (Esc)",
+        }
+    }
+}
+
+/// A value that glides to where it is sent: fast at first, settling at the end.
+#[derive(Clone, Copy)]
+pub struct Glide {
+    from: f32,
+    to: f32,
+    since: std::time::Instant,
+    time: f32,
+}
+
+impl Glide {
+    pub fn at(v: f32) -> Glide {
+        Glide { from: v, to: v, since: std::time::Instant::now(), time: 0.0 }
+    }
+
+    /// Sends it to `v` over `time` seconds (at once when nothing is animated).
+    pub fn go(&mut self, v: f32, time: f32, animate: bool) {
+        if self.to == v {
+            return;
+        }
+        *self = Glide { from: if animate { self.val() } else { v }, to: v, since: std::time::Instant::now(), time };
+    }
+
+    pub fn val(&self) -> f32 {
+        if self.time <= 0.0 || self.from == self.to {
+            return self.to;
+        }
+        let t = self.since.elapsed().as_secs_f32() / self.time;
+        self.from + (self.to - self.from) * crate::ui::anim::ease_out(t)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.from != self.to && self.since.elapsed().as_secs_f32() < self.time
+    }
+}
+
+/// The part of the picture a mark is drawn in, with `pad` around it.
+fn around(m: &Mark, pad: f32) -> R {
+    let (mut l, mut t, mut r, mut b) = m.bbox();
+    // (a lens also marks the place it shows)
+    if let Mark::Lens { sx, sy, .. } = m {
+        let rad = lens_circle(l, t, r, b).2 / LENS_ZOOM;
+        (l, t, r, b) = (l.min(sx - rad), t.min(sy - rad), r.max(sx + rad), b.max(sy + rad));
+    }
+    R { l: (l - pad).floor() as i32, t: (t - pad).floor() as i32, r: (r + pad).ceil() as i32, b: (b + pad).ceil() as i32 }
+}
+
+/// The row beside the toolbar: the variants of the tool in use, the colours and the size.
+#[derive(Clone)]
+pub struct Row {
+    pub rect: R,
+    pub items: Vec<(Btn, R)>,
+    pub seps: Vec<i32>,
+    pub vertical: bool,
+    /// How far it has opened, 0 to 1.
+    pub open: f32,
+}
+
+/// How long a mark takes to settle after it was drawn, a removed one to fade, and the menu
+/// to open, in seconds.
+const POP: f32 = 0.24;
+const FADE: f32 = 0.16;
+const MENU_IN: f32 = 0.2;
+
+/// Draws with `f`, then lets only `alpha` of it show: what was in `r` before comes back by
+/// the rest. For things that fade in or out.
+fn ghost(pm: &mut PixmapMut, r: R, alpha: f32, f: impl FnOnce(&mut PixmapMut)) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let (l, t, rr, b) = (r.l.clamp(0, w), r.t.clamp(0, h), r.r.clamp(0, w), r.b.clamp(0, h));
+    if alpha >= 0.995 || rr <= l || b <= t {
+        f(pm);
+        return;
+    }
+    let row = ((rr - l) * 4) as usize;
+    let mut old = Vec::with_capacity(row * (b - t) as usize);
+    for y in t..b {
+        let a = ((y * w + l) * 4) as usize;
+        old.extend_from_slice(&pm.data_mut()[a..a + row]);
+    }
+    f(pm);
+    let k = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    let data = pm.data_mut();
+    for (j, y) in (t..b).enumerate() {
+        let a = ((y * w + l) * 4) as usize;
+        for (d, o) in data[a..a + row].iter_mut().zip(&old[j * row..(j + 1) * row]) {
+            *d = ((*d as u32 * k + *o as u32 * (256 - k)) >> 8) as u8;
         }
     }
 }
@@ -156,22 +310,28 @@ pub const MENU: [(Mi, &str, &str); 11] = [
     (Mi::Pdf, "Save as PDF", "Ctrl+P"),
     (Mi::Ocr, "Copy the text", "Ctrl+T"),
     (Mi::Pin, "Pin above the windows", "Ctrl+F"),
+    (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
     (Mi::Record, "Record video", "Ctrl+R"),
     (Mi::Gif, "Record GIF", "Ctrl+G"),
-    (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
     (Mi::Full, "Select full screen", "Ctrl+A"),
     (Mi::Clear, "Clear selection", ""),
     (Mi::Cancel, "Cancel", "Esc"),
 ];
 
-/// The icon of a shape, as `Overlay::shape` counts them.
-fn shape_icon(i: u8) -> Icon {
-    match ShapeKind::from_saved(i) {
-        Some(ShapeKind::Ellipse) => Icon::Ellipse,
-        Some(ShapeKind::Line) => Icon::Line,
-        Some(ShapeKind::Highlight) => Icon::Highlight,
-        Some(ShapeKind::Filled) => Icon::Filled,
-        None => Icon::Rect,
+/// The icon beside a menu item.
+fn mi_icon(m: Mi) -> Icon {
+    match m {
+        Mi::Copy => Icon::Copy,
+        Mi::Save => Icon::Save,
+        Mi::Pdf => Icon::Pdf,
+        Mi::Ocr => Icon::Ocr,
+        Mi::Pin => Icon::Pin,
+        Mi::Scroll => Icon::Scroll,
+        Mi::Record => Icon::Video,
+        Mi::Gif => Icon::Play,
+        Mi::Full => Icon::Monitor,
+        Mi::Clear => Icon::Trash,
+        Mi::Cancel => Icon::Close,
     }
 }
 
@@ -233,6 +393,8 @@ pub enum Drag {
     Slider,
     /// A placed mark is being moved.
     Mark { idx: usize, mx: i32, my: i32 },
+    /// A line is being drawn by hand.
+    Pen,
     /// One handle of a placed mark is being dragged (an arrow's end, a rectangle's corner).
     Handle { idx: usize, which: usize },
     /// The toolbar is being dragged; (dx, dy) is where the mouse holds it.
@@ -331,11 +493,35 @@ pub struct Overlay {
     pub drag_orig: Option<Mark>,
     /// The palette with more colours is open.
     pub palette: bool,
-    /// The menu of shapes is open (the chevron beside the rectangle).
-    pub shapes: bool,
-    /// The shape the rectangle button draws, as `config.shape` counts them: 0 the rectangle,
-    /// then the `ShapeKind`s. The last one chosen stays for the next capture.
-    pub shape: u8,
+    /// The variant each tool draws (by `Tool::idx`): the one chosen last, kept for the next
+    /// capture too (`config.vars`).
+    pub vars: [u8; 7],
+    /// Shift is held: a drag keeps straight (an arrow to every 45 degrees, a box square).
+    /// Each system's window sets this before it passes the mouse on.
+    pub shift: bool,
+    /// The text being typed goes into a bubble (a callout); the point is its tail's tip.
+    pub callout: bool,
+    /// The line being drawn by hand.
+    pub cur_pen: Option<Vec<(f32, f32)>>,
+    /// The row beside the toolbar: what it shows (a tool's variants; with `Tool::None` only
+    /// the colours and the size, for a selected mark), whether with colours and size, how
+    /// far it is open, and how long it is.
+    row_shown: Tool,
+    row_style: bool,
+    row_open: Glide,
+    row_len: Glide,
+    /// The tile behind the tool in use: where it is along the toolbar, and how much it shows.
+    pill: Glide,
+    pill_on: Glide,
+    /// The mark that was just drawn (it settles into its form), and the one that was just
+    /// removed (it fades).
+    born: Option<(usize, std::time::Instant)>,
+    dying: Option<(Mark, std::time::Instant)>,
+    /// Since when the right-click menu is open, and the highlight that follows the mouse
+    /// down its rows.
+    menu_since: Option<std::time::Instant>,
+    menu_hl: Glide,
+    menu_hl_on: Glide,
     /// The marks as they were when a move of the frame began.
     pub move_marks: Vec<Mark>,
     /// Where the toolbar was dragged to by hand (its top-left corner, and whether it stood
@@ -448,8 +634,27 @@ impl Overlay {
             warned: None,
             drag_orig: None,
             palette: false,
-            shapes: false,
-            shape: crate::config::get().shape.min(4),
+            vars: {
+                let mut v = crate::config::get().vars;
+                for t in Tool::ALL {
+                    v[t.idx()] = v[t.idx()].min(t.count() - 1);
+                }
+                v
+            },
+            shift: false,
+            callout: false,
+            cur_pen: None,
+            row_shown: Tool::None,
+            row_style: false,
+            row_open: Glide::at(0.0),
+            row_len: Glide::at(0.0),
+            pill: Glide::at(0.0),
+            pill_on: Glide::at(0.0),
+            born: None,
+            dying: None,
+            menu_since: None,
+            menu_hl: Glide::at(0.0),
+            menu_hl_on: Glide::at(0.0),
             move_marks: Vec::new(),
             bar_pos: None,
             bar_side: Side::from_saved(crate::config::get().bar_side),
@@ -587,7 +792,7 @@ impl Overlay {
         }
         self.moved(x, y);
         // With no button down, nothing changes until the mouse reaches something new.
-        if !matches!(self.drag, Drag::None) || self.palette || self.shapes || self.hover_key() != self.prev_key || self.guides() {
+        if !matches!(self.drag, Drag::None) || self.palette || self.hover_key() != self.prev_key || self.guides() {
             self.refresh();
         }
     }
@@ -723,11 +928,7 @@ impl Overlay {
                 return Action::None;
             }
         }
-        if k == Key::Esc && self.shapes {
-            self.shapes = false;
-            self.refresh();
-            Action::None
-        } else if k == Key::Esc && self.palette {
+        if k == Key::Esc && self.palette {
             self.palette = false;
             self.refresh();
             Action::None
@@ -769,15 +970,15 @@ impl Overlay {
         } else if k == Key::Delete && self.selected.is_some() {
             if let Some(i) = self.selected.take() {
                 if i < self.marks.len() {
-                    self.marks.remove(i);
+                    let m = self.marks.remove(i);
+                    self.fade_out(m);
                     self.renumber();
                 }
             }
             self.refresh();
             Action::None
         } else if letter(b'Z') {
-            self.marks.pop();
-            self.selected = None;
+            self.undo();
             self.refresh();
             Action::None
         } else {
@@ -803,7 +1004,7 @@ impl Overlay {
     /// Whether the guide lines show: dashed lines across the whole screen through the pointer,
     /// while an area is being chosen (before there is a selection, and while one is dragged).
     pub fn guides(&self) -> bool {
-        self.menu.is_none() && !self.palette && !self.shapes && (self.sel.is_none() || matches!(self.drag, Drag::New { .. })) && crate::config::get().guides
+        self.menu.is_none() && !self.palette && (self.sel.is_none() || matches!(self.drag, Drag::New { .. })) && crate::config::get().guides
     }
 
     pub fn bounds(&self) -> R {
@@ -836,6 +1037,16 @@ impl Overlay {
     }
 
     pub fn bar_hit(&self, x: i32, y: i32) -> (Option<Btn>, bool) {
+        if let Some(row) = self.row_layout().filter(|r| r.open > 0.6) {
+            for (b, r) in &row.items {
+                if r.has(x, y) {
+                    return (Some(*b), true);
+                }
+            }
+            if row.rect.has(x, y) {
+                return (None, true);
+            }
+        }
         if let Some(bar) = self.layout() {
             for (b, r) in &bar.items {
                 if r.has(x, y) {
@@ -849,14 +1060,28 @@ impl Overlay {
         (None, false)
     }
 
+    /// Whether the point is on the row beside the toolbar.
+    fn on_row(&self, x: i32, y: i32) -> bool {
+        self.row_layout().map(|r| r.open > 0.6 && r.rect.has(x, y)).unwrap_or(false)
+    }
+
+    /// A button's tooltip.
+    pub fn tip(&self, b: Btn) -> &'static str {
+        match b {
+            Btn::Tool(t) => t.var(self.vars[t.idx()]).1,
+            Btn::Var(v) => self.row_shown.var(v).1,
+            _ => b.tip(),
+        }
+    }
+
     /// A hairline with its own gap sits above these items.
     pub fn menu_sep(m: Mi) -> bool {
-        matches!(m, Mi::Full | Mi::Cancel)
+        matches!(m, Mi::Ocr | Mi::Record | Mi::Full | Mi::Cancel)
     }
 
     pub fn menu_size(&self) -> (i32, i32) {
         let seps = MENU.iter().filter(|(m, _, _)| Self::menu_sep(*m)).count() as i32;
-        (self.px(214.0), self.px(30.0) * MENU.len() as i32 + seps * self.px(9.0) + 2 * self.px(4.0))
+        (self.px(248.0), self.px(32.0) * MENU.len() as i32 + seps * self.px(9.0) + 2 * self.px(6.0))
     }
 
     pub fn open_menu(&mut self, x: i32, y: i32) {
@@ -864,12 +1089,14 @@ impl Overlay {
         let m = self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 });
         let e = self.px(6.0);
         self.menu = Some((x.min(m.r - w - e).max(m.l + e), y.min(m.b - h - e).max(m.t + e)));
+        self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(std::time::Instant::now);
+        self.menu_hl_on = Glide::at(0.0);
     }
 
     pub fn menu_layout(&self) -> Option<(R, Vec<(Mi, R)>)> {
         let (mx, my) = self.menu?;
         let (w, h) = self.menu_size();
-        let (rh, pad, gap) = (self.px(30.0), self.px(4.0), self.px(9.0));
+        let (rh, pad, gap) = (self.px(32.0), self.px(6.0), self.px(9.0));
         let mut y = my + pad;
         let mut items = Vec::new();
         for (m, _, _) in MENU.iter() {
@@ -912,7 +1139,17 @@ impl Overlay {
     pub fn handle_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
         let idx = self.selected?;
         let tol = 9.0 * self.scale;
-        self.marks.get(idx)?.handles().iter().position(|(hx, hy)| (hx - x as f32).abs() <= tol && (hy - y as f32).abs() <= tol).map(|w| (idx, w))
+        let m = self.marks.get(idx)?;
+        // (a lens is moved by its middle: the place it shows is only taken hold of once the
+        // lens has been pulled away from it)
+        let free = |w: usize| match m {
+            Mark::Lens { l, t, r, b, sx, sy } if w == 4 => {
+                let (cx, cy, rad) = lens_circle(*l, *t, *r, *b);
+                (sx - cx).hypot(sy - cy) > rad
+            }
+            _ => true,
+        };
+        m.handles().iter().enumerate().position(|(w, (hx, hy))| free(w) && (hx - x as f32).abs() <= tol && (hy - y as f32).abs() <= tol).map(|w| (idx, w))
     }
 
     /// Numbers the steps 1, 2, 3 in the order they were placed (after one was removed).
@@ -932,96 +1169,248 @@ impl Overlay {
             // (an edited mark goes back to its own place among the marks, not on top of them)
             let at = self.editing.take().map(|(at, _)| at.min(self.marks.len()));
             if !s.trim().is_empty() {
-                let mark = Mark::Text { x: x as f32, y: y as f32, text: s, color: self.color, px: self.text_px() };
+                let (x, y, color, px) = (x as f32, y as f32, self.color, self.text_px());
+                let mark = if self.callout { Mark::Callout { x, y, text: s, color, px } } else { Mark::Text { x, y, text: s, color, px } };
+                let fresh = at.is_none();
                 let at = at.unwrap_or(self.marks.len());
                 self.marks.insert(at, mark);
                 self.selected = Some(at);
+                if fresh {
+                    self.settle(at);
+                }
             }
         }
     }
 
-    /// The palette: its panel and every swatch, above the toolbar (or under it at the top of
-    /// the screen).
-    /// The menu of shapes: its panel and a cell for each shape (as `shape` counts them), in a
-    /// row above the toolbar (or under it at the top of the screen; beside a standing one).
-    pub fn shapes_layout(&self) -> Option<(R, Vec<(u8, R)>)> {
-        if !self.shapes {
+    /// What the row beside the toolbar is to show: a tool (`Tool::None`: none, only colours
+    /// and size for the selected mark) and whether colours and size are in it. None: no row.
+    fn row_want(&self) -> Option<(Tool, bool)> {
+        if self.words.is_some() || self.sel.is_none() {
+            None
+        } else if self.tool != Tool::None {
+            (self.tool.count() > 1 || self.tool.styled()).then_some((self.tool, self.tool.styled()))
+        } else if self.selected.and_then(|i| self.marks.get(i)).map(|m| m.styled()).unwrap_or(false) {
+            Some((Tool::None, true))
+        } else {
+            None
+        }
+    }
+
+    /// The row's parts along it (each button's offset and length, the separators) and how
+    /// long it is in all.
+    fn row_parts(&self, tool: Tool, style: bool) -> (Vec<(Btn, i32, i32)>, Vec<i32>, i32) {
+        let (bs, cw, pad, sep) = (self.px(32.0), self.px(24.0), self.px(5.0), self.px(9.0));
+        let mut rel = Vec::new();
+        let mut seps = Vec::new();
+        let mut x = pad;
+        if tool.count() > 1 {
+            for v in 0..tool.count() {
+                rel.push((Btn::Var(v), x, bs));
+                x += bs;
+            }
+        }
+        if style {
+            if x > pad {
+                seps.push(x + sep / 2);
+                x += sep;
+            }
+            for i in 0..COLORS.len() {
+                rel.push((Btn::Color(i), x, cw));
+                x += cw;
+            }
+            rel.push((Btn::Palette, x, cw));
+            x += cw;
+            seps.push(x + sep / 2);
+            x += sep;
+            rel.push((Btn::Slider, x, self.px(116.0)));
+            x += self.px(116.0);
+        }
+        (rel, seps, x + pad)
+    }
+
+    /// Brings what glides up to date with what is chosen: the row beside the toolbar, the
+    /// tile behind the tool in use, the highlight in the menu.
+    fn sync(&mut self) {
+        let anim = self.animate && !crate::ui::anim::reduced();
+        match self.row_want() {
+            Some((tool, style)) => {
+                let len = self.row_parts(tool, style).2 as f32;
+                if self.row_open.val() <= 0.0 {
+                    // (it opens at its length; only a row that is open changes its length)
+                    self.row_len = Glide::at(len);
+                }
+                (self.row_shown, self.row_style) = (tool, style);
+                self.row_len.go(len, 0.2, anim);
+                self.row_open.go(1.0, 0.18, anim);
+            }
+            None => self.row_open.go(0.0, 0.13, anim),
+        }
+        if self.tool != Tool::None {
+            let at = (self.px(5.0) + self.px(13.0) + self.tool.idx() as i32 * self.px(32.0)) as f32;
+            if self.pill_on.val() <= 0.0 {
+                self.pill = Glide::at(at);
+            }
+            self.pill.go(at, 0.2, anim);
+            self.pill_on.go(1.0, 0.12, anim);
+        } else {
+            self.pill_on.go(0.0, 0.12, anim);
+        }
+        let (x, y) = self.mouse;
+        let hot = self.menu_layout().and_then(|(_, items)| items.into_iter().find(|(m, r)| r.has(x, y) && self.menu_enabled(*m)).map(|(_, r)| r.t as f32));
+        match hot {
+            Some(top) => {
+                if self.menu_hl_on.val() <= 0.0 {
+                    self.menu_hl = Glide::at(top);
+                }
+                self.menu_hl.go(top, 0.1, anim);
+                self.menu_hl_on.go(1.0, 0.08, anim);
+            }
+            None => self.menu_hl_on.go(0.0, 0.1, anim),
+        }
+    }
+
+    /// The mark at `idx` was just drawn: it settles into its form.
+    fn settle(&mut self, idx: usize) {
+        self.born = (self.animate && !crate::ui::anim::reduced()).then(|| (idx, std::time::Instant::now()));
+    }
+
+    /// A mark was removed: it fades away.
+    fn fade_out(&mut self, m: Mark) {
+        self.born = None;
+        self.dying = (self.animate && !crate::ui::anim::reduced()).then(|| (m, std::time::Instant::now()));
+    }
+
+    /// Takes the last mark away again.
+    fn undo(&mut self) {
+        if let Some(m) = self.marks.pop() {
+            self.fade_out(m);
+        }
+        self.selected = None;
+    }
+
+    /// The row beside the toolbar (see `Row`), on the side away from the selection; while it
+    /// opens it slides out from under the toolbar.
+    pub fn row_layout(&self) -> Option<Row> {
+        let open = self.row_open.val();
+        if open <= 0.01 {
             return None;
         }
         let bar = self.layout()?;
-        let anchor = bar.items.iter().find(|(b, _)| *b == Btn::Rect)?.1;
-        let (cell, pad) = (self.px(34.0), self.px(6.0));
-        let n = 5;
-        let (w, h) = if bar.vertical { (cell + 2 * pad, n * cell + 2 * pad) } else { (n * cell + 2 * pad, cell + 2 * pad) };
+        // (not while the toolbar turns)
+        if !bar.grow.is_empty() {
+            return None;
+        }
+        let sel = self.sel?;
+        let (bs, pad, gap) = (self.px(32.0), self.px(5.0), self.px(6.0));
+        let (rel, seps_rel, full) = self.row_parts(self.row_shown, self.row_style);
+        let long = (self.row_len.val().round() as i32).max(2 * pad);
+        let thick = bs + 2 * pad;
+        let off = (long - full) / 2;
         let m = self.monitor_of(bar.rect);
-        let e = self.px(8.0);
-        let (x, y) = if bar.vertical {
-            let mut x = bar.rect.r + self.px(10.0);
-            if x + w > m.r - e {
-                x = bar.rect.l - self.px(10.0) - w;
+        let e = self.px(4.0);
+        let slide = ((1.0 - open) * self.px(8.0) as f32).round() as i32;
+        let b = bar.rect;
+        let (rect, items, seps): (R, Vec<(Btn, R)>, Vec<i32>) = if bar.vertical {
+            let mut dir = if (b.l + b.r) / 2 >= (sel.l + sel.r) / 2 { 1 } else { -1 };
+            if dir > 0 && b.r + gap + thick > m.r - e {
+                dir = -1;
+            } else if dir < 0 && b.l - gap - thick < m.l + e {
+                dir = 1;
             }
-            (x, (anchor.t - pad).min(m.b - h - e).max(m.t + e))
+            let x0 = if dir > 0 { b.r + gap } else { b.l - gap - thick } - dir * slide;
+            let anchor = bar.items.iter().find(|(bb, _)| *bb == Btn::Tool(self.tool)).map(|(_, r)| (r.t + r.b) / 2).unwrap_or((b.t + b.b) / 2);
+            let y0 = (anchor - long / 2).min(m.b - long - e).max(m.t + e);
+            (
+                R { l: x0, t: y0, r: x0 + thick, b: y0 + long },
+                rel.into_iter().map(|(bb, at, len)| (bb, R { l: x0 + pad, t: y0 + off + at, r: x0 + pad + bs, b: y0 + off + at + len })).collect(),
+                seps_rel.into_iter().map(|v| y0 + off + v).collect(),
+            )
         } else {
-            let x = (anchor.l - pad).min(m.r - w - e).max(m.l + e);
-            let mut y = bar.rect.t - self.px(10.0) - h;
-            if y < m.t + e {
-                y = bar.rect.b + self.px(10.0);
+            let mut dir = if (b.t + b.b) / 2 >= (sel.t + sel.b) / 2 { 1 } else { -1 };
+            if dir > 0 && b.b + gap + thick > m.b - e {
+                dir = -1;
+            } else if dir < 0 && b.t - gap - thick < m.t + e {
+                dir = 1;
             }
-            (x, y)
+            let y0 = if dir > 0 { b.b + gap } else { b.t - gap - thick } - dir * slide;
+            let x0 = ((b.l + b.r) / 2 - long / 2).min(m.r - long - e).max(m.l + e);
+            (
+                R { l: x0, t: y0, r: x0 + long, b: y0 + thick },
+                rel.into_iter().map(|(bb, at, len)| (bb, R { l: x0 + off + at, t: y0 + pad, r: x0 + off + at + len, b: y0 + pad + bs })).collect(),
+                seps_rel.into_iter().map(|v| x0 + off + v).collect(),
+            )
         };
-        let cells = (0..n)
-            .map(|i| {
-                let (cx, cy) = if bar.vertical { (x + pad, y + pad + i * cell) } else { (x + pad + i * cell, y + pad) };
-                (i as u8, R { l: cx, t: cy, r: cx + cell, b: cy + cell })
-            })
-            .collect();
-        Some((R { l: x, t: y, r: x + w, b: y + h }, cells))
+        // (while its length changes, only what lies inside it shows)
+        let inside = |r: &R| r.l >= rect.l && r.r <= rect.r && r.t >= rect.t && r.b <= rect.b;
+        let items = items.into_iter().filter(|(_, r)| inside(r)).collect();
+        let seps = seps.into_iter().filter(|v| if bar.vertical { *v > rect.t && *v < rect.b } else { *v > rect.l && *v < rect.r }).collect();
+        Some(Row { rect, items, seps, vertical: bar.vertical, open })
     }
 
     /// A button's name, for the tests.
-    pub fn btn_name(&self, b: Btn) -> &'static str {
+    pub fn btn_name(&self, b: Btn) -> String {
         match b {
-            Btn::Rect => "rect",
-            Btn::Shapes => "shapes",
-            Btn::Arrow => "arrow",
-            Btn::Close => "close",
-            _ => "other",
+            Btn::Tool(t) => t.name().to_string(),
+            Btn::Var(v) => format!("var{v}"),
+            Btn::Color(i) => format!("color{i}"),
+            Btn::Undo => "undo".to_string(),
+            Btn::Close => "close".to_string(),
+            _ => "other".to_string(),
         }
     }
 
-    /// The mark the rectangle button makes from (x1, y1) to (x2, y2), in the shape chosen.
-    pub fn shape_mark(&self, x1: f32, y1: f32, x2: f32, y2: f32) -> Mark {
+    /// The mark the tool in use makes of a box dragged from (x1, y1) to (x2, y2).
+    pub fn box_mark(&self, x1: f32, y1: f32, x2: f32, y2: f32) -> Mark {
         let (color, width) = (self.color, self.width * self.scale);
-        match ShapeKind::from_saved(self.shape) {
-            Some(ShapeKind::Line) => Mark::Shape { l: x1, t: y1, r: x2, b: y2, color, width, kind: ShapeKind::Line },
-            Some(kind) => Mark::Shape { l: x1.min(x2), t: y1.min(y2), r: x1.max(x2), b: y1.max(y2), color, width, kind },
-            None => Mark::Rect { l: x1.min(x2), t: y1.min(y2), r: x1.max(x2), b: y1.max(y2), color, width },
+        let (l, t, r, b) = (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
+        match (self.tool, self.vars[self.tool.idx()]) {
+            (Tool::Hide, 1) => Mark::Pixel { l, t, r, b },
+            (Tool::Hide, _) => Mark::Blur { l, t, r, b },
+            (Tool::Focus, 1) => Mark::Lens { l, t, r, b, sx: (l + r) / 2.0, sy: (t + b) / 2.0 },
+            (Tool::Focus, _) => Mark::Spot { l, t, r, b },
+            (_, 0) => Mark::Rect { l, t, r, b, color, width },
+            (_, v) => {
+                let kind = [ShapeKind::Ellipse, ShapeKind::Filled, ShapeKind::Triangle, ShapeKind::Star, ShapeKind::Check][(v as usize - 1).min(4)];
+                Mark::Shape { l, t, r, b, color, width, kind }
+            }
         }
     }
 
+    /// The palette: its panel and every swatch, beyond the row it is opened from (or on the
+    /// other side of the toolbar when there is no room).
     pub fn palette_layout(&self) -> Option<(R, Vec<(u32, R)>)> {
         if !self.palette {
             return None;
         }
         let bar = self.layout()?;
-        let anchor = bar.items.iter().find(|(b, _)| *b == Btn::Palette)?.1;
+        let row = self.row_layout()?;
+        let anchor = row.items.iter().find(|(b, _)| *b == Btn::Palette)?.1;
         let (cell, pad) = (self.px(24.0), self.px(8.0));
         let colors = palette_colors();
         let rows = (colors.len() as i32 + PALETTE_COLS - 1) / PALETTE_COLS;
         let (w, h) = (PALETTE_COLS * cell + 2 * pad, rows * cell + 2 * pad);
         let m = self.monitor_of(bar.rect);
         let e = self.px(8.0);
+        let gap = self.px(10.0);
+        // (the toolbar and its row together)
+        let u = R { l: bar.rect.l.min(row.rect.l), t: bar.rect.t.min(row.rect.t), r: bar.rect.r.max(row.rect.r), b: bar.rect.b.max(row.rect.b) };
         let (x, y) = if bar.vertical {
-            let mut x = bar.rect.r + self.px(10.0);
+            let outer = row.rect.l > bar.rect.l;
+            let mut x = if outer { u.r + gap } else { u.l - gap - w };
             if x + w > m.r - e {
-                x = bar.rect.l - self.px(10.0) - w;
+                x = u.l - gap - w;
+            } else if x < m.l + e {
+                x = u.r + gap;
             }
             (x, ((anchor.t + anchor.b) / 2 - h / 2).min(m.b - h - e).max(m.t + e))
         } else {
             let x = ((anchor.l + anchor.r) / 2 - w / 2).min(m.r - w - e).max(m.l + e);
-            let mut y = bar.rect.t - self.px(10.0) - h;
-            if y < m.t + e {
-                y = bar.rect.b + self.px(10.0);
+            let outer = row.rect.t > bar.rect.t;
+            let mut y = if outer { u.b + gap } else { u.t - gap - h };
+            if y + h > m.b - e {
+                y = u.t - gap - h;
+            } else if y < m.t + e {
+                y = u.b + gap;
             }
             (x, y)
         };
@@ -1084,7 +1473,7 @@ impl Overlay {
         match self.drag {
             Drag::Move { .. } => return Cursor::Move,
             Drag::Resize { mask, .. } => return Self::size_cursor(mask),
-            Drag::New { .. } | Drag::Arrow | Drag::Blur { .. } | Drag::Handle { .. } => return Cursor::Cross,
+            Drag::New { .. } | Drag::Arrow | Drag::Blur { .. } | Drag::Pen | Drag::Handle { .. } => return Cursor::Cross,
             Drag::Mark { .. } | Drag::Bar { .. } => return Cursor::Move,
             Drag::Slider => return Cursor::Hand,
             Drag::None => {}
@@ -1099,7 +1488,7 @@ impl Overlay {
             return Cursor::Hand;
         }
         if on_bar {
-            return Cursor::Move;
+            return if self.on_row(x, y) { Cursor::Arrow } else { Cursor::Move };
         }
         if let Some(s) = self.sel {
             if self.label_rect(s).0.has(x, y) {
@@ -1145,33 +1534,12 @@ impl Overlay {
                 _ => Action::None,
             };
         }
-        if let Some((_, cells)) = self.shapes_layout() {
-            // A shape is chosen (and drawn from now on, remembered for the next capture); a
-            // click anywhere else just closes the menu.
-            let hit = cells.into_iter().find(|(_, r)| r.has(x, y)).map(|(i, _)| i);
-            self.shapes = false;
-            if let Some(i) = hit {
-                self.shape = i;
-                self.tool = Tool::Rect;
-                if crate::config::get().shape != i {
-                    crate::config::update(|c| c.shape = i);
-                }
-                return Action::None;
-            }
-            if self.bar_hit(x, y).0 == Some(Btn::Shapes) {
-                return Action::None;
-            }
-        }
         if let Some((_, swatches)) = self.palette_layout() {
             // A swatch sets the colour; a click anywhere else just closes the palette.
             let hit = swatches.into_iter().find(|(_, r)| r.has(x, y)).map(|(c, _)| c);
             self.palette = false;
             if let Some(c) = hit {
-                let had = self.selected.is_some();
                 self.set_color(c);
-                if !had && matches!(self.tool, Tool::None | Tool::Blur) {
-                    self.tool = Tool::Arrow;
-                }
                 return Action::None;
             }
             if self.bar_hit(x, y).0 == Some(Btn::Palette) {
@@ -1183,6 +1551,9 @@ impl Overlay {
             return self.click(b);
         }
         if on_bar {
+            if self.on_row(x, y) {
+                return Action::None;
+            }
             if let Some(bar) = self.layout() {
                 self.drag = Drag::Bar { dx: x - bar.rect.l, dy: y - bar.rect.t };
             }
@@ -1206,19 +1577,26 @@ impl Overlay {
             }
             // A click on a placed mark selects it and a drag moves it, whichever tool is on, so
             // an earlier arrow can be put right after a later one was drawn. (A blurred area is
-            // large: it only catches the click with no tool or the blur tool, or nothing could
+            // large: it only catches the click with no tool or its own tool, or nothing could
             // be drawn over it.)
             if s.has(x, y) {
                 if let Some(idx) = self.mark_at(x, y) {
-                    let is_blur = matches!(self.marks[idx], Mark::Blur { .. });
-                    if !is_blur || matches!(self.tool, Tool::None | Tool::Blur) {
+                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::Pixel { .. });
+                    if !large || matches!(self.tool, Tool::None | Tool::Hide) {
                         // With the text tool, a click on text opens it for typing again.
                         if self.tool == Tool::Text {
-                            if let Mark::Text { x: tx, y: ty, text, color, px } = self.marks[idx].clone() {
+                            let open = match &self.marks[idx] {
+                                Mark::Text { x, y, text, color, px } => Some((false, *x, *y, text.clone(), *color, *px)),
+                                Mark::Callout { x, y, text, color, px } => Some((true, *x, *y, text.clone(), *color, *px)),
+                                _ => None,
+                            };
+                            if let Some((callout, tx, ty, text, color, px)) = open {
                                 self.editing = Some((idx, self.marks.remove(idx)));
                                 self.selected = None;
+                                self.born = None;
                                 self.color = color;
                                 self.width = ((px / self.scale - 10.0) / 2.4).clamp(1.0, SIZE_MAX);
+                                self.callout = callout;
                                 self.typing = Some((tx as i32, ty as i32, text));
                                 return Action::None;
                             }
@@ -1232,33 +1610,42 @@ impl Overlay {
             }
             self.selected = None;
             if s.has(x, y) {
-                if self.tool == Tool::Step {
-                    // One click places the next number.
-                    let n = self.marks.iter().filter(|m| matches!(m, Mark::Step { .. })).count() as u32 + 1;
-                    self.marks.push(Mark::Step { x: x as f32, y: y as f32, n, color: self.color, r: step_r(self.width, self.scale) });
-                    self.selected = Some(self.marks.len() - 1);
-                } else if self.tool == Tool::Text {
-                    // (the click marks the middle of the first line's left end)
-                    let th = text::measure_px("Ag", self.text_px()).1;
-                    self.typing = Some((x, y - th / 2, String::new()));
-                } else if matches!(self.tool, Tool::Blur | Tool::Rect) {
-                    self.cur_blur = Some(R { l: x, t: y, r: x, b: y });
-                    self.drag = Drag::Blur { ax: x, ay: y };
-                } else if self.tool == Tool::Arrow {
-                    let (fx, fy) = (x as f32, y as f32);
-                    self.cur = Some(Arrow {
-                        x1: fx,
-                        y1: fy,
-                        x2: fx,
-                        y2: fy,
-                        color: self.color,
-                        width: self.width * self.scale,
-                    });
-                    self.drag = Drag::Arrow;
-                } else {
-                    // (what is drawn on the picture travels with the frame)
-                    self.move_marks = self.marks.clone();
-                    self.drag = Drag::Move { mx: x, my: y, orig: s };
+                let var = self.vars[self.tool.idx()];
+                match self.tool {
+                    Tool::Step => {
+                        // One click places the next number.
+                        let n = self.marks.iter().filter(|m| matches!(m, Mark::Step { .. })).count() as u32 + 1;
+                        self.marks.push(Mark::Step { x: x as f32, y: y as f32, n, color: self.color, r: step_r(self.width, self.scale) });
+                        self.selected = Some(self.marks.len() - 1);
+                        self.settle(self.marks.len() - 1);
+                    }
+                    Tool::Text => {
+                        // (text: the click marks the middle of the first line's left end; a
+                        // callout: the tip of its tail)
+                        self.callout = var == 1;
+                        let th = text::measure_px("Ag", self.text_px()).1;
+                        self.typing = Some(if self.callout { (x, y, String::new()) } else { (x, y - th / 2, String::new()) });
+                    }
+                    Tool::Shape | Tool::Hide | Tool::Focus => {
+                        self.cur_blur = Some(R { l: x, t: y, r: x, b: y });
+                        self.drag = Drag::Blur { ax: x, ay: y };
+                    }
+                    Tool::Arrow => {
+                        let (fx, fy) = (x as f32, y as f32);
+                        let mut a = Arrow::new(fx, fy, fx, fy, self.color, self.width * self.scale);
+                        a.heads = [1, 2, 0][var.min(2) as usize];
+                        self.cur = Some(a);
+                        self.drag = Drag::Arrow;
+                    }
+                    Tool::Pen => {
+                        self.cur_pen = Some(vec![(x as f32, y as f32)]);
+                        self.drag = Drag::Pen;
+                    }
+                    Tool::None => {
+                        // (what is drawn on the picture travels with the frame)
+                        self.move_marks = self.marks.clone();
+                        self.drag = Drag::Move { mx: x, my: y, orig: s };
+                    }
                 }
                 return Action::None;
             }
@@ -1307,14 +1694,36 @@ impl Overlay {
                 self.sel = Some(s.norm());
             }
             Drag::Blur { ax, ay } => {
-                if let Some(s) = self.sel {
-                    self.cur_blur = Some(R { l: ax, t: ay, r: x.clamp(s.l, s.r), b: y.clamp(s.t, s.b) }.norm());
-                }
+                let (ex, ey) = self.drag_end(ax, ay);
+                self.cur_blur = Some(R { l: ax, t: ay, r: ex, b: ey }.norm());
             }
             Drag::Arrow => {
+                let shift = self.shift;
                 if let (Some(a), Some(s)) = (self.cur.as_mut(), self.sel) {
                     a.x2 = x.clamp(s.l, s.r) as f32;
                     a.y2 = y.clamp(s.t, s.b) as f32;
+                    if shift {
+                        // (to every 45 degrees)
+                        let (dx, dy) = (a.x2 - a.x1, a.y2 - a.y1);
+                        let step = std::f32::consts::FRAC_PI_4;
+                        let ang = (dy.atan2(dx) / step).round() * step;
+                        let len = dx.hypot(dy);
+                        a.x2 = (a.x1 + len * ang.cos()).clamp(s.l as f32, s.r as f32);
+                        a.y2 = (a.y1 + len * ang.sin()).clamp(s.t as f32, s.b as f32);
+                    }
+                }
+            }
+            Drag::Pen => {
+                let shift = self.shift;
+                if let (Some(p), Some(s)) = (self.cur_pen.as_mut(), self.sel) {
+                    let q = (x.clamp(s.l, s.r) as f32, y.clamp(s.t, s.b) as f32);
+                    if shift {
+                        // (a straight line from where it began)
+                        p.truncate(1);
+                        p.push(q);
+                    } else if p.last().map(|l| (l.0 - q.0).hypot(l.1 - q.1) >= 1.5).unwrap_or(true) {
+                        p.push(q);
+                    }
                 }
             }
             Drag::Bar { dx, dy } => {
@@ -1347,7 +1756,7 @@ impl Overlay {
                 }
             }
             Drag::Slider => {
-                if let Some(r) = self.layout().and_then(|b| b.items.into_iter().find(|(b, _)| *b == Btn::Slider).map(|(_, r)| r)) {
+                if let Some(r) = self.row_layout().and_then(|b| b.items.into_iter().find(|(b, _)| *b == Btn::Slider).map(|(_, r)| r)) {
                     let pad = self.px(10.0);
                     // (lying down it grows to the right, standing up it grows downwards)
                     let f = if r.h() > r.w() {
@@ -1364,8 +1773,12 @@ impl Overlay {
                     let (l, t, r, b) = orig.bbox();
                     let dx = ((x - mx) as f32).clamp((s.l as f32 - l).min(0.0), (s.r as f32 - r).max(0.0));
                     let dy = ((y - my) as f32).clamp((s.t as f32 - t).min(0.0), (s.b as f32 - b).max(0.0));
-                    let mut m = orig;
+                    let mut m = orig.clone();
                     m.translate(dx, dy);
+                    // (a lens is pulled away from the place it shows: that place stays)
+                    if let (Mark::Lens { sx, sy, .. }, Mark::Lens { sx: ox, sy: oy, .. }) = (&mut m, &orig) {
+                        (*sx, *sy) = (*ox, *oy);
+                    }
                     if let Some(slot) = self.marks.get_mut(idx) {
                         *slot = m;
                     }
@@ -1402,17 +1815,11 @@ impl Overlay {
             }
             Drag::Blur { ax, ay } => {
                 if let Some(b) = self.cur_blur.take() {
-                    let line = self.tool == Tool::Rect && ShapeKind::from_saved(self.shape) == Some(ShapeKind::Line);
-                    let (ex, ey) = self.drag_end(ax, ay);
-                    let long = ((ex - ax) as f32).hypot((ey - ay) as f32) >= 6.0;
-                    if if line { long } else { b.w() >= 4 && b.h() >= 4 } {
-                        let (l, t, r, b) = (b.l as f32, b.t as f32, b.r as f32, b.b as f32);
-                        self.selected = Some(self.marks.len());
-                        self.marks.push(if self.tool == Tool::Rect {
-                            self.shape_mark(ax as f32, ay as f32, ex as f32, ey as f32)
-                        } else {
-                            Mark::Blur { l, t, r, b }
-                        });
+                    if b.w() >= 4 && b.h() >= 4 {
+                        let (ex, ey) = self.drag_end(ax, ay);
+                        self.marks.push(self.box_mark(ax as f32, ay as f32, ex as f32, ey as f32));
+                        self.selected = Some(self.marks.len() - 1);
+                        self.settle(self.marks.len() - 1);
                     }
                 }
             }
@@ -1422,12 +1829,25 @@ impl Overlay {
                     if dx * dx + dy * dy >= 36.0 {
                         self.marks.push(Mark::Arrow(a));
                         self.selected = Some(self.marks.len() - 1);
+                        self.settle(self.marks.len() - 1);
+                    }
+                }
+            }
+            Drag::Pen => {
+                if let Some(mut pts) = self.cur_pen.take() {
+                    let len: f32 = pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+                    if len >= 6.0 {
+                        smooth(&mut pts);
+                        let marker = self.vars[Tool::Pen.idx()] == 1;
+                        self.marks.push(Mark::Pen { pts, color: self.color, width: self.width * self.scale, marker });
+                        self.settle(self.marks.len() - 1);
                     }
                 }
             }
             _ => {}
         }
         self.cur = None;
+        self.cur_pen = None;
         self.cur_blur = None;
         self.drag_orig = None;
         self.drag = Drag::None;
@@ -1436,35 +1856,35 @@ impl Overlay {
     pub fn click(&mut self, b: Btn) -> Action {
         match b {
             // A second click on the tool in use switches it off again.
-            Btn::Arrow => self.tool = if self.tool == Tool::Arrow { Tool::None } else { Tool::Arrow },
-            Btn::Rect => self.tool = if self.tool == Tool::Rect { Tool::None } else { Tool::Rect },
-            Btn::Shapes => {
-                self.shapes = !self.shapes;
+            Btn::Tool(t) => {
+                self.tool = if self.tool == t { Tool::None } else { t };
                 self.palette = false;
             }
-            Btn::Text => self.tool = if self.tool == Tool::Text { Tool::None } else { Tool::Text },
-            Btn::Step => self.tool = if self.tool == Tool::Step { Tool::None } else { Tool::Step },
-            Btn::Blur => self.tool = if self.tool == Tool::Blur { Tool::None } else { Tool::Blur },
-            Btn::Scroll => return Action::Scroll,
-            // A colour or thickness is for drawing: with no drawing tool on, the arrow comes on.
-            // With a mark selected, the colour and the size change that mark. Otherwise they are
-            // for what is drawn next, and with no drawing tool on the arrow comes on.
-            Btn::Color(i) => {
-                let had = self.selected.is_some();
-                self.set_color(COLORS[i]);
-                if !had && matches!(self.tool, Tool::None | Tool::Blur) {
-                    self.tool = Tool::Arrow;
+            // A variant: the tool draws it from now on (and at the next capture); a selected
+            // arrow turns into it.
+            Btn::Var(v) => {
+                let t = self.row_shown;
+                if t != Tool::None && v < t.count() {
+                    self.vars[t.idx()] = v;
+                    self.tool = t;
+                    if crate::config::get().vars != self.vars {
+                        let vars = self.vars;
+                        crate::config::update(|c| c.vars = vars);
+                    }
+                    if let (Tool::Arrow, Some(Mark::Arrow(a))) = (t, self.selected.and_then(|i| self.marks.get_mut(i))) {
+                        a.heads = [1, 2, 0][v.min(2) as usize];
+                    }
                 }
             }
+            Btn::Scroll => return Action::Scroll,
+            // The colour is for what is drawn next, and for the selected mark.
+            Btn::Color(i) => self.set_color(COLORS[i]),
             Btn::Slider => {
                 self.drag = Drag::Slider;
                 let (x, y) = self.mouse;
                 self.moved(x, y);
             }
-            Btn::Undo => {
-                self.marks.pop();
-                self.selected = None;
-            }
+            Btn::Undo => self.undo(),
             // (with words read, the toolbar's Copy copies the text picked)
             Btn::Copy if self.words.is_some() => return if self.take_picked() { Action::TextPicked } else { Action::None },
             Btn::Copy => return Action::Copy,
@@ -1474,19 +1894,25 @@ impl Overlay {
             Btn::Pin => return Action::Pin,
             Btn::Record => return Action::Record,
             Btn::Gif => return Action::Gif,
-            Btn::Palette => {
-                self.palette = !self.palette;
-                self.shapes = false;
-            }
+            Btn::Palette => self.palette = !self.palette,
             Btn::Close => return Action::Close,
         }
         Action::None
     }
 
-    /// Where a drag that began at (ax, ay) has reached: the mouse, kept inside the selection.
+    /// Where a drag that began at (ax, ay) has reached: the mouse, kept inside the selection;
+    /// with Shift, as far to the side as up or down (a square, a circle).
     fn drag_end(&self, ax: i32, ay: i32) -> (i32, i32) {
         match self.sel {
-            Some(s) => (self.mouse.0.clamp(s.l, s.r), self.mouse.1.clamp(s.t, s.b)),
+            Some(s) => {
+                let (ex, ey) = (self.mouse.0.clamp(s.l, s.r), self.mouse.1.clamp(s.t, s.b));
+                if self.shift {
+                    let d = (ex - ax).abs().min((ey - ay).abs());
+                    (ax + d * (ex - ax).signum(), ay + d * (ey - ay).signum())
+                } else {
+                    (ex, ey)
+                }
+            }
             None => (ax, ay),
         }
     }
@@ -1579,15 +2005,27 @@ impl Overlay {
         Some(Bar { rect, items, seps: Vec::new(), vertical: upright, grow })
     }
 
-    /// True while the toolbar is gliding: the window then calls `tick` for every frame.
+    /// True while something is moving (the toolbar gliding, its row opening, a mark settling
+    /// or fading, the menu opening): the window then calls `tick` for every frame.
     pub fn animating(&self) -> bool {
+        let within = |since: Option<std::time::Instant>, time: f32| since.map(|s| s.elapsed().as_secs_f32() < time).unwrap_or(false);
         self.bar_from.as_ref().map(|(_, since, time)| since.elapsed().as_secs_f32() < *time).unwrap_or(false)
+            || [&self.row_open, &self.row_len, &self.pill, &self.pill_on, &self.menu_hl, &self.menu_hl_on].iter().any(|g| g.busy())
+            || within(self.born.map(|b| b.1), POP)
+            || within(self.dying.as_ref().map(|d| d.1), FADE)
+            || within(self.menu_since, MENU_IN + 0.2)
     }
 
-    /// One frame of whatever is gliding.
+    /// One frame of whatever is moving.
     pub fn tick(&mut self) {
-        if self.bar_from.is_some() && !self.animating() {
+        if self.bar_from.is_some() && !self.bar_from.as_ref().map(|(_, since, time)| since.elapsed().as_secs_f32() < *time).unwrap_or(false) {
             self.bar_from = None;
+        }
+        if self.born.map(|b| b.1.elapsed().as_secs_f32() >= POP).unwrap_or(false) {
+            self.born = None;
+        }
+        if self.dying.as_ref().map(|d| d.1.elapsed().as_secs_f32() >= FADE).unwrap_or(false) {
+            self.dying = None;
         }
         self.refresh();
     }
@@ -1621,13 +2059,26 @@ impl Overlay {
         best.map(|(_, s)| s)
     }
 
+    /// The toolbar's groups of buttons, with a separator between each two.
+    fn groups(&self) -> Vec<Vec<Btn>> {
+        if self.words.is_some() {
+            // With words read: only what there is to do with them.
+            return vec![vec![Btn::Copy], vec![Btn::Close]];
+        }
+        let out = if EXTRAS {
+            vec![Btn::Copy, Btn::Save, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif]
+        } else {
+            vec![Btn::Copy, Btn::Save, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif]
+        };
+        vec![Tool::ALL.iter().map(|t| Btn::Tool(*t)).collect(), vec![Btn::Undo], out, vec![Btn::Close]]
+    }
+
     /// How long and how thick the toolbar is.
     fn bar_size(&self) -> (i32, i32) {
-        let (bs, cw, pad, sep) = (self.px(31.0), self.px(24.0), self.px(5.0), self.px(9.0));
-        // (the grip, five tools, five colours and the palette, the slider, undo, six actions,
-        // close; five separators between the six groups)
-        let long = pad + self.px(13.0) + 5 * bs + 6 * cw + self.px(116.0) + bs + 6 * bs + bs + 5 * sep + pad;
-        (long, bs + 2 * pad)
+        let (bs, pad, sep) = (self.px(32.0), self.px(5.0), self.px(9.0));
+        let groups = self.groups();
+        let n: usize = groups.iter().map(|g| g.len()).sum();
+        (pad + self.px(13.0) + n as i32 * bs + (groups.len() as i32 - 1) * sep + pad, bs + 2 * pad)
     }
 
     /// Where the toolbar stands at a side of the selection (its corner, and whether upright),
@@ -1656,29 +2107,11 @@ impl Overlay {
         if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
         }
-        let bs = self.px(31.0);
-        let cw = self.px(24.0);
+        let bs = self.px(32.0);
         let pad = self.px(5.0);
         let sep = self.px(9.0);
         let gap = self.px(10.0);
-        let out: &[Btn] = if EXTRAS {
-            &[Btn::Copy, Btn::Save, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif]
-        } else {
-            &[Btn::Copy, Btn::Save, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif]
-        };
-        let groups: Vec<&[Btn]> = if self.words.is_some() {
-            // With words read: only what there is to do with them.
-            vec![&[Btn::Copy], &[Btn::Close]]
-        } else {
-            vec![
-                &[Btn::Arrow, Btn::Rect, Btn::Shapes, Btn::Text, Btn::Step, Btn::Blur],
-                &[Btn::Color(0), Btn::Color(1), Btn::Color(2), Btn::Color(3), Btn::Color(4), Btn::Palette],
-                &[Btn::Slider],
-                &[Btn::Undo],
-                out,
-                &[Btn::Close],
-            ]
-        };
+        let groups = self.groups();
         // Along the bar: every button's offset and length, and the offsets of the separators.
         let mut rel: Vec<(Btn, i32, i32)> = Vec::new();
         let mut seps_rel = Vec::new();
@@ -1690,14 +2123,8 @@ impl Overlay {
                 x += sep;
             }
             for b in g.iter() {
-                let w = match b {
-                    Btn::Color(_) | Btn::Palette => cw,
-                    Btn::Shapes => self.px(14.0),
-                    Btn::Slider => self.px(116.0),
-                    _ => bs,
-                };
-                rel.push((*b, x, w));
-                x += w;
+                rel.push((*b, x, bs));
+                x += bs;
             }
         }
         let long = x + pad;
@@ -1834,7 +2261,7 @@ impl Overlay {
         }
         if let Some(bar) = self.layout() {
             // its shadow and its tooltip: under a lying bar, beside a standing one (and wide)
-            add(bar.rect, self.px(if bar.vertical { 380.0 } else { 110.0 }));
+            add(bar.rect, self.px(if bar.vertical { 440.0 } else { 120.0 }));
         }
         if let Some((r, _)) = self.menu_layout() {
             add(r, self.px(50.0));
@@ -1842,8 +2269,8 @@ impl Overlay {
         if let Some((r, _)) = self.palette_layout() {
             add(r, self.px(50.0));
         }
-        if let Some((r, _)) = self.shapes_layout() {
-            add(r, self.px(50.0));
+        if let Some(row) = self.row_layout() {
+            add(row.rect, self.px(60.0));
         }
         e
     }
@@ -1856,6 +2283,7 @@ impl Overlay {
     /// messages are dealt with: a fast mouse sends many moves between two frames, and drawing
     /// for each of them made resizing stutter.
     pub fn refresh(&mut self) {
+        self.sync();
         self.prev_key = self.hover_key();
         if let Some(d) = self.dirty() {
             self.inval = Some(match self.inval {
@@ -1984,6 +2412,99 @@ impl Overlay {
         self.prev_ext = self.extent();
     }
 
+    /// One button of the toolbar or of its row, `g` of its size (while the toolbar turns its
+    /// items shrink away and pop back in).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_item(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>, b: Btn, br: R, g: f32, vertical: bool, hover: Option<Btn>) {
+        // (gone: skipped; only at its size does it get its highlight, its label, its slider)
+        if g < 0.04 {
+            return;
+        }
+        let sc = self.scale;
+        let (x, y, bw_, bh_) = (br.l as f32, br.t as f32, br.w() as f32, br.h() as f32);
+        let (cx, cy) = (x + bw_ / 2.0, y + bh_ / 2.0);
+        let whole = g > 0.9;
+        let in_use = matches!(b, Btn::Tool(t) if t == self.tool);
+        let chosen = matches!(b, Btn::Var(v) if self.row_shown != Tool::None && self.vars[self.row_shown.idx()] == v);
+        let main = b == Btn::Record && self.video;
+        if !whole {
+            // (no highlights on an item that is still arriving)
+        } else if chosen {
+            fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, layer(), la(38));
+        } else if main {
+            fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, VIDEO, 60);
+            stroke_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, 1.0, VIDEO, 110);
+        }
+        if whole && hover == Some(b) && b != Btn::Slider && !in_use {
+            fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, layer(), la(20));
+        }
+        let fg = if in_use { tool_ink() } else { ink() };
+        // (20 units: every line of an icon falls on whole pixels at 100 %)
+        let isz = 20.0 * sc * g;
+        match b {
+            Btn::Tool(t) => draw_icon(pm, t.var(self.vars[t.idx()]).0, cx, cy, isz, fg),
+            Btn::Var(v) => draw_icon(pm, self.row_shown.var(v).0, cx, cy, isz, fg),
+            Btn::Scroll => draw_icon(pm, Icon::Scroll, cx, cy, isz, fg),
+            Btn::Undo => {
+                let c = if self.marks.is_empty() { dimmed() } else { ink() };
+                draw_icon(pm, Icon::Undo, cx, cy, isz, c)
+            }
+            Btn::Copy => draw_icon(pm, Icon::Copy, cx, cy, isz, fg),
+            Btn::Save => draw_icon(pm, Icon::Save, cx, cy, isz, fg),
+            Btn::Pdf => draw_icon(pm, Icon::Pdf, cx, cy, isz, fg),
+            Btn::Ocr => draw_icon(pm, Icon::Ocr, cx, cy, isz, fg),
+            Btn::Pin => draw_icon(pm, Icon::Pin, cx, cy, isz, fg),
+            Btn::Record => draw_icon(pm, Icon::Video, cx, cy, isz, VIDEO),
+            Btn::Gif if !whole => fill_circle(pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
+            Btn::Slider if !whole => fill_circle(pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
+            Btn::Gif => {
+                // The word itself in a small frame, in the recording colour.
+                let (gw, gh) = text::measure("GIF", Font::Small, sc);
+                let (fw, fh) = (gw as f32 + 8.0 * sc, gh as f32 + 2.0 * sc);
+                stroke_rrect(pm, (cx - fw / 2.0).round(), (cy - fh / 2.0).round(), fw.round(), fh.round(), 4.0 * sc, (1.4 * sc).max(1.0), VIDEO, 255);
+                labels.push(("GIF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, VIDEO));
+            }
+            Btn::Palette => {
+                // A small colour wheel for "more colours"; a ring in the colour in use when
+                // that colour came from the palette.
+                draw_color_wheel(pm, cx, cy, 7.6 * sc * g);
+                if whole && !COLORS.contains(&self.color) {
+                    stroke_circle(pm, cx, cy, 10.4 * sc, 1.5 * sc, self.color, 255);
+                }
+            }
+            Btn::Close => draw_icon(pm, Icon::Close, cx, cy, isz, muted()),
+            Btn::Color(i) => {
+                let c = COLORS[i];
+                fill_circle(pm, cx, cy, 6.3 * sc * g, c, 255);
+                stroke_circle(pm, cx, cy, 6.3 * sc * g, 1.0, layer(), la(70));
+                if whole && c == self.color {
+                    stroke_circle(pm, cx, cy, 9.2 * sc, 1.5 * sc, ink(), 255);
+                }
+            }
+            Btn::Slider => {
+                // A track that fills up to the knob; the knob grows a little with the size.
+                let pad = 10.0 * sc;
+                let f = (self.width - 1.0) / (SIZE_MAX - 1.0);
+                let kr = (5.5 + 3.0 * f) * sc;
+                let (kx, ky) = if vertical {
+                    let (y0, y1) = (y + pad, y + bh_ - pad);
+                    let ky = y0 + (y1 - y0) * f;
+                    fill_rrect(pm, cx - 2.0 * sc, y0, 4.0 * sc, y1 - y0, 2.0 * sc, layer(), la(46));
+                    fill_rrect(pm, cx - 2.0 * sc, y0, 4.0 * sc, (ky - y0).max(4.0 * sc), 2.0 * sc, ACCENT, 255);
+                    (cx, ky)
+                } else {
+                    let (x0, x1) = (x + pad, x + bw_ - pad);
+                    let kx = x0 + (x1 - x0) * f;
+                    fill_rrect(pm, x0, cy - 2.0 * sc, x1 - x0, 4.0 * sc, 2.0 * sc, layer(), la(46));
+                    fill_rrect(pm, x0, cy - 2.0 * sc, (kx - x0).max(4.0 * sc), 4.0 * sc, 2.0 * sc, ACCENT, 255);
+                    (kx, cy)
+                };
+                fill_circle(pm, kx, ky, kr + 1.0, 0x000000, 70);
+                fill_circle(pm, kx, ky, kr, 0xffffff, 255);
+            }
+        }
+    }
+
     /// Draws the frame (BGRA, the size of the shot); only pixels inside `clip` are restored
     /// from the dimmed picture first.
     pub fn compose(&self, frame: &mut [u8], clip: R) {
@@ -2017,8 +2538,45 @@ impl Overlay {
         let sc = self.scale;
         {
             let Some(mut pm) = PixmapMut::from_bytes(frame, w as u32, h as u32) else { return };
-            for m in &self.marks {
-                draw_mark(&mut pm, m, 0.0, 0.0);
+            let ease = crate::ui::anim::ease_out;
+            // The box being dragged out, as the mark it will be.
+            let live = match (&self.cur_blur, &self.drag) {
+                (Some(_), Drag::Blur { ax, ay }) => {
+                    let (ex, ey) = self.drag_end(*ax, *ay);
+                    Some(self.box_mark(*ax as f32, *ay as f32, ex as f32, ey as f32))
+                }
+                _ => None,
+            };
+            // The mark that was just drawn settles into its form.
+            let born = self.born.map(|(i, since)| (i, (since.elapsed().as_secs_f32() / POP).min(1.0)));
+            // The spotlights dim the rest of the selection, under everything else drawn on it.
+            if let Some(s) = self.sel {
+                let area = (s.l as f32, s.t as f32, s.r as f32, s.b as f32);
+                match &live {
+                    Some(m @ Mark::Spot { .. }) => {
+                        let mut all = self.marks.clone();
+                        all.push(m.clone());
+                        draw_spots(&mut pm, &all, area, 0.0, 0.0, 0.6);
+                    }
+                    _ => {
+                        let fresh = born.filter(|(i, _)| matches!(self.marks.get(*i), Some(Mark::Spot { .. }))).map(|(_, t)| 0.6 + 0.4 * ease(t));
+                        draw_spots(&mut pm, &self.marks, area, 0.0, 0.0, fresh.unwrap_or(1.0));
+                    }
+                }
+            }
+            for (i, m) in self.marks.iter().enumerate() {
+                let pop = match born {
+                    Some((bi, t)) if bi == i => crate::ui::anim::spring(t),
+                    _ => 1.0,
+                };
+                draw_mark_pop(&mut pm, m, 0.0, 0.0, pop);
+            }
+            // The mark that was just removed fades away.
+            if let Some((m, since)) = &self.dying {
+                let t = since.elapsed().as_secs_f32() / FADE;
+                if t < 1.0 {
+                    ghost(&mut pm, around(m, 40.0 * sc), 1.0 - ease(t), |pm| draw_mark(pm, m, 0.0, 0.0));
+                }
             }
             // The words read: a thin line under each (this can be picked); the picked ones on a
             // coloured ground. Two different signs, so that one is not taken for the other.
@@ -2036,18 +2594,39 @@ impl Overlay {
                     }
                 }
             }
-            // The selected mark: a thin frame around text and blur, round handles where an
-            // arrow or a rectangle can be reshaped. None of this is part of the picture.
+            // The selected mark: a thin frame around what has no outline of its own, round
+            // handles where it can be reshaped. None of this is part of the picture.
             if let Some(m) = self.selected.and_then(|i| self.marks.get(i)) {
-                if matches!(m, Mark::Text { .. } | Mark::Blur { .. }) {
+                if matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Pen { .. } | Mark::Step { .. } | Mark::Lens { .. }) {
                     let (l, t, r, b) = m.bbox();
                     stroke_rrect(&mut pm, l - 3.0 * sc, t - 2.0 * sc, r - l + 6.0 * sc, b - t + 4.0 * sc, 3.0 * sc, 1.0, 0xffffff, 190);
                     stroke_rrect(&mut pm, l - 3.0 * sc - 1.0, t - 2.0 * sc - 1.0, r - l + 6.0 * sc + 2.0, b - t + 4.0 * sc + 2.0, 3.0 * sc, 1.0, 0x000000, 90);
                 }
-                for (hx, hy) in m.handles() {
-                    fill_circle(&mut pm, hx, hy, 5.5 * sc, 0x000000, 110);
-                    fill_circle(&mut pm, hx, hy, 4.5 * sc, 0xffffff, 255);
-                    fill_circle(&mut pm, hx, hy, 2.5 * sc, ACCENT, 255);
+                for (i, (hx, hy)) in m.handles().into_iter().enumerate() {
+                    match m {
+                        Mark::Lens { .. } if i == 4 => {
+                            // A plus on the place the lens shows: it is moved by this.
+                            let (n, th) = ((6.5 * sc).round(), sc.round().max(1.0));
+                            let (hx, hy) = (hx.round(), hy.round());
+                            fill_rrect(&mut pm, hx - n - 1.5, hy - th - 1.5, 2.0 * n + 3.0, 2.0 * th + 3.0, th + 1.5, ACCENT, 255);
+                            fill_rrect(&mut pm, hx - th - 1.5, hy - n - 1.5, 2.0 * th + 3.0, 2.0 * n + 3.0, th + 1.5, ACCENT, 255);
+                            fill_rect(&mut pm, hx - n, hy - th, 2.0 * n, 2.0 * th, 0xffffff, 255);
+                            fill_rect(&mut pm, hx - th, hy - n, 2.0 * th, 2.0 * n, 0xffffff, 255);
+                        }
+                        Mark::Arrow(a) if i == 2 => {
+                            // The middle bends it: quieter while the arrow is straight.
+                            fill_circle(&mut pm, hx, hy, 4.6 * sc, 0x000000, 100);
+                            fill_circle(&mut pm, hx, hy, 3.7 * sc, 0xffffff, if a.bent() { 255 } else { 175 });
+                            if a.bent() {
+                                fill_circle(&mut pm, hx, hy, 2.0 * sc, ACCENT, 255);
+                            }
+                        }
+                        _ => {
+                            fill_circle(&mut pm, hx, hy, 5.5 * sc, 0x000000, 110);
+                            fill_circle(&mut pm, hx, hy, 4.5 * sc, 0xffffff, 255);
+                            fill_circle(&mut pm, hx, hy, 2.5 * sc, ACCENT, 255);
+                        }
+                    }
                 }
             }
             if let Some(wr) = hov {
@@ -2065,20 +2644,16 @@ impl Overlay {
                 self.draw_guides(&mut pm);
                 self.draw_loupe(&mut pm, &mut labels);
             }
-            if let Some(b) = &self.cur_blur {
-                let (l, t, r, bt) = (b.l as f32, b.t as f32, b.r as f32, b.b as f32);
-                if self.tool == Tool::Rect {
-                    let m = match self.drag {
-                        Drag::Blur { ax, ay } => {
-                            let (ex, ey) = self.drag_end(ax, ay);
-                            self.shape_mark(ax as f32, ay as f32, ex as f32, ey as f32)
-                        }
-                        _ => self.shape_mark(l, t, r, bt),
-                    };
-                    draw_mark(&mut pm, &m, 0.0, 0.0);
+            // What is being drawn right now: thinner and a little see-through until it is let go.
+            if let Some(m) = &live {
+                if m.styled() {
+                    ghost(&mut pm, around(m, 30.0 * sc), 0.8, |pm| draw_mark_pop(pm, m, 0.0, 0.0, 0.0));
                 } else {
-                    glass::blur_rect(&mut pm, l, t, r - l, bt - t);
-                    stroke_rrect(&mut pm, l, t, r - l, bt - t, 0.01, 1.0, 0xffffff, 150);
+                    draw_mark_pop(&mut pm, m, 0.0, 0.0, 0.0);
+                    if !matches!(m, Mark::Lens { .. }) {
+                        let (l, t, r, b) = m.bbox();
+                        stroke_rrect(&mut pm, l, t, r - l, b - t, 0.01, 1.0, 0xffffff, 150);
+                    }
                 }
             }
             if let Some((tx, ty, s)) = &self.typing {
@@ -2086,11 +2661,23 @@ impl Overlay {
                 let px = self.text_px();
                 let (tw, th) = text::measure_px(if s.is_empty() { "|" } else { s }, px);
                 let tw = if s.is_empty() { 0 } else { tw };
-                text::draw_px(pm.data_mut(), w as i32, h as i32, *tx, *ty, s, px, self.color);
-                fill_rect(&mut pm, (*tx + tw) as f32 + sc, *ty as f32, (1.5 * sc).round().max(1.0), th as f32, self.color, 255);
+                let wide = (1.5 * sc).round().max(1.0);
+                if self.callout {
+                    let m = Mark::Callout { x: *tx as f32, y: *ty as f32, text: s.clone(), color: self.color, px };
+                    draw_mark(&mut pm, &m, 0.0, 0.0);
+                    let (l, t, _, bh, pad) = callout_box(*tx as f32, *ty as f32, s, px);
+                    fill_rect(&mut pm, l + pad + tw as f32 + sc, t + (bh - th as f32) / 2.0, wide, th as f32, on_color(self.color), 255);
+                } else {
+                    text::draw_px(pm.data_mut(), w as i32, h as i32, *tx, *ty, s, px, self.color);
+                    fill_rect(&mut pm, (*tx + tw) as f32 + sc, *ty as f32, wide, th as f32, self.color, 255);
+                }
             }
             if let Some(a) = &self.cur {
-                draw_arrow(&mut pm, a, 0.0, 0.0);
+                ghost(&mut pm, around(&Mark::Arrow(*a), 30.0 * sc + a.width * 4.0), 0.8, |pm| draw_arrow_pop(pm, a, 0.0, 0.0, 0.0));
+            }
+            if let Some(pts) = &self.cur_pen {
+                let m = Mark::Pen { pts: pts.clone(), color: self.color, width: self.width * self.scale, marker: self.vars[Tool::Pen.idx()] == 1 };
+                ghost(&mut pm, around(&m, 8.0 * sc), 0.8, |pm| draw_mark_pop(pm, &m, 0.0, 0.0, 0.0));
             }
 
             if let Some(s) = self.sel {
@@ -2135,7 +2722,7 @@ impl Overlay {
                 let r = bar.rect;
                 let (bx, by, bw, bh) = (r.l as f32, r.t as f32, r.w() as f32, r.h() as f32);
                 let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
-                glass::panel(&mut pm, bd.as_ref(), bx, by, bw, bh, 11.0 * sc, sc, 160);
+                glass::panel(&mut pm, bd.as_ref(), bx, by, bw, bh, 12.0 * sc, sc, 160);
                 for sp in &bar.seps {
                     if bar.vertical {
                         fill_rect(&mut pm, bx + 11.0 * sc, *sp as f32, bw - 22.0 * sc, 1.0, layer(), la(26));
@@ -2159,164 +2746,76 @@ impl Overlay {
                 } else {
                     None
                 };
-                for (n, (b, br)) in bar.items.iter().enumerate() {
-                    let (x, y, bw_, bh_) = (br.l as f32, br.t as f32, br.w() as f32, br.h() as f32);
-                    let (cx, cy) = (x + bw_ / 2.0, y + bh_ / 2.0);
-                    // (while the bar turns: how large this item is drawn; gone, it is skipped,
-                    // and only at its size does it get its highlight, its label and its slider)
-                    let g = bar.grow.get(n).copied().unwrap_or(1.0);
-                    if g < 0.04 {
-                        continue;
-                    }
-                    let whole = g > 0.9;
-                    let active = match b {
-                        Btn::Arrow => self.tool == Tool::Arrow,
-                        Btn::Rect => self.tool == Tool::Rect,
-                        Btn::Text => self.tool == Tool::Text,
-                        Btn::Step => self.tool == Tool::Step,
-                        Btn::Blur => self.tool == Tool::Blur,
-                        _ => false,
-                    };
-                    let main = *b == Btn::Record && self.video;
-                    let is_tool = matches!(b, Btn::Arrow | Btn::Rect | Btn::Text | Btn::Step | Btn::Blur);
-                    if !whole {
-                        // (no highlights on an item that is still arriving)
-                    } else if active && is_tool {
-                        // (the accent marks the tool; a chosen width gets a quiet layer)
-                        fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, ACCENT, 64);
-                        stroke_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 1.0, 0x97c0ff, 90);
-                    } else if active {
-                        fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, layer(), la(28));
-                    } else if main {
-                        fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, VIDEO, 60);
-                        stroke_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 1.0, VIDEO, 110);
-                    }
-                    if whole && hover == Some(*b) && *b != Btn::Slider {
-                        fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, layer(), la(20));
-                    }
-                    let fg = if active && is_tool { tool_ink() } else { ink() };
-                    let isz = 16.5 * sc * g;
-                    match b {
-                        Btn::Arrow => draw_icon(&mut pm, Icon::Arrow, cx, cy, isz, fg),
-                        Btn::Blur => draw_icon(&mut pm, Icon::Blur, cx, cy, isz, fg),
-                        Btn::Step => draw_icon(&mut pm, Icon::Step, cx, cy, isz, fg),
-                        Btn::Scroll => draw_icon(&mut pm, Icon::Scroll, cx, cy, isz, fg),
-                        Btn::Rect => draw_icon(&mut pm, shape_icon(self.shape), cx, cy, isz, fg),
-                        Btn::Shapes => draw_icon(&mut pm, Icon::Chevron, cx, cy, 13.0 * sc * g, if self.shapes { ink() } else { muted() }),
-                        Btn::Text => draw_icon(&mut pm, Icon::Text, cx, cy, isz, fg),
-                        Btn::Undo => {
-                            let c = if self.marks.is_empty() { dimmed() } else { ink() };
-                            draw_icon(&mut pm, Icon::Undo, cx, cy, isz, c)
-                        }
-                        Btn::Copy => draw_icon(&mut pm, Icon::Copy, cx, cy, isz, fg),
-                        Btn::Save => draw_icon(&mut pm, Icon::Save, cx, cy, isz, fg),
-                        Btn::Pdf => draw_icon(&mut pm, Icon::Pdf, cx, cy, isz, fg),
-                        Btn::Ocr => draw_icon(&mut pm, Icon::Ocr, cx, cy, isz, fg),
-                        Btn::Pin => draw_icon(&mut pm, Icon::Pin, cx, cy, isz, fg),
-                        Btn::Record => draw_icon(&mut pm, Icon::Video, cx, cy, isz, VIDEO),
-                        Btn::Gif if !whole => fill_circle(&mut pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
-                        Btn::Slider if !whole => fill_circle(&mut pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
-                        Btn::Gif => {
-                            // The word itself in a small frame, in the recording colour.
-                            let (gw, gh) = text::measure("GIF", Font::Small, sc);
-                            let (fw, fh) = (gw as f32 + 8.0 * sc, gh as f32 + 2.0 * sc);
-                            stroke_rrect(&mut pm, (cx - fw / 2.0).round(), (cy - fh / 2.0).round(), fw.round(), fh.round(), 4.0 * sc, (1.4 * sc).max(1.0), VIDEO, 255);
-                            labels.push(("GIF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, VIDEO));
-                        }
-                        Btn::Palette => {
-                            // A small colour wheel for "more colours"; a ring in the colour in use
-                            // when that colour came from the palette.
-                            draw_color_wheel(&mut pm, cx, cy, 7.6 * sc * g);
-                            if whole && !COLORS.contains(&self.color) {
-                                stroke_circle(&mut pm, cx, cy, 10.4 * sc, 1.5 * sc, self.color, 255);
-                            }
-                        }
-                        Btn::Close => draw_icon(&mut pm, Icon::Close, cx, cy, isz, muted()),
-                        Btn::Color(i) => {
-                            let c = COLORS[*i];
-                            fill_circle(&mut pm, cx, cy, 6.3 * sc * g, c, 255);
-                            stroke_circle(&mut pm, cx, cy, 6.3 * sc * g, 1.0, layer(), la(70));
-                            if whole && c == self.color {
-                                stroke_circle(&mut pm, cx, cy, 9.2 * sc, 1.5 * sc, ink(), 255);
-                            }
-                        }
-                        Btn::Slider => {
-                            // A track that fills up to the knob; the knob grows a little with the size.
-                            let pad = 10.0 * sc;
-                            let f = (self.width - 1.0) / (SIZE_MAX - 1.0);
-                            let kr = (5.5 + 3.0 * f) * sc;
-                            let (kx, ky) = if bar.vertical {
-                                let (y0, y1) = (y + pad, y + bh_ - pad);
-                                let ky = y0 + (y1 - y0) * f;
-                                fill_rrect(&mut pm, cx - 2.0 * sc, y0, 4.0 * sc, y1 - y0, 2.0 * sc, layer(), la(46));
-                                fill_rrect(&mut pm, cx - 2.0 * sc, y0, 4.0 * sc, (ky - y0).max(4.0 * sc), 2.0 * sc, ACCENT, 255);
-                                (cx, ky)
-                            } else {
-                                let (x0, x1) = (x + pad, x + bw_ - pad);
-                                let kx = x0 + (x1 - x0) * f;
-                                fill_rrect(&mut pm, x0, cy - 2.0 * sc, x1 - x0, 4.0 * sc, 2.0 * sc, layer(), la(46));
-                                fill_rrect(&mut pm, x0, cy - 2.0 * sc, (kx - x0).max(4.0 * sc), 4.0 * sc, 2.0 * sc, ACCENT, 255);
-                                (kx, cy)
-                            };
-                            fill_circle(&mut pm, kx, ky, kr + 1.0, 0x000000, 70);
-                            fill_circle(&mut pm, kx, ky, kr, 0xffffff, 255);
-                        }
-                    }
+                // The tool in use: a tile that slides from one tool to the next.
+                let on = self.pill_on.val();
+                if bar.grow.is_empty() && on > 0.01 {
+                    let (bs, pad, at) = (self.px(32.0) as f32, self.px(5.0) as f32, self.pill.val());
+                    let (x, y) = if bar.vertical { (bx + pad, by + at) } else { (bx + at, by + pad) };
+                    fill_rrect(&mut pm, x + 1.0, y + 1.0, bs - 2.0, bs - 2.0, 8.0 * sc, ACCENT, (64.0 * on) as u8);
+                    stroke_rrect(&mut pm, x + 1.0, y + 1.0, bs - 2.0, bs - 2.0, 8.0 * sc, 1.0, 0x97c0ff, (90.0 * on) as u8);
                 }
-                // (no tooltip for a button whose own menu is open: it would lie over the menu)
-                let hover = hover.filter(|b| !(*b == Btn::Shapes && self.shapes) && !(*b == Btn::Palette && self.palette));
+                for (n, (b, br)) in bar.items.iter().enumerate() {
+                    // (while the bar turns: how large this item is drawn)
+                    let g = bar.grow.get(n).copied().unwrap_or(1.0);
+                    self.draw_item(&mut pm, &mut labels, *b, *br, g, bar.vertical, hover);
+                }
+                // The row beside it: the variants of the tool in use, the colours, the size.
+                let row = self.row_layout();
+                if let Some(row) = &row {
+                    let rr = row.rect;
+                    let m = self.px(26.0);
+                    ghost(&mut pm, R { l: rr.l - m, t: rr.t - m, r: rr.r + m, b: rr.b + m }, row.open, |pm| {
+                        let bd = glass::backdrop(pm.as_ref().data(), w, h, rr.l, rr.t, rr.w(), rr.h());
+                        glass::panel(pm, bd.as_ref(), rr.l as f32, rr.t as f32, rr.w() as f32, rr.h() as f32, 12.0 * sc, sc, 160);
+                        for sp in &row.seps {
+                            if row.vertical {
+                                fill_rect(pm, rr.l as f32 + 11.0 * sc, *sp as f32, rr.w() as f32 - 22.0 * sc, 1.0, layer(), la(26));
+                            } else {
+                                fill_rect(pm, *sp as f32, rr.t as f32 + 11.0 * sc, 1.0, rr.h() as f32 - 22.0 * sc, layer(), la(26));
+                            }
+                        }
+                        for (b, br) in &row.items {
+                            self.draw_item(pm, &mut labels, *b, *br, 1.0, row.vertical, hover);
+                        }
+                    });
+                }
+                // (no tooltip for the palette's button while the palette is open: it would lie
+                // over it)
+                let hover = hover.filter(|b| !(*b == Btn::Palette && self.palette));
                 if let Some(b) = self.warned.or(hover) {
                     let txt = if self.warned == Some(b) {
                         "Marks are not kept in this. Click again to go on without them".to_string()
                     } else if sliding {
                         format!("Size {}", self.width as i32)
                     } else {
-                        crate::ui::keys(b.tip())
+                        crate::ui::keys(self.tip(b))
                     };
                     let (pw, ph) = self.pill_size(&txt);
-                    let br = bar.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r).unwrap_or(r);
+                    let in_row = row.as_ref().and_then(|rw| rw.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r));
+                    let br = in_row.or_else(|| bar.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r)).unwrap_or(r);
+                    // (clear of the toolbar and of its row)
+                    let u = match &row {
+                        Some(rw) => R { l: r.l.min(rw.rect.l), t: r.t.min(rw.rect.t), r: r.r.max(rw.rect.r), b: r.b.max(rw.rect.b) },
+                        None => r,
+                    };
                     let m = self.monitor_of(r);
                     let (tx, ty) = if bar.vertical {
-                        let mut tx = r.r + self.px(8.0);
+                        let mut tx = u.r + self.px(8.0);
                         if tx + pw > m.r - self.px(4.0) {
-                            tx = r.l - self.px(8.0) - pw;
+                            tx = u.l - self.px(8.0) - pw;
                         }
                         (tx, ((br.t + br.b) / 2 - ph / 2).min(m.b - ph - self.px(4.0)).max(m.t + self.px(4.0)))
                     } else {
                         let tx = ((br.l + br.r) / 2 - pw / 2).min(m.r - pw - self.px(4.0)).max(m.l + self.px(4.0));
-                        let mut ty = r.b + self.px(8.0);
+                        let mut ty = u.b + self.px(8.0);
                         if ty + ph > m.b - self.px(4.0) {
-                            ty = r.t - self.px(8.0) - ph;
+                            ty = u.t - self.px(8.0) - ph;
                         }
                         (tx, ty)
                     };
-                    let (lx, ly) = self.pill(&mut pm, &txt, tx, ty);
-                    labels.push((txt, lx, ly, Font::Small, ink()));
-                }
-            }
-            if let Some((r, cells)) = self.shapes_layout() {
-                let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
-                glass::panel(&mut pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 10.0 * sc, sc, 160);
-                let g = (2.0 * sc).round();
-                for (i, cr) in &cells {
-                    let (x, y, cw_, ch_) = (cr.l as f32 + g, cr.t as f32 + g, cr.w() as f32 - 2.0 * g, cr.h() as f32 - 2.0 * g);
-                    if *i == self.shape {
-                        fill_rrect(&mut pm, x, y, cw_, ch_, 7.0 * sc, ACCENT, 64);
-                        stroke_rrect(&mut pm, x, y, cw_, ch_, 7.0 * sc, 1.0, 0x97c0ff, 90);
-                    } else if cr.has(self.mouse.0, self.mouse.1) {
-                        fill_rrect(&mut pm, x, y, cw_, ch_, 7.0 * sc, layer(), la(24));
-                    }
-                    let (cx, cy) = ((cr.l + cr.r) as f32 / 2.0, (cr.t + cr.b) as f32 / 2.0);
-                    // (the highlighter and the filled box show their colour, as they draw)
-                    if *i == 3 {
-                        // (a stroke of the highlighter under the pen)
-                        fill_rect(&mut pm, cx - 9.0 * sc, cy + 5.0 * sc, 18.0 * sc, 4.0 * sc, self.color, 150);
-                    } else if *i == 4 {
-                        fill_rrect(&mut pm, cx - 7.0 * sc, cy - 5.0 * sc, 14.0 * sc, 10.0 * sc, 2.0 * sc, self.color, 255);
-                    }
-                    if *i != 4 {
-                        let up = if *i == 3 { 2.0 * sc } else { 0.0 };
-                        draw_icon(&mut pm, shape_icon(*i), cx, cy - up, 17.0 * sc, ink());
+                    if !txt.is_empty() {
+                        let (lx, ly) = self.pill(&mut pm, &txt, tx, ty);
+                        labels.push((txt, lx, ly, Font::Small, ink()));
                     }
                 }
             }
@@ -2343,26 +2842,56 @@ impl Overlay {
         {
             let Some(mut pm) = PixmapMut::from_bytes(frame, w as u32, h as u32) else { return };
             if let Some((r, items)) = self.menu_layout() {
-                let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
-                glass::panel(&mut pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 10.0 * sc, sc, 160);
-                let body_h = text::measure("Ag", Font::Body, sc).1;
-                let small_h = text::measure("Ag", Font::Small, sc).1;
-                for (i, (m, ir)) in items.iter().enumerate() {
-                    let (_, label, key) = MENU[i];
-                    let key = crate::ui::keys(key);
-                    let on = self.menu_enabled(*m);
-                    if on && ir.has(self.mouse.0, self.mouse.1) {
-                        fill_rrect(&mut pm, ir.l as f32, ir.t as f32, ir.w() as f32, ir.h() as f32, 6.0 * sc, layer(), la(22));
+                // It fades in, its rows arriving one after the other, and a highlight follows
+                // the mouse down them.
+                let since = self.menu_since.map(|s| s.elapsed().as_secs_f32());
+                let ease = crate::ui::anim::ease_out;
+                let shown = since.map(|t| ease(t / MENU_IN)).unwrap_or(1.0);
+                let m = self.px(26.0);
+                ghost(&mut pm, R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m }, shown, |pm| {
+                    let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
+                    glass::panel(pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 13.0 * sc, sc, 170);
+                    let on = self.menu_hl_on.val();
+                    if on > 0.01 {
+                        if let Some((_, first)) = items.first() {
+                            fill_rrect(pm, first.l as f32, self.menu_hl.val().round(), first.w() as f32, first.h() as f32, 8.0 * sc, ACCENT, (235.0 * on) as u8);
+                        }
                     }
-                    if Self::menu_sep(*m) {
-                        fill_rect(&mut pm, (ir.l + self.px(6.0)) as f32, (ir.t - self.px(5.0)) as f32, (ir.w() - self.px(12.0)) as f32, 1.0, layer(), la(20));
+                    let body_h = text::measure("Ag", Font::Body, sc).1;
+                    let small_h = text::measure("Ag", Font::Small, sc).1;
+                    for (i, (mi, ir)) in items.iter().enumerate() {
+                        let (_, label, key) = MENU[i];
+                        let key = crate::ui::keys(key);
+                        let able = self.menu_enabled(*mi);
+                        let hot = able && ir.has(self.mouse.0, self.mouse.1);
+                        // (each row a moment after the one above it)
+                        let k = since.map(|t| ease((t - i as f32 * 0.014) / 0.13)).unwrap_or(1.0);
+                        let dy = ((k - 1.0) * 6.0 * sc).round() as i32;
+                        if Self::menu_sep(*mi) {
+                            fill_rect(pm, (ir.l + self.px(6.0)) as f32, (ir.t - self.px(5.0)) as f32, (ir.w() - self.px(12.0)) as f32, 1.0, layer(), la(22));
+                        }
+                        let fg = if !able {
+                            dimmed()
+                        } else if hot {
+                            0xffffff
+                        } else {
+                            ink()
+                        };
+                        draw_icon(pm, mi_icon(*mi), (ir.l + self.px(18.0)) as f32, ((ir.t + ir.b) / 2 + dy) as f32, 18.0 * sc, fg);
+                        text::draw(pm.data_mut(), w as i32, h as i32, ir.l + self.px(38.0), ir.t + (ir.h() - body_h) / 2 + dy, label, Font::Body, fg, 255, sc);
+                        if !key.is_empty() {
+                            let kw = text::measure(&key, Font::Small, sc).0;
+                            let kc = if !able {
+                                dimmed()
+                            } else if hot {
+                                0xffffff
+                            } else {
+                                muted()
+                            };
+                            text::draw(pm.data_mut(), w as i32, h as i32, ir.r - self.px(11.0) - kw, ir.t + (ir.h() - small_h) / 2 + dy, &key, Font::Small, kc, 255, sc);
+                        }
                     }
-                    labels.push((label.to_string(), ir.l + self.px(11.0), ir.t + (ir.h() - body_h) / 2, Font::Body, if on { ink() } else { dimmed() }));
-                    if !key.is_empty() {
-                        let kw = text::measure(&key, Font::Small, sc).0;
-                        labels.push((key, ir.r - self.px(11.0) - kw, ir.t + (ir.h() - small_h) / 2, Font::Small, if on { muted() } else { dimmed() }));
-                    }
-                }
+                });
             }
         }
 

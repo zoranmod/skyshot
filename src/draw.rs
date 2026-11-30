@@ -147,6 +147,8 @@ pub fn stroke_circle(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, rgb: 
     }
 }
 
+/// An arrow, a double arrow or a plain line from (x1, y1) to (x2, y2); bent when its middle
+/// was pulled aside.
 #[derive(Clone, Copy)]
 pub struct Arrow {
     pub x1: f32,
@@ -155,26 +157,55 @@ pub struct Arrow {
     pub y2: f32,
     pub color: u32,
     pub width: f32,
+    /// How many heads: 0 a plain line, 1 an arrow, 2 an arrow at both ends.
+    pub heads: u8,
+    /// How far its middle was pulled away from the straight line (0, 0: straight).
+    pub bx: f32,
+    pub by: f32,
 }
 
-/// The shapes besides the rectangle, from the rectangle button's menu.
+impl Arrow {
+    /// A straight arrow with one head.
+    pub fn new(x1: f32, y1: f32, x2: f32, y2: f32, color: u32, width: f32) -> Arrow {
+        Arrow { x1, y1, x2, y2, color, width, heads: 1, bx: 0.0, by: 0.0 }
+    }
+
+    pub fn bent(&self) -> bool {
+        self.bx != 0.0 || self.by != 0.0
+    }
+
+    /// The point in its middle (the handle it is bent by).
+    pub fn mid(&self) -> (f32, f32) {
+        ((self.x1 + self.x2) / 2.0 + self.bx, (self.y1 + self.y2) / 2.0 + self.by)
+    }
+
+    /// The control point of its curve (a quadratic one through `mid`).
+    pub fn ctrl(&self) -> (f32, f32) {
+        ((self.x1 + self.x2) / 2.0 + 2.0 * self.bx, (self.y1 + self.y2) / 2.0 + 2.0 * self.by)
+    }
+
+    /// A point of its curve, t from 0 to 1.
+    pub fn at(&self, t: f32) -> (f32, f32) {
+        let (cx, cy) = self.ctrl();
+        let v = 1.0 - t;
+        (v * v * self.x1 + 2.0 * v * t * cx + t * t * self.x2, v * v * self.y1 + 2.0 * v * t * cy + t * t * self.y2)
+    }
+}
+
+/// The shapes besides the rectangle.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ShapeKind {
     Ellipse,
-    /// A straight line from (l, t) to (r, b), in the direction it was drawn.
-    Line,
-    /// A see-through marker over text, like a highlighter pen.
-    Highlight,
     /// A rectangle filled with the colour: hides what is under it completely.
     Filled,
+    Triangle,
+    Star,
+    /// A check mark.
+    Check,
 }
 
-impl ShapeKind {
-    /// As `config.shape` counts them (0 is the plain rectangle).
-    pub fn from_saved(n: u8) -> Option<ShapeKind> {
-        [ShapeKind::Ellipse, ShapeKind::Line, ShapeKind::Highlight, ShapeKind::Filled].get((n as usize).wrapping_sub(1)).copied()
-    }
-}
+/// How much larger a lens shows its place.
+pub const LENS_ZOOM: f32 = 2.0;
 
 /// Something drawn over the screenshot, in the order it was made.
 #[derive(Clone)]
@@ -182,14 +213,63 @@ pub enum Mark {
     Arrow(Arrow),
     /// A rectangle whose contents are blurred beyond reading.
     Blur { l: f32, t: f32, r: f32, b: f32 },
+    /// A rectangle whose contents are turned into large squares.
+    Pixel { l: f32, t: f32, r: f32, b: f32 },
     /// The outline of a rectangle.
     Rect { l: f32, t: f32, r: f32, b: f32, color: u32, width: f32 },
     /// A numbered step: a filled circle of radius `r` around (x, y) with `n` in it.
     Step { x: f32, y: f32, n: u32, color: u32, r: f32 },
     /// A line of text with its top-left corner at (x, y), `px` pixels high.
     Text { x: f32, y: f32, text: String, color: u32, px: f32 },
+    /// Text in a bubble whose tail points at (x, y).
+    Callout { x: f32, y: f32, text: String, color: u32, px: f32 },
     /// One of the other shapes (see `ShapeKind`), in the box (l, t) to (r, b).
     Shape { l: f32, t: f32, r: f32, b: f32, color: u32, width: f32, kind: ShapeKind },
+    /// A line drawn by hand; `marker` makes it broad and see-through, like a highlighter pen.
+    Pen { pts: Vec<(f32, f32)>, color: u32, width: f32, marker: bool },
+    /// A spotlight: everything else on the picture is dimmed (see `draw_spots`).
+    Spot { l: f32, t: f32, r: f32, b: f32 },
+    /// A round lens in the box (l, t) to (r, b) that shows the place around (sx, sy) larger.
+    Lens { l: f32, t: f32, r: f32, b: f32, sx: f32, sy: f32 },
+}
+
+/// Where a callout's bubble is for its tail's tip, text and text height: (left, top, width,
+/// height, the space around the text).
+pub fn callout_box(x: f32, y: f32, text: &str, px: f32) -> (f32, f32, f32, f32, f32) {
+    let (tw, th) = crate::text::measure_px(if text.is_empty() { "Ag" } else { text }, px);
+    let pad = (px * 0.5).round();
+    let (w, h) = (tw as f32 + 2.0 * pad, th as f32 + pad * 1.3);
+    ((x + px * 0.5).round(), (y - px * 0.9 - h).round(), w.round(), h.round(), pad)
+}
+
+/// The centre and the radius of a lens in its box.
+pub fn lens_circle(l: f32, t: f32, r: f32, b: f32) -> (f32, f32, f32) {
+    ((l + r) / 2.0, (t + b) / 2.0, ((r - l).abs().min((b - t).abs()) / 2.0).max(1.0))
+}
+
+/// How near (x, y) is to the stretch from a to b.
+fn seg_dist(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let k = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy).max(0.001)).clamp(0.0, 1.0);
+    ((a.0 + k * dx - x).powi(2) + (a.1 + k * dy - y).powi(2)).sqrt()
+}
+
+/// A line drawn by hand, made calm: every point moves towards its neighbours, a few times over.
+pub fn smooth(pts: &mut [(f32, f32)]) {
+    for _ in 0..3 {
+        for i in 1..pts.len().saturating_sub(1) {
+            pts[i] = ((pts[i - 1].0 + 2.0 * pts[i].0 + pts[i + 1].0) / 4.0, (pts[i - 1].1 + 2.0 * pts[i].1 + pts[i + 1].1) / 4.0);
+        }
+    }
+}
+
+/// How broad a hand-drawn line is for its size setting.
+pub fn pen_width(width: f32, marker: bool) -> f32 {
+    if marker {
+        width * 2.2 + 8.0
+    } else {
+        (width * 0.6).max(1.5)
+    }
 }
 
 /// The radius of a numbered step for a size setting (1 to 30) at a display scaling.
@@ -206,13 +286,34 @@ impl Mark {
     /// The smallest box around the mark: (left, top, right, bottom).
     pub fn bbox(&self) -> (f32, f32, f32, f32) {
         match self {
-            Mark::Arrow(a) => (a.x1.min(a.x2), a.y1.min(a.y2), a.x1.max(a.x2), a.y1.max(a.y2)),
-            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => (l.min(*r), t.min(*b), l.max(*r), t.max(*b)),
+            Mark::Arrow(a) => {
+                let (mx, my) = a.mid();
+                (a.x1.min(a.x2).min(mx), a.y1.min(a.y2).min(my), a.x1.max(a.x2).max(mx), a.y1.max(a.y2).max(my))
+            }
+            Mark::Blur { l, t, r, b } | Mark::Pixel { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+                (l.min(*r), t.min(*b), l.max(*r), t.max(*b))
+            }
             Mark::Text { x, y, text, px, .. } => {
                 let (w, h) = crate::text::measure_px(text, *px);
                 (*x, *y, x + w as f32, y + h as f32)
             }
+            Mark::Callout { x, y, text, px, .. } => {
+                let (l, t, w, _, _) = callout_box(*x, *y, text, *px);
+                (*x, t, l + w, *y)
+            }
             Mark::Step { x, y, r, .. } => (x - r, y - r, x + r, y + r),
+            Mark::Pen { pts, width, marker, .. } => {
+                let h = pen_width(*width, *marker) / 2.0;
+                let mut bb = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (x, y) in pts {
+                    bb = (bb.0.min(x - h), bb.1.min(y - h), bb.2.max(x + h), bb.3.max(y + h));
+                }
+                if pts.is_empty() {
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    bb
+                }
+            }
         }
     }
 
@@ -220,22 +321,25 @@ impl Mark {
     pub fn hit(&self, x: f32, y: f32, tol: f32) -> bool {
         match self {
             Mark::Arrow(a) => {
-                let (dx, dy) = (a.x2 - a.x1, a.y2 - a.y1);
-                let len2 = (dx * dx + dy * dy).max(1.0);
-                let t = (((x - a.x1) * dx + (y - a.y1) * dy) / len2).clamp(0.0, 1.0);
-                let (px, py) = (a.x1 + t * dx - x, a.y1 + t * dy - y);
-                (px * px + py * py).sqrt() <= tol.max(a.width * 0.9)
+                let n = if a.bent() { 14 } else { 1 };
+                let near = tol.max(a.width * 0.9);
+                (0..n).any(|i| seg_dist(x, y, a.at(i as f32 / n as f32), a.at((i + 1) as f32 / n as f32)) <= near)
             }
-            Mark::Shape { l, t, r, b, width, kind: ShapeKind::Line, .. } => {
-                let (dx, dy) = (r - l, b - t);
-                let len2 = (dx * dx + dy * dy).max(1.0);
-                let k = (((x - l) * dx + (y - t) * dy) / len2).clamp(0.0, 1.0);
-                let (px, py) = (l + k * dx - x, t + k * dy - y);
-                (px * px + py * py).sqrt() <= tol.max(width * 0.9)
+            Mark::Pen { pts, width, marker, .. } => {
+                let near = tol.max(pen_width(*width, *marker) / 2.0);
+                pts.windows(2).any(|w| seg_dist(x, y, w[0], w[1]) <= near)
             }
-            Mark::Rect { width, .. } | Mark::Shape { width, kind: ShapeKind::Ellipse, .. } => {
+            Mark::Lens { l, t, r, b, .. } => {
+                let (cx, cy, rad) = lens_circle(*l, *t, *r, *b);
+                ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() <= rad + tol * 0.5
+            }
+            Mark::Rect { .. } | Mark::Spot { .. } | Mark::Shape { kind: ShapeKind::Ellipse | ShapeKind::Triangle | ShapeKind::Star | ShapeKind::Check, .. } => {
                 // (the outline only: the inside stays free for other things)
                 let (l, t, r, b) = self.bbox();
+                let width = match self {
+                    Mark::Rect { width, .. } | Mark::Shape { width, .. } => *width,
+                    _ => 0.0,
+                };
                 let m = tol.max(width * 0.5);
                 let outer = x >= l - m && x <= r + m && y >= t - m && y <= b + m;
                 let inner = x > l + m && x < r - m && y > t + m && y < b - m;
@@ -248,13 +352,16 @@ impl Mark {
         }
     }
 
-    /// The points a selected mark can be reshaped by.
+    /// The points a selected mark can be reshaped by. An arrow has its two ends and its
+    /// middle (which bends it); a lens has its four corners and the place it shows.
     pub fn handles(&self) -> Vec<(f32, f32)> {
         match self {
-            Mark::Arrow(a) => vec![(a.x1, a.y1), (a.x2, a.y2)],
-            Mark::Shape { l, t, r, b, kind: ShapeKind::Line, .. } => vec![(*l, *t), (*r, *b)],
-            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)],
-            Mark::Text { .. } | Mark::Step { .. } => Vec::new(),
+            Mark::Arrow(a) => vec![(a.x1, a.y1), (a.x2, a.y2), a.mid()],
+            Mark::Lens { l, t, r, b, sx, sy } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b), (*sx, *sy)],
+            Mark::Blur { l, t, r, b } | Mark::Pixel { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+                vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)]
+            }
+            Mark::Text { .. } | Mark::Callout { .. } | Mark::Step { .. } | Mark::Pen { .. } => Vec::new(),
         }
     }
 
@@ -266,40 +373,57 @@ impl Mark {
                 a.y1 += dy;
                 a.y2 += dy;
             }
-            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b } | Mark::Pixel { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 *l += dx;
                 *r += dx;
                 *t += dy;
                 *b += dy;
             }
-            Mark::Text { x, y, .. } | Mark::Step { x, y, .. } => {
+            Mark::Lens { l, t, r, b, sx, sy } => {
+                *l += dx;
+                *r += dx;
+                *t += dy;
+                *b += dy;
+                *sx += dx;
+                *sy += dy;
+            }
+            Mark::Text { x, y, .. } | Mark::Callout { x, y, .. } | Mark::Step { x, y, .. } => {
                 *x += dx;
                 *y += dy;
+            }
+            Mark::Pen { pts, .. } => {
+                for p in pts.iter_mut() {
+                    *p = (p.0 + dx, p.1 + dy);
+                }
             }
         }
     }
 
-    /// Moves handle `i` (as numbered by `handles`) to (x, y): turns and stretches an arrow,
-    /// resizes a rectangle from that corner.
+    /// Moves handle `i` (as numbered by `handles`) to (x, y): turns, stretches and bends an
+    /// arrow, resizes a box from that corner, moves the place a lens shows.
     pub fn set_handle(&mut self, i: usize, x: f32, y: f32) {
         match self {
-            Mark::Arrow(a) => {
-                if i == 0 {
+            Mark::Arrow(a) => match i {
+                0 => {
                     a.x1 = x;
                     a.y1 = y;
-                } else {
+                }
+                1 => {
                     a.x2 = x;
                     a.y2 = y;
                 }
-            }
-            Mark::Shape { l, t, r, b, kind: ShapeKind::Line, .. } => {
-                if i == 0 {
-                    (*l, *t) = (x, y);
-                } else {
-                    (*r, *b) = (x, y);
+                _ => {
+                    // (near the straight line it snaps back to straight)
+                    let (bx, by) = (x - (a.x1 + a.x2) / 2.0, y - (a.y1 + a.y2) / 2.0);
+                    let snap = (a.width * 0.8).max(6.0);
+                    (a.bx, a.by) = if bx.hypot(by) < snap { (0.0, 0.0) } else { (bx, by) };
                 }
+            },
+            Mark::Lens { sx, sy, .. } if i == 4 => {
+                *sx = x;
+                *sy = y;
             }
-            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b } | Mark::Pixel { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 if i.is_multiple_of(2) {
                     *l = x;
                 } else {
@@ -311,15 +435,20 @@ impl Mark {
                     *b = y;
                 }
             }
-            Mark::Text { .. } | Mark::Step { .. } => {}
+            Mark::Text { .. } | Mark::Callout { .. } | Mark::Step { .. } | Mark::Pen { .. } => {}
         }
+    }
+
+    /// Whether the colour and the size mean anything for this mark.
+    pub fn styled(&self) -> bool {
+        !matches!(self, Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. })
     }
 
     pub fn set_color(&mut self, c: u32) {
         match self {
             Mark::Arrow(a) => a.color = c,
-            Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } => *color = c,
-            Mark::Blur { .. } => {}
+            Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => *color = c,
+            Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
         }
     }
 
@@ -327,17 +456,204 @@ impl Mark {
     pub fn set_size(&mut self, size: f32, scale: f32) {
         match self {
             Mark::Arrow(a) => a.width = size * scale,
-            Mark::Rect { width, .. } | Mark::Shape { width, .. } => *width = size * scale,
-            Mark::Text { px, .. } => *px = text_px(size, scale),
+            Mark::Rect { width, .. } | Mark::Shape { width, .. } | Mark::Pen { width, .. } => *width = size * scale,
+            Mark::Text { px, .. } | Mark::Callout { px, .. } => *px = text_px(size, scale),
             Mark::Step { r, .. } => *r = step_r(size, scale),
-            Mark::Blur { .. } => {}
+            Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
         }
     }
 }
 
+/// White, or dark on a light colour: what reads on a fill of that colour.
+pub fn on_color(color: u32) -> u32 {
+    let luma = ((color >> 16) & 0xff) * 3 + ((color >> 8) & 0xff) * 6 + (color & 0xff);
+    if luma > 1700 {
+        0x15181d
+    } else {
+        0xffffff
+    }
+}
+
+/// Dims the area (l, t, r, b) of the picture except inside the spotlights among the marks;
+/// `k` (0 to 1) is how far the dimming has come. Before the other marks are drawn.
+pub fn draw_spots(pm: &mut PixmapMut, marks: &[Mark], area: (f32, f32, f32, f32), ox: f32, oy: f32, k: f32) {
+    let mut pb = PathBuilder::new();
+    let mut any = false;
+    for m in marks {
+        if let Mark::Spot { .. } = m {
+            let (l, t, r, b) = m.bbox();
+            if let Some(p) = rrect(l - ox, t - oy, r - l, b - t, ((r - l).min(b - t) * 0.08).clamp(2.0, 10.0)) {
+                pb.push_path(&p);
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    if let Some(r) = Rect::from_ltrb(area.0, area.1, area.2, area.3) {
+        pb.push_rect(r);
+    }
+    if let Some(p) = pb.finish() {
+        pm.fill_path(&p, &paint(0x05070b, (150.0 * k.clamp(0.0, 1.0)) as u8), FillRule::EvenOdd, Transform::identity(), None);
+    }
+}
+
+/// Turns the box into large squares, each the average of what was in it.
+fn pixelate(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let (l, t, r, b) = ((l.round() as i32).clamp(0, w), (t.round() as i32).clamp(0, h), (r.round() as i32).clamp(0, w), (b.round() as i32).clamp(0, h));
+    if r - l < 2 || b - t < 2 {
+        return;
+    }
+    let cell = ((r - l).min(b - t) / 7).clamp(7, 18);
+    let data = pm.data_mut();
+    let mut y = t;
+    while y < b {
+        let y1 = (y + cell).min(b);
+        let mut x = l;
+        while x < r {
+            let x1 = (x + cell).min(r);
+            let mut sum = [0u32; 3];
+            for yy in y..y1 {
+                for xx in x..x1 {
+                    let i = ((yy * w + xx) * 4) as usize;
+                    sum[0] += data[i] as u32;
+                    sum[1] += data[i + 1] as u32;
+                    sum[2] += data[i + 2] as u32;
+                }
+            }
+            let n = ((y1 - y) * (x1 - x)) as u32;
+            let c = [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8];
+            for yy in y..y1 {
+                for xx in x..x1 {
+                    let i = ((yy * w + xx) * 4) as usize;
+                    data[i..i + 3].copy_from_slice(&c);
+                }
+            }
+            x = x1;
+        }
+        y = y1;
+    }
+}
+
+/// A round lens around (cx, cy) that shows the place around (sx, sy), `LENS_ZOOM` times
+/// larger; when that place lies outside the lens, a ring marks it and a line ties the two.
+fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, pop: f32) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let sr = rad / LENS_ZOOM;
+    let ring = (rad * 0.05).clamp(2.0, 4.0);
+    let rad = rad * (0.9 + 0.1 * pop);
+    // The place it shows, as it is now (before the lens itself is drawn over anything).
+    let (x0, y0) = ((sx - sr).floor() as i32 - 1, (sy - sr).floor() as i32 - 1);
+    let n = (2.0 * sr).ceil() as i32 + 3;
+    let mut src = vec![0u8; (n * n * 4) as usize];
+    {
+        let data = pm.data_mut();
+        for j in 0..n {
+            for i in 0..n {
+                let (x, y) = ((x0 + i).clamp(0, w - 1), (y0 + j).clamp(0, h - 1));
+                let (a, b) = (((y * w + x) * 4) as usize, ((j * n + i) * 4) as usize);
+                src[b..b + 4].copy_from_slice(&data[a..a + 4]);
+            }
+        }
+    }
+    let d = (sx - cx).hypot(sy - cy);
+    if d > rad + sr + 2.0 {
+        let (ux, uy) = ((sx - cx) / d, (sy - cy) / d);
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + ux * rad, cy + uy * rad);
+        pb.line_to(sx - ux * sr, sy - uy * sr);
+        pb.push_circle(sx, sy, sr);
+        if let Some(p) = pb.finish() {
+            let mut st = Stroke { width: ring * 0.6 + 2.0, line_cap: LineCap::Round, ..Default::default() };
+            pm.stroke_path(&p, &paint(0x0a0e16, 90), &st, Transform::identity(), None);
+            st.width = ring * 0.6;
+            pm.stroke_path(&p, &paint(0xffffff, 255), &st, Transform::identity(), None);
+        }
+    }
+    {
+        let data = pm.data_mut();
+        let (l, t, r, b) = (((cx - rad).floor() as i32).max(0), ((cy - rad).floor() as i32).max(0), ((cx + rad).ceil() as i32).min(w), ((cy + rad).ceil() as i32).min(h));
+        for y in t..b {
+            for x in l..r {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                if dx * dx + dy * dy > rad * rad {
+                    continue;
+                }
+                // (between four pixels of the place: smooth, not blocky)
+                let (fx, fy) = (sx + dx / LENS_ZOOM - 0.5 - x0 as f32, sy + dy / LENS_ZOOM - 0.5 - y0 as f32);
+                let (ix, iy) = ((fx.floor() as i32).clamp(0, n - 2), (fy.floor() as i32).clamp(0, n - 2));
+                let (tx, ty) = ((fx - ix as f32).clamp(0.0, 1.0), (fy - iy as f32).clamp(0.0, 1.0));
+                let at = |i: i32, j: i32, c: usize| src[((j * n + i) * 4) as usize + c] as f32;
+                let o = ((y * w + x) * 4) as usize;
+                for c in 0..3 {
+                    let top = at(ix, iy, c) * (1.0 - tx) + at(ix + 1, iy, c) * tx;
+                    let bot = at(ix, iy + 1, c) * (1.0 - tx) + at(ix + 1, iy + 1, c) * tx;
+                    data[o + c] = (top * (1.0 - ty) + bot * ty).round() as u8;
+                }
+            }
+        }
+    }
+    stroke_circle(pm, cx, cy, rad + ring * 0.5, 2.0, 0x0a0e16, 80);
+    stroke_circle(pm, cx, cy, rad - ring * 0.5 + 0.5, ring, 0xffffff, 255);
+}
+
 pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
+    draw_mark_pop(pm, m, ox, oy, 1.0)
+}
+
+/// Draws a mark as it is `pop` of the way to its full form: 0 while it is still being
+/// dragged out (thinner, its head small), 1 once it has settled, a little over in between.
+pub fn draw_mark_pop(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32) {
+    let thin = 0.7 + 0.3 * pop;
     match m {
-        Mark::Arrow(a) => draw_arrow(pm, a, ox, oy),
+        Mark::Arrow(a) => draw_arrow_pop(pm, a, ox, oy, pop),
+        Mark::Pixel { .. } => {
+            let (l, t, r, b) = m.bbox();
+            pixelate(pm, l - ox, t - oy, r - ox, b - oy)
+        }
+        Mark::Spot { .. } => {}
+        Mark::Lens { l, t, r, b, sx, sy } => {
+            let (cx, cy, rad) = lens_circle(*l, *t, *r, *b);
+            draw_lens(pm, cx - ox, cy - oy, rad, sx - ox, sy - oy, pop)
+        }
+        Mark::Pen { pts, color, width, marker } => {
+            if pts.len() < 2 {
+                return;
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(pts[0].0 - ox, pts[0].1 - oy);
+            for i in 1..pts.len() - 1 {
+                let (a, b) = (pts[i], pts[i + 1]);
+                pb.quad_to(a.0 - ox, a.1 - oy, (a.0 + b.0) / 2.0 - ox, (a.1 + b.1) / 2.0 - oy);
+            }
+            let last = pts[pts.len() - 1];
+            pb.line_to(last.0 - ox, last.1 - oy);
+            if let Some(p) = pb.finish() {
+                let stroke = Stroke { width: pen_width(*width, *marker) * thin, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+                pm.stroke_path(&p, &paint(*color, if *marker { 105 } else { 255 }), &stroke, Transform::identity(), None);
+            }
+        }
+        Mark::Callout { x, y, text, color, px } => {
+            let (l, t, w, h, pad) = callout_box(*x, *y, text, *px);
+            let (l, t, tipx, tipy) = (l - ox, t - oy, x - ox, y - oy);
+            let mut pb = PathBuilder::new();
+            if let Some(p) = rrect(l, t, w, h, (px * 0.45).min(h / 2.0)) {
+                pb.push_path(&p);
+            }
+            let base = (px * 0.5).min(w * 0.2);
+            pb.move_to(tipx, tipy);
+            pb.line_to(l + base, t + h - 1.0);
+            pb.line_to(l + base + (px * 0.8).min(w * 0.45), t + h - 1.0);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pm.fill_path(&p, &paint(*color, 255), FillRule::Winding, Transform::identity(), None);
+            }
+            let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+            let th = crate::text::measure_px(if text.is_empty() { "Ag" } else { text }, *px).1 as f32;
+            crate::text::draw_px(pm.data_mut(), pw, ph, (l + pad).round() as i32, (t + (h - th) / 2.0).round() as i32, text, *px, on_color(*color));
+        }
         Mark::Blur { .. } => {
             let (l, t, r, b) = m.bbox();
             crate::glass::blur_rect(pm, l - ox, t - oy, r - l, b - t)
@@ -345,7 +661,7 @@ pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
         Mark::Rect { color, width, .. } => {
             // A plain outline with square corners, centred on the dragged edge.
             let (l, t, r, b) = m.bbox();
-            let sw = (width * 0.6).max(1.0);
+            let sw = (width * 0.6).max(1.0) * thin;
             let mut pb = PathBuilder::new();
             pb.move_to(l - ox, t - oy);
             pb.line_to(r - ox, t - oy);
@@ -360,10 +676,10 @@ pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
         Mark::Step { x, y, n, color, r } => {
             // The number is white, or dark on a light colour, and sits in the middle.
             let (cx, cy) = (x - ox, y - oy);
+            let r = &(*r * (0.45 + 0.55 * pop)).max(1.0);
             fill_circle(pm, cx, cy, *r, *color, 255);
             stroke_circle(pm, cx, cy, *r - 0.5, 1.0, 0x000000, 40);
-            let luma = ((color >> 16) & 0xff) * 3 + ((color >> 8) & 0xff) * 6 + (color & 0xff);
-            let ink = if luma > 1700 { 0x15181d } else { 0xffffff };
+            let ink = on_color(*color);
             let label = n.to_string();
             let px = (r * if *n > 9 { 1.0 } else { 1.2 }).round();
             let (tw, th) = crate::text::measure_px(&label, px);
@@ -374,63 +690,124 @@ pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
             let (w, h) = (pm.width() as i32, pm.height() as i32);
             crate::text::draw_px(pm.data_mut(), w, h, (x - ox).round() as i32, (y - oy).round() as i32, text, *px, *color);
         }
-        Mark::Shape { l, t, r, b, color, width, kind } => {
-            let sw = (width * 0.6).max(1.0);
+        Mark::Shape { color, width, kind, .. } => {
+            let sw = (width * 0.6).max(1.0) * thin;
+            let (l, t, r, b) = m.bbox();
+            let (l, t, r, b) = (l - ox, t - oy, r - ox, b - oy);
+            let mut pb = PathBuilder::new();
+            let mut stroke = Stroke { width: sw, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
             match kind {
-                ShapeKind::Line => {
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(l - ox, t - oy);
-                    pb.line_to(r - ox, b - oy);
-                    if let Some(p) = pb.finish() {
-                        let stroke = Stroke { width: sw, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
-                        pm.stroke_path(&p, &paint(*color, 255), &stroke, Transform::identity(), None);
-                    }
+                ShapeKind::Filled => {
+                    fill_rect(pm, l, t, r - l, b - t, *color, 255);
+                    return;
                 }
                 ShapeKind::Ellipse => {
-                    let (l, t, r, b) = m.bbox();
-                    if let Some(p) = tiny_skia::Rect::from_ltrb(l - ox, t - oy, r - ox, b - oy).and_then(PathBuilder::from_oval) {
-                        let stroke = Stroke { width: sw, ..Default::default() };
-                        pm.stroke_path(&p, &paint(*color, 255), &stroke, Transform::identity(), None);
+                    if let Some(p) = Rect::from_ltrb(l, t, r, b).and_then(PathBuilder::from_oval) {
+                        pb.push_path(&p);
                     }
                 }
-                ShapeKind::Highlight => {
-                    let (l, t, r, b) = m.bbox();
-                    fill_rect(pm, l - ox, t - oy, r - l, b - t, *color, 96);
+                ShapeKind::Triangle => {
+                    pb.move_to((l + r) / 2.0, t);
+                    pb.line_to(r, b);
+                    pb.line_to(l, b);
+                    pb.close();
                 }
-                ShapeKind::Filled => {
-                    let (l, t, r, b) = m.bbox();
-                    fill_rect(pm, l - ox, t - oy, r - l, b - t, *color, 255);
+                ShapeKind::Star => {
+                    let (cx, cy, rx, ry) = ((l + r) / 2.0, (t + b) / 2.0, (r - l) / 2.0, (b - t) / 2.0);
+                    for i in 0..10 {
+                        let k = if i % 2 == 1 { 0.45 } else { 1.0 };
+                        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                        let (x, y) = (cx + rx * k * a.cos(), cy + ry * k * a.sin());
+                        if i == 0 {
+                            pb.move_to(x, y);
+                        } else {
+                            pb.line_to(x, y);
+                        }
+                    }
+                    pb.close();
                 }
+                ShapeKind::Check => {
+                    stroke.width = sw * 1.5;
+                    pb.move_to(l + (r - l) * 0.06, t + (b - t) * 0.55);
+                    pb.line_to(l + (r - l) * 0.38, t + (b - t) * 0.92);
+                    pb.line_to(l + (r - l) * 0.94, t + (b - t) * 0.08);
+                }
+            }
+            if let Some(p) = pb.finish() {
+                pm.stroke_path(&p, &paint(*color, 255), &stroke, Transform::identity(), None);
             }
         }
     }
 }
 
-/// An arrow whose shaft widens towards a swept-back head.
-pub fn draw_arrow(pm: &mut PixmapMut, a: &Arrow, ox: f32, oy: f32) {
-    let (x1, y1, x2, y2) = (a.x1 - ox, a.y1 - oy, a.x2 - ox, a.y2 - oy);
-    let (dx, dy) = (x2 - x1, y2 - y1);
-    let len = (dx * dx + dy * dy).sqrt();
+/// An arrow whose shaft widens towards a swept-back head (or a double one, or a plain line),
+/// straight or bent, as it is `pop` of the way to its full form (see `draw_mark_pop`).
+pub fn draw_arrow_pop(pm: &mut PixmapMut, a: &Arrow, ox: f32, oy: f32, pop: f32) {
+    let (p0, p1) = ((a.x1 - ox, a.y1 - oy), (a.x2 - ox, a.y2 - oy));
+    let c = {
+        let (cx, cy) = a.ctrl();
+        (cx - ox, cy - oy)
+    };
+    let len = (p1.0 - p0.0).hypot(p1.1 - p0.1);
     if len < 1.0 {
         return;
     }
-    let (ux, uy) = (dx / len, dy / len);
-    let (px, py) = (-uy, ux);
-    let hl = (a.width * 4.0).max(12.0).min(len);
+    let unit = |x: f32, y: f32| {
+        let l = x.hypot(y).max(0.001);
+        (x / l, y / l)
+    };
+    let thin = 0.7 + 0.3 * pop;
+    if a.heads == 0 {
+        let mut pb = PathBuilder::new();
+        pb.move_to(p0.0, p0.1);
+        pb.quad_to(c.0, c.1, p1.0, p1.1);
+        if let Some(p) = pb.finish() {
+            let stroke = Stroke { width: (a.width * 0.6).max(1.0) * thin, line_cap: LineCap::Round, ..Default::default() };
+            pm.stroke_path(&p, &paint(a.color, 255), &stroke, Transform::identity(), None);
+        }
+        return;
+    }
+    // The way it points at each end: outwards along its curve.
+    let d1 = unit(p1.0 - c.0, p1.1 - c.1);
+    let d0 = unit(p0.0 - c.0, p0.1 - c.1);
+    let both = a.heads > 1;
+    let hl = (a.width * 4.0).max(12.0).min(len * if both { 0.45 } else { 1.0 }) * (0.45 + 0.55 * pop);
     let hw = hl * 0.45;
-    let (bx, by) = (x2 - ux * hl * 0.82, y2 - uy * hl * 0.82);
-    let (wx, wy) = (x2 - ux * hl, y2 - uy * hl);
-    let s0 = a.width * 0.28;
-    let s1 = (a.width * 0.5).min(hw * 0.6);
-
+    let s1 = (a.width * 0.5).min(hw * 0.6) * thin;
+    let s0 = if both { s1 } else { a.width * 0.28 * thin };
+    // The shaft runs between the backs of the heads (from the very start with one head).
+    let q1 = (p1.0 - d1.0 * hl * 0.82, p1.1 - d1.1 * hl * 0.82);
+    let q0 = if both { (p0.0 - d0.0 * hl * 0.82, p0.1 - d0.1 * hl * 0.82) } else { p0 };
+    let n = if a.bent() { 22 } else { 1 };
+    let mut left = Vec::with_capacity(n + 1);
+    let mut right = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        let v = 1.0 - t;
+        let pt = (v * v * q0.0 + 2.0 * v * t * c.0 + t * t * q1.0, v * v * q0.1 + 2.0 * v * t * c.1 + t * t * q1.1);
+        let tan = unit(v * (c.0 - q0.0) + t * (q1.0 - c.0), v * (c.1 - q0.1) + t * (q1.1 - c.1));
+        let s = s0 + (s1 - s0) * t;
+        left.push((pt.0 - tan.1 * s, pt.1 + tan.0 * s));
+        right.push((pt.0 + tan.1 * s, pt.1 - tan.0 * s));
+    }
     let mut pb = PathBuilder::new();
-    pb.move_to(x1 + px * s0, y1 + py * s0);
-    pb.line_to(bx + px * s1, by + py * s1);
-    pb.line_to(wx + px * hw, wy + py * hw);
-    pb.line_to(x2, y2);
-    pb.line_to(wx - px * hw, wy - py * hw);
-    pb.line_to(bx - px * s1, by - py * s1);
-    pb.line_to(x1 - px * s0, y1 - py * s0);
+    pb.move_to(left[0].0, left[0].1);
+    for p in &left[1..] {
+        pb.line_to(p.0, p.1);
+    }
+    let (w1, n1) = ((p1.0 - d1.0 * hl, p1.1 - d1.1 * hl), (-d1.1, d1.0));
+    pb.line_to(w1.0 + n1.0 * hw, w1.1 + n1.1 * hw);
+    pb.line_to(p1.0, p1.1);
+    pb.line_to(w1.0 - n1.0 * hw, w1.1 - n1.1 * hw);
+    for p in right.iter().rev() {
+        pb.line_to(p.0, p.1);
+    }
+    if both {
+        let (w0, n0) = ((p0.0 - d0.0 * hl, p0.1 - d0.1 * hl), (d0.1, -d0.0));
+        pb.line_to(w0.0 - n0.0 * hw, w0.1 - n0.1 * hw);
+        pb.line_to(p0.0, p0.1);
+        pb.line_to(w0.0 + n0.0 * hw, w0.1 + n0.1 * hw);
+    }
     pb.close();
     if let Some(p) = pb.finish() {
         pm.fill_path(&p, &paint(a.color, 255), FillRule::Winding, Transform::identity(), None);
@@ -471,13 +848,19 @@ pub enum Icon {
     Keys,
     /// A push pin: keeps a window open, or an entry in the list.
     Pin,
-    /// An ellipse, a line, a highlighter, a filled box: the other shapes.
+    /// The other tools and their variants, as the toolbar shows them.
     Ellipse,
     Line,
-    Highlight,
     Filled,
-    /// A small chevron pointing down: opens a menu.
-    Chevron,
+    Double,
+    Triangle,
+    Star,
+    Pen,
+    Marker,
+    Callout,
+    Pixel,
+    Spot,
+    Lens,
     /// Lines of text inside the corners of a frame: reads the text in the selection.
     Ocr,
 }
@@ -627,13 +1010,102 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.move_to(4.5, 15.5);
             pb.line_to(15.5, 4.5);
         }
-        Icon::Highlight => {
-            // A marker pen, slanted, with its broad tip down.
-            pb.move_to(9.0, 4.0);
-            pb.line_to(15.5, 10.5);
-            pb.line_to(10.5, 15.5);
-            pb.line_to(4.0, 9.0);
+        Icon::Double => {
+            pb.move_to(5.0, 15.0);
+            pb.line_to(15.0, 5.0);
+            pb.move_to(10.5, 4.5);
+            pb.line_to(15.5, 4.5);
+            pb.line_to(15.5, 9.5);
+            pb.move_to(4.5, 10.5);
+            pb.line_to(4.5, 15.5);
+            pb.line_to(9.5, 15.5);
+        }
+        Icon::Triangle => {
+            pb.move_to(10.0, 4.0);
+            pb.line_to(16.5, 15.5);
+            pb.line_to(3.5, 15.5);
             pb.close();
+        }
+        Icon::Star => {
+            for i in 0..10 {
+                let k = if i % 2 == 1 { 3.1 } else { 7.0 };
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                let (x, y) = (10.0 + k * a.cos(), 10.5 + k * a.sin());
+                if i == 0 {
+                    pb.move_to(x, y);
+                } else {
+                    pb.line_to(x, y);
+                }
+            }
+            pb.close();
+        }
+        Icon::Pen => {
+            // A pencil, slanted, with its point at the lower left.
+            pb.move_to(4.0, 16.0);
+            pb.line_to(5.0, 12.0);
+            pb.line_to(13.5, 3.5);
+            pb.line_to(16.5, 6.5);
+            pb.line_to(8.0, 15.0);
+            pb.close();
+            pb.move_to(11.5, 5.5);
+            pb.line_to(14.5, 8.5);
+        }
+        Icon::Marker => {
+            // A marker pen with a broad tip, and the stroke it leaves.
+            pb.move_to(9.5, 3.5);
+            pb.line_to(16.5, 10.5);
+            pb.line_to(12.5, 14.5);
+            pb.line_to(5.5, 7.5);
+            pb.close();
+            pb.move_to(5.5, 7.5);
+            pb.line_to(4.0, 12.0);
+            pb.line_to(8.0, 16.0);
+            pb.line_to(12.5, 14.5);
+            pb.move_to(3.5, 16.5);
+            pb.line_to(6.0, 16.5);
+        }
+        Icon::Callout => {
+            pb.move_to(4.5, 4.0);
+            pb.line_to(15.5, 4.0);
+            pb.cubic_to(16.3, 4.0, 17.0, 4.7, 17.0, 5.5);
+            pb.line_to(17.0, 11.5);
+            pb.cubic_to(17.0, 12.3, 16.3, 13.0, 15.5, 13.0);
+            pb.line_to(9.5, 13.0);
+            pb.line_to(6.0, 16.5);
+            pb.line_to(6.0, 13.0);
+            pb.line_to(4.5, 13.0);
+            pb.cubic_to(3.7, 13.0, 3.0, 12.3, 3.0, 11.5);
+            pb.line_to(3.0, 5.5);
+            pb.cubic_to(3.0, 4.7, 3.7, 4.0, 4.5, 4.0);
+            pb.close();
+        }
+        Icon::Pixel => {
+            for (x, y) in [(4.0, 4.0), (11.0, 4.0), (4.0, 11.0), (11.0, 11.0)] {
+                if let Some(p) = rrect(x, y, 5.0, 5.0, 1.0) {
+                    pb.push_path(&p);
+                }
+            }
+        }
+        Icon::Spot => {
+            // The corners of a frame around a lit middle.
+            for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                let p = |x: f32, y: f32| (10.0 + sx * x, 10.0 + sy * y);
+                let (a, b, c, d, e) = (p(-6.5, -3.0), p(-6.5, -5.0), p(-6.5, -6.5), p(-5.0, -6.5), p(-3.0, -6.5));
+                pb.move_to(a.0, a.1);
+                pb.line_to(b.0, b.1);
+                pb.quad_to(c.0, c.1, d.0, d.1);
+                pb.line_to(e.0, e.1);
+            }
+            pb.push_circle(10.0, 10.0, 2.5);
+        }
+        Icon::Lens => {
+            pb.push_circle(9.0, 9.0, 5.0);
+            pb.move_to(12.7, 12.7);
+            pb.line_to(16.5, 16.5);
+            pb.move_to(9.0, 7.0);
+            pb.line_to(9.0, 11.0);
+            pb.move_to(7.0, 9.0);
+            pb.line_to(11.0, 9.0);
         }
         Icon::Filled => {
             if let Some(p) = rrect(3.5, 5.0, 13.0, 10.0, 2.0) {
@@ -646,21 +1118,20 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.move_to(6.0, 12.0);
             pb.line_to(14.0, 12.0);
         }
-        Icon::Chevron => {
-            pb.move_to(6.0, 8.5);
-            pb.line_to(10.0, 12.5);
-            pb.line_to(14.0, 8.5);
-        }
         Icon::Rect => {
             if let Some(p) = rrect(3.5, 5.0, 13.0, 10.0, 2.0) {
                 pb.push_path(&p);
             }
         }
         Icon::Text => {
-            pb.move_to(5.0, 5.0);
+            pb.move_to(5.0, 6.5);
+            pb.line_to(5.0, 5.0);
             pb.line_to(15.0, 5.0);
+            pb.line_to(15.0, 6.5);
             pb.move_to(10.0, 5.0);
             pb.line_to(10.0, 15.5);
+            pb.move_to(8.0, 15.5);
+            pb.line_to(12.0, 15.5);
         }
         Icon::Pause => {
             pb.move_to(7.5, 5.5);

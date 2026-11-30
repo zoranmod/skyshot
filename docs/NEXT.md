@@ -2,7 +2,22 @@
 
 Zajednička lista za Zorana i obje sesije (Mac i Windows). Pisana na bosanskom jer je podsjetnik
 za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj dio i briše ono
-što je urađeno. Zadnja izmjena: 30. 11. 2026.
+što je urađeno. Zadnja izmjena: 1. 12. 2026.
+
+## U radu: velika prerada trake, alata i animacija (za 1.11.0)
+
+Zoranove odluke (30. 11. i 1. 12. 2026., iz klikabilnog prototipa `dist/prototype/toolbar.html`):
+kratka traka sa sedam porodica alata i drugim redom (varijante, boje, debljina) samo dok je alat
+izabran; novi alati (strelica s dva kraja, savijanje svake strelice, olovka, marker rukom,
+oblačić, pikselizacija, reflektor, lupa, trokut, zvijezda, kvačica); sve oznake se naknadno
+premještaju i mijenjaju; animacije "brzo i meko" svuda; sve u JEDNOJ probnoj kopiji.
+
+- Urađeno u zajedničkom kodu i na Windowsu: traka, drugi red, svi novi alati, savijanje,
+  premještanje, Shift, "sjedanje" oznake, poništavanje koje izblijedi, novi meni na desni klik
+  s ikonama i animacijom, ikone na 20 jedinica.
+- Mac: treba `ov.shift` iz modifierFlags, proba na Retini, proširenje `SKYSHOT_SHAPES_TEST`.
+- Ostalo: animirani meni ikone u traci (`ui/panel.rs`), animacije u postavkama i čarobnjaku,
+  proba rukom, stranica i slike s novom trakom, pa tek onda probna kopija za Zorana.
 
 ## Objavljeno: 1.10.0 (30. 11. 2026.)
 
