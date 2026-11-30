@@ -196,6 +196,18 @@ pub fn selftest(path: &str) {
     }
 }
 
+thread_local! {
+    /// The next overlay is opened by a click on the tray icon (see `Overlay::opened_at`).
+    static FROM_ICON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Opens the overlay from a click on the tray icon: the same spot clicked again closes it.
+pub fn open_from_icon() {
+    FROM_ICON.with(|f| f.set(true));
+    open(false);
+    FROM_ICON.with(|f| f.set(false));
+}
+
 /// Opens the overlay to copy text: an area is chosen and the text in it is copied.
 pub fn open_text() {
     crate::ui::overlay::TEXT_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -280,7 +292,14 @@ pub fn open(video: bool) {
         let wins = windows_on_screen(hwnd, &shot);
         let t_wins = t0.elapsed();
         let mons = monitors(&shot);
-        let ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
+        let mut ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
+        if FROM_ICON.with(|f| f.replace(false)) {
+            ov.opened_at = Some((at.x - ov.shot.x, at.y - ov.shot.y));
+        }
+        // (a test says where the icon's click was: `SKYSHOT_OPENED_AT=x,y` on the screen)
+        if let Some((x, y)) = crate::test_env("SKYSHOT_OPENED_AT").and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?)))) {
+            ov.opened_at = Some((x - ov.shot.x, y - ov.shot.y));
+        }
         let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, half: 0 };
         host.ov.animate = true;
         host.ov.compose(host.frame(), host.ov.bounds());

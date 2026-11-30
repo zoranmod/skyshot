@@ -250,12 +250,19 @@ pub enum Action {
 /// system sets this, opens its overlay as for a capture, and clears it again.
 pub static TEXT_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How near to the spot the overlay was opened from a click counts as the same spot, in units.
+const SAME_SPOT: f32 = 8.0;
+
 pub struct Overlay {
     pub shot: Shot,
     pub scale: f32,
     /// Opened to copy text: there is no toolbar, and as soon as an area is chosen (or moved,
     /// or resized) the text in it is read (`Action::Ocr`).
     pub text: bool,
+    /// Opened by a click on Skyshot's icon (in the tray, or the menu bar): where that click was,
+    /// in the overlay's coordinates. A plain click on the same spot again, before anything was
+    /// done, closes the overlay: the first click was a mistake.
+    pub opened_at: Option<(i32, i32)>,
     /// The words read in the selection, and where the selection's picture began when they
     /// were read. While they are there, the mouse picks words inside the selection: a drag
     /// from one word to another takes everything between them, as in a document, and a click
@@ -391,6 +398,7 @@ impl Overlay {
             shot,
             scale,
             text: !video && TEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
+            opened_at: None,
             words: None,
             pick: None,
             pick_from: None,
@@ -574,6 +582,15 @@ impl Overlay {
             }
             self.refresh();
             return Action::None;
+        }
+        // A plain click on the icon's spot again, with nothing done yet: the overlay goes.
+        if let (Drag::New { ax, ay }, Some((ox, oy))) = (&self.drag, self.opened_at) {
+            let near = |a: i32, b: i32| ((a - b).abs() as f32) <= SAME_SPOT * self.scale;
+            let plain = near(*ax, x) && near(*ay, y);
+            if plain && near(x, ox) && near(y, oy) && self.marks.is_empty() && self.words.is_none() {
+                self.drag = Drag::None;
+                return Action::Close;
+            }
         }
         let picked = matches!(self.drag, Drag::New { .. });
         let framed = matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. });
