@@ -25,7 +25,12 @@ struct Host {
     old_bmp: HGDIOBJ,
     bits: *mut u8,
     ov: Overlay,
+    /// The frame timer is on (the toolbar is gliding).
+    gliding: bool,
 }
+
+/// The timer that asks for frames while the toolbar glides.
+const T_GLIDE: usize = 0x611D;
 
 impl Host {
     /// The bitmap the window is painted from: BGRA, the size of the shot.
@@ -255,7 +260,8 @@ pub fn open(video: bool) {
         let t_wins = t0.elapsed();
         let mons = monitors(&shot);
         let ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
-        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov };
+        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false };
+        host.ov.animate = true;
         host.ov.compose(host.frame(), host.ov.bounds());
         let t_compose = t0.elapsed();
         host.ov.prev_ext = host.ov.extent();
@@ -440,6 +446,7 @@ fn perform(hwnd: HWND, act: Action) {
             if !ok {
                 crate::notify("Skyshot", "The screenshot could not be copied.");
             } else {
+                config::count(config::Counted::Shot);
                 if notify {
                     crate::notify("Copied to the clipboard", "");
                 }
@@ -463,6 +470,9 @@ fn perform(hwnd: HWND, act: Action) {
             let Some(path) = output::target(false, "Screenshot", ext, hwnd as isize) else { return };
             close(hwnd);
             let ok = output::encode_as(&img, ext).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+            if ok {
+                config::count(config::Counted::Shot);
+            }
             if !ok {
                 crate::notify("Skyshot", "The screenshot could not be saved.");
             } else if notify {
@@ -566,8 +576,22 @@ impl Host {
                     self.ov.type_char(wp as u32);
                     (Some(0), Action::None)
                 }
+                WM_TIMER if wp == T_GLIDE => {
+                    self.ov.tick();
+                    (Some(0), Action::None)
+                }
                 _ => (None, Action::None),
             };
+            // (frames only while the toolbar is gliding)
+            if self.ov.animating() != self.gliding {
+                self.gliding = !self.gliding;
+                if self.gliding {
+                    SetTimer(self.hwnd, T_GLIDE, 15, None);
+                } else {
+                    KillTimer(self.hwnd, T_GLIDE);
+                    self.ov.tick();
+                }
+            }
             self.invalidate();
             res
         }

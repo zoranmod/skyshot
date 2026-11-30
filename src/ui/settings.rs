@@ -172,6 +172,47 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
     (cards, it)
 }
 
+/// "1,240 screenshots · 12 whole pages · 37 recordings · since November 2026": only what was
+/// done at least once; None before anything was.
+pub fn stats_line(st: &crate::config::Stats) -> Option<String> {
+    let n = |v: u64| {
+        // (thousands apart, as English writes them)
+        let d = v.to_string();
+        let mut out = String::new();
+        for (i, c) in d.chars().enumerate() {
+            if i > 0 && (d.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    };
+    let mut parts = Vec::new();
+    for (v, one, many) in [(st.shots, "screenshot", "screenshots"), (st.pages, "whole page", "whole pages"), (st.recordings, "recording", "recordings")] {
+        if v > 0 {
+            parts.push(format!("{} {}", n(v), if v == 1 { one } else { many }));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if st.since > 0 {
+        // The month and year of a day count since 1970 (the civil calendar, no time zones:
+        // a month is all this says).
+        let z = (st.since / 86_400) as i64 + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+        const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        parts.push(format!("since {} {}", MONTHS[(month - 1) as usize], year));
+    }
+    Some(parts.join(" · "))
+}
+
 /// Every clickable part as (item, [x, y, w, h]) in design units.
 pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
     let mut out = vec![(Item::Close, [W - P - 24.0, P - 6.0, 28.0, 28.0])];
@@ -323,6 +364,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             labels.push(("On the network".into(), cx + dx + 44.0, y + 10.0, Font::Body, soft()));
             labels.push(("Skyshot asks GitHub for a newer version, and talks to your own".into(), cx + dx + 44.0, y + 32.0, Font::Small, muted()));
             labels.push(("computers only when you put them in a group. No account, no server.".into(), cx + dx + 44.0, y + 50.0, Font::Small, muted()));
+            // What was done with Skyshot on this computer, once there is something to say.
+            if let Some(line) = stats_line(&crate::config::get().stats) {
+                labels.push((fit_end(&line, cw - 4.0, Font::Small, s), cx + dx + 2.0, TOP + 92.0 + 82.0 + GAP + 30.0 + 16.0, Font::Small, faint()));
+            }
         }
 
         for (item, [x, y, w, h]) in &its {

@@ -147,6 +147,33 @@ pub const MENU: [(Mi, &str, &str); 9] = [
     (Mi::Cancel, "Cancel", "Esc"),
 ];
 
+/// A side of the selection the toolbar can stick to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Side {
+    Below,
+    Above,
+    Left,
+    Right,
+}
+
+impl Side {
+    fn from_saved(n: u8) -> Option<Side> {
+        [Side::Below, Side::Above, Side::Left, Side::Right].get((n as usize).wrapping_sub(1)).copied()
+    }
+    fn saved(self) -> u8 {
+        match self {
+            Side::Below => 1,
+            Side::Above => 2,
+            Side::Left => 3,
+            Side::Right => 4,
+        }
+    }
+}
+
+/// How long the toolbar takes to glide to a new place, in seconds.
+const BAR_GLIDE: f32 = 0.2;
+
+#[derive(Clone)]
 pub struct Bar {
     pub rect: R,
     pub items: Vec<(Btn, R)>,
@@ -226,6 +253,15 @@ pub struct Overlay {
     /// upright); None is its own place.
     /// Every capture starts with None.
     pub bar_pos: Option<(i32, i32, bool)>,
+    /// The side of the selection the toolbar sticks to (put there by hand, now or at an earlier
+    /// capture: `config.bar_side`); None is its own choice. It stays with the selection when
+    /// that moves.
+    pub bar_side: Option<Side>,
+    /// While the toolbar glides to a new place: how it stood, and since when.
+    pub bar_from: Option<(Bar, std::time::Instant)>,
+    /// The window gives frames while something glides (`animating`, `tick`); without, the
+    /// toolbar is at its new place at once. Each system's window sets this.
+    pub animate: bool,
     /// What needs painting (see `refresh`).
     pub inval: Option<R>,
 }
@@ -316,6 +352,9 @@ impl Overlay {
             palette: false,
             move_marks: Vec::new(),
             bar_pos: None,
+            bar_side: Side::from_saved(crate::config::get().bar_side),
+            bar_from: None,
+            animate: false,
             inval: None,
         }
     }
@@ -907,8 +946,31 @@ impl Overlay {
                 }
             }
             Drag::Bar { dx, dy } => {
-                let vertical = self.layout().map(|b| b.vertical).unwrap_or(false);
-                self.bar_pos = Some((x - dx, y - dy, vertical));
+                // Near a side of the selection the bar sticks to it (upright at the left and
+                // the right); away from all of them it follows the mouse, lying down.
+                let was = (self.bar_side, self.bar_pos.is_some());
+                let shown = self.layout();
+                match self.side_near(x, y) {
+                    Some(side) => {
+                        self.bar_side = Some(side);
+                        self.bar_pos = None;
+                    }
+                    None => {
+                        // (it was upright: held by its grip from here on)
+                        let (dx, dy) = if shown.as_ref().map(|b| b.vertical).unwrap_or(false) {
+                            let held = (self.px(12.0), self.px(20.0));
+                            self.drag = Drag::Bar { dx: held.0, dy: held.1 };
+                            held
+                        } else {
+                            (dx, dy)
+                        };
+                        self.bar_side = None;
+                        self.bar_pos = Some((x - dx, y - dy, false));
+                    }
+                }
+                if was != (self.bar_side, self.bar_pos.is_some()) && self.animate && !crate::ui::anim::reduced() {
+                    self.bar_from = shown.map(|b| (b, std::time::Instant::now()));
+                }
             }
             Drag::Slider => {
                 if let Some(r) = self.layout().and_then(|b| b.items.into_iter().find(|(b, _)| *b == Btn::Slider).map(|(_, r)| r)) {
@@ -944,6 +1006,14 @@ impl Overlay {
     }
 
     pub fn up(&mut self) {
+        // The side the toolbar was left on is remembered for the next capture (left away from
+        // every side, it goes back to choosing its own place next time).
+        if matches!(self.drag, Drag::Bar { .. }) {
+            let side = self.bar_side.map(Side::saved).unwrap_or(0);
+            if crate::config::get().bar_side != side {
+                crate::config::update(|c| c.bar_side = side);
+            }
+        }
         match self.drag {
             Drag::New { .. } | Drag::Resize { .. } => {
                 if let Some(s) = self.sel {
@@ -1047,6 +1117,93 @@ impl Overlay {
     /// has room does it lie inside the selection, at the bottom. Dragged by hand, it stays where
     /// it was put, in the direction it had.
     pub fn layout(&self) -> Option<Bar> {
+        let to = self.layout_target()?;
+        // On its way to a new place: every part between where it was and where it goes.
+        let Some((from, since)) = &self.bar_from else { return Some(to) };
+        let k = crate::ui::anim::ease_in_out(since.elapsed().as_secs_f32() / BAR_GLIDE);
+        if k >= 1.0 || from.items.len() != to.items.len() {
+            return Some(to);
+        }
+        let mix = |a: i32, b: i32| a + ((b - a) as f32 * k).round() as i32;
+        let between = |a: R, b: R| R { l: mix(a.l, b.l), t: mix(a.t, b.t), r: mix(a.r, b.r), b: mix(a.b, b.b) };
+        Some(Bar {
+            rect: between(from.rect, to.rect),
+            items: from.items.iter().zip(&to.items).map(|((_, a), (btn, b))| (*btn, between(*a, *b))).collect(),
+            // (the separators travel only when the bar keeps its direction)
+            seps: if from.vertical == to.vertical { from.seps.iter().zip(&to.seps).map(|(a, b)| mix(*a, *b)).collect() } else { Vec::new() },
+            vertical: to.vertical,
+        })
+    }
+
+    /// True while the toolbar is gliding: the window then calls `tick` for every frame.
+    pub fn animating(&self) -> bool {
+        self.bar_from.as_ref().map(|(_, since)| since.elapsed().as_secs_f32() < BAR_GLIDE).unwrap_or(false)
+    }
+
+    /// One frame of whatever is gliding.
+    pub fn tick(&mut self) {
+        if self.bar_from.is_some() && !self.animating() {
+            self.bar_from = None;
+        }
+        self.refresh();
+    }
+
+    /// The side of the selection whose band the point is in, if the toolbar has room there:
+    /// the nearest one when two bands meet at a corner.
+    fn side_near(&self, x: i32, y: i32) -> Option<Side> {
+        let sel = self.sel?;
+        let (long, thick) = self.bar_size();
+        let (gap, reach, inside) = (self.px(10.0), self.px(18.0), self.px(8.0));
+        let along = self.px(24.0);
+        let mut best: Option<(i32, Side)> = None;
+        for side in [Side::Below, Side::Above, Side::Right, Side::Left] {
+            if self.side_place(side, sel, long, thick).is_none() {
+                continue;
+            }
+            // How far the point is from the side's line, outwards; and whether it is beside it.
+            let (out, beside) = match side {
+                Side::Below => (y - sel.b, x >= sel.l - along && x <= sel.r + along),
+                Side::Above => (sel.t - y, x >= sel.l - along && x <= sel.r + along),
+                Side::Right => (x - sel.r, y >= sel.t - along && y <= sel.b + along),
+                Side::Left => (sel.l - x, y >= sel.t - along && y <= sel.b + along),
+            };
+            if beside && out >= -inside && out <= gap + thick + reach {
+                let d = (out - gap - thick / 2).abs();
+                if best.map(|(b, _)| d < b).unwrap_or(true) {
+                    best = Some((d, side));
+                }
+            }
+        }
+        best.map(|(_, s)| s)
+    }
+
+    /// How long and how thick the toolbar is.
+    fn bar_size(&self) -> (i32, i32) {
+        let (bs, cw, pad, sep) = (self.px(31.0), self.px(24.0), self.px(5.0), self.px(9.0));
+        // (the grip, five tools, five colours and the palette, the slider, undo, six actions,
+        // close; five separators between the six groups)
+        let long = pad + self.px(13.0) + 5 * bs + 6 * cw + self.px(116.0) + bs + 6 * bs + bs + 5 * sep + pad;
+        (long, bs + 2 * pad)
+    }
+
+    /// Where the toolbar stands at a side of the selection (its corner, and whether upright),
+    /// centred on that side and kept on the screen; None when it has no room there.
+    fn side_place(&self, side: Side, sel: R, long: i32, thick: i32) -> Option<(i32, i32, bool)> {
+        let m = self.monitor_of(sel);
+        let (edge, gap) = (self.px(8.0), self.px(10.0));
+        let hx = ((sel.l + sel.r) / 2 - long / 2).min(m.r - long - edge).max(m.l + edge);
+        let vy = ((sel.t + sel.b) / 2 - long / 2).min(m.b - long - edge).max(m.t + edge);
+        let fits_upright = long + 2 * edge <= m.b - m.t;
+        match side {
+            Side::Below => (sel.b + gap + thick <= m.b - edge).then_some((hx, sel.b + gap, false)),
+            Side::Above => (sel.t - gap - thick >= m.t + edge).then_some((hx, sel.t - gap - thick, false)),
+            Side::Right => (fits_upright && sel.r + gap + thick <= m.r - edge).then_some((sel.r + gap, vy, true)),
+            Side::Left => (fits_upright && sel.l - gap - thick >= m.l + edge).then_some((sel.l - gap - thick, vy, true)),
+        }
+    }
+
+    /// Where the toolbar is going (see `layout`, which also glides it there).
+    fn layout_target(&self) -> Option<Bar> {
         let sel = self.sel?;
         if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
@@ -1096,20 +1253,17 @@ impl Overlay {
                 (x.min(b.r - w).max(b.l), y.min(b.b - h).max(b.t), vertical)
             }
             None => {
-                // Centred on the selection, lying down or standing up, and kept on the screen.
-                let hx = ((sel.l + sel.r) / 2 - long / 2).min(m.r - long - edge).max(m.l + edge);
-                let vy = ((sel.t + sel.b) / 2 - long / 2).min(m.b - long - edge).max(m.t + edge);
-                let fits_upright = long + 2 * edge <= m.b - m.t;
-                if sel.b + gap + thick <= m.b - edge {
-                    (hx, sel.b + gap, false)
-                } else if sel.t - gap - thick >= m.t + edge {
-                    (hx, sel.t - gap - thick, false)
-                } else if fits_upright && sel.r + gap + thick <= m.r - edge {
-                    (sel.r + gap, vy, true)
-                } else if fits_upright && sel.l - gap - thick >= m.l + edge {
-                    (sel.l - gap - thick, vy, true)
-                } else {
-                    (hx, sel.b - gap - thick, false)
+                // The side it was put on by hand, when it has room there; otherwise its own
+                // choice: below, above, right, left; and inside at the bottom when no side has
+                // room. Centred on the selection and kept on the screen.
+                let own = [Side::Below, Side::Above, Side::Right, Side::Left];
+                let wanted = self.bar_side.and_then(|s| self.side_place(s, sel, long, thick));
+                match wanted.or_else(|| own.into_iter().find_map(|s| self.side_place(s, sel, long, thick))) {
+                    Some(place) => place,
+                    None => {
+                        let hx = ((sel.l + sel.r) / 2 - long / 2).min(m.r - long - edge).max(m.l + edge);
+                        (hx, sel.b - gap - thick, false)
+                    }
                 }
             }
         };

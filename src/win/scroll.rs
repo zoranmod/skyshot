@@ -94,6 +94,7 @@ pub fn finished() {
     };
     let copied = output::copy_with_png(crate::tray_hwnd(), &img, png.as_deref());
     if copied {
+        crate::config::count(crate::config::Counted::Page);
         if let Some(p) = png.as_deref() {
             crate::history::add_image(&img, p, None);
             super::clip::share_picture(p.to_vec());
