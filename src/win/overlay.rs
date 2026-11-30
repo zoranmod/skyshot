@@ -161,8 +161,9 @@ pub fn selftest(path: &str) {
                         };
                         ov.marks.push(Mark::Shape { l: n(1), t: n(2), r: n(3), b: n(4), color: col(5), width: n(6), kind })
                     }
-                    Some("callout") => ov.marks.push(Mark::Callout { x: n(1), y: n(2), color: col(3), px: n(4), text: w[5.min(w.len())..].join(" ") }),
-                    Some("pixel") => ov.marks.push(Mark::Pixel { l: n(1), t: n(2), r: n(3), b: n(4) }),
+                    Some("callout") => ov.marks.push(Mark::Callout { x: n(1), y: n(2), color: col(3), px: n(4), text: w[5.min(w.len())..].join(" "), dx: 0.0, dy: 0.0 }),
+                    Some("label") => ov.marks.push(Mark::Label { x: n(1), y: n(2), color: col(3), px: n(4), text: w[5.min(w.len())..].join(" ") }),
+                    Some("pixel") => ov.marks.push(Mark::Pixel { l: n(1), t: n(2), r: n(3), b: n(4), k: if n(5) > 0.0 { n(5) } else { 1.0 } }),
                     Some("spot") => ov.marks.push(Mark::Spot { l: n(1), t: n(2), r: n(3), b: n(4) }),
                     Some("lens") => ov.marks.push(Mark::Lens { l: n(1), t: n(2), r: n(3), b: n(4), sx: n(5), sy: n(6) }),
                     // (`tool N V`: tool N of the toolbar in use, drawing its variant V)
@@ -172,7 +173,7 @@ pub fn selftest(path: &str) {
                         ov.tool = t;
                     }
                     Some("rect") => ov.marks.push(Mark::Rect { l: n(1), t: n(2), r: n(3), b: n(4), color: col(5), width: n(6) }),
-                    Some("blur") => ov.marks.push(Mark::Blur { l: n(1), t: n(2), r: n(3), b: n(4) }),
+                    Some("blur") => ov.marks.push(Mark::Blur { l: n(1), t: n(2), r: n(3), b: n(4), k: if n(5) > 0.0 { n(5) } else { 1.0 } }),
                     Some("step") => ov.marks.push(Mark::Step { x: n(1), y: n(2), n: n(3) as u32, color: col(4), r: n(5) }),
                     Some("text") => ov.marks.push(Mark::Text { x: n(1), y: n(2), color: col(3), px: n(4), text: w[5.min(w.len())..].join(" ") }),
                     _ => {}
@@ -208,7 +209,7 @@ pub fn selftest(path: &str) {
             ov.marks.push(Mark::Arrow(Arrow::new((s.l + 60) as f32, y, (s.l + 360 + i as i32 * 40) as f32, y + 30.0, *c, [3.0, 5.0, 8.0][i % 3] * sc)));
         }
         ov.selected = Some(2);
-        ov.marks.push(Mark::Blur { l: (s.l + 40) as f32, t: (s.b - 130) as f32, r: (s.l + 400) as f32, b: (s.b - 30) as f32 });
+        ov.marks.push(Mark::Blur { l: (s.l + 40) as f32, t: (s.b - 130) as f32, r: (s.l + 400) as f32, b: (s.b - 30) as f32, k: sc });
         if let Some(bar) = ov.layout() {
             let r = bar.items[bar.items.len() - 4].1;
             ov.mouse = ((r.l + r.r) / 2, (r.t + r.b) / 2);

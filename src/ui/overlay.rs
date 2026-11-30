@@ -107,6 +107,7 @@ impl Tool {
             Tool::None => 0,
             Tool::Arrow => 3,
             Tool::Shape => 6,
+            Tool::Text => 3,
             Tool::Step => 1,
             _ => 2,
         }
@@ -132,18 +133,24 @@ impl Tool {
             (Tool::Pen, 1) => (Icon::Marker, "Highlighter"),
             (Tool::Pen, _) => (Icon::Pen, "Pen"),
             (Tool::Text, 1) => (Icon::Callout, "Callout (click, then type)"),
+            (Tool::Text, 2) => (Icon::Label, "Text on a plate (click, then type)"),
             (Tool::Text, _) => (Icon::Text, "Text (click, then type)"),
             (Tool::Step, _) => (Icon::Step, "Numbered step (click to place 1, 2, 3...)"),
             (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area"),
             (Tool::Hide, _) => (Icon::Blur, "Blur an area"),
-            (Tool::Focus, 1) => (Icon::Lens, "Magnifier: shows a detail larger"),
+            (Tool::Focus, 1) => (Icon::Lens, "Magnifier: drag over a detail to show it larger"),
             (Tool::Focus, _) => (Icon::Spot, "Spotlight: dims everything else"),
         }
     }
 
-    /// Whether what it draws has a colour and a size.
-    pub fn styled(self) -> bool {
-        !matches!(self, Tool::None | Tool::Hide | Tool::Focus)
+    /// What of its row applies to what it draws: 1 the colours, 2 the size (for hiding: how
+    /// strongly), 3 both.
+    pub fn style(self) -> u8 {
+        match self {
+            Tool::None | Tool::Focus => 0,
+            Tool::Hide => 2,
+            _ => 3,
+        }
     }
 }
 
@@ -465,15 +472,19 @@ pub struct Overlay {
     /// Shift is held: a drag keeps straight (an arrow to every 45 degrees, a box square).
     /// Each system's window sets this before it passes the mouse on.
     pub shift: bool,
-    /// The text being typed goes into a bubble (a callout); the point is its tail's tip.
-    pub callout: bool,
+    /// What the text being typed becomes: 0 plain text, 1 a callout (the point is its tail's
+    /// tip), 2 text on a plate.
+    pub text_kind: u8,
+    /// The text tool was pressed on a text: a plain click opens it for typing again (when
+    /// the button is let go where it went down); a drag moves it.
+    edit_click: Option<(usize, i32, i32)>,
     /// The line being drawn by hand.
     pub cur_pen: Option<Vec<(f32, f32)>>,
     /// The row beside the toolbar: what it shows (a tool's variants; with `Tool::None` only
     /// the colours and the size, for a selected mark), whether with colours and size, how
     /// far it is open, and how long it is.
     row_shown: Tool,
-    row_style: bool,
+    row_style: u8,
     row_open: Glide,
     row_len: Glide,
     /// The tile behind the tool in use: where it is along the toolbar, and how much it shows.
@@ -608,10 +619,11 @@ impl Overlay {
                 v
             },
             shift: false,
-            callout: false,
+            text_kind: 0,
+            edit_click: None,
             cur_pen: None,
             row_shown: Tool::None,
-            row_style: false,
+            row_style: 0,
             row_open: Glide::at(0.0),
             row_len: Glide::at(0.0),
             pill: Glide::at(0.0),
@@ -1036,6 +1048,7 @@ impl Overlay {
         match b {
             Btn::Tool(t) => t.var(self.vars[t.idx()]).1,
             Btn::Var(v) => self.row_shown.var(v).1,
+            Btn::Slider if self.row_style == 2 => "Strength (drag, or use the mouse wheel)",
             _ => b.tip(),
         }
     }
@@ -1132,11 +1145,16 @@ impl Overlay {
     /// Turns the text being typed into a mark on the picture.
     pub fn commit_text(&mut self) {
         if let Some((x, y, s)) = self.typing.take() {
-            // (an edited mark goes back to its own place among the marks, not on top of them)
-            let at = self.editing.take().map(|(at, _)| at.min(self.marks.len()));
+            // (an edited mark goes back to its own place among the marks, not on top of them;
+            // a callout's bubble stays where it was put)
+            let old = self.editing.take();
+            let bubble = match &old {
+                Some((_, Mark::Callout { dx, dy, .. })) => (*dx, *dy),
+                _ => (0.0, 0.0),
+            };
+            let at = old.map(|(at, _)| at.min(self.marks.len()));
             if !s.trim().is_empty() {
-                let (x, y, color, px) = (x as f32, y as f32, self.color, self.text_px());
-                let mark = if self.callout { Mark::Callout { x, y, text: s, color, px } } else { Mark::Text { x, y, text: s, color, px } };
+                let mark = self.text_mark(x as f32, y as f32, s, bubble);
                 let fresh = at.is_none();
                 let at = at.unwrap_or(self.marks.len());
                 self.marks.insert(at, mark);
@@ -1148,15 +1166,46 @@ impl Overlay {
         }
     }
 
-    /// What the row beside the toolbar is to show: a tool (`Tool::None`: none, only colours
-    /// and size for the selected mark) and whether colours and size are in it. None: no row.
-    fn row_want(&self) -> Option<(Tool, bool)> {
+    /// The mark the text being typed makes, of the kind in `text_kind`.
+    fn text_mark(&self, x: f32, y: f32, text: String, bubble: (f32, f32)) -> Mark {
+        let (color, px) = (self.color, self.text_px());
+        match self.text_kind {
+            1 => Mark::Callout { x, y, text, color, px, dx: bubble.0, dy: bubble.1 },
+            2 => Mark::Label { x, y, text, color, px },
+            _ => Mark::Text { x, y, text, color, px },
+        }
+    }
+
+    /// Opens the text mark at `idx` for typing again.
+    fn open_text(&mut self, idx: usize) {
+        let open = match self.marks.get(idx) {
+            Some(Mark::Text { x, y, text, color, px }) => Some((0, *x, *y, text.clone(), *color, *px)),
+            Some(Mark::Callout { x, y, text, color, px, .. }) => Some((1, *x, *y, text.clone(), *color, *px)),
+            Some(Mark::Label { x, y, text, color, px }) => Some((2, *x, *y, text.clone(), *color, *px)),
+            _ => None,
+        };
+        if let Some((kind, tx, ty, text, color, px)) = open {
+            self.editing = Some((idx, self.marks.remove(idx)));
+            self.selected = None;
+            self.born = None;
+            self.color = color;
+            self.width = ((px / self.scale - 10.0) / 2.4).clamp(1.0, SIZE_MAX);
+            self.text_kind = kind;
+            self.typing = Some((tx as i32, ty as i32, text));
+        }
+    }
+
+    /// What the row beside the toolbar is to show: a tool (`Tool::None`: none, only what
+    /// applies to the selected mark) and what of colours (1) and size (2) is in it. None: no
+    /// row.
+    fn row_want(&self) -> Option<(Tool, u8)> {
         if self.words.is_some() || self.sel.is_none() {
             None
         } else if self.tool != Tool::None {
-            (self.tool.count() > 1 || self.tool.styled()).then_some((self.tool, self.tool.styled()))
-        } else if self.selected.and_then(|i| self.marks.get(i)).map(|m| m.styled()).unwrap_or(false) {
-            Some((Tool::None, true))
+            (self.tool.count() > 1 || self.tool.style() != 0).then_some((self.tool, self.tool.style()))
+        } else if let Some(m) = self.selected.and_then(|i| self.marks.get(i)) {
+            let style = m.styled() as u8 | (m.sized() as u8) << 1;
+            (style != 0).then_some((Tool::None, style))
         } else {
             None
         }
@@ -1164,7 +1213,7 @@ impl Overlay {
 
     /// The row's parts along it (each button's offset and length, the separators) and how
     /// long it is in all.
-    fn row_parts(&self, tool: Tool, style: bool) -> (Vec<(Btn, i32, i32)>, Vec<i32>, i32) {
+    fn row_parts(&self, tool: Tool, style: u8) -> (Vec<(Btn, i32, i32)>, Vec<i32>, i32) {
         let (bs, cw, pad, sep) = (self.px(32.0), self.px(24.0), self.px(5.0), self.px(9.0));
         let mut rel = Vec::new();
         let mut seps = Vec::new();
@@ -1175,7 +1224,7 @@ impl Overlay {
                 x += bs;
             }
         }
-        if style {
+        if style & 1 != 0 {
             if x > pad {
                 seps.push(x + sep / 2);
                 x += sep;
@@ -1186,8 +1235,12 @@ impl Overlay {
             }
             rel.push((Btn::Palette, x, cw));
             x += cw;
-            seps.push(x + sep / 2);
-            x += sep;
+        }
+        if style & 2 != 0 {
+            if x > pad {
+                seps.push(x + sep / 2);
+                x += sep;
+            }
             rel.push((Btn::Slider, x, self.px(116.0)));
             x += self.px(116.0);
         }
@@ -1284,8 +1337,8 @@ impl Overlay {
                 dir = 1;
             }
             let x0 = if dir > 0 { b.r + gap } else { b.l - gap - thick } - dir * slide;
-            let anchor = bar.items.iter().find(|(bb, _)| *bb == Btn::Tool(self.tool)).map(|(_, r)| (r.t + r.b) / 2).unwrap_or((b.t + b.b) / 2);
-            let y0 = (anchor - long / 2).min(m.b - long - e).max(m.t + e);
+            // (centred on the toolbar, as it is under a lying one)
+            let y0 = ((b.t + b.b) / 2 - long / 2).min(m.b - long - e).max(m.t + e);
             (
                 R { l: x0, t: y0, r: x0 + thick, b: y0 + long },
                 rel.into_iter().map(|(bb, at, len)| (bb, R { l: x0 + pad, t: y0 + off + at, r: x0 + pad + bs, b: y0 + off + at + len })).collect(),
@@ -1330,9 +1383,25 @@ impl Overlay {
         let (color, width) = (self.color, self.width * self.scale);
         let (l, t, r, b) = (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
         match (self.tool, self.vars[self.tool.idx()]) {
-            (Tool::Hide, 1) => Mark::Pixel { l, t, r, b },
-            (Tool::Hide, _) => Mark::Blur { l, t, r, b },
-            (Tool::Focus, 1) => Mark::Lens { l, t, r, b, sx: (l + r) / 2.0, sy: (t + b) / 2.0 },
+            (Tool::Hide, 1) => Mark::Pixel { l, t, r, b, k: strength(self.width, self.scale) },
+            (Tool::Hide, _) => Mark::Blur { l, t, r, b, k: strength(self.width, self.scale) },
+            (Tool::Focus, 1) => {
+                // The box marks the detail; the lens, twice as large, stands beside it where
+                // the selection has room (and is pulled anywhere afterwards).
+                let (sx, sy, sr) = lens_circle(l, t, r, b);
+                let rad = sr * LENS_ZOOM;
+                let d = sr + rad + 14.0 * self.scale;
+                let s = self.sel.unwrap_or(self.bounds());
+                let (sl, st, sr_, sb) = (s.l as f32, s.t as f32, s.r as f32, s.b as f32);
+                let fits = |cx: f32, cy: f32| cx - rad >= sl && cx + rad <= sr_ && cy - rad >= st && cy + rad <= sb;
+                let k = d * 0.7071;
+                let (cx, cy) = [(d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d), (k, k), (-k, k), (k, -k), (-k, -k)]
+                    .into_iter()
+                    .map(|(ax, ay)| (sx + ax, sy + ay))
+                    .find(|(cx, cy)| fits(*cx, *cy))
+                    .unwrap_or(((sx + d).min(sr_ - rad).max(sl + rad), sy.min(sb - rad).max(st + rad)));
+                Mark::Lens { l: cx - rad, t: cy - rad, r: cx + rad, b: cy + rad, sx, sy }
+            }
             (Tool::Focus, _) => Mark::Spot { l, t, r, b },
             (_, 0) => Mark::Rect { l, t, r, b, color, width },
             (_, v) => {
@@ -1465,6 +1534,16 @@ impl Overlay {
                 return Self::size_cursor(m);
             }
             if s.has(x, y) {
+                // A handle of the selected mark, or a mark that a drag would move.
+                if self.handle_at(x, y).is_some() {
+                    return Cursor::Hand;
+                }
+                if let Some(idx) = self.mark_at(x, y) {
+                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::Pixel { .. });
+                    if !large || matches!(self.tool, Tool::None | Tool::Hide) {
+                        return Cursor::Move;
+                    }
+                }
                 return match self.tool {
                     Tool::None => Cursor::Move,
                     Tool::Text => Cursor::IBeam,
@@ -1549,23 +1628,10 @@ impl Overlay {
                 if let Some(idx) = self.mark_at(x, y) {
                     let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::Pixel { .. });
                     if !large || matches!(self.tool, Tool::None | Tool::Hide) {
-                        // With the text tool, a click on text opens it for typing again.
-                        if self.tool == Tool::Text {
-                            let open = match &self.marks[idx] {
-                                Mark::Text { x, y, text, color, px } => Some((false, *x, *y, text.clone(), *color, *px)),
-                                Mark::Callout { x, y, text, color, px } => Some((true, *x, *y, text.clone(), *color, *px)),
-                                _ => None,
-                            };
-                            if let Some((callout, tx, ty, text, color, px)) = open {
-                                self.editing = Some((idx, self.marks.remove(idx)));
-                                self.selected = None;
-                                self.born = None;
-                                self.color = color;
-                                self.width = ((px / self.scale - 10.0) / 2.4).clamp(1.0, SIZE_MAX);
-                                self.callout = callout;
-                                self.typing = Some((tx as i32, ty as i32, text));
-                                return Action::None;
-                            }
+                        // With the text tool, a plain click on text opens it for typing again
+                        // (when the button is let go: a drag moves it, as any other mark).
+                        if self.tool == Tool::Text && matches!(self.marks[idx], Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. }) {
+                            self.edit_click = Some((idx, x, y));
                         }
                         self.selected = Some(idx);
                         self.drag_orig = Some(self.marks[idx].clone());
@@ -1588,9 +1654,9 @@ impl Overlay {
                     Tool::Text => {
                         // (text: the click marks the middle of the first line's left end; a
                         // callout: the tip of its tail)
-                        self.callout = var == 1;
+                        self.text_kind = var.min(2);
                         let th = text::measure_px("Ag", self.text_px()).1;
-                        self.typing = Some(if self.callout { (x, y, String::new()) } else { (x, y - th / 2, String::new()) });
+                        self.typing = Some(if self.text_kind == 1 { (x, y, String::new()) } else { (x, y - th / 2, String::new()) });
                     }
                     Tool::Shape | Tool::Hide | Tool::Focus => {
                         self.cur_blur = Some(R { l: x, t: y, r: x, b: y });
@@ -1765,6 +1831,13 @@ impl Overlay {
             let side = self.bar_side.map(Side::saved).unwrap_or(0);
             if crate::config::get().bar_side != side {
                 crate::config::update(|c| c.bar_side = side);
+            }
+        }
+        // The text tool was pressed on a text and let go on the spot: it opens for typing.
+        if let (Drag::Mark { idx, mx, my }, Some((at, _, _))) = (&self.drag, self.edit_click.take()) {
+            let near = self.px(3.0);
+            if *idx == at && (self.mouse.0 - mx).abs() <= near && (self.mouse.1 - my).abs() <= near {
+                self.open_text(at);
             }
         }
         match self.drag {
@@ -2560,7 +2633,7 @@ impl Overlay {
             // The selected mark: a thin frame around what has no outline of its own, round
             // handles where it can be reshaped. None of this is part of the picture.
             if let Some(m) = self.selected.and_then(|i| self.marks.get(i)) {
-                if matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Pen { .. } | Mark::Step { .. } | Mark::Lens { .. }) {
+                if matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. } | Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Pen { .. } | Mark::Step { .. } | Mark::Lens { .. }) {
                     let (l, t, r, b) = m.bbox();
                     stroke_rrect(&mut pm, l - 3.0 * sc, t - 2.0 * sc, r - l + 6.0 * sc, b - t + 4.0 * sc, 3.0 * sc, 1.0, 0xffffff, 190);
                     stroke_rrect(&mut pm, l - 3.0 * sc - 1.0, t - 2.0 * sc - 1.0, r - l + 6.0 * sc + 2.0, b - t + 4.0 * sc + 2.0, 3.0 * sc, 1.0, 0x000000, 90);
@@ -2625,14 +2698,25 @@ impl Overlay {
                 let (tw, th) = text::measure_px(if s.is_empty() { "|" } else { s }, px);
                 let tw = if s.is_empty() { 0 } else { tw };
                 let wide = (1.5 * sc).round().max(1.0);
-                if self.callout {
-                    let m = Mark::Callout { x: *tx as f32, y: *ty as f32, text: s.clone(), color: self.color, px };
-                    draw_mark(&mut pm, &m, 0.0, 0.0);
-                    let (l, t, _, bh, pad) = callout_box(*tx as f32, *ty as f32, s, px);
-                    fill_rect(&mut pm, l + pad + tw as f32 + sc, t + (bh - th as f32) / 2.0, wide, th as f32, on_color(self.color), 255);
-                } else {
+                if self.text_kind == 0 {
                     text::draw_px(pm.data_mut(), w as i32, h as i32, *tx, *ty, s, px, self.color);
                     fill_rect(&mut pm, (*tx + tw) as f32 + sc, *ty as f32, wide, th as f32, self.color, 255);
+                } else {
+                    // (a callout or a plate: as the mark it will be, with the caret in it)
+                    let bubble = match &self.editing {
+                        Some((_, Mark::Callout { dx, dy, .. })) => (*dx, *dy),
+                        _ => (0.0, 0.0),
+                    };
+                    let m = self.text_mark(*tx as f32, *ty as f32, s.clone(), bubble);
+                    draw_mark(&mut pm, &m, 0.0, 0.0);
+                    let (l, t, bh, pad) = if self.text_kind == 1 {
+                        let (l, t, _, bh, pad) = callout_box(*tx as f32, *ty as f32, s, px);
+                        (l + bubble.0, t + bubble.1, bh, pad)
+                    } else {
+                        let (_, bh, pad) = label_size(s, px);
+                        (*tx as f32, *ty as f32, bh, pad)
+                    };
+                    fill_rect(&mut pm, l + pad + tw as f32 + sc, t + (bh - th as f32) / 2.0, wide, th as f32, on_color(self.color), 255);
                 }
             }
             if let Some(a) = &self.cur {

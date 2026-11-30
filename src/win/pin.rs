@@ -206,7 +206,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let mut at: POINT = zeroed();
                     GetCursorPos(&mut at);
                     (p.x, p.y) = (at.x - dx, at.y - dy);
-                    p.show();
+                    // (the picture is as it was: only its window moves, which costs nothing)
+                    let m = p.m();
+                    SetWindowPos(hwnd, null_mut(), p.x - m, p.y - m, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                     return Some((0, Act::None));
                 }
                 let hover = p.item_at(cx, cy);

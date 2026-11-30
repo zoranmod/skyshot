@@ -211,18 +211,24 @@ pub const LENS_ZOOM: f32 = 2.0;
 #[derive(Clone)]
 pub enum Mark {
     Arrow(Arrow),
-    /// A rectangle whose contents are blurred beyond reading.
-    Blur { l: f32, t: f32, r: f32, b: f32 },
-    /// A rectangle whose contents are turned into large squares.
-    Pixel { l: f32, t: f32, r: f32, b: f32 },
+    /// A rectangle whose contents are blurred; `k` is how strongly (1: beyond reading at the
+    /// usual size setting, less and more with the size slider).
+    Blur { l: f32, t: f32, r: f32, b: f32, k: f32 },
+    /// A rectangle whose contents are turned into squares; `k` is how large they are (as for
+    /// the blur).
+    Pixel { l: f32, t: f32, r: f32, b: f32, k: f32 },
     /// The outline of a rectangle.
     Rect { l: f32, t: f32, r: f32, b: f32, color: u32, width: f32 },
     /// A numbered step: a filled circle of radius `r` around (x, y) with `n` in it.
     Step { x: f32, y: f32, n: u32, color: u32, r: f32 },
     /// A line of text with its top-left corner at (x, y), `px` pixels high.
     Text { x: f32, y: f32, text: String, color: u32, px: f32 },
-    /// Text in a bubble whose tail points at (x, y).
-    Callout { x: f32, y: f32, text: String, color: u32, px: f32 },
+    /// Text in a bubble whose tail points at (x, y); (dx, dy) is how far the bubble was moved
+    /// from its own place beside that point (the tail's tip is moved by its handle).
+    Callout { x: f32, y: f32, text: String, color: u32, px: f32, dx: f32, dy: f32 },
+    /// Text on a plate of the colour, with its top-left corner at (x, y): it reads on any
+    /// background.
+    Label { x: f32, y: f32, text: String, color: u32, px: f32 },
     /// One of the other shapes (see `ShapeKind`), in the box (l, t) to (r, b).
     Shape { l: f32, t: f32, r: f32, b: f32, color: u32, width: f32, kind: ShapeKind },
     /// A line drawn by hand; `marker` makes it broad and see-through, like a highlighter pen.
@@ -233,13 +239,18 @@ pub enum Mark {
     Lens { l: f32, t: f32, r: f32, b: f32, sx: f32, sy: f32 },
 }
 
-/// Where a callout's bubble is for its tail's tip, text and text height: (left, top, width,
-/// height, the space around the text).
-pub fn callout_box(x: f32, y: f32, text: &str, px: f32) -> (f32, f32, f32, f32, f32) {
+/// How large the plate around a text is: (width, height, the space around the text).
+pub fn label_size(text: &str, px: f32) -> (f32, f32, f32) {
     let (tw, th) = crate::text::measure_px(if text.is_empty() { "Ag" } else { text }, px);
     let pad = (px * 0.5).round();
-    let (w, h) = (tw as f32 + 2.0 * pad, th as f32 + pad * 1.3);
-    ((x + px * 0.5).round(), (y - px * 0.9 - h).round(), w.round(), h.round(), pad)
+    ((tw as f32 + 2.0 * pad).round(), (th as f32 + pad * 1.3).round(), pad)
+}
+
+/// Where a callout's bubble is of its own accord, for its tail's tip, text and text height:
+/// (left, top, width, height, the space around the text).
+pub fn callout_box(x: f32, y: f32, text: &str, px: f32) -> (f32, f32, f32, f32, f32) {
+    let (w, h, pad) = label_size(text, px);
+    ((x + px * 0.5).round(), (y - px * 0.9 - h).round(), w, h, pad)
 }
 
 /// The centre and the radius of a lens in its box.
@@ -290,16 +301,21 @@ impl Mark {
                 let (mx, my) = a.mid();
                 (a.x1.min(a.x2).min(mx), a.y1.min(a.y2).min(my), a.x1.max(a.x2).max(mx), a.y1.max(a.y2).max(my))
             }
-            Mark::Blur { l, t, r, b } | Mark::Pixel { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 (l.min(*r), t.min(*b), l.max(*r), t.max(*b))
             }
             Mark::Text { x, y, text, px, .. } => {
                 let (w, h) = crate::text::measure_px(text, *px);
                 (*x, *y, x + w as f32, y + h as f32)
             }
-            Mark::Callout { x, y, text, px, .. } => {
-                let (l, t, w, _, _) = callout_box(*x, *y, text, *px);
-                (*x, t, l + w, *y)
+            Mark::Callout { x, y, text, px, dx, dy, .. } => {
+                let (l, t, w, h, _) = callout_box(*x, *y, text, *px);
+                let (l, t) = (l + dx, t + dy);
+                (l.min(*x), t.min(*y), (l + w).max(*x), (t + h).max(*y))
+            }
+            Mark::Label { x, y, text, px, .. } => {
+                let (w, h, _) = label_size(text, *px);
+                (*x, *y, x + w, y + h)
             }
             Mark::Step { x, y, r, .. } => (x - r, y - r, x + r, y + r),
             Mark::Pen { pts, width, marker, .. } => {
@@ -358,10 +374,11 @@ impl Mark {
         match self {
             Mark::Arrow(a) => vec![(a.x1, a.y1), (a.x2, a.y2), a.mid()],
             Mark::Lens { l, t, r, b, sx, sy } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b), (*sx, *sy)],
-            Mark::Blur { l, t, r, b } | Mark::Pixel { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)]
             }
-            Mark::Text { .. } | Mark::Callout { .. } | Mark::Step { .. } | Mark::Pen { .. } => Vec::new(),
+            Mark::Callout { x, y, .. } => vec![(*x, *y)],
+            Mark::Text { .. } | Mark::Label { .. } | Mark::Step { .. } | Mark::Pen { .. } => Vec::new(),
         }
     }
 
@@ -373,7 +390,7 @@ impl Mark {
                 a.y1 += dy;
                 a.y2 += dy;
             }
-            Mark::Blur { l, t, r, b } | Mark::Pixel { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 *l += dx;
                 *r += dx;
                 *t += dy;
@@ -387,7 +404,7 @@ impl Mark {
                 *sx += dx;
                 *sy += dy;
             }
-            Mark::Text { x, y, .. } | Mark::Callout { x, y, .. } | Mark::Step { x, y, .. } => {
+            Mark::Text { x, y, .. } | Mark::Callout { x, y, .. } | Mark::Label { x, y, .. } | Mark::Step { x, y, .. } => {
                 *x += dx;
                 *y += dy;
             }
@@ -423,7 +440,7 @@ impl Mark {
                 *sx = x;
                 *sy = y;
             }
-            Mark::Blur { l, t, r, b } | Mark::Pixel { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 if i.is_multiple_of(2) {
                     *l = x;
                 } else {
@@ -435,19 +452,30 @@ impl Mark {
                     *b = y;
                 }
             }
-            Mark::Text { .. } | Mark::Callout { .. } | Mark::Step { .. } | Mark::Pen { .. } => {}
+            Mark::Callout { x: tx, y: ty, dx, dy, .. } => {
+                // (the tail's tip goes there; the bubble stays where it is)
+                *dx += *tx - x;
+                *dy += *ty - y;
+                (*tx, *ty) = (x, y);
+            }
+            Mark::Text { .. } | Mark::Label { .. } | Mark::Step { .. } | Mark::Pen { .. } => {}
         }
     }
 
-    /// Whether the colour and the size mean anything for this mark.
+    /// Whether the colour means anything for this mark.
     pub fn styled(&self) -> bool {
         !matches!(self, Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. })
+    }
+
+    /// Whether the size means anything for it (for a blur and for pixels: how strong).
+    pub fn sized(&self) -> bool {
+        !matches!(self, Mark::Spot { .. } | Mark::Lens { .. })
     }
 
     pub fn set_color(&mut self, c: u32) {
         match self {
             Mark::Arrow(a) => a.color = c,
-            Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => *color = c,
+            Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Label { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => *color = c,
             Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
         }
     }
@@ -457,9 +485,62 @@ impl Mark {
         match self {
             Mark::Arrow(a) => a.width = size * scale,
             Mark::Rect { width, .. } | Mark::Shape { width, .. } | Mark::Pen { width, .. } => *width = size * scale,
-            Mark::Text { px, .. } | Mark::Callout { px, .. } => *px = text_px(size, scale),
+            Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => *px = text_px(size, scale),
             Mark::Step { r, .. } => *r = step_r(size, scale),
-            Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
+            Mark::Blur { k, .. } | Mark::Pixel { k, .. } => *k = strength(size, scale),
+            Mark::Spot { .. } | Mark::Lens { .. } => {}
+        }
+    }
+}
+
+/// How strong a blur (or how large the squares) for a size setting (1 to 30): 1 at the usual
+/// setting of 5.
+pub fn strength(size: f32, scale: f32) -> f32 {
+    size * scale / 5.0
+}
+
+/// Blurs what is in the box, `radius` pixels wide (three passes of a plain average, which
+/// together come close to a soft blur).
+fn blur_box(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, radius: f32) {
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let (l, t, r, b) = ((l.round() as i32).clamp(0, pw), (t.round() as i32).clamp(0, ph), (r.round() as i32).clamp(0, pw), (b.round() as i32).clamp(0, ph));
+    let (w, h) = (r - l, b - t);
+    if w < 2 || h < 2 {
+        return;
+    }
+    let rad = (radius.round() as i32).clamp(1, 80);
+    let n = (2 * rad + 1) as u32;
+    let data = pm.data_mut();
+    let mut a = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let (i, o) = ((((t + y) * pw + l + x) * 4) as usize, ((y * w + x) * 3) as usize);
+            a[o..o + 3].copy_from_slice(&data[i..i + 3]);
+        }
+    }
+    let mut c = vec![0u8; a.len()];
+    for _ in 0..3 {
+        // (along the rows from a to c, then along the columns from c back to a)
+        for (src, dst, len, lines, step, line) in [(&a as *const Vec<u8>, &mut c as *mut Vec<u8>, w, h, 3, w * 3), (&c as *const Vec<u8>, &mut a as *mut Vec<u8>, h, w, w * 3, 3)] {
+            // SAFETY: the two buffers are different vectors of the same length; each pass
+            // reads only from one and writes only to the other.
+            let (src, dst) = unsafe { (&*src, &mut *dst) };
+            for j in 0..lines {
+                for ch in 0..3 {
+                    let at = |i: i32| src[(j * line + i.clamp(0, len - 1) * step + ch) as usize] as u32;
+                    let mut sum: u32 = (-rad..=rad).map(at).sum();
+                    for i in 0..len {
+                        dst[(j * line + i * step + ch) as usize] = (sum / n) as u8;
+                        sum = sum + at(i + rad + 1) - at(i - rad);
+                    }
+                }
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let (i, o) = ((((t + y) * pw + l + x) * 4) as usize, ((y * w + x) * 3) as usize);
+            data[i..i + 3].copy_from_slice(&a[o..o + 3]);
         }
     }
 }
@@ -499,14 +580,14 @@ pub fn draw_spots(pm: &mut PixmapMut, marks: &[Mark], area: (f32, f32, f32, f32)
     }
 }
 
-/// Turns the box into large squares, each the average of what was in it.
-fn pixelate(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32) {
+/// Turns the box into squares of `cell` pixels, each the average of what was in it.
+fn pixelate(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, cell: f32) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let (l, t, r, b) = ((l.round() as i32).clamp(0, w), (t.round() as i32).clamp(0, h), (r.round() as i32).clamp(0, w), (b.round() as i32).clamp(0, h));
     if r - l < 2 || b - t < 2 {
         return;
     }
-    let cell = ((r - l).min(b - t) / 7).clamp(7, 18);
+    let cell = (cell.round() as i32).clamp(3, 80);
     let data = pm.data_mut();
     let mut y = t;
     while y < b {
@@ -609,9 +690,9 @@ pub fn draw_mark_pop(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32) {
     let thin = 0.7 + 0.3 * pop;
     match m {
         Mark::Arrow(a) => draw_arrow_pop(pm, a, ox, oy, pop),
-        Mark::Pixel { .. } => {
+        Mark::Pixel { k, .. } => {
             let (l, t, r, b) = m.bbox();
-            pixelate(pm, l - ox, t - oy, r - ox, b - oy)
+            pixelate(pm, l - ox, t - oy, r - ox, b - oy, k * 10.0)
         }
         Mark::Spot { .. } => {}
         Mark::Lens { l, t, r, b, sx, sy } => {
@@ -635,28 +716,44 @@ pub fn draw_mark_pop(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32) {
                 pm.stroke_path(&p, &paint(*color, if *marker { 105 } else { 255 }), &stroke, Transform::identity(), None);
             }
         }
-        Mark::Callout { x, y, text, color, px } => {
+        Mark::Callout { x, y, text, color, px, dx, dy } => {
             let (l, t, w, h, pad) = callout_box(*x, *y, text, *px);
-            let (l, t, tipx, tipy) = (l - ox, t - oy, x - ox, y - oy);
-            let mut pb = PathBuilder::new();
+            let (l, t, tipx, tipy) = (l + dx - ox, t + dy - oy, x - ox, y - oy);
             if let Some(p) = rrect(l, t, w, h, (px * 0.45).min(h / 2.0)) {
-                pb.push_path(&p);
-            }
-            let base = (px * 0.5).min(w * 0.2);
-            pb.move_to(tipx, tipy);
-            pb.line_to(l + base, t + h - 1.0);
-            pb.line_to(l + base + (px * 0.8).min(w * 0.45), t + h - 1.0);
-            pb.close();
-            if let Some(p) = pb.finish() {
                 pm.fill_path(&p, &paint(*color, 255), FillRule::Winding, Transform::identity(), None);
+            }
+            // The tail: from its tip to the part of the bubble nearest to it.
+            let hb = (px * 0.4).min(w * 0.3).min(h * 0.45);
+            let within = |v: f32, a: f32, b: f32| v.max(a).min(b.max(a));
+            let (bx, by) = (within(tipx, l + hb + 2.0, l + w - hb - 2.0), within(tipy, t + hb, t + h - hb));
+            let (vx, vy) = (tipx - bx, tipy - by);
+            let len = vx.hypot(vy);
+            if len > 1.0 {
+                let (nx, ny) = (-vy / len * hb, vx / len * hb);
+                let mut pb = PathBuilder::new();
+                pb.move_to(tipx, tipy);
+                pb.line_to(bx + nx, by + ny);
+                pb.line_to(bx - nx, by - ny);
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    pm.fill_path(&p, &paint(*color, 255), FillRule::Winding, Transform::identity(), None);
+                }
             }
             let (pw, ph) = (pm.width() as i32, pm.height() as i32);
             let th = crate::text::measure_px(if text.is_empty() { "Ag" } else { text }, *px).1 as f32;
             crate::text::draw_px(pm.data_mut(), pw, ph, (l + pad).round() as i32, (t + (h - th) / 2.0).round() as i32, text, *px, on_color(*color));
         }
-        Mark::Blur { .. } => {
+        Mark::Label { x, y, text, color, px } => {
+            let (w, h, pad) = label_size(text, *px);
+            let (l, t) = (x - ox, y - oy);
+            fill_rrect(pm, l, t, w, h, (px * 0.3).min(h / 2.0), *color, 255);
+            let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+            let th = crate::text::measure_px(if text.is_empty() { "Ag" } else { text }, *px).1 as f32;
+            crate::text::draw_px(pm.data_mut(), pw, ph, (l + pad).round() as i32, (t + (h - th) / 2.0).round() as i32, text, *px, on_color(*color));
+        }
+        Mark::Blur { k, .. } => {
             let (l, t, r, b) = m.bbox();
-            crate::glass::blur_rect(pm, l - ox, t - oy, r - l, b - t)
+            blur_box(pm, l - ox, t - oy, r - ox, b - oy, k * 6.0)
         }
         Mark::Rect { color, width, .. } => {
             // A plain outline with square corners, centred on the dragged edge.
@@ -861,6 +958,8 @@ pub enum Icon {
     Pixel,
     Spot,
     Lens,
+    /// Text on a plate.
+    Label,
     /// Lines of text inside the corners of a frame: reads the text in the selection.
     Ocr,
 }
@@ -1078,6 +1177,15 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.line_to(3.0, 5.5);
             pb.cubic_to(3.0, 4.7, 3.7, 4.0, 4.5, 4.0);
             pb.close();
+        }
+        Icon::Label => {
+            if let Some(p) = rrect(2.5, 5.0, 15.0, 10.0, 2.5) {
+                pb.push_path(&p);
+            }
+            pb.move_to(7.5, 8.0);
+            pb.line_to(12.5, 8.0);
+            pb.move_to(10.0, 8.0);
+            pb.line_to(10.0, 12.5);
         }
         Icon::Pixel => {
             for (x, y) in [(4.0, 4.0), (11.0, 4.0), (4.0, 11.0), (11.0, 11.0)] {

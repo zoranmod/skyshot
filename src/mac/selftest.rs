@@ -128,7 +128,7 @@ fn overlay(path: &str, sc: f32) {
         ov.marks.push(Mark::Arrow(Arrow::new((s.l + u(60.0)) as f32, y, (s.l + u(360.0) + i as i32 * u(40.0)) as f32, y + 30.0 * sc, *c, [3.0, 5.0, 8.0][i % 3] * sc)));
     }
     ov.selected = Some(2);
-    ov.marks.push(Mark::Blur { l: (s.l + u(40.0)) as f32, t: (s.b - u(130.0)) as f32, r: (s.l + u(400.0)) as f32, b: (s.b - u(30.0)) as f32 });
+    ov.marks.push(Mark::Blur { l: (s.l + u(40.0)) as f32, t: (s.b - u(130.0)) as f32, r: (s.l + u(400.0)) as f32, b: (s.b - u(30.0)) as f32, k: sc });
     ov.marks.push(Mark::Text { x: (s.l + u(430.0)) as f32, y: (s.b - u(120.0)) as f32, text: "Text on the picture".to_string(), color: 0xffcc00, px: text_px(5.0, sc) });
     ov.marks.push(Mark::Step { x: (s.r - u(60.0)) as f32, y: (s.t + u(60.0)) as f32, n: 1, color: 0x0a84ff, r: step_r(5.0, sc) });
     if let Some(bar) = ov.layout() {

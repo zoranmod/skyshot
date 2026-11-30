@@ -30,6 +30,39 @@ fn chrome_key(lw: i32, lh: i32, s: f32, bd: Option<&Pixmap>) -> (i32, i32, u32, 
     (lw, lh, s.to_bits(), theme(), behind)
 }
 
+/// What moves in the list: the highlight that follows the mouse (and the arrow keys) from
+/// row to row (where it is, how much it shows), and since when the window is open (its rows
+/// arrive one after the other).
+struct Motion {
+    y: crate::ui::anim::Glide,
+    on: crate::ui::anim::Glide,
+    opened: std::time::Instant,
+}
+
+thread_local! {
+    static MOTION: std::cell::RefCell<Option<Motion>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How long the rows take to arrive, the last of them included.
+const ARRIVE: f32 = 0.45;
+
+/// The window was just opened: it calls this, and then draws again for as long as
+/// `animating` says so. Without the call nothing in the list moves.
+pub fn opened() {
+    use crate::ui::anim::Glide;
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), on: Glide::at(0.0), opened: std::time::Instant::now() }));
+}
+
+/// The window was closed.
+pub fn closed() {
+    MOTION.with(|m| *m.borrow_mut() = None);
+}
+
+/// True while something in the list is moving: its window draws it again for every frame.
+pub fn animating() -> bool {
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.on.busy() || m.opened.elapsed().as_secs_f32() < ARRIVE).unwrap_or(false))
+}
+
 /// A picture entry's thumbnail, ready to draw (read once, then kept).
 fn thumb(e: &Entry) -> Option<Pixmap> {
     THUMBS.with(|t| {
@@ -209,17 +242,44 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let t = "Text and screenshots you copy show here";
             labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + CARD_H / 2.0 + 20.0, Font::Small, muted()));
         }
-        for (item, [x, y, w, h]) in items(v) {
+        // The row under the mouse (or the one the arrow keys chose): a highlight that glides
+        // from row to row. And since when the window is open, while its rows still arrive.
+        let rows: Vec<(Item, [f32; 4])> = items(v).into_iter().filter(|(it, _)| matches!(it, Item::Row(_))).collect();
+        let lit_row = rows.iter().find(|(it, _)| match it {
+            Item::Row(i) => v.hover == Some(*it) || v.hover == Some(Item::RowPin(*i)) || (v.hover.is_none() && v.selected == *i && !v.pinned),
+            _ => false,
+        });
+        let target = lit_row.map(|(_, r)| r[1]);
+        let (lit, since) = MOTION.with(|m| match m.borrow_mut().as_mut() {
+            Some(mo) if !crate::ui::anim::reduced() => {
+                match target {
+                    Some(y) => {
+                        if mo.on.val() <= 0.0 {
+                            mo.y = crate::ui::anim::Glide::at(y);
+                        }
+                        mo.y.go(y, 0.11, true);
+                        mo.on.go(1.0, 0.09, true);
+                    }
+                    None => mo.on.go(0.0, 0.12, true),
+                }
+                let t = mo.opened.elapsed().as_secs_f32();
+                (Some((mo.y.val(), mo.on.val())), (t < ARRIVE).then_some(t))
+            }
+            _ => (target.map(|y| (y, 1.0)), None),
+        });
+        if let (Some((y, on)), Some((_, [x, _, w, h]))) = (lit.filter(|l| l.1 > 0.01), rows.first()) {
+            fill_rrect(&mut pm, u(*x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, layer(), (la(20) as f32 * on) as u8);
+        }
+        for (item, [x, y, w, h]) in rows.iter().copied() {
             let Item::Row(i) = item else { continue };
             let e = &v.entries[i];
             let k = i - v.scroll;
+            // (each row a moment after the one above it, rising into its place)
+            let y = y + since.map(|t| (1.0 - crate::ui::anim::ease_out((t - k as f32 * 0.025) / 0.2)) * 8.0).unwrap_or(0.0);
             if k > 0 {
                 fill_rect(&mut pm, u(P + 12.0), u(y).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(14));
             }
             let on_row = v.hover == Some(item) || v.hover == Some(Item::RowPin(i));
-            if on_row || (v.hover.is_none() && v.selected == i && !v.pinned) {
-                fill_rrect(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, layer(), la(20));
-            }
             // Just pasted or copied: the row lights up and says so, and both fade.
             let flash = v.flash.filter(|(row, _, _)| *row == i).map(|(_, p, pasted)| (1.0 - p.clamp(0.0, 1.0), pasted));
             if let Some((a, _)) = flash {

@@ -85,6 +85,8 @@ impl Win {
         self.view.flash = self.flash.as_ref().and_then(|(id, p, pasted)| self.view.entries.iter().position(|e| e.id() == *id).map(|row| (row, *p, *pasted)));
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
+        // (the highlight gliding from row to row, the rows arriving)
+        moving |= crate::ui::history::animating();
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         let opacity = IDLE + (1.0 - IDLE) * anim::ease_out(self.solid);
         self.layer.present(self.hwnd, self.x, self.y + dy, (a as f32 * opacity) as u8);
@@ -185,6 +187,7 @@ fn open_at(at: Option<(i32, i32)>) {
         let hwnd = CreateWindowExW(ex, class.as_ptr(), wide("Clipboard history").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned, flash: None };
+        crate::ui::history::opened();
         let mut w = Win {
             hwnd,
             layer,
@@ -226,6 +229,7 @@ fn close(back: bool) -> bool {
             KillTimer(w.hwnd, T_LOOK);
             KillTimer(w.hwnd, T_FRAME);
             DestroyWindow(w.hwnd);
+            crate::ui::history::closed();
             if back && !w.view.pinned && !w.before.is_null() && IsWindow(w.before) != 0 {
                 SetForegroundWindow(w.before);
             }
