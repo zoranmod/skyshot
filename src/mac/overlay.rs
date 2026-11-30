@@ -875,6 +875,14 @@ pub fn test_tools(dir: &std::path::Path) {
                     drag(h, a, b);
                 }
                 k += 1;
+                // (an ellipse is taken hold of on its own line, not in the middle of its box)
+                if t == Tool::Shape && v == 1 {
+                    if let Some(Mark::Shape { l, t: top, r, b, .. }) = h.ov.marks.last().cloned() {
+                        let n = h.ov.marks.len() - 1;
+                        let (my, mx) = (((top + b) / 2.0) as i32, ((l + r) / 2.0) as i32);
+                        super::log(&format!("tools test: the ellipse taken on its line: {}; in its middle: {}", h.ov.mark_at(l as i32 + 2, my) == Some(n), h.ov.mark_at(mx, my) == Some(n)));
+                    }
+                }
                 let i = t.idx();
                 super::log(&format!("tools test: {} {v} ({}): chosen {}, remembered {}, marks {before} -> {}", t.name(), t.var(v).1, h.ov.vars[i], config::get().vars[i], h.ov.marks.len()));
             }
