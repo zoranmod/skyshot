@@ -665,6 +665,39 @@ pub fn test_nothing_read() {
     ocr_wait();
 }
 
+/// Opens the overlay from a click on the menu bar icon at `at` (points): a plain click on that
+/// spot again closes it (`Overlay::opened_at`).
+pub fn open_from_icon(at: (f64, f64)) {
+    open(false);
+    OV.with(|o| {
+        if let Ok(mut g) = o.try_borrow_mut() {
+            if let Some(h) = g.as_mut() {
+                let k = h.screen.scale;
+                h.ov.opened_at = Some((((at.0 - h.screen.x) * k).round() as i32, ((at.1 - h.screen.y) * k).round() as i32));
+            }
+        }
+    });
+}
+
+/// For the tests: opened from the icon at `at`, then a plain click `off` pixels to the right
+/// of that spot; says whether the overlay closed.
+pub fn test_icon_click(at: (f64, f64), off: i32) -> bool {
+    open_from_icon(at);
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        let Some((x, y)) = h.ov.opened_at else { return Action::None };
+        h.ov.lbutton_down(x + off, y);
+        h.ov.lbutton_up(x + off, y)
+    });
+    perform(act);
+    let closed = !is_open();
+    if !closed {
+        close();
+    }
+    closed
+}
+
 /// For the tests: whether words read are shown on the picture.
 pub fn test_words() -> usize {
     OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.words.as_ref().map(|(w, _)| w.list.len())).unwrap_or(0))
