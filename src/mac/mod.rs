@@ -983,6 +983,15 @@ fn tests(args: &[String]) {
                 later(4.0, || log(&format!("loupe test: C asked to copy the colour: {}; overlay open {}", overlay::test_copy_colour(), overlay::is_open())));
             }
         }
+        // `SKYSHOT_SHAPES_TEST=folder`: each shape picked from the rectangle's row and drawn
+        // (see overlay::test_shapes), then the overlay closed.
+        if let Some(dir) = test_env("SKYSHOT_SHAPES_TEST") {
+            later(1.0, move || {
+                overlay::open(false);
+                overlay::test_shapes(std::path::Path::new(&dir));
+            });
+            later(4.0, overlay::test_close);
+        }
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {
             later(1.0, pin::test_drive);
