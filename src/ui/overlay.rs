@@ -2263,6 +2263,8 @@ impl Overlay {
                         }
                     }
                 }
+                // (no tooltip for a button whose own menu is open: it would lie over the menu)
+                let hover = hover.filter(|b| !(*b == Btn::Shapes && self.shapes) && !(*b == Btn::Palette && self.palette));
                 if let Some(b) = self.warned.or(hover) {
                     let txt = if self.warned == Some(b) {
                         "Marks are not kept in this. Click again to go on without them".to_string()
