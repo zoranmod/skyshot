@@ -117,6 +117,8 @@ fn close() {
         if w.view.page == Page::Code {
             sync::close_pairing();
         }
+        // (a joining still on its way does not join behind a closed window)
+        sync::cancel_join();
         if !sync::view().in_group {
             sync::stop();
         }

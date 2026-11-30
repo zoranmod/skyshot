@@ -109,12 +109,25 @@ static ANNOUNCE_NOW: AtomicBool = AtomicBool::new(false);
 static INCOMING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Copied text waiting to go out (sending never holds up the caller: a slow computer cannot
 /// stop the clipboard or the window).
-static OUTBOX: OnceLock<std::sync::mpsc::SyncSender<Out>> = OnceLock::new();
+static OUTBOX: OnceLock<std::sync::mpsc::SyncSender<(u64, Out)>> = OnceLock::new();
 
 /// What waits to go out.
 enum Out {
     Text(String),
     Picture(Vec<u8>),
+}
+
+/// Counts every change of group (made, joined, left). What waits to be sent carries the count
+/// it was copied under and is dropped when the group has changed since; an unfinished joining
+/// carries it too and does not replace a group made meanwhile.
+static GROUP_GEN: AtomicU64 = AtomicU64::new(0);
+/// Counts the joinings called off (`cancel_join`): one that is still on its way gives up.
+static JOIN_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Calls off a joining that is under way (the window it was started from was closed, or the
+/// user went back): it does not join after all.
+pub fn cancel_join() {
+    JOIN_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Puts a screenshot that arrived on this computer's clipboard (given by the system, as for
@@ -342,11 +355,11 @@ pub fn start() -> bool {
     std::thread::spawn(move || listener(tcp, gen));
     std::thread::spawn(move || pinger(gen));
     if OUTBOX.get().is_none() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Out>(8);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Out)>(8);
         if OUTBOX.set(tx).is_ok() {
             std::thread::spawn(move || {
-                for o in rx {
-                    deliver_out(o);
+                for (group, o) in rx {
+                    deliver_out(group, o);
                 }
             });
         }
@@ -399,6 +412,8 @@ pub fn create_group() -> bool {
         return false;
     }
     i.group = Some(g);
+    GROUP_GEN.fetch_add(1, Ordering::SeqCst);
+    JOIN_GEN.fetch_add(1, Ordering::SeqCst);
     persist(&i);
     log("made a new group");
     true
@@ -431,6 +446,8 @@ pub fn leave() {
     forget_key();
     let mut i = lock();
     i.group = None;
+    GROUP_GEN.fetch_add(1, Ordering::SeqCst);
+    JOIN_GEN.fetch_add(1, Ordering::SeqCst);
     i.pairing = None;
     i.peers.clear();
     i.note = "Left the group".into();
@@ -490,6 +507,8 @@ fn heard(b: &[u8], from: SocketAddr, gen: u64) -> Option<SocketAddr> {
     i.joinable.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(15));
     if a.pairing && i.group.is_none() && i.joinable.len() < 32 {
         i.joinable.insert(a.id, (addr, Instant::now()));
+    } else if !a.pairing {
+        i.joinable.remove(&a.id);
     }
     if !a.member {
         // A newcomer is answered directly; a computer that has Add device open itself (of
@@ -609,6 +628,19 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     let (send, recv) = if me < them { (up, down) } else { (down, up) };
 
     let conn = Arc::new(Mutex::new(Conn { stream: s.try_clone().map_err(e)?, sealer: Sealer::new(&send) }));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true });
+
+    // The other side's Hello, sealed with this connection's own keys, has to come first, soon
+    // and small. Only a computer that holds the group's key now can make it: a greeting heard
+    // earlier and played again cannot. Until it has come, this connection takes no member's
+    // place, and is given neither the time nor the room of a connected one.
+    let mut opener = Sealer::new(&recv);
+    let first = read_frame_by(&mut s, SMALL_FRAME, deadline).map_err(e)?;
+    let plain = opener.open(&first).ok_or("a frame that was not sealed with the group's key")?;
+    let Some(Msg::Hello { name: their_name, version, pictures }) = decode(&plain) else {
+        return Err("did not start with Hello".into());
+    };
     {
         let mut i = lock();
         // (left the group, or joined another, while this was being agreed: it does not count)
@@ -624,15 +656,18 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         i.conns.insert(them, conn.clone());
         let p = i.peers.entry(them).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false });
         p.addr = s.peer_addr().ok().map(|a| if initiator { a } else { SocketAddr::new(a.ip(), p.addr.map(|x| x.port()).unwrap_or(PORT)) });
+        p.connected = true;
+        p.pictures = pictures;
+        if !their_name.is_empty() {
+            p.name = their_name.clone();
+        }
+        // (written while the state is held: two connections cannot write over each other, and
+        // an older list cannot replace a newer one)
+        save(snapshot(&i));
     }
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true });
+    log(&format!("connected to {} ({their_name}, Skyshot {version})", hex(&them)));
 
     let _ = s.set_read_timeout(Some(DEAD_AFTER));
-    let mut opener = Sealer::new(&recv);
-    // (the first sealed frame has to be the other side's Hello, by the keys of this
-    // connection: only then is it connected, and only then does copied text go to it)
-    let mut hello_seen = false;
     let end = loop {
         if !alive(gen) {
             break "stopped".to_string();
@@ -645,30 +680,9 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
             break "left the group".into();
         }
         let Some(plain) = opener.open(&frame) else { break "a frame that was not sealed with the group's key".into() };
-        let msg = decode(&plain);
-        if !hello_seen && !matches!(msg, Some(Msg::Hello { .. })) {
-            break "did not start with Hello".into();
-        }
-        match msg {
-            Some(Msg::Hello { name, version, pictures }) => {
-                if hello_seen {
-                    continue;
-                }
-                hello_seen = true;
-                let stored = {
-                    let mut i = lock();
-                    if let Some(p) = i.peers.get_mut(&them) {
-                        p.connected = true;
-                        p.pictures = pictures;
-                        if !name.is_empty() {
-                            p.name = name.clone();
-                        }
-                    }
-                    snapshot(&i)
-                };
-                save(stored);
-                log(&format!("connected to {} ({name}, Skyshot {version})", hex(&them)));
-            }
+        match decode(&plain) {
+            // (a second Hello says nothing new)
+            Some(Msg::Hello { .. }) => {}
             Some(Msg::Clip { text }) => received(text, &them),
             Some(Msg::Picture { png }) => received_picture(png, &them),
             Some(Msg::Ping) | None => {}
@@ -767,7 +781,7 @@ pub fn send_text(text: &str) -> bool {
         }
     }
     match OUTBOX.get() {
-        Some(tx) => tx.try_send(Out::Text(t)).is_ok(),
+        Some(tx) => tx.try_send((GROUP_GEN.load(Ordering::SeqCst), Out::Text(t))).is_ok(),
         None => false,
     }
 }
@@ -787,7 +801,7 @@ pub fn send_picture(png: Vec<u8>) -> bool {
         }
     }
     match OUTBOX.get() {
-        Some(tx) => tx.try_send(Out::Picture(png)).is_ok(),
+        Some(tx) => tx.try_send((GROUP_GEN.load(Ordering::SeqCst), Out::Picture(png))).is_ok(),
         None => false,
     }
 }
@@ -837,8 +851,14 @@ fn received_picture(png: Vec<u8>, from: &Id) {
 
 /// (the sending thread) What waits goes to every computer that is connected (screenshots only
 /// to those that take them).
-fn deliver_out(o: Out) {
+fn deliver_out(group: u64, o: Out) {
     let pictures = matches!(o, Out::Picture(_));
+    // (it waited: the group may have changed since, or that kind of sharing been switched off)
+    let wanted = if pictures { TAKE_PICTURES.load(Ordering::SeqCst) } else { TAKE_TEXT.load(Ordering::SeqCst) };
+    if group != GROUP_GEN.load(Ordering::SeqCst) || !wanted {
+        log("something that waited to be sent is dropped (the group or the sharing changed)");
+        return;
+    }
     let conns: Vec<Arc<Mutex<Conn>>> = {
         let i = lock();
         i.conns.iter().filter(|(id, _)| i.peers.get(*id).map(|p| p.connected && (p.pictures || !pictures)).unwrap_or(false)).map(|(_, c)| c.clone()).collect()
@@ -930,6 +950,7 @@ pub fn join(code: &str) -> Result<String, String> {
         return Err("This computer is already in a group".into());
     }
     start();
+    let (joining, group) = (JOIN_GEN.load(Ordering::SeqCst), GROUP_GEN.load(Ordering::SeqCst));
     // Wait a little for an announcement from a computer with "Add device" open.
     let t0 = Instant::now();
     let mut found = Vec::new();
@@ -944,9 +965,14 @@ pub fn join(code: &str) -> Result<String, String> {
     if found.is_empty() {
         return Err("No computer with \"Add device\" open was found on this network".into());
     }
+    // The code is good for one try on the computer that shows it. With more than one computer
+    // offering, it is not guessed which one was meant: the try would be spent on the wrong one.
+    if found.len() > 1 {
+        return Err("More than one computer has \"Add device\" open. Close it on the others and try again".into());
+    }
     let mut last = String::new();
     for (_, addr) in found {
-        match pair_ask(addr, &code) {
+        match pair_ask(addr, &code, joining, group) {
             Ok(name) => {
                 note(&format!("Joined through {name}"));
                 return Ok(name);
@@ -960,7 +986,7 @@ pub fn join(code: &str) -> Result<String, String> {
     Err(last)
 }
 
-fn pair_ask(addr: SocketAddr, code: &str) -> Result<String, String> {
+fn pair_ask(addr: SocketAddr, code: &str, joining: u64, group: u64) -> Result<String, String> {
     let e = |x: std::io::Error| x.to_string();
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(e)?;
     s.set_read_timeout(Some(Duration::from_secs(10))).map_err(e)?;
@@ -984,11 +1010,18 @@ fn pair_ask(addr: SocketAddr, code: &str) -> Result<String, String> {
     let g = Group { id: p[..8].try_into().unwrap(), key: p[8..40].try_into().unwrap() };
     let member: Id = p[40..56].try_into().unwrap();
     let name = String::from_utf8_lossy(&p[56..]).chars().take(64).collect::<String>();
+    // Called off meanwhile, or a group was made or left meanwhile: this joining no longer
+    // counts, and nothing of it is kept. (Looked at while the state is held, so that it cannot
+    // change between the look and the joining.)
+    let mut i = lock();
+    if JOIN_GEN.load(Ordering::SeqCst) != joining || GROUP_GEN.load(Ordering::SeqCst) != group || i.group.is_some() {
+        return Err("Joining was called off".into());
+    }
     if !save_key(&g.key) {
         return Err("The group's key could not be stored".into());
     }
-    let mut i = lock();
     i.group = Some(g);
+    GROUP_GEN.fetch_add(1, Ordering::SeqCst);
     i.joinable.clear();
     i.peers.insert(member, Peer { name: name.clone(), addr: Some(addr), connected: false, connecting: false, first_seen: None, pictures: false });
     persist(&i);

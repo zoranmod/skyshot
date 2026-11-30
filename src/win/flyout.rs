@@ -282,8 +282,18 @@ pub fn click(item: Item) {
                 close();
                 let title = if i == 0 { "Folder for screenshots" } else { "Folder for recordings" };
                 if let Some(p) = output::pick_folder(title, &folder(i)) {
-                    let p = p.to_string_lossy().into_owned();
-                    config::update(|c| if i == 0 { c.shots_dir = p } else { c.videos_dir = p });
+                    // Not inside Skyshot's own folders: removing Skyshot removes those, and
+                    // the captures are promised to stay.
+                    let inside = |root: std::path::PathBuf| {
+                        let (a, b) = (p.to_string_lossy().to_lowercase(), root.to_string_lossy().to_lowercase());
+                        !b.is_empty() && (a == b || a.starts_with(&(b.trim_end_matches('\\').to_string() + "\\")))
+                    };
+                    if inside(super::setup::program_dir()) || inside(config::dir()) {
+                        crate::notify("Choose another folder", "That one belongs to Skyshot itself and goes when Skyshot is removed.");
+                    } else {
+                        let p = p.to_string_lossy().into_owned();
+                        config::update(|c| if i == 0 { c.shots_dir = p } else { c.videos_dir = p });
+                    }
                 }
             }
         }

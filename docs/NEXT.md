@@ -72,12 +72,36 @@ Popravljeno (Windows i zajednički kod):
 - 42 Windows: instalater radi samo s cijelim putanjama iz okruženja.
 - 23 i 31: stranica više ne tvrdi "same local network" ni "beyond reading"; kaže šta program radi.
 
-Nije još (traži pažljiviji rad na protokolu ili odluku): 08, 09, 10, 11, 35, 41 (dijeljenje:
-utrke i ponavljanje), 15 (ime `.saving`), 21 i 22 (instalater gasi druge kopije; deinstalacija i
-folderi unutar programa), 37 (granica veličine kod skrolanja), 40 (neuspjelo pisanje postavki).
+Druga grupa (dijeljenje i ostalo), isto na `macos`:
 
-Za Mac sesiju: 12, 20, 24, 26, 27, 32, 33, i Mac polovine od 18, 29, 38, 39. Zajednički kod
-javi prije nego što ga diraš.
+- 08 Veza zauzima mjesto člana tek kad stigne njegov zapečaćeni Hello (ključevima te veze), u
+  roku i u malom okviru; ponovljeni stari pozdrav više ne blokira pravog člana. Žica je ista:
+  isprobano nova kopija s objavljenom 1.6.0 u oba smjera.
+- 09 Kod se ne isprobava na više domaćina: ako ih više ima otvoren "Add device", pridruživanje
+  stane i kaže to; domaćin koji je zatvorio "Add device" odmah ispada iz liste.
+- 10 Pridruživanje se može otkazati (`sync::cancel_join`; Windows ga zove kad se zatvori prozor
+  Devices) i ne upisuje grupu ako je u međuvremenu grupa napravljena, napuštena ili otkazano.
+- 11 Ono što čeka u redu za slanje nosi broj grupe i odbacuje se ako se grupa promijenila ili je
+  ta vrsta dijeljenja u međuvremenu isključena.
+- 35 Lista računara se piše dok se stanje drži, pa dvije veze ne mogu pisati jedna preko druge.
+- 37 Windows: skrolanje staje dok sljedeća traka i donji rub još staju u granicu.
+- 22 Windows: za folder snimaka se ne može izabrati Skyshotov vlastiti folder (program ili
+  postavke), jer se oni brišu pri uklanjanju.
+
+Nije popravljeno, s razlogom:
+
+- 41 Ponovljena objava može promijeniti zapamćenu adresu člana: pogrešan pokušaj spajanja, bez
+  pristupa sadržaju (veza i dalje traži ključ grupe). Ostavljeno.
+- 15 Ime `.saving` dok je dijalog otvoren je predvidivo: ostavljeno (privremeni fajl kopije sada
+  ima vlastito ime).
+- 21 Instalater gasi svaki `skyshot.exe`, i prenosivu kopiju koja možda snima. Promjena je u
+  najosjetljivijem dijelu ažuriranja i traži probu s pravim instalacijama: čeka Zoranovu odluku.
+- 40 Neuspjelo pisanje postavki se ne prijavljuje: traži da svaka izmjena postavki vraća uspjeh;
+  ostavljeno za kasnije.
+
+Za Mac sesiju: 12, 20, 24, 26, 27, 32, 33, Mac polovine od 18, 29, 38, 39, i `sync::cancel_join()`
+kad se zatvori prozor Devices ili ode nazad s pridruživanja. Zajednički kod javi prije nego
+što ga diraš.
 
 Niski (30) i napomene (2): još nisu pregledani.
 

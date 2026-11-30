@@ -245,7 +245,8 @@ fn run(l: i32, t: i32, w: i32, h: i32, scale: f32) -> Option<Image> {
             STOPPED.store(true, Ordering::SeqCst);
             break;
         }
-        if out.len() / row >= max_rows {
+        // (room is kept for one more strip and the bottom edge: the limit is the whole picture's)
+        if out.len() / row + hu >= max_rows {
             log("scroll: stopped at the height limit");
             CUT.store(true, Ordering::SeqCst);
             break;
