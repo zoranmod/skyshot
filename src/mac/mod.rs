@@ -523,6 +523,7 @@ fn hotkey(id: u32) {
     flyout::close();
     match id {
         4 => history::toggle(),
+        5 => overlay::open_text(),
         1 => overlay::open(false),
         3 => overlay::open(true),
         2 if !overlay::is_open() => full_save(),
@@ -541,7 +542,7 @@ extern "C" fn hotkey_handler(_next: Ref, event: Ref, _user: *mut c_void) -> i32 
     0
 }
 
-/// (Re)registers the four global shortcuts from the settings. False when one is taken.
+/// (Re)registers the global shortcuts from the settings. False when one is taken.
 pub fn register_hotkeys() -> bool {
     unregister_hotkeys();
     let mut ok = true;

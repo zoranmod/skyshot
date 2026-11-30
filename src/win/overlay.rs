@@ -196,6 +196,13 @@ pub fn selftest(path: &str) {
     }
 }
 
+/// Opens the overlay to copy text: an area is chosen and the text in it is copied.
+pub fn open_text() {
+    crate::ui::overlay::TEXT_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(false);
+    crate::ui::overlay::TEXT_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn open(video: bool) {
     if is_open() || crate::rec::active() || crate::scroll::active() {
         return;
@@ -486,7 +493,7 @@ fn perform(hwnd: HWND, act: Action) {
                     crate::notify("No text found", "Nothing in the selection could be read as text.");
                 }
                 crate::ocr::Read::Unavailable => {
-                    crate::notify("Text cannot be read here", "Windows has no text recognition for your languages (Settings, Language).");
+                    crate::notify("Text cannot be read here", "Windows has no text recognition installed for your languages (Settings, Time & language, Language).");
                 }
             }
             return;

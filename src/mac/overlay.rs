@@ -48,6 +48,13 @@ pub fn grab_screen() -> Option<(Shot, Screen)> {
     Some((Shot { x: 0, y: 0, w, h, px }, Screen { scale: w as f64 / screen.w, ..screen }))
 }
 
+/// Opens the overlay to copy text: an area is chosen and the text in it is copied.
+pub fn open_text() {
+    crate::ui::overlay::TEXT_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(false);
+    crate::ui::overlay::TEXT_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn open(video: bool) {
     if is_open() || super::rec::active() || super::scroll::active() {
         return;

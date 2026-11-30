@@ -65,7 +65,7 @@ pub fn scale_at(x: i32, y: i32) -> f32 {
     }
 }
 
-/// (Re)registers the four global shortcuts from the settings. False when one is taken.
+/// (Re)registers the global shortcuts from the settings. False when one is taken.
 pub fn register_hotkeys() -> bool {
     unsafe {
         let hwnd = tray_hwnd();
@@ -80,7 +80,7 @@ pub fn register_hotkeys() -> bool {
 
 pub fn unregister_hotkeys() {
     unsafe {
-        for id in 1..=4 {
+        for id in 1..=5 {
             UnregisterHotKey(tray_hwnd(), id);
         }
     }
@@ -341,6 +341,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             flyout::close();
             match wp as i32 {
                 4 => open_history(),
+                5 => overlay::open_text(),
                 HK_REGION => overlay::open(false),
                 HK_VIDEO => overlay::open(true),
                 HK_FULL
@@ -585,7 +586,9 @@ pub fn run() {
         // `skyshot --shot`: one capture and exit, without the tray icon or hotkeys.
         // `skyshot --check-update`: one look for a newer version, by hand, and exit (for tests).
         let checking = args.len() == 2 && args[1] == "--check-update";
-        let oneshot = checking || (args.len() == 2 && args[1] == "--shot");
+        // `skyshot --shot-text`: as --shot, opened to copy text.
+        let text_shot = args.len() == 2 && args[1] == "--shot-text";
+        let oneshot = checking || text_shot || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
 
         if !oneshot {
@@ -616,7 +619,11 @@ pub fn run() {
             update::check(true);
             SetTimer(hwnd, 99, 200, None);
         } else if oneshot {
-            overlay::open(false);
+            if text_shot {
+                overlay::open_text();
+            } else {
+                overlay::open(false);
+            }
             if !overlay::is_open() {
                 return;
             }

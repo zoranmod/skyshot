@@ -11,6 +11,13 @@ Zoran je 30. 11. 2026. izabrao dvije sljedeće mogućnosti (vidi docs/FEATURES.m
 - **Tekst iz odabira (OCR)**: dugme na traci, Ctrl+T / ⌘T. Windows gotov, Mac nije
   (`ui::overlay::EXTRAS`). Naša slova (č ć ž š đ) na Windowsu traže da se u Windows doda
   prepoznavanje teksta za hrvatski ili bosanski; samo s engleskim izlaze bez kvačica.
+- **Copy text u meniju** (Zoran, 30. 11. 2026.): peta stavka panela sa svojom prečicom
+  (Ctrl+Shift+PrtSc; na Macu Option+Shift+T). Povučeš okvir oko teksta, pustiš miš, tekst je u
+  clipboardu, bez trake alata. Windows isproban u probnoj kopiji; Mac napisan s Windows strane,
+  nije isproban. Sljedeći korak ako zatreba: označavanje riječi kao u dokumentu.
+- Na Zoranov PC je 30. 11. 2026. dodat Windowsov bosanski čitač teksta (`dist\add-ocr-bs.cmd`,
+  uz njegovu potvrdu): naša slova se sada čitaju tačno. Na Macu Apple nema hr/bs čitač, pa dio
+  kvačica ispada (Zoran je to vidio); rješenja zasad nema.
 - **Zakačen screenshot**: dugme na traci, Ctrl+F / ⌘F; slika pluta iznad prozora, točkić je
   povećava, dupli klik zatvara. Windows gotov, Mac nije.
 - Sljedeću verziju (1.9.0) sesije NE instaliraju na Zoranove računare: kad izađe, Zoran je

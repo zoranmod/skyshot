@@ -242,9 +242,16 @@ pub enum Action {
     Scroll,
 }
 
+/// The next overlay is opened to copy text ("Copy text" in the panel, or its shortcut): the
+/// system sets this, opens its overlay as for a capture, and clears it again.
+pub static TEXT_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct Overlay {
     pub shot: Shot,
     pub scale: f32,
+    /// Opened to copy text: there is no toolbar, and as soon as an area is chosen (or moved,
+    /// or resized) the text in it is read and copied (`Action::Ocr`).
+    pub text: bool,
     /// Opened to record: the Record button is the main one and Enter starts recording.
     pub video: bool,
     pub sel: Option<R>,
@@ -365,6 +372,7 @@ impl Overlay {
         Overlay {
             shot,
             scale,
+            text: !video && TEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
             video,
             sel,
             drag: Drag::None,
@@ -448,12 +456,17 @@ impl Overlay {
         self.mouse = (x, y);
         self.moved(x, y);
         let picked = matches!(self.drag, Drag::New { .. });
+        let framed = matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. });
         self.up();
         self.refresh();
         // Opened to record: the recording starts as soon as the area is chosen.
         let mut a = std::mem::replace(&mut self.pending, Action::None);
         if a == Action::None && self.video && picked && self.sel.is_some() {
             a = Action::Record;
+        }
+        // Opened to copy text: the text is read as soon as the area is chosen or changed.
+        if a == Action::None && self.text && framed && self.sel.is_some() {
+            a = Action::Ocr;
         }
         self.gate(a)
     }
@@ -542,6 +555,8 @@ impl Overlay {
         } else if k == Key::Enter {
             if self.video {
                 Action::Record
+            } else if self.text {
+                Action::Ocr
             } else {
                 Action::Copy
             }
@@ -1346,6 +1361,10 @@ impl Overlay {
     /// Where the toolbar is going (see `layout`, which also glides it there).
     fn layout_target(&self) -> Option<Bar> {
         let sel = self.sel?;
+        // (opened to copy text: nothing to choose, so no toolbar)
+        if self.text {
+            return None;
+        }
         if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
         }
@@ -1436,7 +1455,7 @@ impl Overlay {
     /// The label with the selection's size (and the move sign), and where it sits: above the
     /// top-left corner, or just inside it at the top of the screen.
     pub fn label_rect(&self, s: R) -> (R, String) {
-        let txt = format!("{} × {}", s.w(), s.h());
+        let txt = if self.text { format!("Text in {} × {}", s.w(), s.h()) } else { format!("{} × {}", s.w(), s.h()) };
         let (tw, th) = text::measure(&txt, Font::Small, self.scale);
         let (pw, ph) = (tw + self.px(36.0), th + 2 * self.px(5.0));
         let mut y = s.t - ph - self.px(9.0);

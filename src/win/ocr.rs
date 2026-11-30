@@ -57,6 +57,10 @@ fn recognise(img: &Image) -> windows::core::Result<Read> {
     let max = OcrEngine::MaxImageDimension()?.max(1);
     // Small print reads far better at twice its size (text on a screen is small for a reader
     // made for scans); a picture too large for the reader is made smaller instead.
+    // Letters that touch the edge of the picture are misread: the picture gets a border, each
+    // side continued outwards.
+    let padded = pad(img, 12);
+    let img = &padded;
     let img2;
     let plain = crate::test_env("SKYSHOT_OCR_PLAIN").is_some();
     let img = if !plain && img.w.max(img.h) * 2 <= max && (img.w as u64) * (img.h as u64) <= 6_000_000 {
@@ -128,6 +132,22 @@ fn lines(mut words: Vec<(f32, f32, f32, f32, String)>) -> String {
         out.push(line);
     }
     out.join("\n")
+}
+
+/// The picture with `n` more pixels on every side, each the nearest pixel of the picture.
+fn pad(img: &Image, n: usize) -> Image {
+    let (w, h) = (img.w as usize, img.h as usize);
+    let (nw, nh) = (w + 2 * n, h + 2 * n);
+    let mut px = vec![255u8; nw * nh * 4];
+    for y in 0..nh {
+        let sy = y.saturating_sub(n).min(h - 1);
+        for x in 0..nw {
+            let sx = x.saturating_sub(n).min(w - 1);
+            let (o, i) = ((y * nw + x) * 4, (sy * w + sx) * 4);
+            px[o..o + 3].copy_from_slice(&img.px[i..i + 3]);
+        }
+    }
+    Image { w: nw as u32, h: nh as u32, px }
 }
 
 /// The picture at twice its size, smoothly (each new pixel between its neighbours).
