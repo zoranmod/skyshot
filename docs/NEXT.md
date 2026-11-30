@@ -134,6 +134,9 @@ Nije popravljeno, s razlogom:
   ostaje uvijek uključena, bez prekidača, i da čuva 50 unosa umjesto 25 (urađeno). Tražio je i
   da se istorije usklade kad se računari spoje, tekst i slike: urađeno u zajedničkom kodu
   (`Have`, `Past`, `PastPicture`; vidi docs/SYNC.md i FEATURES.md), isprobano probnim kopijama.
+  Uz to: ono što je obrisano s Clear all ne vraća se s drugih računara (pamti se kad je
+  obrisano). Zoran je odlučio i da se prekidač kursora na Macu popravi da radi (nalaz 44), ne
+  da se sakrije: to radi Mac sesija.
 - 70 Prenosiva kopija se ažurira instaliranjem: tako je zamišljeno; čeka Zorana ako želi drugačije.
 - 74 Porijeklo objavljenih datoteka: ide zajedno s 04 (potpisivanje).
 
