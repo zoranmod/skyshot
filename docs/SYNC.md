@@ -16,13 +16,24 @@ computers of a group is exactly this:
 
 - `Hello` (name, version, whether it takes screenshots), `Ping`,
 - `Clip`: copied text, up to 1 MB,
-- `Picture`: a screenshot copied with Skyshot (a PNG), up to 25 MB.
+- `Picture`: a screenshot copied with Skyshot (a PNG), up to 25 MB,
+- and, after 1.6.0 (owner's choice, 30 Nov 2026), the clipboard histories are brought up to
+  date when two computers connect: `Have` (sent once, after Hello: whether the sender takes
+  text and screenshots, and for each entry of its history whether it is a picture, its name
+  and when it was copied), then `Past` and `PastPicture` for what the other one lacks (when
+  it was copied, the name of the computer it was copied on, the text or the PNG). What comes
+  this way goes into the history at its own time and is not put on the clipboard. A name is
+  24 hex digits of the SHA-256 of the PNG, or of the text with LF line ends. Newest first;
+  when the other history is full, nothing older than its oldest entry; at most 150 MB of
+  pictures for one connection. A Skyshot that does not know `Have` (1.6.0 and older) lets it
+  be: nothing is brought up to date with it, and nothing else changes. "Clear all" stays each
+  computer's own: what was cleared on one can come back from another at the next connection.
 
-Not built, and not planned: sending saved files, PDFs or recordings; catching up on what was
-copied while a computer was away; images copied in other programs. Where a section below
-speaks of those, it is history. Each kind has its own switch ("Share copied text", "Share
-copied screenshots"); with a switch off, that kind is neither sent nor taken, nor kept in the
-history when it comes.
+Not built, and not planned: sending saved files, PDFs or recordings; images copied in other
+programs. Where a section below speaks of those, it is history. Each kind has its own switch
+("Share copied text", "Share copied screenshots"); with a switch off, that kind is neither
+sent nor taken, nor kept in the history when it comes, and the histories are not brought up
+to date for that kind.
 
 ## What the owner asked for
 

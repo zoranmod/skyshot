@@ -666,6 +666,13 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         save(snapshot(&i));
     }
     log(&format!("connected to {} ({their_name}, Skyshot {version})", hex(&them)));
+    // The clipboard histories are brought up to date with each other: each side says what it
+    // holds, and gets what it lacks (an older Skyshot does not know this message and lets it be).
+    let (takes_text, takes_pictures) = (TAKE_TEXT.load(Ordering::SeqCst), TAKE_PICTURES.load(Ordering::SeqCst));
+    if takes_text || takes_pictures {
+        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, items: crate::history::summary() });
+    }
+    let mut caught_up = false;
 
     let _ = s.set_read_timeout(Some(DEAD_AFTER));
     let end = loop {
@@ -683,6 +690,21 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         match decode(&plain) {
             // (a second Hello says nothing new)
             Some(Msg::Hello { .. }) => {}
+            Some(Msg::Have { text, pictures, items }) => {
+                // (once for each connection, on a thread of its own: pictures take a while)
+                if !caught_up {
+                    caught_up = true;
+                    let (conn, g) = (conn.clone(), g.clone());
+                    std::thread::spawn(move || send_past(conn, g, gen, text, pictures, items));
+                }
+            }
+            Some(Msg::Past { at, from, text }) => {
+                let t = lf(&text);
+                if TAKE_TEXT.load(Ordering::SeqCst) && t.len() <= CLIP_MAX && crate::history::merge_text(&t, at, &from) {
+                    log(&format!("an older text came into the history ({} bytes)", t.len()));
+                }
+            }
+            Some(Msg::PastPicture { at, from, png }) => received_past_picture(png, at, &from),
             Some(Msg::Clip { text }) => received(text, &them),
             Some(Msg::Picture { png }) => received_picture(png, &them),
             Some(Msg::Ping) | None => {}
@@ -846,6 +868,64 @@ fn received_picture(png: Vec<u8>, from: &Id) {
     crate::history::add_image(&img, &png, Some(&name));
     if let Some(f) = DELIVER_PICTURE.get() {
         f(png);
+    }
+}
+
+/// The most pictures' bytes sent to one computer to bring its history up to date.
+const PAST_PICTURES_MAX: usize = 150 * 1024 * 1024;
+
+/// (a thread of its own) Sends the other computer what its history lacks of this one's:
+/// text if both share text, screenshots if both share screenshots; newest first.
+fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: bool, theirs: Vec<(bool, String, u64)>) {
+    let my_name = lock().name.clone();
+    let mut sent = (0usize, 0usize);
+    let mut bytes = 0usize;
+    for e in crate::history::lacking(&theirs) {
+        if !alive(gen) || lock().group.as_ref() != Some(&g) {
+            return;
+        }
+        let from = if e.from.is_empty() { my_name.clone() } else { e.from.clone() };
+        let msg = if e.is_image() {
+            if !pictures || !TAKE_PICTURES.load(Ordering::SeqCst) {
+                continue;
+            }
+            let Some(png) = crate::history::image_path(&e).and_then(|p| std::fs::read(p).ok()) else { continue };
+            if png.len() > PICTURE_MAX || bytes + png.len() > PAST_PICTURES_MAX {
+                continue;
+            }
+            bytes += png.len();
+            sent.1 += 1;
+            Msg::PastPicture { at: e.at, from, png }
+        } else {
+            if !text || !TAKE_TEXT.load(Ordering::SeqCst) || e.text.len() > CLIP_MAX {
+                continue;
+            }
+            sent.0 += 1;
+            Msg::Past { at: e.at, from, text: lf(&e.text) }
+        };
+        if send_to(&conn, &msg).is_err() {
+            return;
+        }
+    }
+    if sent != (0, 0) {
+        log(&format!("history brought up to date there: {} text(s) and {} screenshot(s) sent", sent.0, sent.1));
+    }
+}
+
+/// (on a connection's thread) A screenshot from another computer's history: into this one's,
+/// at its own time. The clipboard is not touched.
+fn received_past_picture(png: Vec<u8>, at: u64, from: &str) {
+    if !TAKE_PICTURES.load(Ordering::SeqCst) {
+        return;
+    }
+    match crate::output::png_size(&png) {
+        Some((w, h)) if w as u64 * h as u64 <= MAX_PICTURE_PIXELS => {}
+        _ => return,
+    }
+    let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(img) = crate::output::decode_png(&png) else { return };
+    if crate::history::merge_image(&img, &png, at, from) {
+        log(&format!("an older screenshot came into the history ({} x {})", img.w, img.h));
     }
 }
 

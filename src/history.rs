@@ -124,16 +124,115 @@ fn tidy(l: &[Entry]) {
     }
 }
 
+/// The name of something in the history, the same on every computer: 24 hex digits made
+/// from what it is (a picture's PNG; a text with LF line ends).
+fn id_of(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+/// A text's name (see `id_of`).
+pub fn text_id(text: &str) -> String {
+    id_of(text.replace("\r\n", "\n").as_bytes())
+}
+
+/// What the history holds, for another computer to see what it lacks: for each entry whether
+/// it is a picture, its name, and when it was copied.
+pub fn summary() -> Vec<(bool, String, u64)> {
+    list().iter().map(|e| if e.is_image() { (true, e.image.clone(), e.at) } else { (false, text_id(&e.text), e.at) }).collect()
+}
+
+/// The entries of this history that the other computer's (`theirs`, its `summary`) lacks,
+/// newest first. When its history is full, nothing older than its oldest entry: it would have
+/// no room for it.
+pub fn lacking(theirs: &[(bool, String, u64)]) -> Vec<Entry> {
+    let has: std::collections::HashSet<(bool, &str)> = theirs.iter().map(|(p, id, _)| (*p, id.as_str())).collect();
+    let floor = if theirs.len() >= MAX_ITEMS { theirs.iter().map(|(_, _, at)| *at).min().unwrap_or(0) } else { 0 };
+    list()
+        .iter()
+        .filter(|e| e.at > floor || floor == 0)
+        .filter(|e| if e.is_image() { !has.contains(&(true, e.image.as_str())) } else { !has.contains(&(false, text_id(&e.text).as_str())) })
+        .cloned()
+        .collect()
+}
+
+/// Where an entry copied at `at` goes in the list (newest first), or None when the list is
+/// full of newer ones.
+fn place(l: &[Entry], at: u64) -> Option<usize> {
+    let i = l.iter().position(|e| e.at < at).unwrap_or(l.len());
+    (i < MAX_ITEMS).then_some(i)
+}
+
+/// Text from another computer's history (copied there at `at`, by `from`): it goes in at its
+/// own time, not on top, and the clipboard is not touched. False when it was there already
+/// or is older than everything kept.
+pub fn merge_text(text: &str, at: u64, from: &str) -> bool {
+    if text.trim().is_empty() || text.len() > MAX_BYTES {
+        return false;
+    }
+    let mut l = list();
+    if l.iter().any(|e| !e.is_image() && same(&e.text, text)) {
+        return false;
+    }
+    let at = at.min(now());
+    let Some(i) = place(&l, at) else { return false };
+    l.insert(i, Entry { text: text.to_string(), at, from: from.chars().take(64).collect(), image: String::new(), size: (0, 0) });
+    l.truncate(MAX_ITEMS);
+    save(&l);
+    tidy(&l);
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+/// A picture from another computer's history: as `merge_text`.
+pub fn merge_image(img: &crate::output::Image, png: &[u8], at: u64, from: &str) -> bool {
+    if png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 {
+        return false;
+    }
+    let name = id_of(png);
+    let mut l = list();
+    if l.iter().any(|e| e.image == name) {
+        return false;
+    }
+    let at = at.min(now());
+    let Some(i) = place(&l, at) else { return false };
+    let e = Entry { text: String::new(), at, from: from.chars().take(64).collect(), image: name, size: (img.w, img.h) };
+    if !store_image(&e, img, png) {
+        return false;
+    }
+    l.insert(i, e);
+    l.truncate(MAX_ITEMS);
+    save(&l);
+    tidy(&l);
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+/// Writes a picture entry's PNG and its thumbnail into the history's folder.
+fn store_image(e: &Entry, img: &crate::output::Image, png: &[u8]) -> bool {
+    let _ = std::fs::create_dir_all(folder());
+    let small = crate::output::shrink(img, THUMB_W, THUMB_H);
+    let ok = std::fs::write(image_path(e).unwrap(), png).is_ok() && crate::output::encode_png(&small).map(|d| std::fs::write(thumb_path(e), d).is_ok()).unwrap_or(false);
+    if !ok {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [image_path(e).unwrap(), thumb_path(e)] {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    true
+}
+
 /// A screenshot Skyshot copied: to the top of the list, with a thumbnail. `png` is the same
 /// picture packed (it is what is kept). The same picture again goes to the top, once.
 pub fn add_image(img: &crate::output::Image, png: &[u8], from: Option<&str>) {
     if png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 {
         return;
     }
-    let name: String = {
-        use sha2::Digest;
-        sha2::Sha256::digest(png).iter().take(12).map(|b| format!("{b:02x}")).collect()
-    };
+    let name = id_of(png);
     let mut l = list();
     if let Some(i) = l.iter().position(|e| e.image == name) {
         let mut e = l.remove(i);
@@ -142,19 +241,9 @@ pub fn add_image(img: &crate::output::Image, png: &[u8], from: Option<&str>) {
         e.from = from.unwrap_or_default().to_string();
         l.insert(0, e);
     } else {
-        let _ = std::fs::create_dir_all(folder());
         let e = Entry { text: String::new(), at: now(), from: from.unwrap_or_default().to_string(), image: name, size: (img.w, img.h) };
-        let small = crate::output::shrink(img, THUMB_W, THUMB_H);
-        let ok = std::fs::write(image_path(&e).unwrap(), png).is_ok() && crate::output::encode_png(&small).map(|d| std::fs::write(thumb_path(&e), d).is_ok()).unwrap_or(false);
-        if !ok {
+        if !store_image(&e, img, png) {
             return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for p in [image_path(&e).unwrap(), thumb_path(&e)] {
-                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
-            }
         }
         l.insert(0, e);
         l.truncate(MAX_ITEMS);

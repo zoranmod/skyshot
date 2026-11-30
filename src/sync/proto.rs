@@ -182,6 +182,15 @@ pub enum Msg {
     Clip { text: String },
     /// A screenshot Skyshot copied on the sending computer, as a PNG.
     Picture { png: Vec<u8> },
+    /// What the sending computer's clipboard history holds (sent once, after Hello), so that
+    /// the other one can send what it lacks: whether it takes text and pictures for it, and
+    /// for each entry whether it is a picture, its name and when it was copied.
+    Have { text: bool, pictures: bool, items: Vec<(bool, String, u64)> },
+    /// Text from the sender's history that the other one lacks: it goes into the history at
+    /// its own time, and not onto the clipboard.
+    Past { at: u64, from: String, text: String },
+    /// A screenshot from the sender's history that the other one lacks, likewise.
+    PastPicture { at: u64, from: String, png: Vec<u8> },
 }
 
 /// The largest screenshot that is shared, as a PNG.
@@ -204,6 +213,15 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             out
         }
         Msg::Ping => vec![2u8],
+        Msg::Have { text, pictures, items } => {
+            let mut out = vec![5u8];
+            let list: Vec<serde_json::Value> = items.iter().map(|(p, id, at)| serde_json::json!([p, id, at])).collect();
+            out.extend_from_slice(serde_json::json!({ "text": text, "pictures": pictures, "items": list }).to_string().as_bytes());
+            out
+        }
+        // (when it was copied, the name of the computer it was copied on, then the thing itself)
+        Msg::Past { at, from, text } => past(6, *at, from, text.as_bytes()),
+        Msg::PastPicture { at, from, png } => past(7, *at, from, png),
         Msg::Clip { text } => {
             let mut out = vec![3u8];
             out.extend_from_slice(text.as_bytes());
@@ -212,9 +230,52 @@ pub fn encode(m: &Msg) -> Vec<u8> {
     }
 }
 
+fn past(kind: u8, at: u64, from: &str, body: &[u8]) -> Vec<u8> {
+    let name: String = from.chars().take(64).collect();
+    let mut out = Vec::with_capacity(body.len() + name.len() + 11);
+    out.push(kind);
+    out.extend_from_slice(&at.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+/// The parts of a Past or PastPicture message after its kind: (at, from, the thing itself).
+fn unpast(b: &[u8]) -> Option<(u64, String, &[u8])> {
+    let at = u64::from_le_bytes(b.get(..8)?.try_into().ok()?);
+    let n = u16::from_le_bytes(b.get(8..10)?.try_into().ok()?) as usize;
+    let name = String::from_utf8_lossy(b.get(10..10 + n)?).chars().take(64).collect();
+    Some((at, name, b.get(10 + n..)?))
+}
+
 /// None for a message this version does not know (a newer computer may send more kinds).
 pub fn decode(b: &[u8]) -> Option<Msg> {
     match b.first()? {
+        5 if b.len() <= 16_384 => {
+            let v: serde_json::Value = serde_json::from_slice(&b[1..]).ok()?;
+            let flag = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+            let items = v
+                .get("items")?
+                .as_array()?
+                .iter()
+                .take(200)
+                .filter_map(|i| {
+                    let id = i.get(1)?.as_str()?;
+                    // (a name is 24 lowercase hex digits, nothing else)
+                    (id.len() == 24 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))).then(|| (i.get(0).and_then(|x| x.as_bool()).unwrap_or(false), id.to_string(), i.get(2).and_then(|x| x.as_u64()).unwrap_or(0)))
+                })
+                .collect();
+            Some(Msg::Have { text: flag("text"), pictures: flag("pictures"), items })
+        }
+        6 => {
+            let (at, from, body) = unpast(&b[1..])?;
+            (body.len() <= CLIP_MAX).then(|| Msg::Past { at, from, text: String::from_utf8_lossy(body).into_owned() })
+        }
+        7 => {
+            let (at, from, body) = unpast(&b[1..])?;
+            (body.len() <= PICTURE_MAX && body.starts_with(b"\x89PNG")).then(|| Msg::PastPicture { at, from, png: body.to_vec() })
+        }
         1 => {
             let v: serde_json::Value = serde_json::from_slice(&b[1..]).ok()?;
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").chars().take(64).collect::<String>();

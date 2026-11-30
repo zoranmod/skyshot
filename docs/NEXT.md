@@ -131,8 +131,9 @@ Nije popravljeno, s razlogom:
 - 61 Putanja u naredbi za čišćenje: putanje su Skyshotove vlastite (Temp i Program Files).
 - 62, 71 Instalater ne prijavljuje svaki neuspjeli sporedni korak; spora instalacija: uz 21.
 - 69 Istorija kopiranog teksta se vodi i bez grupe: Zoran je 30. 11. 2026. odlučio da istorija
-  ostaje uvijek uključena, bez prekidača, i da čuva 50 unosa umjesto 25 (urađeno). Pitao je i
-  da se istorije usklade kad se računari spoje: prijedlog čeka njegovu potvrdu (vidi razgovor).
+  ostaje uvijek uključena, bez prekidača, i da čuva 50 unosa umjesto 25 (urađeno). Tražio je i
+  da se istorije usklade kad se računari spoje, tekst i slike: urađeno u zajedničkom kodu
+  (`Have`, `Past`, `PastPicture`; vidi docs/SYNC.md i FEATURES.md), isprobano probnim kopijama.
 - 70 Prenosiva kopija se ažurira instaliranjem: tako je zamišljeno; čeka Zorana ako želi drugačije.
 - 74 Porijeklo objavljenih datoteka: ide zajedno s 04 (potpisivanje).
 
