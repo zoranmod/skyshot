@@ -140,10 +140,22 @@ pub fn selftest(path: &str) {
             }
             let s = ov.sel?;
             ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
+            // (`SKYSHOT_SELFTEST_TURN=0..1`: that moment of the toolbar turning from under the
+            // selection to its right side; over 1, of gliding from under it to above it)
+            if let Some(t) = std::env::var("SKYSHOT_SELFTEST_TURN").ok().and_then(|v| v.parse::<f32>().ok()) {
+                ov.bar_side = Some(crate::ui::overlay::Side::Below);
+                if let Some(from) = ov.layout() {
+                    let (side, time, at) = if t > 1.0 { (crate::ui::overlay::Side::Above, 0.26, t - 1.0) } else { (crate::ui::overlay::Side::Right, 0.46, t) };
+                    ov.bar_side = Some(side);
+                    ov.bar_from = std::time::Instant::now().checked_sub(std::time::Duration::from_secs_f32(time * at)).map(|since| (from, since, time));
+                }
+            }
             ov.compose(frame, ov.bounds());
             let full = Shot { x: 0, y: 0, w: ov.shot.w, h: ov.shot.h, px: frame.to_vec() };
-            let (l, t) = ((s.l - 60).max(0), (s.t - 70).max(0));
-            return output::crop(&full, l, t, (s.r + 60).min(ov.shot.w), (s.b + 110).min(ov.shot.h), &[]);
+            // (room around the selection for the toolbar: more while it is shown turning)
+            let room = if std::env::var_os("SKYSHOT_SELFTEST_TURN").is_some() { 130 } else { 0 };
+            let (l, t) = ((s.l - 60 - room).max(0), (s.t - 70 - room).max(0));
+            return output::crop(&full, l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + 110 + room).min(ov.shot.h), &[]);
         }
         let (w, h) = (ov.shot.w.min(1400), ov.shot.h.min(900));
         let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };

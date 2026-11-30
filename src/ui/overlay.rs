@@ -170,8 +170,16 @@ impl Side {
     }
 }
 
-/// How long the toolbar takes to glide to a new place, in seconds.
-const BAR_GLIDE: f32 = 0.2;
+/// How long the toolbar takes to glide to a new place, in seconds; and to turn (to fold up,
+/// travel and unfold in the other direction).
+const BAR_GLIDE: f32 = 0.26;
+const BAR_TURN: f32 = 0.46;
+
+/// Arrives a little past its place and settles back (`over` says how far past).
+fn settle(x: f32, over: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0) - 1.0;
+    1.0 + (over + 1.0) * x * x * x + over * x * x
+}
 
 #[derive(Clone)]
 pub struct Bar {
@@ -181,6 +189,9 @@ pub struct Bar {
     pub seps: Vec<i32>,
     /// The bar stands upright beside the selection.
     pub vertical: bool,
+    /// How large each item is drawn, 0 to 1 and a little over (while the bar turns, its items
+    /// shrink away and pop back in one after the other); empty: all at their size.
+    pub grow: Vec<f32>,
 }
 
 pub enum Drag {
@@ -257,8 +268,9 @@ pub struct Overlay {
     /// capture: `config.bar_side`); None is its own choice. It stays with the selection when
     /// that moves.
     pub bar_side: Option<Side>,
-    /// While the toolbar glides to a new place: how it stood, and since when.
-    pub bar_from: Option<(Bar, std::time::Instant)>,
+    /// While the toolbar glides to a new place: how it stood, since when, and how long the way
+    /// takes in seconds.
+    pub bar_from: Option<(Bar, std::time::Instant, f32)>,
     /// The window gives frames while something glides (`animating`, `tick`); without, the
     /// toolbar is at its new place at once. Each system's window sets this.
     pub animate: bool,
@@ -969,7 +981,9 @@ impl Overlay {
                     }
                 }
                 if was != (self.bar_side, self.bar_pos.is_some()) && self.animate && !crate::ui::anim::reduced() {
-                    self.bar_from = shown.map(|b| (b, std::time::Instant::now()));
+                    // (a turn takes longer than a glide)
+                    let turns = self.layout_target().map(|b| b.vertical) != shown.as_ref().map(|b| b.vertical);
+                    self.bar_from = shown.map(|b| (b, std::time::Instant::now(), if turns { BAR_TURN } else { BAR_GLIDE }));
                 }
             }
             Drag::Slider => {
@@ -1118,26 +1132,74 @@ impl Overlay {
     /// it was put, in the direction it had.
     pub fn layout(&self) -> Option<Bar> {
         let to = self.layout_target()?;
-        // On its way to a new place: every part between where it was and where it goes.
-        let Some((from, since)) = &self.bar_from else { return Some(to) };
-        let k = crate::ui::anim::ease_in_out(since.elapsed().as_secs_f32() / BAR_GLIDE);
-        if k >= 1.0 || from.items.len() != to.items.len() {
+        let Some((from, since, time)) = &self.bar_from else { return Some(to) };
+        let t = since.elapsed().as_secs_f32() / time;
+        if t >= 1.0 || from.items.len() != to.items.len() {
             return Some(to);
         }
-        let mix = |a: i32, b: i32| a + ((b - a) as f32 * k).round() as i32;
-        let between = |a: R, b: R| R { l: mix(a.l, b.l), t: mix(a.t, b.t), r: mix(a.r, b.r), b: mix(a.b, b.b) };
-        Some(Bar {
-            rect: between(from.rect, to.rect),
-            items: from.items.iter().zip(&to.items).map(|((_, a), (btn, b))| (*btn, between(*a, *b))).collect(),
-            // (the separators travel only when the bar keeps its direction)
-            seps: if from.vertical == to.vertical { from.seps.iter().zip(&to.seps).map(|(a, b)| mix(*a, *b)).collect() } else { Vec::new() },
-            vertical: to.vertical,
-        })
+        let ease = crate::ui::anim::ease_in_out;
+        if from.vertical == to.vertical {
+            // A glide: every part between where it was and where it goes, arriving a little
+            // past its place and settling back.
+            let k = settle(t, 0.9);
+            let mix = |a: i32, b: i32| a + ((b - a) as f32 * k).round() as i32;
+            let between = |a: R, b: R| R { l: mix(a.l, b.l), t: mix(a.t, b.t), r: mix(a.r, b.r), b: mix(a.b, b.b) };
+            return Some(Bar {
+                rect: between(from.rect, to.rect),
+                items: from.items.iter().zip(&to.items).map(|((_, a), (btn, b))| (*btn, between(*a, *b))).collect(),
+                seps: from.seps.iter().zip(&to.seps).map(|(a, b)| mix(*a, *b)).collect(),
+                vertical: to.vertical,
+                grow: Vec::new(),
+            });
+        }
+        // A turn: the bar folds up along its length into a small puck while its items shrink
+        // away, the puck travels to the new place, and there it unfolds in the other direction,
+        // its items popping back in one after the other from the grip's end.
+        let fold = ease(t / 0.5); // 0 to 1 over the first half
+        let open = ((t - 0.38) / 0.62).clamp(0.0, 1.0); // 0 to 1 from a little before the middle
+        let unfold = settle(open, 0.7);
+        let mid = |r: R| ((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0);
+        let (c0, c1) = (mid(from.rect), mid(to.rect));
+        let go = ease(t);
+        let c = (c0.0 + (c1.0 - c0.0) * go, c0.1 + (c1.1 - c0.1) * go);
+        let (long0, thick) = if from.vertical { (from.rect.h() as f32, from.rect.w() as f32) } else { (from.rect.w() as f32, from.rect.h() as f32) };
+        let long1 = if to.vertical { to.rect.h() as f32 } else { to.rect.w() as f32 };
+        // (along the old direction it shrinks to the puck; along the new one it grows from it)
+        let old_len = long0 + (thick - long0) * fold;
+        let new_len = thick + (long1 - thick) * unfold;
+        let (w, h) = if to.vertical { (old_len, new_len) } else { (new_len, old_len) };
+        let rect = R { l: (c.0 - w / 2.0).round() as i32, t: (c.1 - h / 2.0).round() as i32, r: (c.0 + w / 2.0).round() as i32, b: (c.1 + h / 2.0).round() as i32 };
+        // The items of the old direction until the puck is closed, then those of the new one:
+        // each keeps its share of the way along the bar as that shortens or lengthens.
+        let closing = open <= 0.0;
+        let (src, src_rect, len, full, upright) = if closing { (&from.items, from.rect, old_len, long0, from.vertical) } else { (&to.items, to.rect, new_len, long1, to.vertical) };
+        let sc = mid(src_rect);
+        let squeeze = ((len - thick) / (full - thick).max(1.0)).clamp(0.0, 1.2);
+        let n = src.len() as f32;
+        let mut grow = Vec::with_capacity(src.len());
+        let items = src
+            .iter()
+            .enumerate()
+            .map(|(i, (btn, r))| {
+                let m = mid(*r);
+                let g = if closing {
+                    1.0 - ease(t / 0.3)
+                } else {
+                    // (a wave from the grip's end to the far end)
+                    settle((open - 0.12 - 0.5 * i as f32 / n) / 0.36, 1.4).max(0.0)
+                };
+                grow.push(g);
+                let (mx, my) = if upright { (c.0, c.1 + (m.1 - sc.1) * squeeze) } else { (c.0 + (m.0 - sc.0) * squeeze, c.1) };
+                let (hw, hh) = (r.w() as f32 / 2.0, r.h() as f32 / 2.0);
+                (*btn, R { l: (mx - hw).round() as i32, t: (my - hh).round() as i32, r: (mx + hw).round() as i32, b: (my + hh).round() as i32 })
+            })
+            .collect();
+        Some(Bar { rect, items, seps: Vec::new(), vertical: upright, grow })
     }
 
     /// True while the toolbar is gliding: the window then calls `tick` for every frame.
     pub fn animating(&self) -> bool {
-        self.bar_from.as_ref().map(|(_, since)| since.elapsed().as_secs_f32() < BAR_GLIDE).unwrap_or(false)
+        self.bar_from.as_ref().map(|(_, since, time)| since.elapsed().as_secs_f32() < *time).unwrap_or(false)
     }
 
     /// One frame of whatever is gliding.
@@ -1283,6 +1345,7 @@ impl Overlay {
                 .collect(),
             seps: seps_rel.into_iter().map(|v| if vertical { by + v } else { bx + v }).collect(),
             vertical,
+            grow: Vec::new(),
         })
     }
 
@@ -1593,9 +1656,16 @@ impl Overlay {
                 } else {
                     None
                 };
-                for (b, br) in &bar.items {
+                for (n, (b, br)) in bar.items.iter().enumerate() {
                     let (x, y, bw_, bh_) = (br.l as f32, br.t as f32, br.w() as f32, br.h() as f32);
                     let (cx, cy) = (x + bw_ / 2.0, y + bh_ / 2.0);
+                    // (while the bar turns: how large this item is drawn; gone, it is skipped,
+                    // and only at its size does it get its highlight, its label and its slider)
+                    let g = bar.grow.get(n).copied().unwrap_or(1.0);
+                    if g < 0.04 {
+                        continue;
+                    }
+                    let whole = g > 0.9;
                     let active = match b {
                         Btn::Arrow => self.tool == Tool::Arrow,
                         Btn::Rect => self.tool == Tool::Rect,
@@ -1606,7 +1676,9 @@ impl Overlay {
                     };
                     let main = *b == Btn::Record && self.video;
                     let is_tool = matches!(b, Btn::Arrow | Btn::Rect | Btn::Text | Btn::Step | Btn::Blur);
-                    if active && is_tool {
+                    if !whole {
+                        // (no highlights on an item that is still arriving)
+                    } else if active && is_tool {
                         // (the accent marks the tool; a chosen width gets a quiet layer)
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, ACCENT, 64);
                         stroke_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 1.0, 0x97c0ff, 90);
@@ -1616,11 +1688,11 @@ impl Overlay {
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, VIDEO, 60);
                         stroke_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 1.0, VIDEO, 110);
                     }
-                    if hover == Some(*b) && *b != Btn::Slider {
+                    if whole && hover == Some(*b) && *b != Btn::Slider {
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, layer(), la(20));
                     }
                     let fg = if active && is_tool { tool_ink() } else { ink() };
-                    let isz = 16.5 * sc;
+                    let isz = 16.5 * sc * g;
                     match b {
                         Btn::Arrow => draw_icon(&mut pm, Icon::Arrow, cx, cy, isz, fg),
                         Btn::Blur => draw_icon(&mut pm, Icon::Blur, cx, cy, isz, fg),
@@ -1636,6 +1708,8 @@ impl Overlay {
                         Btn::Save => draw_icon(&mut pm, Icon::Save, cx, cy, isz, fg),
                         Btn::Pdf => draw_icon(&mut pm, Icon::Pdf, cx, cy, isz, fg),
                         Btn::Record => draw_icon(&mut pm, Icon::Video, cx, cy, isz, VIDEO),
+                        Btn::Gif if !whole => fill_circle(&mut pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
+                        Btn::Slider if !whole => fill_circle(&mut pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
                         Btn::Gif => {
                             // The word itself in a small frame, in the recording colour.
                             let (gw, gh) = text::measure("GIF", Font::Small, sc);
@@ -1646,17 +1720,17 @@ impl Overlay {
                         Btn::Palette => {
                             // A small colour wheel for "more colours"; a ring in the colour in use
                             // when that colour came from the palette.
-                            draw_color_wheel(&mut pm, cx, cy, 7.6 * sc);
-                            if !COLORS.contains(&self.color) {
+                            draw_color_wheel(&mut pm, cx, cy, 7.6 * sc * g);
+                            if whole && !COLORS.contains(&self.color) {
                                 stroke_circle(&mut pm, cx, cy, 10.4 * sc, 1.5 * sc, self.color, 255);
                             }
                         }
                         Btn::Close => draw_icon(&mut pm, Icon::Close, cx, cy, isz, muted()),
                         Btn::Color(i) => {
                             let c = COLORS[*i];
-                            fill_circle(&mut pm, cx, cy, 6.3 * sc, c, 255);
-                            stroke_circle(&mut pm, cx, cy, 6.3 * sc, 1.0, layer(), la(70));
-                            if c == self.color {
+                            fill_circle(&mut pm, cx, cy, 6.3 * sc * g, c, 255);
+                            stroke_circle(&mut pm, cx, cy, 6.3 * sc * g, 1.0, layer(), la(70));
+                            if whole && c == self.color {
                                 stroke_circle(&mut pm, cx, cy, 9.2 * sc, 1.5 * sc, ink(), 255);
                             }
                         }
