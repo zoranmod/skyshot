@@ -13,8 +13,14 @@ za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj 
 - `main` je ispred oznake samo za tekst i stranicu; program je isti kao u izdanju.
 - Ažuriranje 1.5.0 → 1.6.0 kroz sam program: na Macu isprobano od početka do kraja (kopija
   izgrađena iz v1.5.0 našla je 1.6.0, zamijenila se, potpis prolazi, izvršni fajl isti kao u
-  objavljenom zipu). Na Windowsu nije isprobano.
-- Nije isprobano: prvi start nakon stvarno svježe instalacije (dobrodošlica sama).
+  objavljenom zipu).
+- Isto na Windowsu, do samog instaliranja: kopija izgrađena iz v1.5.0 (vlastiti config,
+  `--check-update`, `SKYSHOT_UPDATE_ANSWER=update`, `SKYSHOT_UPDATE_TEST=1`) našla je 1.6.0,
+  preuzela `Skyshot-Setup.exe`, provjerila da je program, da mu je verzija 1.6.0 i da mu
+  kontrolni zbir odgovara opisanom; preuzeti fajl je isti kao objavljeni (cdd9e2ef…). Sam korak
+  `--update` (zamjena u Program Files uz dozvolu Windowsa) nije pokrenut.
+- Nije isprobano: prvi start nakon stvarno svježe instalacije (dobrodošlica sama). Na Windowsu se
+  ne može probati dok Zoranov Skyshot radi (druga kopija odmah izađe); treba ga nakratko ugasiti.
 - Slike panela na stranici (Windows i Mac) i slika za dijeljenje pokazuju 1.6.0.
 - U toku: novi nezavisni pregled cijelog programa (Codex, novi razgovor); nalazi se provjeravaju
   u kodu prije popravke.
