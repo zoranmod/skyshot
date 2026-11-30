@@ -11,6 +11,7 @@ pub mod pin;
 pub mod recpill;
 pub mod settings;
 pub mod welcome;
+pub mod words;
 pub mod setup;
 pub mod stitch;
 pub mod update;

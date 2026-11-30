@@ -465,29 +465,22 @@ fn perform(hwnd: HWND, act: Action) {
     let notify = config::get().toasts;
     match act {
         Action::Ocr => {
-            // The text is read from the screen as it was, without the marks drawn over it.
-            // (The picture stays open until the text is on the clipboard.)
+            // The text is read from the screen as it was, without the marks drawn over it; the
+            // words found are shown on the picture, to be picked with the mouse.
             let Some((img, _, _)) = cut(false) else { return };
             unsafe {
                 SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
             }
             match crate::ocr::read(img) {
-                crate::ocr::Read::Text(t) => {
-                    // (a test writes the text to a file and leaves the clipboard alone)
-                    if let Some(f) = crate::test_env("SKYSHOT_OCR_OUT") {
-                        let _ = std::fs::write(f, &t);
-                        close(hwnd);
-                        return;
+                crate::ocr::Read::Words(words) => {
+                    let shown = OV.with(|o| o.borrow_mut().as_mut().map(|h| h.ov.set_words(words)).unwrap_or(false));
+                    if shown {
+                        unsafe {
+                            InvalidateRect(hwnd, null_mut(), 0);
+                        }
+                    } else {
+                        crate::notify("No text found", "Nothing in the selection could be read as text.");
                     }
-                    if !crate::clip::copy_again(&t) {
-                        crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
-                        return;
-                    }
-                    close(hwnd);
-                    // (the note shows how the text begins)
-                    let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
-                    let more = t.chars().count() > first.chars().count();
-                    crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));
                 }
                 crate::ocr::Read::Nothing => {
                     crate::notify("No text found", "Nothing in the selection could be read as text.");
@@ -496,6 +489,26 @@ fn perform(hwnd: HWND, act: Action) {
                     crate::notify("Text cannot be read here", "Windows has no text recognition installed for your languages (Settings, Time & language, Language).");
                 }
             }
+            return;
+        }
+        Action::TextPicked => {
+            let Some(t) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
+            // (a test writes the text to a file and leaves the clipboard alone)
+            if let Some(f) = crate::test_env("SKYSHOT_OCR_OUT") {
+                let _ = std::fs::write(f, &t);
+                close(hwnd);
+                return;
+            }
+            // (the picture stays open until the text is on the clipboard)
+            if !crate::clip::copy_again(&t) {
+                crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
+                return;
+            }
+            close(hwnd);
+            // (the note shows how the text begins)
+            let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
+            let more = t.chars().count() > first.chars().count();
+            crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));
             return;
         }
         Action::Pin => {

@@ -5,6 +5,7 @@
 //! that was installed, then the profile's own choice.
 
 use crate::output::Image;
+use crate::ui::words::Word;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
@@ -12,16 +13,26 @@ use windows::Storage::Streams::DataWriter;
 use windows::System::UserProfile::GlobalizationPreferences;
 
 pub enum Read {
-    /// The lines of text found, top to bottom.
-    Text(String),
+    /// The words found, each with where it stands in the picture (ui/words.rs puts them into
+    /// lines).
+    Words(Vec<Word>),
     /// The picture has no text that could be read.
     Nothing,
     /// Windows has no text recognition for any of the user's languages, or it failed.
     Unavailable,
 }
 
+/// A border put around the picture before it is read, in its own pixels.
+const PAD: usize = 12;
+
 /// (any thread; waits for the result) Reads the text in the picture.
 pub fn read(img: Image) -> Read {
+    // (a test keeps the picture that was read)
+    if let Some(f) = crate::test_env("SKYSHOT_OCR_DUMP") {
+        if let Some(d) = crate::output::encode_png(&img) {
+            let _ = std::fs::write(f, d);
+        }
+    }
     // On a thread of its own: the recognition is waited for, and the thread of the windows
     // must not wait on Windows' own machinery.
     std::thread::spawn(move || recognise(&img).unwrap_or(Read::Unavailable)).join().unwrap_or(Read::Unavailable)
@@ -54,84 +65,47 @@ fn engine() -> windows::core::Result<OcrEngine> {
 
 fn recognise(img: &Image) -> windows::core::Result<Read> {
     let engine = engine()?;
-    let max = OcrEngine::MaxImageDimension()?.max(1);
-    // Small print reads far better at twice its size (text on a screen is small for a reader
-    // made for scans); a picture too large for the reader is made smaller instead.
-    // Letters that touch the edge of the picture are misread: the picture gets a border, each
-    // side continued outwards.
-    let padded = pad(img, 12);
-    let img = &padded;
-    let img2;
-    let plain = crate::test_env("SKYSHOT_OCR_PLAIN").is_some();
-    let img = if !plain && img.w.max(img.h) * 2 <= max && (img.w as u64) * (img.h as u64) <= 6_000_000 {
-        img2 = twice(img);
-        &img2
-    } else if img.w.max(img.h) > max {
-        img2 = crate::output::shrink(img, max, max);
-        &img2
-    } else {
-        img
-    };
-    let writer = DataWriter::new()?;
-    writer.WriteBytes(&img.px)?;
-    let buffer = writer.DetachBuffer()?;
-    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&buffer, BitmapPixelFormat::Bgra8, img.w as i32, img.h as i32, BitmapAlphaMode::Ignore)?;
-    let result = engine.RecognizeAsync(&bitmap)?.get()?;
-    // Every word with where it stands. The reader's own lines are not kept: it cuts a line in
-    // two at a wide gap or at a row of dashes. Words that stand at the same height are one line.
-    let mut words: Vec<(f32, f32, f32, f32, String)> = Vec::new();
-    for line in result.Lines()? {
-        for word in line.Words()? {
-            let r = word.BoundingRect()?;
-            let t = word.Text()?.to_string();
-            if !t.trim().is_empty() {
-                words.push((r.X, r.Y, r.Width, r.Height, t));
-            }
-        }
-    }
     if crate::test_env("SKYSHOT_OCR_LANGS").is_some() {
         let have: Vec<String> = OcrEngine::AvailableRecognizerLanguages()?.into_iter().filter_map(|l| l.LanguageTag().ok()).map(|t| t.to_string()).collect();
         let used = engine.RecognizerLanguage().and_then(|l| l.LanguageTag()).map(|t| t.to_string()).unwrap_or_default();
-        return Ok(Read::Text(format!("used {}; available {}", used, have.join(", "))));
+        let text = format!("used {}; available {}", used, have.join(", "));
+        return Ok(Read::Words(vec![Word { x: 0.0, y: 0.0, w: 1.0, h: 1.0, text }]));
     }
-    Ok(if words.is_empty() { Read::Nothing } else { Read::Text(lines(words)) })
-}
-
-/// Words (x, y, width, height, text) put into lines, top to bottom and left to right.
-fn lines(mut words: Vec<(f32, f32, f32, f32, String)>) -> String {
-    words.sort_by(|a, b| (a.1 + a.3 / 2.0).total_cmp(&(b.1 + b.3 / 2.0)));
-    // (a line: its middle, its height, its words)
-    let mut rows: Vec<(f32, f32, Vec<(f32, f32, String)>)> = Vec::new();
-    for (x, y, w, h, t) in words {
-        let mid = y + h / 2.0;
-        match rows.last_mut() {
-            Some((m, rh, row)) if (mid - *m).abs() < rh.max(h) * 0.5 => {
-                // (a dash is low and thin: the line keeps the height of its tallest word)
-                if h > *rh {
-                    (*m, *rh) = (mid, h);
-                }
-                row.push((x, w, t));
+    let max = OcrEngine::MaxImageDimension()?.max(1) as usize;
+    // Letters that touch the edge of the picture are misread: the picture gets a border, each
+    // side continued outwards.
+    let padded = pad(img, PAD);
+    // Small print reads far better enlarged (text on a screen is small for a reader made for
+    // scans); a picture too large for the reader is made smaller instead. `k` is how many
+    // pixels of what is read there are to one of the picture.
+    let (pw, ph) = (padded.w as usize, padded.h as usize);
+    let times = crate::test_env("SKYSHOT_OCR_TIMES").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 4);
+    let (given, k) = if times > 1 && pw.max(ph) * times <= max && pw * ph * times * times <= 40_000_000 {
+        (enlarge(&padded, times), times as f32)
+    } else if pw.max(ph) > max {
+        let small = crate::output::shrink(&padded, max as u32, max as u32);
+        let k = small.w as f32 / padded.w as f32;
+        (small, k)
+    } else {
+        (padded, 1.0)
+    };
+    let writer = DataWriter::new()?;
+    writer.WriteBytes(&given.px)?;
+    let buffer = writer.DetachBuffer()?;
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&buffer, BitmapPixelFormat::Bgra8, given.w as i32, given.h as i32, BitmapAlphaMode::Ignore)?;
+    let result = engine.RecognizeAsync(&bitmap)?.get()?;
+    let mut words = Vec::new();
+    for line in result.Lines()? {
+        for word in line.Words()? {
+            let r = word.BoundingRect()?;
+            let text = word.Text()?.to_string();
+            if !text.trim().is_empty() {
+                // (back to the picture's own pixels)
+                words.push(Word { x: r.X / k - PAD as f32, y: r.Y / k - PAD as f32, w: r.Width / k, h: r.Height / k, text });
             }
-            _ => rows.push((mid, h, vec![(x, w, t)])),
         }
     }
-    let mut out = Vec::new();
-    for (_, h, mut row) in rows {
-        row.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut line = String::new();
-        let mut end = f32::MIN;
-        for (x, w, t) in row {
-            // Dashes the reader took apart ("-" "-release") go back together when they touch.
-            let touching = x - end < h * 0.32 && (line.ends_with('-') || t.starts_with('-'));
-            if !line.is_empty() && !touching {
-                line.push(' ');
-            }
-            line.push_str(&t);
-            end = x + w;
-        }
-        out.push(line);
-    }
-    out.join("\n")
+    Ok(if words.is_empty() { Read::Nothing } else { Read::Words(words) })
 }
 
 /// The picture with `n` more pixels on every side, each the nearest pixel of the picture.
@@ -150,18 +124,18 @@ fn pad(img: &Image, n: usize) -> Image {
     Image { w: nw as u32, h: nh as u32, px }
 }
 
-/// The picture at twice its size, smoothly (each new pixel between its neighbours).
-fn twice(img: &Image) -> Image {
+/// The picture at `k` times its size, smoothly (each new pixel between its neighbours).
+fn enlarge(img: &Image, k: usize) -> Image {
     let (w, h) = (img.w as usize, img.h as usize);
-    let (nw, nh) = (w * 2, h * 2);
+    let (nw, nh) = (w * k, h * k);
     let mut px = vec![255u8; nw * nh * 4];
     for y in 0..nh {
         // (the centre of the new pixel, in the old picture)
-        let fy = ((y as f32 + 0.5) / 2.0 - 0.5).max(0.0);
+        let fy = ((y as f32 + 0.5) / k as f32 - 0.5).max(0.0);
         let (y0, ty) = (fy as usize, fy.fract());
         let y1 = (y0 + 1).min(h - 1);
         for x in 0..nw {
-            let fx = ((x as f32 + 0.5) / 2.0 - 0.5).max(0.0);
+            let fx = ((x as f32 + 0.5) / k as f32 - 0.5).max(0.0);
             let (x0, tx) = (fx as usize, fx.fract());
             let x1 = (x0 + 1).min(w - 1);
             let o = (y * nw + x) * 4;

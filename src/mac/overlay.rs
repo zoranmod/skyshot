@@ -353,6 +353,10 @@ fn perform(act: Action) {
                 crate::notify("Copied to the clipboard", "");
             }
         }
+        // TODO (Mac): the words read go to `Overlay::set_words` and the picked text
+        // (`Overlay::picked`) is what is copied; until then the Mac copies all the text of
+        // the selection at once, as before (src/win/overlay.rs is the model).
+        Action::TextPicked => {}
         Action::Ocr => {
             // The text is read from the screen as it was, without the marks drawn over it, on a
             // thread of its own (the first reading after a start can take a while); the

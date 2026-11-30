@@ -557,7 +557,7 @@ pub fn run() {
         // it looks pinned, with the pointer on it.
         if args.len() == 4 && args[1] == "--selftest-ocr" {
             let out = match std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)).map(ocr::read) {
-                Some(ocr::Read::Text(t)) => t,
+                Some(ocr::Read::Words(w)) => crate::ui::words::Words::arrange(w).all(),
                 Some(ocr::Read::Nothing) => "(nothing)".into(),
                 Some(ocr::Read::Unavailable) => "(unavailable)".into(),
                 None => "(no picture)".into(),

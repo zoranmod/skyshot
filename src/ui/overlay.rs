@@ -233,8 +233,11 @@ pub enum Action {
     Save,
     /// Save as a PDF.
     SavePdf,
-    /// Read the text in the selection and copy it.
+    /// Read the text in the selection: the system reads it (without the marks) and gives the
+    /// words to `set_words`; then some of them are picked with the mouse.
     Ocr,
+    /// Text was picked (`Overlay::picked`): the system copies it and closes the overlay.
+    TextPicked,
     /// Keep the selection (with its marks) on the screen, above the windows.
     Pin,
     Record,
@@ -250,8 +253,19 @@ pub struct Overlay {
     pub shot: Shot,
     pub scale: f32,
     /// Opened to copy text: there is no toolbar, and as soon as an area is chosen (or moved,
-    /// or resized) the text in it is read and copied (`Action::Ocr`).
+    /// or resized) the text in it is read (`Action::Ocr`).
     pub text: bool,
+    /// The words read in the selection, and where the selection's picture began when they
+    /// were read. While they are there, the mouse picks words inside the selection: a drag
+    /// from one word to another takes everything between them, as in a document, and a click
+    /// takes one word; letting go copies (`Action::TextPicked`). Enter takes all of it.
+    pub words: Option<(crate::ui::words::Words, (i32, i32))>,
+    /// The words being picked, first and last (in either order), while the mouse is down.
+    pub pick: Option<(usize, usize)>,
+    /// Where the pick began, and whether the mouse has left that spot since.
+    pick_from: Option<(i32, i32, bool)>,
+    /// The text that was picked.
+    pub picked: String,
     /// Opened to record: the Record button is the main one and Enter starts recording.
     pub video: bool,
     pub sel: Option<R>,
@@ -373,6 +387,10 @@ impl Overlay {
             shot,
             scale,
             text: !video && TEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
+            words: None,
+            pick: None,
+            pick_from: None,
+            picked: String::new(),
             video,
             sel,
             drag: Drag::None,
@@ -414,8 +432,61 @@ impl Overlay {
         if self.warned.is_some() && self.bar_hit(x, y).0 != self.warned {
             self.warned = None;
         }
+        // With words read: inside the selection the mouse picks words; anywhere else the
+        // words go, and the click does what it always does (a new area, in the first place).
+        if self.words.is_some() && self.menu.is_none() {
+            if self.sel.map(|s| s.has(x, y)).unwrap_or(false) {
+                let (fx, fy) = self.word_point(x, y);
+                let i = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy));
+                self.pick = i.map(|i| (i, i));
+                self.pick_from = Some((x, y, false));
+                self.refresh();
+                return;
+            }
+            self.drop_words();
+        }
         self.pending = self.down(x, y);
         self.refresh();
+    }
+
+    /// The words the system read in the selection (in pixels of the selection's picture).
+    /// False when there are none: the overlay stays as it is.
+    pub fn set_words(&mut self, raw: Vec<crate::ui::words::Word>) -> bool {
+        let Some(s) = self.sel else { return false };
+        let words = crate::ui::words::Words::arrange(raw);
+        if words.is_empty() {
+            return false;
+        }
+        self.words = Some((words, (s.l.max(0), s.t.max(0))));
+        self.pick = None;
+        self.pick_from = None;
+        self.tool = Tool::None;
+        self.selected = None;
+        self.refresh();
+        true
+    }
+
+    fn drop_words(&mut self) {
+        self.words = None;
+        self.pick = None;
+        self.pick_from = None;
+    }
+
+    /// A point of the overlay in the coordinates of the words.
+    fn word_point(&self, x: i32, y: i32) -> (f32, f32) {
+        let (ox, oy) = self.words.as_ref().map(|(_, o)| *o).unwrap_or((0, 0));
+        ((x - ox) as f32, (y - oy) as f32)
+    }
+
+    /// Takes all the words read as picked. False when there are none.
+    fn pick_all(&mut self) -> bool {
+        match &self.words {
+            Some((w, _)) => {
+                self.picked = w.all();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Scrolling capture and recordings take the screen afresh and keep none of the marks: a
@@ -445,6 +516,16 @@ impl Overlay {
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        if let (Some((px, py, moved)), Some((a, _))) = (self.pick_from, self.pick) {
+            // Picking words: up to the word nearest to the mouse.
+            let (fx, fy) = self.word_point(x, y);
+            let b = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy)).unwrap_or(a);
+            let far = (x - px).abs() > self.px(3.0) || (y - py).abs() > self.px(3.0);
+            self.pick = Some((a, b));
+            self.pick_from = Some((px, py, moved || far));
+            self.refresh();
+            return;
+        }
         self.moved(x, y);
         // With no button down, nothing changes until the mouse reaches something new.
         if !matches!(self.drag, Drag::None) || self.palette || self.hover_key() != self.prev_key || self.guides() {
@@ -455,6 +536,25 @@ impl Overlay {
     pub fn lbutton_up(&mut self, x: i32, y: i32) -> Action {
         self.mouse = (x, y);
         self.moved(x, y);
+        if let Some((px, py, moved)) = self.pick_from.take() {
+            // The words between the two ends are taken; a plain click takes the word under
+            // it, and beside every word it takes nothing.
+            let (fx, fy) = self.word_point(px, py);
+            let hit = self.words.as_ref().and_then(|(w, _)| w.at(fx, fy, self.px(3.0) as f32));
+            let range = match (self.pick.take(), moved, hit) {
+                (Some(r), true, _) => Some(r),
+                (_, false, Some(i)) => Some((i, i)),
+                _ => None,
+            };
+            self.refresh();
+            return match (range, &self.words) {
+                (Some((a, b)), Some((w, _))) => {
+                    self.picked = w.text(a, b);
+                    Action::TextPicked
+                }
+                _ => Action::None,
+            };
+        }
         let picked = matches!(self.drag, Drag::New { .. });
         let framed = matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. });
         self.up();
@@ -537,6 +637,18 @@ impl Overlay {
             return Action::None;
         }
         let letter = |c: u8| cmd && k == Key::Letter(c);
+        // With words read: Enter, and the keys that select all or copy, take all of the text;
+        // Esc gives the words up (opened to copy text, it closes as always).
+        if self.words.is_some() {
+            if k == Key::Enter || letter(b'A') || letter(b'C') {
+                return if self.pick_all() { Action::TextPicked } else { Action::None };
+            }
+            if k == Key::Esc && !self.text && self.menu.is_none() {
+                self.drop_words();
+                self.refresh();
+                return Action::None;
+            }
+        }
         if k == Key::Esc && self.palette {
             self.palette = false;
             self.refresh();
@@ -801,6 +913,7 @@ impl Overlay {
     }
 
     pub fn menu_pick(&mut self, m: Mi) -> Action {
+        self.drop_words();
         match m {
             Mi::Copy => return Action::Copy,
             Mi::Save => return Action::Save,
@@ -829,6 +942,9 @@ impl Overlay {
         if let Some((_, items)) = self.menu_layout() {
             let on = items.iter().any(|(m, r)| r.has(x, y) && self.menu_enabled(*m));
             return if on { Cursor::Hand } else { Cursor::Arrow };
+        }
+        if self.words.is_some() && (self.pick_from.is_some() || self.sel.map(|s| s.has(x, y)).unwrap_or(false)) {
+            return Cursor::IBeam;
         }
         match self.drag {
             Drag::Move { .. } => return Cursor::Move,
@@ -1361,8 +1477,8 @@ impl Overlay {
     /// Where the toolbar is going (see `layout`, which also glides it there).
     fn layout_target(&self) -> Option<Bar> {
         let sel = self.sel?;
-        // (opened to copy text: nothing to choose, so no toolbar)
-        if self.text {
+        // (opened to copy text, or with words read: nothing to choose, so no toolbar)
+        if self.text || self.words.is_some() {
             return None;
         }
         if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
@@ -1455,7 +1571,13 @@ impl Overlay {
     /// The label with the selection's size (and the move sign), and where it sits: above the
     /// top-left corner, or just inside it at the top of the screen.
     pub fn label_rect(&self, s: R) -> (R, String) {
-        let txt = if self.text { format!("Text in {} × {}", s.w(), s.h()) } else { format!("{} × {}", s.w(), s.h()) };
+        let txt = if self.words.is_some() {
+            "Drag over the text to copy it · Enter copies all".to_string()
+        } else if self.text {
+            format!("Text in {} × {}", s.w(), s.h())
+        } else {
+            format!("{} × {}", s.w(), s.h())
+        };
         let (tw, th) = text::measure(&txt, Font::Small, self.scale);
         let (pw, ph) = (tw + self.px(36.0), th + 2 * self.px(5.0));
         let mut y = s.t - ph - self.px(9.0);
@@ -1526,6 +1648,9 @@ impl Overlay {
         }
         if let Some(s) = self.sel {
             add(s, self.px(130.0)); // handles, and the size label beside it
+            if self.words.is_some() {
+                add(self.label_rect(s).0, self.px(30.0)); // (a long label over a narrow selection)
+            }
         } else if let Some(hv) = self.hover_win() {
             add(hv, self.px(6.0));
         }
@@ -1643,6 +1768,16 @@ impl Overlay {
             let Some(mut pm) = PixmapMut::from_bytes(frame, w as u32, h as u32) else { return };
             for m in &self.marks {
                 draw_mark(&mut pm, m, 0.0, 0.0);
+            }
+            // The words read: each on a faint ground, the picked ones on a strong one.
+            if let Some((words, (ox, oy))) = &self.words {
+                let picked = self.pick.map(|(a, b)| (a.min(b), a.max(b)));
+                let pad = sc.round().max(1.0);
+                for (i, wd) in words.list.iter().enumerate() {
+                    let on = picked.map(|(a, b)| i >= a && i <= b).unwrap_or(false);
+                    let (x, y) = (*ox as f32 + wd.x - pad, *oy as f32 + wd.y - pad);
+                    fill_rrect(&mut pm, x, y, wd.w + 2.0 * pad, wd.h + 2.0 * pad, 2.0 * sc, ACCENT, if on { 120 } else { 34 });
+                }
             }
             // The selected mark: a thin frame around text and blur, round handles where an
             // arrow or a rectangle can be reshaped. None of this is part of the picture.
