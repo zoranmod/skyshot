@@ -4,6 +4,18 @@ Zajednička lista za Zorana i obje sesije (Mac i Windows). Pisana na bosanskom j
 za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj dio i briše ono
 što je urađeno. Zadnja izmjena: 30. 11. 2026.
 
+## Objavljeno: 1.7.0 (30. 11. 2026.), i šta je na grani poslije
+
+- **v1.7.0** je najnovije izdanje (oznaka na 2c7b22b), tri datoteke; stranica ponovo objavljena.
+  Ažuriranje 1.6.0 → 1.7.0 isprobano na Macu do kraja, na Windowsu do instaliranja.
+- Poslije 1.7.0, na `macos` (nije objavljeno): dorada istorije po Zoranovim odlukama od
+  30. 11. 2026. Windows i zajednički kod su gotovi, Mac prozor nije (`ui::history::PINS`):
+  zakačen prozor (ostaje iznad svega, providan dok miš nije na njemu), lijevi klik lijepi a
+  desni samo kopira, znak "Pasted/Copied" na redu, zakačene stavke (ne ispadaju, preživljavaju
+  Clear all, usklađuju se između računara). Meni na desktopu se NE radi (Zoranova odluka).
+- Nije isprobano na Windowsu: sam klik koji lijepi i desni klik koji kopira (traže pravi
+  clipboard i tastaturu): Zoran.
+
 ## Objavljeno: 1.6.0 (30. 11. 2026.)
 
 - Izdanje **v1.6.0** je objavljeno kao najnovije (oznaka na e06dafc), s `Skyshot-mac.zip`,

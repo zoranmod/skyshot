@@ -60,6 +60,10 @@ pub struct Config {
     pub bar_side: u8,
     /// How much Skyshot has been used on this computer (kept here only, never sent).
     pub stats: Stats,
+    /// The clipboard history window is pinned: it stays open, above everything.
+    pub history_pinned: bool,
+    /// Where the pinned history window was last put (its top-left corner on the screen).
+    pub history_pos: Option<[i32; 2]>,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -152,6 +156,8 @@ impl Default for Config {
             theme: 0,
             bar_side: 0,
             stats: Stats::default(),
+            history_pinned: false,
+            history_pos: None,
         }
     }
 }

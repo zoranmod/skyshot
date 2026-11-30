@@ -186,13 +186,22 @@ pub enum Msg {
     /// the other one can send what it lacks: whether it takes text and pictures for it, and
     /// for each entry whether it is a picture, its name and when it was copied.
     /// `since`: when the sender last cleared its history (0: never); it takes nothing copied
-    /// up to then.
-    Have { text: bool, pictures: bool, since: u64, items: Vec<(bool, String, u64)> },
+    /// up to then. Each entry also says whether it is pinned and since when; `unpinned` are
+    /// entries the sender unpinned and no longer holds; `pins`: the sender knows the pinned
+    /// messages below (a Skyshot before 1.8 does not, and is sent none).
+    Have { text: bool, pictures: bool, since: u64, pins: bool, items: Vec<(bool, String, u64, bool, u64)>, unpinned: Vec<(bool, String, u64)> },
     /// Text from the sender's history that the other one lacks: it goes into the history at
     /// its own time, and not onto the clipboard.
     Past { at: u64, from: String, text: String },
     /// A screenshot from the sender's history that the other one lacks, likewise.
     PastPicture { at: u64, from: String, png: Vec<u8> },
+    /// A pinned text (pinned at `pin_at`): the other computer holds it pinned too. Sent when
+    /// the histories are brought up to date, and at once when something is pinned.
+    PinnedText { at: u64, pin_at: u64, from: String, text: String },
+    /// A pinned screenshot, likewise.
+    PinnedPicture { at: u64, pin_at: u64, from: String, png: Vec<u8> },
+    /// The entry with this name was unpinned at `at`.
+    Unpin { picture: bool, id: String, at: u64 },
 }
 
 /// The largest screenshot that is shared, as a PNG.
@@ -215,10 +224,18 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             out
         }
         Msg::Ping => vec![2u8],
-        Msg::Have { text, pictures, since, items } => {
+        Msg::Have { text, pictures, since, pins, items, unpinned } => {
             let mut out = vec![5u8];
-            let list: Vec<serde_json::Value> = items.iter().map(|(p, id, at)| serde_json::json!([p, id, at])).collect();
-            out.extend_from_slice(serde_json::json!({ "text": text, "pictures": pictures, "since": since, "items": list }).to_string().as_bytes());
+            let list: Vec<serde_json::Value> = items.iter().map(|(p, id, at, pinned, pin_at)| serde_json::json!([p, id, at, pinned, pin_at])).collect();
+            let gone: Vec<serde_json::Value> = unpinned.iter().map(|(p, id, at)| serde_json::json!([p, id, at])).collect();
+            out.extend_from_slice(serde_json::json!({ "text": text, "pictures": pictures, "since": since, "pins": pins, "items": list, "unpinned": gone }).to_string().as_bytes());
+            out
+        }
+        Msg::PinnedText { at, pin_at, from, text } => pinned(8, *at, *pin_at, from, text.as_bytes()),
+        Msg::PinnedPicture { at, pin_at, from, png } => pinned(9, *at, *pin_at, from, png),
+        Msg::Unpin { picture, id, at } => {
+            let mut out = vec![10u8];
+            out.extend_from_slice(serde_json::json!({ "picture": picture, "id": id, "at": at }).to_string().as_bytes());
             out
         }
         // (when it was copied, the name of the computer it was copied on, then the thing itself)
@@ -243,6 +260,18 @@ fn past(kind: u8, at: u64, from: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A pinned entry: as `past`, with when it was pinned after when it was copied.
+fn pinned(kind: u8, at: u64, pin_at: u64, from: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = past(kind, at, from, body);
+    out.splice(9..9, pin_at.to_le_bytes());
+    out
+}
+
+/// A name in the history: 24 lowercase hex digits, nothing else.
+fn is_name(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
 /// The parts of a Past or PastPicture message after its kind: (at, from, the thing itself).
 fn unpast(b: &[u8]) -> Option<(u64, String, &[u8])> {
     let at = u64::from_le_bytes(b.get(..8)?.try_into().ok()?);
@@ -254,9 +283,11 @@ fn unpast(b: &[u8]) -> Option<(u64, String, &[u8])> {
 /// None for a message this version does not know (a newer computer may send more kinds).
 pub fn decode(b: &[u8]) -> Option<Msg> {
     match b.first()? {
-        5 if b.len() <= 16_384 => {
+        5 if b.len() <= 65_536 => {
             let v: serde_json::Value = serde_json::from_slice(&b[1..]).ok()?;
             let flag = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+            let yes = |x: Option<&serde_json::Value>| x.and_then(|x| x.as_bool()).unwrap_or(false);
+            let num = |x: Option<&serde_json::Value>| x.and_then(|x| x.as_u64()).unwrap_or(0);
             let items = v
                 .get("items")?
                 .as_array()?
@@ -264,11 +295,29 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
                 .take(200)
                 .filter_map(|i| {
                     let id = i.get(1)?.as_str()?;
-                    // (a name is 24 lowercase hex digits, nothing else)
-                    (id.len() == 24 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))).then(|| (i.get(0).and_then(|x| x.as_bool()).unwrap_or(false), id.to_string(), i.get(2).and_then(|x| x.as_u64()).unwrap_or(0)))
+                    is_name(id).then(|| (yes(i.get(0)), id.to_string(), num(i.get(2)), yes(i.get(3)), num(i.get(4))))
                 })
                 .collect();
-            Some(Msg::Have { text: flag("text"), pictures: flag("pictures"), since: v.get("since").and_then(|x| x.as_u64()).unwrap_or(0), items })
+            let unpinned = v
+                .get("unpinned")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().take(200).filter_map(|i| { let id = i.get(1)?.as_str()?; is_name(id).then(|| (yes(i.get(0)), id.to_string(), num(i.get(2)))) }).collect())
+                .unwrap_or_default();
+            Some(Msg::Have { text: flag("text"), pictures: flag("pictures"), since: num(v.get("since")), pins: flag("pins"), items, unpinned })
+        }
+        8 | 9 => {
+            let (at, rest) = (u64::from_le_bytes(b.get(1..9)?.try_into().ok()?), b.get(9..)?);
+            let (pin_at, from, body) = unpast(rest)?;
+            if b[0] == 8 {
+                (body.len() <= CLIP_MAX).then(|| Msg::PinnedText { at, pin_at, from, text: String::from_utf8_lossy(body).into_owned() })
+            } else {
+                (body.len() <= PICTURE_MAX && body.starts_with(b"\x89PNG")).then(|| Msg::PinnedPicture { at, pin_at, from, png: body.to_vec() })
+            }
+        }
+        10 if b.len() <= 1024 => {
+            let v: serde_json::Value = serde_json::from_slice(&b[1..]).ok()?;
+            let id = v.get("id")?.as_str()?;
+            is_name(id).then(|| Msg::Unpin { picture: v.get("picture").and_then(|x| x.as_bool()).unwrap_or(false), id: id.to_string(), at: v.get("at").and_then(|x| x.as_u64()).unwrap_or(0) })
         }
         6 => {
             let (at, from, body) = unpast(&b[1..])?;

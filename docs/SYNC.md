@@ -32,6 +32,15 @@ computers of a group is exactly this:
   nothing copied up to that moment, and takes nothing that old if it is sent all the same.
   (The other computers keep their own lists; clearing does not travel.)
 
+- Pinned entries (after 1.7.0): `Have` also says for each entry whether it is pinned and since
+  when, lists what the sender unpinned and no longer holds (`unpinned`), and says that it
+  knows pins (`pins`). `PinnedText` and `PinnedPicture` (kinds 8 and 9: when copied, when
+  pinned, the computer's name, the text or PNG) carry a pinned entry the other one lacks, when
+  they connect and at once when something is pinned; `Unpin` (kind 10: picture or not, the
+  name, when) says an entry was unpinned. The later choice counts on both sides. A pinned
+  entry is taken whatever its age and whenever the history was cleared. A Skyshot that does
+  not say `pins` is sent none of these.
+
 Not built, and not planned: sending saved files, PDFs or recordings; images copied in other
 programs. Where a section below speaks of those, it is history. Each kind has its own switch
 ("Share copied text", "Share copied screenshots"); with a switch off, that kind is neither

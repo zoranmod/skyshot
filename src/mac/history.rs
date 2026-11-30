@@ -87,7 +87,7 @@ pub fn open() {
         msg_send![&*ws, frontmostApplication]
     };
     let seen = crate::history::changes();
-    let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac" };
+    let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned: false, flash: None };
     let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -146,6 +146,8 @@ enum Act {
 fn click(w: &mut Win, item: Item) -> Act {
     match item {
         Item::Close => Act::Close,
+        // TODO (Mac): the window's pin and the entries' pins (ui/history.rs `PINS` is off here)
+        Item::Pin | Item::RowPin(_) => Act::None,
         Item::Clear => {
             crate::history::clear();
             w.view.entries.clear();
