@@ -160,7 +160,8 @@ fn now() -> u64 {
 fn save(l: &[Entry]) {
     let _ = std::fs::create_dir_all(crate::config::dir());
     let Ok(json) = serde_json::to_string(l) else { return };
-    let _ = std::fs::write(file(), json);
+    // (written beside and put in place: a write that fails halfway leaves the list as it was)
+    crate::config::write_safely(&file(), json.as_bytes());
     // (only this user may read it: what was copied can be private)
     #[cfg(unix)]
     {

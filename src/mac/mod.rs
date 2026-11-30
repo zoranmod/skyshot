@@ -62,7 +62,7 @@ fn key_name(vk: u32) -> String {
 /// update answer, the test pasteboard, the test install folder) work only when Skyshot is also
 /// started with `SKYSHOT_TESTS=1`: an ordinary run ignores them all.
 pub fn test_mode() -> bool {
-    std::env::var_os("SKYSHOT_TESTS").is_some()
+    std::env::var("SKYSHOT_TESTS").map(|v| v == "1").unwrap_or(false)
 }
 
 /// A test switch's value, in test mode only.

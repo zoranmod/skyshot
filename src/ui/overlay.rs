@@ -238,6 +238,9 @@ pub struct Overlay {
     pub tool: Tool,
     /// Text being typed with the text tool: where it starts, and what was typed so far.
     pub typing: Option<(i32, i32, String)>,
+    /// The text mark being edited (opened again with the text tool): where it was among the
+    /// marks, and the mark as it was. Esc puts it back; committing puts the new text there.
+    pub editing: Option<(usize, Mark)>,
     /// The windows that were on screen, front to back: one click selects the one under the mouse.
     pub wins: Vec<R>,
     /// The screens, in the shot's coordinates.
@@ -355,6 +358,7 @@ impl Overlay {
             // No tool is on at the start: the first drag inside the selection moves it.
             tool: Tool::None,
             typing: None,
+            editing: None,
             color,
             width,
             mouse: (-1, -1),
@@ -467,6 +471,10 @@ impl Overlay {
         if self.typing.is_some() {
             if k == Key::Esc {
                 self.typing = None;
+                // (an edit that is given up leaves the mark as it was, where it was)
+                if let Some((at, mark)) = self.editing.take() {
+                    self.marks.insert(at.min(self.marks.len()), mark);
+                }
                 self.refresh();
                 return Action::None;
             }
@@ -694,9 +702,13 @@ impl Overlay {
     /// Turns the text being typed into a mark on the picture.
     pub fn commit_text(&mut self) {
         if let Some((x, y, s)) = self.typing.take() {
+            // (an edited mark goes back to its own place among the marks, not on top of them)
+            let at = self.editing.take().map(|(at, _)| at.min(self.marks.len()));
             if !s.trim().is_empty() {
-                self.marks.push(Mark::Text { x: x as f32, y: y as f32, text: s, color: self.color, px: self.text_px() });
-                self.selected = Some(self.marks.len() - 1);
+                let mark = Mark::Text { x: x as f32, y: y as f32, text: s, color: self.color, px: self.text_px() };
+                let at = at.unwrap_or(self.marks.len());
+                self.marks.insert(at, mark);
+                self.selected = Some(at);
             }
         }
     }
@@ -893,7 +905,7 @@ impl Overlay {
                         // With the text tool, a click on text opens it for typing again.
                         if self.tool == Tool::Text {
                             if let Mark::Text { x: tx, y: ty, text, color, px } = self.marks[idx].clone() {
-                                self.marks.remove(idx);
+                                self.editing = Some((idx, self.marks.remove(idx)));
                                 self.selected = None;
                                 self.color = color;
                                 self.width = ((px / self.scale - 10.0) / 2.4).clamp(1.0, SIZE_MAX);

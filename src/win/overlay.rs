@@ -453,11 +453,13 @@ fn perform(hwnd: HWND, act: Action) {
     let notify = config::get().toasts;
     match act {
         Action::Copy => {
-            close(hwnd);
+            // (the picture stays open until it is on the clipboard: a copy that fails loses
+            // nothing, and can be tried again)
             let ok = output::copy_to_clipboard(crate::tray_hwnd(), &img);
             if !ok {
-                crate::notify("Skyshot", "The screenshot could not be copied.");
+                crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
             } else {
+                close(hwnd);
                 config::count(config::Counted::Shot);
                 if notify {
                     crate::notify("Copied to the clipboard", "");
@@ -480,14 +482,21 @@ fn perform(hwnd: HWND, act: Action) {
             // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
             let ext = if act == Action::SavePdf { "pdf" } else { "png" };
             let Some(path) = output::target(false, "Screenshot", ext, hwnd as isize) else { return };
-            close(hwnd);
-            let ok = output::encode_as(&img, ext).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
-            if ok {
-                config::count(config::Counted::Shot);
-            }
+            // Written beside its place and put there whole (a write that fails halfway leaves
+            // no half file); and the picture stays open until it is saved, so that a save that
+            // fails loses nothing.
+            let ok = output::encode_as(&img, ext).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
             if !ok {
-                crate::notify("Skyshot", "The screenshot could not be saved.");
-            } else if notify {
+                // (the empty file that held the name, if this save made it)
+                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again, or copy it.");
+                return;
+            }
+            close(hwnd);
+            config::count(config::Counted::Shot);
+            if notify {
                 crate::notify("Screenshot saved", &path.to_string_lossy());
             }
         }

@@ -49,8 +49,37 @@ Visoki (7), stanje na grani `macos`:
 - 07 Slika s drugog računara: veličina se čita prije raspakivanja (najviše 100 MP), raspakuje se
   red po red i jedna po jedna (zajednički kod). Isprobano: slika između tri probne kopije.
 
-Ostalo (35 srednjih, 30 niskih, 2 napomene): još nije pregledano. Za Mac sesiju: nalazi označeni
-"Mac" i "Both" u izvještaju; počni od 12, 20, 24, 26, 27, 32, 33.
+Srednji (35), stanje na grani `macos`. Svi koje sam dirao potvrđeni su čitanjem koda.
+
+Popravljeno (Windows i zajednički kod):
+
+- 13 Windows: bitmapa za clipboard se pravi u memoriji popunjenoj nulama (dopuna redova).
+- 14 Windows: površina prevelika da joj se bajtovi izbroje u 32 bita se odbija (`Layer::new`).
+- 16 Snimak sačuvan na drugi disk: kopija se sada otvara za pisanje prije `sync_all` (prije je
+  na Windowsu tiho ostajao na starom mjestu); privremeni fajl ima vlastito ime.
+- 17 Kad se brojevi u imenu potroše ili su zauzeti, uzima se vlastito ime, nikad postojeći fajl.
+- 18 Windows: Copy ili Save koji ne uspije ostavlja sliku otvorenu s oznakama; Save piše pored
+  odredišta pa zamijeni cijeli fajl. Isprobano u probnoj kopiji (uspjeh i nepostojeći folder).
+- 19 Cancel kod snimka: ako se fajl ne može obrisati, vraća mu se ime i javlja se gdje je.
+- 25 Istorija se piše pored pa zamijeni (`config::write_safely`).
+- 28 Probni način je samo `SKYSHOT_TESTS=1`; `--sync-test` traži i vlastiti `SKYSHOT_CONFIG_DIR`.
+- 29 Windows: u istoriji izabrana slika ostaje izabrana po svom imenu, ne po praznom tekstu.
+- 30 Esc pri uređivanju tekstualne oznake vraća oznaku; potvrda je vraća na isto mjesto u redoslijedu.
+- 34 Kad izabrani folder nije dostupan, kaže se da se snima u uobičajeni (nota), ne tiho.
+- 36 Windows: hvatanje koje Windows nije napravio nije screenshot; takav kadar se u snimku preskače.
+- 38 Windows: odgođena provjera nove verzije ne ide ako je prekidač u međuvremenu isključen.
+- 39 Windows: slika koja stigne iz grupe dobija oznaku da je Windowsov oblak ne šalje dalje.
+- 42 Windows: instalater radi samo s cijelim putanjama iz okruženja.
+- 23 i 31: stranica više ne tvrdi "same local network" ni "beyond reading"; kaže šta program radi.
+
+Nije još (traži pažljiviji rad na protokolu ili odluku): 08, 09, 10, 11, 35, 41 (dijeljenje:
+utrke i ponavljanje), 15 (ime `.saving`), 21 i 22 (instalater gasi druge kopije; deinstalacija i
+folderi unutar programa), 37 (granica veličine kod skrolanja), 40 (neuspjelo pisanje postavki).
+
+Za Mac sesiju: 12, 20, 24, 26, 27, 32, 33, i Mac polovine od 18, 29, 38, 39. Zajednički kod
+javi prije nego što ga diraš.
+
+Niski (30) i napomene (2): još nisu pregledani.
 
 ## Gdje smo
 

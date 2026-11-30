@@ -349,7 +349,16 @@ mod gif_rec {
                         return Some(());
                     }
                     let tick = Instant::now();
-                    gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT);
+                    // (a frame Windows did not give is left out, not written again as the last one)
+                    if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                        if last {
+                            let file = enc.into_inner().ok()?.into_inner().ok()?;
+                            file.sync_all().ok()?;
+                            return Some(());
+                        }
+                        std::thread::sleep(step);
+                        continue;
+                    }
                     crate::capture::draw_cursor(mem, x, y);
                     gdi::GdiFlush();
                     let src = std::slice::from_raw_parts(bits as *const u8, len);
@@ -473,7 +482,14 @@ mod mf {
                     // recorded. The film ends with the frames it has.
                     break;
                 }
-                gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT);
+                // (a frame Windows did not give is left out, not written again as the last one)
+                if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                    if last {
+                        break;
+                    }
+                    std::thread::sleep(frame);
+                    continue;
+                }
                 crate::capture::draw_cursor(mem, x, y);
                 gdi::GdiFlush();
                 let ts = (t0.elapsed().saturating_sub(held).as_nanos() / 100) as i64;

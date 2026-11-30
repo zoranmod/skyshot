@@ -254,9 +254,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if now != w.seen {
                     w.seen = now;
                     // (the entry the keys were on stays chosen, wherever it went in the list)
-                    let chosen = w.view.entries.get(w.view.selected).map(|e| e.text.clone());
+                    // (a picture is known by its own name: every picture's text is empty)
+                    let chosen = w.view.entries.get(w.view.selected).map(|e| (e.image.clone(), e.text.clone()));
                     w.view.entries = crate::history::entries();
-                    w.view.selected = chosen.and_then(|t| w.view.entries.iter().position(|e| e.text == t)).unwrap_or(0);
+                    w.view.selected = chosen.and_then(|c| w.view.entries.iter().position(|e| (e.image.clone(), e.text.clone()) == c)).unwrap_or(0);
                     follow(&mut w.view);
                     w.render();
                 }

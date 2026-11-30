@@ -225,7 +225,7 @@ pub fn selftest_save(path: &str, behind: &[u8], layer: &[u8], w: i32, h: i32) {
 }
 
 pub fn test_mode() -> bool {
-    std::env::var_os("SKYSHOT_TESTS").is_some()
+    std::env::var("SKYSHOT_TESTS").map(|v| v == "1").unwrap_or(false)
 }
 
 /// A test switch's value, in test mode only.

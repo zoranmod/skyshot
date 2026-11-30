@@ -32,8 +32,11 @@ use win::*;
 
 fn main() {
     // (sharing between computers without any window, for tests: see sync::test_main)
+    // (only in test mode and with a settings folder of its own: it makes and forgets groups)
     if std::env::args().nth(1).as_deref() == Some("--sync-test") {
-        sync::test_main();
+        if test_mode() && std::env::var_os("SKYSHOT_CONFIG_DIR").is_some() {
+            sync::test_main();
+        }
         return;
     }
     run();

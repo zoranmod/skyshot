@@ -72,18 +72,23 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32, with_cursor: bool) -> Option
             return None;
         }
         let old = SelectObject(mem, dib);
-        BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
-        if with_cursor {
+        // (the screen may be gone for a moment: a display changing, a locked session. Then
+        // there is no picture, not a black one)
+        let got = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0;
+        if got && with_cursor {
             draw_cursor(mem, x, y);
         }
         GdiFlush();
         let n = w as usize * h as usize * 4;
-        let px = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
+        let px = if got { std::slice::from_raw_parts(bits as *const u8, n).to_vec() } else { Vec::new() };
 
         SelectObject(mem, old);
         DeleteObject(dib);
         DeleteDC(mem);
         ReleaseDC(null_mut(), screen);
+        if !got {
+            return None;
+        }
         Some(Shot { x, y, w, h, px })
     }
 }

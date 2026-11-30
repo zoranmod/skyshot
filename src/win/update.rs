@@ -123,7 +123,11 @@ pub fn timer(id: usize) {
             }
             T_AGAIN => {
                 KillTimer(crate::tray_hwnd(), T_AGAIN);
-                check(AGAIN_MANUAL.load(Ordering::SeqCst));
+                // (asked for by hand it happens; Skyshot's own look only with the switch still on)
+                let manual = AGAIN_MANUAL.load(Ordering::SeqCst);
+                if manual || config::get().check_updates {
+                    check(manual);
+                }
                 return;
             }
             _ => {}

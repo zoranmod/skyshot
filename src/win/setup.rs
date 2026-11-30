@@ -19,8 +19,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Skyshot";
 const NO_WINDOW: u32 = 0x0800_0000;
 
+/// A folder Windows names in the environment. Missing or not a whole path (a stripped-down
+/// environment), it becomes a path that does not exist, so that nothing is ever installed
+/// into, or removed from, a folder relative to wherever this was started.
 fn env_dir(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os(name).unwrap_or_default())
+    let p = PathBuf::from(std::env::var_os(name).unwrap_or_default());
+    if p.is_absolute() {
+        p
+    } else {
+        PathBuf::from(r"\\?\Z:\skyshot-no-such-folder")
+    }
 }
 
 /// %ProgramFiles%\Skyshot
