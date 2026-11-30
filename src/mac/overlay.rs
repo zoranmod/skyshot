@@ -250,7 +250,7 @@ impl Host {
                 Action::None
             }
             Ev::Key(k) => self.key(&k),
-            Ev::Exited | Ev::ResignKey => Action::None,
+            Ev::Exited | Ev::ResignKey | Ev::MiddleUp => Action::None,
         };
         self.invalidate();
         self.set_cursor();
@@ -318,9 +318,6 @@ fn close() -> Option<Host> {
 fn perform(act: Action) {
     match act {
         Action::None => {}
-        // TODO (Mac): read the text in the selection, and pin it above the windows
-        // (ui/overlay.rs `EXTRAS` is off here; src/win/overlay.rs, ocr.rs and pin.rs are the models)
-        Action::Ocr | Action::Pin => {}
         Action::Close => {
             close();
         }
@@ -339,8 +336,7 @@ fn perform(act: Action) {
         Action::Copy => {
             // (the overlay stays, with the selection and its marks, until the copy is done)
             let Some(img) = selected() else { return };
-            let png = output::encode_png(&img);
-            if !png.as_deref().map(output::copy_png).unwrap_or(false) {
+            if !copy_out(img) {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
@@ -349,17 +345,48 @@ fn perform(act: Action) {
             if config::get().toasts {
                 crate::notify("Copied to the clipboard", "");
             }
-            // (into the clipboard history too, with its thumbnail made on a thread of its own,
-            // and to the other computers when sharing is on)
-            if let Some(png) = png {
-                let share = super::clip::sharing_pictures();
-                std::thread::spawn(move || {
-                    crate::history::add_image(&img, &png, None);
-                    if share {
-                        crate::sync::send_picture(png);
-                    }
-                });
+        }
+        Action::Ocr => {
+            // The text is read from the screen as it was, without the marks drawn over it, on a
+            // thread of its own (the first reading after a start can take a while); the
+            // picture stays open until the text is on the clipboard.
+            let Some(img) = selected_plain() else {
+                super::log("ocr: nothing selected");
+                return;
+            };
+            if READING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
             }
+            super::log(&format!("ocr: reading {} x {} px", img.w, img.h));
+            std::thread::spawn(move || {
+                let read = super::ocr::read(img);
+                *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+            });
+            super::later(0.05, ocr_wait);
+            // (the very first reading on a Mac loads the recognition first: say so if it takes
+            // more than a moment)
+            super::later(1.0, || {
+                if READING.load(std::sync::atomic::Ordering::SeqCst) {
+                    crate::notify("Reading the text…", "The first time takes a little longer.");
+                }
+            });
+        }
+        Action::Pin => {
+            let Some((img, x, y, k)) = selected_at() else {
+                super::log("pin: nothing selected");
+                return;
+            };
+            if super::pin::count() >= crate::ui::pin::MAX {
+                crate::notify("Skyshot", "That many pictures are pinned already. Close one first.");
+                return;
+            }
+            // (pinned first, then the overlay goes: a picture that could not be pinned is
+            // still open)
+            if !super::pin::open(img, x, y, k) {
+                crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
+                return;
+            }
+            close();
         }
         Action::Save | Action::SavePdf => {
             if !OV.with(|o| o.try_borrow().map(|g| g.as_ref().map(|h| h.ov.sel.is_some()).unwrap_or(false)).unwrap_or(false)) {
@@ -405,6 +432,90 @@ fn perform(act: Action) {
     }
 }
 
+/// The text reading under way (see `Action::Ocr`), and what it found.
+static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static READ: std::sync::Mutex<Option<super::ocr::Read>> = std::sync::Mutex::new(None);
+
+/// Waits on the main thread for the text reading; then copies the text and closes the overlay,
+/// or says that nothing was found (the overlay stays then).
+fn ocr_wait() {
+    let Some(read) = READ.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        super::later(0.05, ocr_wait);
+        return;
+    };
+    READING.store(false, std::sync::atomic::Ordering::SeqCst);
+    super::log(&format!("ocr: read: {}", match &read {
+        super::ocr::Read::Text(t) => format!("{} lines", t.lines().count()),
+        super::ocr::Read::Nothing => "nothing".into(),
+        super::ocr::Read::Unavailable => "unavailable".into(),
+    }));
+    match read {
+        super::ocr::Read::Text(t) => {
+            // (a test writes the text to a file and leaves the clipboard alone)
+            if let Some(f) = super::test_env("SKYSHOT_OCR_OUT") {
+                let _ = std::fs::write(f, &t);
+                close();
+                return;
+            }
+            if !is_open() {
+                return;
+            }
+            if !super::clip::copy_again(&t) {
+                crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
+                return;
+            }
+            close();
+            // (the note shows how the text begins)
+            let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
+            let more = t.chars().count() > first.chars().count();
+            crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));
+        }
+        super::ocr::Read::Nothing => crate::notify("No text found", "Nothing in the selection could be read as text."),
+        super::ocr::Read::Unavailable => crate::notify("Text cannot be read here", "The text recognition of macOS did not answer. Try again."),
+    }
+}
+
+/// What is selected, without the marks (the screen as it was), as a picture.
+fn selected_plain() -> Option<output::Image> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let s = h.ov.sel?;
+        output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &[])
+    })
+}
+
+/// What is selected, with its marks, and where its top-left corner is on the screen (points),
+/// with the screen's pixels to the point.
+fn selected_at() -> Option<(output::Image, f64, f64, f64)> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let s = h.ov.sel?;
+        let img = output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks)?;
+        let k = h.screen.scale;
+        Some((img, h.screen.x + s.l as f64 / k, h.screen.y + s.t as f64 / k, k))
+    })
+}
+
+/// Puts a picture on the pasteboard as a PNG, and into the clipboard history (and to the other
+/// computers when sharing is on). False when the pasteboard did not take it.
+pub fn copy_out(img: output::Image) -> bool {
+    let Some(png) = output::encode_png(&img) else { return false };
+    if !output::copy_png(&png) {
+        return false;
+    }
+    // (the thumbnail is made on a thread of its own)
+    let share = super::clip::sharing_pictures();
+    std::thread::spawn(move || {
+        crate::history::add_image(&img, &png, None);
+        if share {
+            crate::sync::send_picture(png);
+        }
+    });
+    true
+}
+
 /// What is selected, with its marks, as a picture (the overlay stays as it is).
 fn selected() -> Option<output::Image> {
     OV.with(|o| {
@@ -417,7 +528,7 @@ fn selected() -> Option<output::Image> {
 
 /// Writes `data` to `path` through a file of its own beside it, which takes the name only once
 /// it is whole on the disk: a failed save never leaves half a file under that name.
-fn write_beside(path: &std::path::Path, data: &[u8]) -> bool {
+pub fn write_beside(path: &std::path::Path, data: &[u8]) -> bool {
     use std::io::Write;
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.{}.part", crate::sync::proto::hex(&crate::sync::proto::random::<8>())));
@@ -493,6 +604,17 @@ pub fn test_window_of(owner: &str, title: &str) -> Option<(f64, f64, f64, f64)> 
 }
 
 /// For the save test: saves the selection as Cmd+S does.
+/// For the tests: as if "Copy the text" was clicked (with `SKYSHOT_OCR_OUT` the text goes to
+/// that file, not to the clipboard).
+pub fn test_ocr() {
+    perform(Action::Ocr);
+}
+
+/// For the tests: as if "Pin" was clicked.
+pub fn test_pin() {
+    perform(Action::Pin);
+}
+
 pub fn test_save() {
     perform(Action::Save);
 }

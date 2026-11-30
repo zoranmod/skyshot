@@ -105,6 +105,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-welcome" => welcome(path, s),
         "--selftest-guides-time" => guides_time(path),
         "--selftest-cursor" => cursor_shots(path),
+        "--selftest-ocr" => crate::mac::ocr::selftest(path),
         "--selftest-keychain" => keychain(path),
         "--selftest-icon" => icon::selftest(path),
         "--make-iconset" => iconset(path),

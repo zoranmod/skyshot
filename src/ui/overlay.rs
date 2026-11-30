@@ -143,11 +143,9 @@ pub enum Mi {
     Cancel,
 }
 
-/// Whether this system reads text from the selection and pins it above the windows. TODO
-/// (Mac): switch on when src/mac/overlay.rs performs `Action::Ocr` and `Action::Pin`
-/// (src/win/ocr.rs and src/win/pin.rs are the models); until then the Mac's toolbar has no such
-/// buttons and its menu shows the two lines greyed.
-pub const EXTRAS: bool = cfg!(windows);
+/// Whether this system reads text from the selection and pins it above the windows (both do:
+/// src/win/ocr.rs and pin.rs, src/mac/ocr.rs and pin.rs).
+pub const EXTRAS: bool = true;
 
 pub const MENU: [(Mi, &str, &str); 11] = [
     (Mi::Copy, "Copy", "Ctrl+C"),

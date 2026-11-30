@@ -1,0 +1,291 @@
+//! The windows of pinned screenshots on a Mac (how one is drawn: ui/pin.rs). A pinned picture
+//! stays above the other windows, where it was taken, and never takes the keyboard nor brings
+//! Skyshot forward. Dragged, it moves; the wheel makes it larger or smaller about the pointer; a
+//! double click or the middle button closes it; its buttons copy it, save it and close it.
+
+use super::capture;
+use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT, NONACTIVATING};
+use crate::config;
+use crate::output::{self, Image};
+use crate::ui::pin::{self, Item, View, M};
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
+use tiny_skia::Pixmap;
+
+struct Pin {
+    id: u32,
+    surface: Surface,
+    img: Image,
+    pm: Pixmap,
+    zoom: f32,
+    /// The picture's top-left corner on the screen (points, from the top-left of the main one).
+    x: f64,
+    y: f64,
+    /// Pixels to the point of the screen it is on.
+    k: f64,
+    over: bool,
+    hover: Option<Item>,
+    /// The button the mouse went down on.
+    press: Option<Item>,
+    /// Being dragged: where the pointer holds the picture (points from its corner), and whether
+    /// it has moved yet.
+    drag: Option<((f64, f64), bool)>,
+    /// When and where the last click was let go (a second one soon after closes the picture).
+    last_up: Option<(Instant, i32, i32)>,
+    /// The wheel's fine movement not yet a whole step.
+    wheel: f64,
+}
+
+enum Act {
+    None,
+    Copy,
+    Save,
+    Close,
+}
+
+thread_local! {
+    static PINS: RefCell<Vec<Pin>> = const { RefCell::new(Vec::new()) };
+    static NEXT: Cell<u32> = const { Cell::new(1) };
+}
+
+impl Pin {
+    /// The picture's size on the screen, in pixels.
+    fn size(&self) -> (i32, i32) {
+        pin::size(self.img.w, self.img.h, self.zoom)
+    }
+
+    /// The room around the picture, in pixels.
+    fn m(&self) -> i32 {
+        (M * self.k as f32).round() as i32
+    }
+
+    /// Draws the picture and puts the window where it stands, at its size.
+    fn show(&mut self) {
+        let (pw, ph) = self.size();
+        let m = self.m();
+        let (lw, lh) = (pw + 2 * m, ph + 2 * m);
+        let k = self.k;
+        self.surface.resize(self.x - m as f64 / k, self.y - m as f64 / k, lw as f64 / k, lh as f64 / k);
+        let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover };
+        let (bw, bh) = (self.surface.w, self.surface.h);
+        pin::draw(&mut self.surface.buf, bw, bh, k as f32, pw, ph, &v);
+        self.surface.invalidate(None);
+    }
+
+    /// The button at a point of the window (pixels of its buffer).
+    fn item_at(&self, cx: i32, cy: i32) -> Option<Item> {
+        let (pw, ph) = self.size();
+        let (x, y) = ((cx - self.m()) as f32, (cy - self.m()) as f32);
+        pin::items(pw, ph, self.k as f32).into_iter().find(|(_, [bx, by, bw, bh])| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|(it, _)| it)
+    }
+
+    /// Whether a point of the window is on the picture itself (not its shadow).
+    fn on_picture(&self, cx: i32, cy: i32) -> bool {
+        let (pw, ph) = self.size();
+        let m = self.m();
+        cx >= m && cx < m + pw && cy >= m && cy < m + ph
+    }
+}
+
+/// How many pictures are pinned.
+pub fn count() -> usize {
+    PINS.with(|p| p.try_borrow().map(|p| p.len()).unwrap_or(0))
+}
+
+/// (main thread) Pins a picture (pixels of the screen it was taken on, `k` to the point) with
+/// its top-left corner at (x, y) in points. False when it could not be (too many are pinned
+/// already, or no window could be made).
+pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
+    if count() >= pin::MAX {
+        return false;
+    }
+    let Some(pm) = pin::prepare(&img) else { return false };
+    let id = NEXT.with(|n| n.replace(n.get() + 1));
+    let m = (M as f64 * k).round() / k;
+    let (w, h) = (img.w as f64 / k, img.h as f64 / k);
+    // (a panel that never takes the keyboard nor brings Skyshot forward)
+    let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
+    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0 };
+    p.show();
+    p.surface.show(false);
+    PINS.with(|pins| pins.borrow_mut().push(p));
+    super::log(&format!("pin: a picture pinned at {x:.0}, {y:.0} ({} now)", count()));
+    true
+}
+
+fn close(id: u32) {
+    let gone = PINS.with(|p| {
+        let mut p = p.try_borrow_mut().ok()?;
+        let i = p.iter().position(|x| x.id == id)?;
+        Some(p.remove(i))
+    });
+    if let Some(p) = gone {
+        p.surface.close();
+    }
+}
+
+fn perform(id: u32, act: Act) {
+    let copy = || PINS.with(|p| p.try_borrow().ok()?.iter().find(|x| x.id == id).map(|x| Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() }));
+    match act {
+        Act::None => {}
+        Act::Close => close(id),
+        Act::Copy => {
+            let Some(img) = copy() else { return };
+            if super::overlay::copy_out(img) {
+                if config::get().toasts {
+                    crate::notify("Copied to the clipboard", "");
+                }
+            } else {
+                crate::notify("Skyshot", "The picture could not be copied. It is still pinned: try again.");
+            }
+        }
+        Act::Save => {
+            let Some(img) = copy() else { return };
+            let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
+            let ok = output::encode_as(&img, "png").map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+            if !ok {
+                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                crate::notify("Skyshot", "The picture could not be saved. It is still pinned: try again, or copy it.");
+                return;
+            }
+            config::count(config::Counted::Shot);
+            if config::get().toasts {
+                crate::notify("Screenshot saved", &path.to_string_lossy());
+            }
+        }
+    }
+}
+
+pub fn event(id: u32, ev: Ev) {
+    let act = PINS.with(|pins| {
+        let Ok(mut pins) = pins.try_borrow_mut() else { return Act::None };
+        let Some(p) = pins.iter_mut().find(|p| p.id == id) else { return Act::None };
+        match ev {
+            Ev::Draw(dirty) => {
+                p.surface.blit(dirty);
+                Act::None
+            }
+            Ev::MouseMove(cx, cy) => {
+                if let Some(((dx, dy), _)) = p.drag {
+                    let (mx, my) = capture::mouse();
+                    (p.x, p.y) = (mx - dx, my - dy);
+                    p.drag = Some(((dx, dy), true));
+                    p.show();
+                    return Act::None;
+                }
+                let over = p.on_picture(cx, cy);
+                let hover = if over { p.item_at(cx, cy) } else { None };
+                if over != p.over || hover != p.hover {
+                    p.over = over;
+                    p.hover = hover;
+                    p.show();
+                }
+                Act::None
+            }
+            Ev::Exited => {
+                if p.drag.is_none() && (p.over || p.hover.is_some()) {
+                    p.over = false;
+                    p.hover = None;
+                    p.press = None;
+                    p.show();
+                }
+                Act::None
+            }
+            Ev::MouseDown(cx, cy) => {
+                if !p.on_picture(cx, cy) {
+                    return Act::None;
+                }
+                p.press = p.item_at(cx, cy);
+                if p.press.is_none() {
+                    let (mx, my) = capture::mouse();
+                    p.drag = Some(((mx - p.x, my - p.y), false));
+                }
+                Act::None
+            }
+            Ev::MouseUp(cx, cy) => {
+                if let Some((_, moved)) = p.drag.take() {
+                    if moved {
+                        // (it may have been dropped on a screen with another scaling)
+                        let (pw, ph) = p.size();
+                        if let Some(sc) = capture::screen_at(p.x + pw as f64 / p.k / 2.0, p.y + ph as f64 / p.k / 2.0) {
+                            if (sc.scale - p.k).abs() > 0.01 {
+                                p.zoom *= (sc.scale / p.k) as f32;
+                                p.k = sc.scale;
+                                p.surface.set_scale(sc.scale);
+                            }
+                        }
+                        p.show();
+                        p.last_up = None;
+                        return Act::None;
+                    }
+                    // A second click soon after the first one, about where it was: closed.
+                    let twice = p.last_up.map(|(t, x, y)| t.elapsed().as_millis() < 450 && (x - cx).abs() < 8 && (y - cy).abs() < 8).unwrap_or(false);
+                    p.last_up = Some((Instant::now(), cx, cy));
+                    return if twice { Act::Close } else { Act::None };
+                }
+                match p.press.take().filter(|it| p.item_at(cx, cy) == Some(*it)) {
+                    Some(Item::Copy) => Act::Copy,
+                    Some(Item::Save) => Act::Save,
+                    Some(Item::Close) => Act::Close,
+                    None => Act::None,
+                }
+            }
+            Ev::MiddleUp => Act::Close,
+            Ev::Wheel(dy, precise) => {
+                // Larger or smaller, about the point under the pointer.
+                p.wheel += if precise { dy / 10.0 } else { dy.signum() };
+                while p.wheel.abs() >= 1.0 {
+                    let up = p.wheel > 0.0;
+                    p.wheel -= p.wheel.signum();
+                    let (pw, ph) = p.size();
+                    let zoom = pin::zoomed(p.zoom, up, p.img.w, p.img.h);
+                    if zoom == p.zoom {
+                        continue;
+                    }
+                    let (mx, my) = capture::mouse();
+                    let (fx, fy) = ((mx - p.x) * p.k / pw as f64, (my - p.y) * p.k / ph as f64);
+                    p.zoom = zoom;
+                    let (nw, nh) = p.size();
+                    p.x = mx - fx * nw as f64 / p.k;
+                    p.y = my - fy * nh as f64 / p.k;
+                    p.show();
+                }
+                Act::None
+            }
+            _ => Act::None,
+        }
+    });
+    perform(id, act);
+}
+
+/// For the tests: `SKYSHOT_PIN_TEST=file.png` pins that picture at (200, 200) points, makes it
+/// larger by three turns of the wheel, and writes how it stands into the log.
+pub fn test_drive() {
+    let Some(img) = super::test_env("SKYSHOT_PIN_TEST").and_then(|p| std::fs::read(p).ok()).and_then(|d| output::decode_png(&d)) else { return };
+    let k = capture::screen_at(200.0, 200.0).map(|s| s.scale).unwrap_or(2.0);
+    let ok = open(img, 200.0, 200.0, k);
+    let key = PINS.with(|p| p.borrow().last().map(|p| unsafe { objc2::msg_send![&*p.surface.win, isKeyWindow] }).unwrap_or(false));
+    super::log(&format!("pin test: pinned {ok}; it has the keyboard: {key}"));
+    super::later(1.5, || {
+        let id = PINS.with(|p| p.borrow().last().map(|p| p.id));
+        if let Some(id) = id {
+            for _ in 0..3 {
+                event(id, Ev::Wheel(1.0, false));
+            }
+            PINS.with(|p| {
+                if let Some(p) = p.borrow().iter().find(|p| p.id == id) {
+                    super::log(&format!("pin test: zoom {:.2}, window {} x {} px", p.zoom, p.surface.w, p.surface.h));
+                }
+            });
+        }
+    });
+    super::later(4.0, || {
+        let id = PINS.with(|p| p.borrow().last().map(|p| p.id));
+        if let Some(id) = id {
+            event(id, Ev::MiddleUp);
+        }
+        super::log(&format!("pin test: after the middle button, pinned {}", count()));
+    });
+}
