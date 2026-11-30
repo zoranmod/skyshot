@@ -78,6 +78,27 @@ fn folder() -> std::path::PathBuf {
     crate::config::dir().join("history")
 }
 
+/// When "Clear all" was last used on this computer (seconds since 1970; 0: never), kept in
+/// `history-cleared` beside the list. What was copied up to that moment is not taken from
+/// another computer's history again: cleared here, it stays cleared here.
+static CLEARED: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+
+fn cleared_file() -> std::path::PathBuf {
+    crate::config::dir().join("history-cleared")
+}
+
+fn cleared() -> &'static std::sync::atomic::AtomicU64 {
+    CLEARED.get_or_init(|| {
+        let at = std::fs::read_to_string(cleared_file()).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+        std::sync::atomic::AtomicU64::new(at)
+    })
+}
+
+/// See `CLEARED`.
+pub fn cleared_at() -> u64 {
+    cleared().load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Where a picture entry's PNG is.
 pub fn image_path(e: &Entry) -> Option<std::path::PathBuf> {
     e.is_image().then(|| folder().join(format!("{}.png", e.image)))
@@ -145,9 +166,13 @@ pub fn summary() -> Vec<(bool, String, u64)> {
 /// The entries of this history that the other computer's (`theirs`, its `summary`) lacks,
 /// newest first. When its history is full, nothing older than its oldest entry: it would have
 /// no room for it.
-pub fn lacking(theirs: &[(bool, String, u64)]) -> Vec<Entry> {
+///
+/// `since` is when the other computer last cleared its history (0: never): nothing copied up
+/// to then, which it would not take.
+pub fn lacking(theirs: &[(bool, String, u64)], since: u64) -> Vec<Entry> {
     let has: std::collections::HashSet<(bool, &str)> = theirs.iter().map(|(p, id, _)| (*p, id.as_str())).collect();
     let floor = if theirs.len() >= MAX_ITEMS { theirs.iter().map(|(_, _, at)| *at).min().unwrap_or(0) } else { 0 };
+    let floor = floor.max(since);
     list()
         .iter()
         .filter(|e| e.at > floor || floor == 0)
@@ -167,7 +192,8 @@ fn place(l: &[Entry], at: u64) -> Option<usize> {
 /// own time, not on top, and the clipboard is not touched. False when it was there already
 /// or is older than everything kept.
 pub fn merge_text(text: &str, at: u64, from: &str) -> bool {
-    if text.trim().is_empty() || text.len() > MAX_BYTES {
+    // (copied before this computer's history was last cleared: it stays cleared)
+    if text.trim().is_empty() || text.len() > MAX_BYTES || at <= cleared_at() {
         return false;
     }
     let mut l = list();
@@ -186,7 +212,8 @@ pub fn merge_text(text: &str, at: u64, from: &str) -> bool {
 
 /// A picture from another computer's history: as `merge_text`.
 pub fn merge_image(img: &crate::output::Image, png: &[u8], at: u64, from: &str) -> bool {
-    if png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 {
+    // (copied before this computer's history was last cleared: it stays cleared)
+    if png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 || at <= cleared_at() {
         return false;
     }
     let name = id_of(png);
@@ -309,6 +336,11 @@ pub fn clear() {
     let mut l = list();
     l.clear();
     save(&l);
+    // (remembered: what was in it, and anything as old, is not brought back from the other
+    // computers when they connect)
+    let at = now();
+    cleared().store(at, std::sync::atomic::Ordering::SeqCst);
+    crate::config::write_safely(&cleared_file(), at.to_string().as_bytes());
     // (its own pictures go; the folder itself only when nothing else is in it)
     tidy(&l);
     let _ = std::fs::remove_dir(folder());

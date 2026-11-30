@@ -27,7 +27,10 @@ computers of a group is exactly this:
   when the other history is full, nothing older than its oldest entry; at most 150 MB of
   pictures for one connection. A Skyshot that does not know `Have` (1.6.0 and older) lets it
   be: nothing is brought up to date with it, and nothing else changes. "Clear all" stays each
-  computer's own: what was cleared on one can come back from another at the next connection.
+  computer's own, and what was cleared stays cleared there: a computer remembers when it last
+  cleared its history (`history-cleared` beside the list), says so in `Have` (`since`), is sent
+  nothing copied up to that moment, and takes nothing that old if it is sent all the same.
+  (The other computers keep their own lists; clearing does not travel.)
 
 Not built, and not planned: sending saved files, PDFs or recordings; images copied in other
 programs. Where a section below speaks of those, it is history. Each kind has its own switch

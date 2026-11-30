@@ -185,7 +185,9 @@ pub enum Msg {
     /// What the sending computer's clipboard history holds (sent once, after Hello), so that
     /// the other one can send what it lacks: whether it takes text and pictures for it, and
     /// for each entry whether it is a picture, its name and when it was copied.
-    Have { text: bool, pictures: bool, items: Vec<(bool, String, u64)> },
+    /// `since`: when the sender last cleared its history (0: never); it takes nothing copied
+    /// up to then.
+    Have { text: bool, pictures: bool, since: u64, items: Vec<(bool, String, u64)> },
     /// Text from the sender's history that the other one lacks: it goes into the history at
     /// its own time, and not onto the clipboard.
     Past { at: u64, from: String, text: String },
@@ -213,10 +215,10 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             out
         }
         Msg::Ping => vec![2u8],
-        Msg::Have { text, pictures, items } => {
+        Msg::Have { text, pictures, since, items } => {
             let mut out = vec![5u8];
             let list: Vec<serde_json::Value> = items.iter().map(|(p, id, at)| serde_json::json!([p, id, at])).collect();
-            out.extend_from_slice(serde_json::json!({ "text": text, "pictures": pictures, "items": list }).to_string().as_bytes());
+            out.extend_from_slice(serde_json::json!({ "text": text, "pictures": pictures, "since": since, "items": list }).to_string().as_bytes());
             out
         }
         // (when it was copied, the name of the computer it was copied on, then the thing itself)
@@ -266,7 +268,7 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
                     (id.len() == 24 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))).then(|| (i.get(0).and_then(|x| x.as_bool()).unwrap_or(false), id.to_string(), i.get(2).and_then(|x| x.as_u64()).unwrap_or(0)))
                 })
                 .collect();
-            Some(Msg::Have { text: flag("text"), pictures: flag("pictures"), items })
+            Some(Msg::Have { text: flag("text"), pictures: flag("pictures"), since: v.get("since").and_then(|x| x.as_u64()).unwrap_or(0), items })
         }
         6 => {
             let (at, from, body) = unpast(&b[1..])?;

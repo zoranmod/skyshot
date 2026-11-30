@@ -670,7 +670,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     // holds, and gets what it lacks (an older Skyshot does not know this message and lets it be).
     let (takes_text, takes_pictures) = (TAKE_TEXT.load(Ordering::SeqCst), TAKE_PICTURES.load(Ordering::SeqCst));
     if takes_text || takes_pictures {
-        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, items: crate::history::summary() });
+        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), items: crate::history::summary() });
     }
     let mut caught_up = false;
 
@@ -690,12 +690,12 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         match decode(&plain) {
             // (a second Hello says nothing new)
             Some(Msg::Hello { .. }) => {}
-            Some(Msg::Have { text, pictures, items }) => {
+            Some(Msg::Have { text, pictures, since, items }) => {
                 // (once for each connection, on a thread of its own: pictures take a while)
                 if !caught_up {
                     caught_up = true;
                     let (conn, g) = (conn.clone(), g.clone());
-                    std::thread::spawn(move || send_past(conn, g, gen, text, pictures, items));
+                    std::thread::spawn(move || send_past(conn, g, gen, text, pictures, since, items));
                 }
             }
             Some(Msg::Past { at, from, text }) => {
@@ -876,11 +876,11 @@ const PAST_PICTURES_MAX: usize = 150 * 1024 * 1024;
 
 /// (a thread of its own) Sends the other computer what its history lacks of this one's:
 /// text if both share text, screenshots if both share screenshots; newest first.
-fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: bool, theirs: Vec<(bool, String, u64)>) {
+fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: bool, since: u64, theirs: Vec<(bool, String, u64)>) {
     let my_name = lock().name.clone();
     let mut sent = (0usize, 0usize);
     let mut bytes = 0usize;
-    for e in crate::history::lacking(&theirs) {
+    for e in crate::history::lacking(&theirs, since) {
         if !alive(gen) || lock().group.as_ref() != Some(&g) {
             return;
         }
