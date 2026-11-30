@@ -156,6 +156,17 @@ fn menu(path: &str, s: f32) {
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, php);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     panel::render(&mut layer, ww, wh, s, Some(panel::Item::Act(0)), bd.as_ref());
+    // (`SKYSHOT_BENCH=file`: how long a frame of the panel takes to draw, on average, with the
+    // mouse going from row to row)
+    if let Some(f) = super::test_env("SKYSHOT_BENCH") {
+        let mut l = vec![0u8; layer.len()];
+        let t0 = std::time::Instant::now();
+        for k in 0..40 {
+            panel::render(&mut l, ww, wh, s, Some(panel::Item::Act(k % 5)), bd.as_ref());
+        }
+        let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
+        return;
+    }
     if std::env::var_os("SKYSHOT_SELFTEST_ALPHA").is_some() {
         save_alpha(path, ww, wh, &layer);
         return;

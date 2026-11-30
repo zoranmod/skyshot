@@ -240,49 +240,31 @@ pub fn item_at(s: f32, mx: i32, my: i32) -> Option<Item> {
         .map(|(i, _)| i)
 }
 
-/// Draws the panel into a premultiplied BGRA buffer of lw x lh pixels (the panel and the room
-/// for its shadow). `bd` is the blurred screen behind it.
-pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd: Option<&Pixmap>) {
-    let (items, ph) = layout(s);
-    let keys = key_labels();
-    let on = toggles();
-    buf.fill(0);
-    let path_w = W - 2.0 * P - 52.0 - 68.0 - 26.0;
-    let paths: Vec<String> = (0..FOLDERS.len()).map(|i| fit(&folder(i).to_string_lossy(), path_w, s)).collect();
-    // (when Skyshot last looked for a newer version: up to the "Check now" chip)
-    let chip = items.iter().find(|(it, _)| *it == Item::CheckNow).map(|(_, r)| r[0]).unwrap_or(W - P);
-    let update_fit = fit_end(&crate::update::status(), chip - 8.0 - (P + 12.0), Font::Small, s);
-    let devices_line = if DEVICES_ROW { fit_end(&crate::ui::devices::summary(&crate::sync::view()), path_w, Font::Small, s) } else { String::new() };
-    // An action's title and description stop 8 units short of its shortcut chip, however
-    // long the shortcut is.
-    let act_text: Vec<(String, String)> = (0..ACTS.len())
-        .map(|i| {
-            let chip = items.iter().find(|(it, _)| *it == Item::Key(i)).map(|(_, r)| r[0]).unwrap_or(W - P);
-            let max = chip - 8.0 - (P + 52.0);
-            (fit_end(ACTS[i].0, max, Font::Strong, s), fit_end(ACTS[i].1, max, Font::Small, s))
-        })
-        .collect();
-    // Text is laid on afterwards: (text, x, y, font, colour), in design units.
+thread_local! {
+    /// The part of the panel that does not change while it is open (its shadow and glass, the
+    /// footer strip, the header, the cards and their lines), drawn once and kept: a frame of
+    /// its motion then draws only the rows over a copy of it.
+    static CHROME: std::cell::RefCell<Option<(ChromeKey, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What the unchanging part depends on: the size, the scaling, the panel's height, the theme,
+/// whether the Devices line has its card, and what is behind the panel (a quick sum of its
+/// blurred picture).
+type ChromeKey = (i32, i32, u32, u32, u8, bool, u64);
+
+fn chrome_key(lw: i32, lh: i32, s: f32, ph: f32, devices: bool, bd: Option<&Pixmap>) -> ChromeKey {
+    let behind = bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0);
+    (lw, lh, s.to_bits(), ph.to_bits(), theme(), devices, behind)
+}
+
+/// Draws the part of the panel that does not change (see `CHROME`).
+fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, ph: f32, devices: bool, bd: Option<&Pixmap>) {
     let mut labels: Vec<(&str, f32, f32, Font, u32)> = Vec::new();
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
-    let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
     {
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
         let o = M * s;
         let u = |v: f32| o + v * s;
-        // A switch at the right of a row.
-        let switch = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, on: bool| {
-            let (sw, sh) = (36.0, 20.0);
-            let (sx, sy) = (x + w - 12.0 - sw, y + (h - sh) / 2.0);
-            if on {
-                fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
-                fill_circle(pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
-            } else {
-                fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
-                stroke_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
-                fill_circle(pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
-            }
-        };
         // (whole pixels for the bottom edge, so it stays one sharp line at 125 % and 150 %)
         let bottom = u(ph).round();
         glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 12.0 * s, s, 132);
@@ -328,15 +310,8 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
             fill_rect(&mut pm, u(P + 52.0), u(y_act + i as f32 * ACT_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
         }
         if SLIM {
-            if items.iter().any(|(it, _)| *it == Item::Devices) {
+            if devices {
                 card(&mut pm, y_tog, SLIM_ROW);
-            }
-            // (the shortcuts show as quiet chips: they are changed in Settings)
-            for (i, k) in keys.iter().enumerate() {
-                let kw = tw(k, Font::Small) + 14.0;
-                let (x, y) = (W - P - 10.0 - kw, y_act + i as f32 * ACT_H + (ACT_H - 20.0) / 2.0);
-                fill_rrect(&mut pm, u(x), u(y), kw * s, 20.0 * s, 5.0 * s, layer(), la(16));
-                labels.push((k.as_str(), x + 7.0, y + (20.0 - th(Font::Small)) / 2.0, Font::Small, muted()));
             }
         } else {
             card(&mut pm, y_tog, (TOGGLES.len() + 1) as f32 * TOG_H);
@@ -350,6 +325,79 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
             }
             for i in 1..rows_below() {
                 fill_rect(&mut pm, u(P + 52.0), u(y_fold + i as f32 * FOLD_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
+            }
+        }
+    }
+    let o = M * s;
+    for (t, x, y, font, rgb) in labels {
+        text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, t, font, rgb, 255, s);
+    }
+}
+
+/// Draws the panel into a premultiplied BGRA buffer of lw x lh pixels (the panel and the room
+/// for its shadow). `bd` is the blurred screen behind it.
+pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd: Option<&Pixmap>) {
+    let (items, ph) = layout(s);
+    let keys = key_labels();
+    let on = toggles();
+    let devices = SLIM && items.iter().any(|(it, _)| *it == Item::Devices);
+    let key = chrome_key(lw, lh, s, ph, devices, bd);
+    let cached = CHROME.with(|c| match c.borrow().as_ref() {
+        Some((k, px)) if *k == key && px.len() == buf.len() => {
+            buf.copy_from_slice(px);
+            true
+        }
+        _ => false,
+    });
+    if !cached {
+        buf.fill(0);
+        draw_chrome(buf, lw, lh, s, ph, devices, bd);
+        CHROME.with(|c| *c.borrow_mut() = Some((key, buf.to_vec())));
+    }
+    let path_w = W - 2.0 * P - 52.0 - 68.0 - 26.0;
+    let paths: Vec<String> = (0..FOLDERS.len()).map(|i| fit(&folder(i).to_string_lossy(), path_w, s)).collect();
+    // (when Skyshot last looked for a newer version: up to the "Check now" chip)
+    let chip = items.iter().find(|(it, _)| *it == Item::CheckNow).map(|(_, r)| r[0]).unwrap_or(W - P);
+    let update_fit = fit_end(&crate::update::status(), chip - 8.0 - (P + 12.0), Font::Small, s);
+    let devices_line = if DEVICES_ROW { fit_end(&crate::ui::devices::summary(&crate::sync::view()), path_w, Font::Small, s) } else { String::new() };
+    // An action's title and description stop 8 units short of its shortcut chip, however
+    // long the shortcut is.
+    let act_text: Vec<(String, String)> = (0..ACTS.len())
+        .map(|i| {
+            let chip = items.iter().find(|(it, _)| *it == Item::Key(i)).map(|(_, r)| r[0]).unwrap_or(W - P);
+            let max = chip - 8.0 - (P + 52.0);
+            (fit_end(ACTS[i].0, max, Font::Strong, s), fit_end(ACTS[i].1, max, Font::Small, s))
+        })
+        .collect();
+    // Text is laid on afterwards: (text, x, y, font, colour), in design units.
+    let mut labels: Vec<(&str, f32, f32, Font, u32)> = Vec::new();
+    let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
+    let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+        let o = M * s;
+        let u = |v: f32| o + v * s;
+        // A switch at the right of a row.
+        let switch = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, on: bool| {
+            let (sw, sh) = (36.0, 20.0);
+            let (sx, sy) = (x + w - 12.0 - sw, y + (h - sh) / 2.0);
+            if on {
+                fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
+                fill_circle(pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
+            } else {
+                fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+                stroke_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
+                fill_circle(pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
+            }
+        };
+        let y_act = P + HEAD;
+        if SLIM {
+            // (the shortcuts show as quiet chips: they are changed in Settings)
+            for (i, k) in keys.iter().enumerate() {
+                let kw = tw(k, Font::Small) + 14.0;
+                let (x, y) = (W - P - 10.0 - kw, y_act + i as f32 * ACT_H + (ACT_H - 20.0) / 2.0);
+                fill_rrect(&mut pm, u(x), u(y), kw * s, 20.0 * s, 5.0 * s, layer(), la(16));
+                labels.push((k.as_str(), x + 7.0, y + (20.0 - th(Font::Small)) / 2.0, Font::Small, muted()));
             }
         }
 
