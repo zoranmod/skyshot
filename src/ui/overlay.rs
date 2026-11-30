@@ -1805,7 +1805,13 @@ impl Overlay {
         // Under it: where the pixel is, and its colour.
         let line_h = text::measure("Ag", Font::Small, sc).1;
         let ty = gy + grid + self.px(7.0);
-        labels.push((format!("{}, {}", mx + self.shot.x, my + self.shot.y), gx, ty, Font::Small, ink()));
+        // (on a Mac in points from the corner of this screen, as macOS's own tools say it; on
+        // Windows in pixels of the desktop)
+        #[cfg(target_os = "macos")]
+        let at = format!("{}, {}", ((mx + self.shot.x) as f32 / sc).round() as i32, ((my + self.shot.y) as f32 / sc).round() as i32);
+        #[cfg(not(target_os = "macos"))]
+        let at = format!("{}, {}", mx + self.shot.x, my + self.shot.y);
+        labels.push((at, gx, ty, Font::Small, ink()));
         let hex = format!("#{:06X}", rgb);
         let (hw, _) = text::measure(&hex, Font::Small, sc);
         let sw = self.px(12.0);
