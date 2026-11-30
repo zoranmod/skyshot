@@ -1,17 +1,37 @@
 //! The clipboard history window on a Mac. What it shows is the shared ui/history.rs; the list
 //! is src/history.rs. Here: the window, the mouse and keys, and putting an entry back on the
 //! pasteboard.
+//!
+//! It opens with its shortcut or from the panel, in the middle of the screen the pointer is
+//! on. A click or Return puts the entry on the pasteboard (and, with sharing on, sends it),
+//! closes the window, gives the keyboard back to the app that had it and pastes there (Cmd+V is
+//! sent to it, which needs Accessibility). A right click only copies. Esc, or a click anywhere
+//! else, closes it.
+//!
+//! Pinned (the pin at its top right; `config.history_pinned`), the window stays open above
+//! everything and is a panel that a click does not bring Skyshot forward with, so the app being
+//! typed in keeps its keyboard and a click pastes straight into it. It is see-through while the
+//! pointer is elsewhere and solid under it; it is moved by its header and opens where it was
+//! left. Entries have pins of their own (history.rs).
 
 use super::capture;
-use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
+use super::ffi::*;
+use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT, NONACTIVATING};
+use crate::config;
 use crate::glass;
+use crate::history::Entry;
+use crate::ui::anim;
 use crate::ui::history::{draw, follow, items, Item, View, H, HEAD, M, ROWS, W};
-use objc2_foundation::NSPoint;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
-use std::cell::RefCell;
+use objc2_foundation::{NSPoint, NSRect};
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
 use tiny_skia::Pixmap;
+
+/// How see-through the pinned window is while the pointer is elsewhere (its opacity, 0 to 1).
+const IDLE: f32 = 0.5;
 
 struct Win {
     surface: Surface,
@@ -27,17 +47,53 @@ struct Win {
     /// The window is being moved by its header: where the pointer and the window's corner
     /// were when the button went down (points; the pointer from the top of the screen).
     drag: Option<((f64, f64), NSPoint)>,
+    /// How solid the window is, 0 (see-through: pinned, the pointer elsewhere) to 1.
+    solid: f32,
+    /// The pointer is over the window.
+    inside: bool,
+    /// The entry that was just pasted (true) or copied, and how far the sign of it has faded.
+    flash: Option<((bool, String), f32, bool)>,
+    last: Instant,
+    ticking: bool,
 }
 
 thread_local! {
     static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+    /// Said once in this run: a click copies, but pasting needs Accessibility.
+    static TOLD: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Win {
+    /// Moves what is moving, draws, and shows. Asks for frames while anything still moves.
     fn render(&mut self) {
+        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        self.last = Instant::now();
+        let mut moving = anim::approach(&mut self.solid, if self.view.pinned && !self.inside { 0.0 } else { 1.0 }, dt, 0.16);
+        if let Some((id, p, pasted)) = self.flash.take() {
+            let p = p + dt / 1.1;
+            if p < 1.0 && !anim::reduced() {
+                self.flash = Some((id, p, pasted));
+                moving = true;
+            }
+        }
+        // (the sign follows its entry, wherever that went in the list)
+        self.view.flash = self.flash.as_ref().and_then(|(id, p, pasted)| self.view.entries.iter().position(|e| e.id() == *id).map(|row| (row, *p, *pasted)));
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
+        if self.view.pinned {
+            let a = IDLE + (1.0 - IDLE) * anim::ease_out(self.solid);
+            unsafe {
+                let _: () = msg_send![&*self.surface.win, setAlphaValue: a as f64];
+            }
+        }
+        if moving && !self.ticking {
+            super::start_timer(super::Timer::HistoryFrame, 0.015);
+            self.ticking = true;
+        } else if !moving && self.ticking {
+            super::stop_timer(super::Timer::HistoryFrame);
+            self.ticking = false;
+        }
     }
 
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
@@ -49,6 +105,31 @@ impl Win {
         let max = self.view.entries.len().saturating_sub(ROWS) as isize;
         self.view.scroll = (self.view.scroll as isize + by).clamp(0, max) as usize;
         self.render();
+    }
+
+    /// Reads the list again, keeping the chosen entry chosen wherever it went.
+    fn reload(&mut self) {
+        self.seen = crate::history::changes();
+        let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
+        self.view.entries = crate::history::entries();
+        self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
+        follow(&mut self.view);
+    }
+
+    /// The window's top left corner, shadow room included (points, from the top-left of the
+    /// main screen).
+    fn corner(&self) -> (f64, f64) {
+        let f: NSRect = unsafe { msg_send![&*self.surface.win, frame] };
+        let main_h = capture::screens().first().map(|s| s.h).unwrap_or(0.0);
+        (f.origin.x, main_h - (f.origin.y + f.size.height))
+    }
+
+    /// Whether the pointer is over the window's card (not its shadow room).
+    fn pointer_inside(&self) -> bool {
+        let (x, y) = self.corner();
+        let (mx, my) = capture::mouse();
+        let m = M as f64;
+        mx >= x + m && mx < x + m + W as f64 && my >= y + m && my < y + m + H as f64
     }
 }
 
@@ -65,58 +146,94 @@ pub fn toggle() {
     }
 }
 
-/// Opens the window in the middle of the screen the pointer is on.
+/// Opens the window: pinned, where it was left; otherwise in the middle of the screen the
+/// pointer is on.
 pub fn open() {
+    open_at(None);
+}
+
+/// `at`: the window's top left corner, shadow room included (points).
+fn open_at(at: Option<(f64, f64)>) {
     if is_open() {
         return;
     }
-    let (mx, my) = capture::mouse();
+    let cfg = config::get();
+    let pinned = cfg.history_pinned;
+    let m = M as f64;
+    let want = at.or(if pinned { cfg.history_pos.map(|p| (p[0] as f64, p[1] as f64)) } else { None });
+    let (mx, my) = match want {
+        Some((x, y)) => (x + m + 100.0, y + m + 100.0),
+        None => capture::mouse(),
+    };
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let (vx, vy, vw, vh) = screen.visible;
-    let (x, y) = (vx + (vw - W as f64) / 2.0, vy + (vh - H as f64) / 2.0);
+    // (the card's top left; kept on its screen: the place may be from another arrangement)
+    let (x, y) = match want {
+        Some((x, y)) => ((x + m).clamp(vx, (vx + vw - W as f64).max(vx)), (y + m).clamp(vy, (vy + vh - H as f64).max(vy))),
+        None => (vx + (vw - W as f64) / 2.0, vy + (vh - H as f64) / 2.0),
+    };
     let s = screen.scale as f32;
     let (pw, ph) = ((W * s) as i32, (H * s) as i32);
     let bd = capture::allowed()
         .then(|| capture::capture_points(x, y, W as f64, H as f64))
         .flatten()
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
-    let m = M as f64;
-    let Some(surface) = Surface::new(Kind::History, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    // (pinned, it is a panel that never takes the keyboard nor brings Skyshot forward)
+    let style = if pinned { NONACTIVATING } else { 0 };
+    let Some(surface) = Surface::new_styled(Kind::History, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, !pinned, false, style) else { return };
     let before: Option<Retained<AnyObject>> = unsafe {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, frontmostApplication]
     };
     let seen = crate::history::changes();
-    let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned: false, flash: None };
-    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None };
+    let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
+    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
         if let Some(w) = c.borrow().as_ref() {
-            w.surface.appear(true);
+            w.surface.appear(!pinned);
         }
     });
-    super::start_timer(super::Timer::History, 0.3);
+    // (a look a few times a second: what arrived meanwhile, and where the pointer is)
+    super::start_timer(super::Timer::History, 0.12);
 }
 
 /// While the window is open: what was copied meanwhile (here or on another computer) shows at
-/// once. The entry the arrow keys were on stays chosen, found again by its text and its
-/// picture (every picture has empty text: the picture's name tells them apart).
+/// once, the chosen entry staying chosen; and the pinned window turns solid under the pointer.
 pub fn tick() {
     WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
         let Some(w) = g.as_mut() else { return };
-        let n = crate::history::changes();
-        if n == w.seen {
-            return;
+        let mut again = false;
+        if crate::history::changes() != w.seen {
+            w.reload();
+            again = true;
+            super::log(&format!("history window: {} entries now", w.view.entries.len()));
         }
-        w.seen = n;
-        let chosen = w.view.entries.get(w.view.selected).map(|e| (e.text.clone(), e.image.clone()));
-        w.view.entries = crate::history::entries();
-        w.view.selected = chosen.and_then(|(t, i)| w.view.entries.iter().position(|e| e.text == t && e.image == i)).unwrap_or(0);
-        follow(&mut w.view);
-        w.render();
-        super::log(&format!("history window: {} entries now", w.view.entries.len()));
+        if w.view.pinned {
+            let inside = w.pointer_inside();
+            if inside != w.inside {
+                w.inside = inside;
+                w.last = Instant::now();
+                again = true;
+            }
+        }
+        if again {
+            w.render();
+        }
+    });
+}
+
+/// The frames of whatever is moving (the window turning solid, the sign of a paste).
+pub fn frame() {
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            match g.as_mut() {
+                Some(w) => w.render(),
+                None => super::stop_timer(super::Timer::HistoryFrame),
+            }
+        }
     });
 }
 
@@ -124,9 +241,10 @@ pub fn tick() {
 /// pastes there at once.
 fn close(back: bool) {
     super::stop_timer(super::Timer::History);
+    super::stop_timer(super::Timer::HistoryFrame);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         w.surface.close();
-        if back {
+        if back && !w.view.pinned {
             if let Some(app) = &w.before {
                 let _: bool = unsafe { msg_send![&**app, activateWithOptions: 0usize] };
             }
@@ -138,25 +256,135 @@ fn close(back: bool) {
 enum Act {
     None,
     Close,
-    Copy(String),
-    /// A picture entry: copied back as a picture.
-    CopyImage(crate::history::Entry),
+    /// Onto the pasteboard, and pasted where the user was.
+    Paste(Entry),
+    /// Onto the pasteboard only.
+    Copy(Entry),
+    /// The window's own pin.
+    PinWindow,
 }
 
-fn click(w: &mut Win, item: Item) -> Act {
+fn click(w: &mut Win, item: Item, right: bool) -> Act {
     match item {
-        Item::Close => Act::Close,
-        // TODO (Mac): the window's pin and the entries' pins (ui/history.rs `PINS` is off here)
-        Item::Pin | Item::RowPin(_) => Act::None,
-        Item::Clear => {
+        Item::Close if !right => Act::Close,
+        Item::Pin if !right => Act::PinWindow,
+        Item::Clear if !right => {
+            // (the pinned entries stay)
             crate::history::clear();
-            w.view.entries.clear();
+            w.reload();
             w.view.scroll = 0;
-            w.view.selected = 0;
             w.render();
             Act::None
         }
-        Item::Row(i) => w.view.entries.get(i).map(|e| if e.is_image() { Act::CopyImage(e.clone()) } else { Act::Copy(e.text.clone()) }).unwrap_or(Act::None),
+        Item::RowPin(i) if !right => {
+            let Some(e) = w.view.entries.get(i).cloned() else { return Act::None };
+            let (pic, id) = e.id();
+            match crate::history::set_pin(pic, &id, !e.pinned) {
+                // (the other computers of the group hold it pinned, or not, too)
+                Some(now) => crate::sync::pin_changed(&now),
+                None => crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED)),
+            }
+            w.reload();
+            w.render();
+            Act::None
+        }
+        Item::Row(i) => match w.view.entries.get(i).cloned() {
+            Some(e) if right => Act::Copy(e),
+            Some(e) => Act::Paste(e),
+            None => Act::None,
+        },
+        _ => Act::None,
+    }
+}
+
+/// Puts an entry on the pasteboard (and, with sharing on, sends it; it also goes to the top of
+/// the history, or stays in its place when pinned). False when the pasteboard did not take it.
+fn put(e: &Entry) -> bool {
+    if e.is_image() {
+        super::clip::copy_image_again(e)
+    } else {
+        super::clip::copy_again(&e.text)
+    }
+}
+
+/// Sends Cmd+V to the app in front, `after` seconds from now (once it has the keyboard back,
+/// when this window had taken it). That needs Accessibility; without it the entry is only
+/// copied, and that is said once. A test run sends keys only when it asks to
+/// (`SKYSHOT_HISTORY_KEYS=1`): it must not type into the user's apps.
+fn paste_keys(after: f64) {
+    if super::test_mode() && super::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
+        super::log("history: Cmd+V would be sent now (a test sends no keys)");
+        return;
+    }
+    if !unsafe { AXIsProcessTrusted() } {
+        if !TOLD.with(|t| t.replace(true)) {
+            crate::notify("Copied: paste it with Cmd+V", "To paste with a click, allow Skyshot under Privacy & Security > Accessibility");
+        }
+        return;
+    }
+    super::later(after, || unsafe {
+        // (V is key 9; the Command flag goes with both its press and its release)
+        for down in [true, false] {
+            let e = CGEventCreateKeyboardEvent(std::ptr::null(), 9, down);
+            if !e.is_null() {
+                CGEventSetFlags(e, 0x0010_0000);
+                CGEventPost(0, e);
+                CFRelease(e);
+            }
+        }
+    });
+}
+
+fn perform(act: Act) {
+    match act {
+        Act::None => {}
+        Act::Close => close(true),
+        Act::PinWindow => {
+            // The other kind of window (one takes the keyboard, the other never does): closed
+            // and opened again in the same place.
+            let at = WIN.with(|c| c.borrow().as_ref().map(|w| w.corner()));
+            let now = !config::get().history_pinned;
+            config::update(|c| {
+                c.history_pinned = now;
+                if let (true, Some((x, y))) = (now, at) {
+                    c.history_pos = Some([x.round() as i32, y.round() as i32]);
+                }
+            });
+            close(!now);
+            open_at(at);
+        }
+        Act::Paste(e) => put_and(e, true),
+        Act::Copy(e) => put_and(e, false),
+    }
+}
+
+/// Puts the entry on the pasteboard and, for a paste, sends Cmd+V to where the user was. The
+/// pinned window stays open and its row says what was done; the other kind closes.
+fn put_and(e: Entry, paste: bool) {
+    if !put(&e) {
+        crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "That could not be copied. Try again." });
+        return;
+    }
+    let pinned = WIN.with(|c| {
+        let mut g = c.borrow_mut();
+        let Some(w) = g.as_mut() else { return false };
+        if w.view.pinned {
+            w.reload();
+            w.flash = Some((e.id(), 0.0, paste));
+            w.last = Instant::now();
+            w.render();
+        }
+        w.view.pinned
+    });
+    if !pinned {
+        close(true);
+        if !paste && config::get().toasts {
+            crate::notify("Copied to the clipboard", "");
+        }
+    }
+    if paste {
+        // (unpinned, the app that had the keyboard needs a moment to have it back)
+        paste_keys(if pinned { 0.03 } else { 0.15 });
     }
 }
 
@@ -169,13 +397,12 @@ pub fn event(ev: Ev) {
                 w.surface.blit(dirty);
                 Act::None
             }
-            // The header moves the window (the × excepted), as a title bar would.
+            // The header moves the window (its pin and × excepted), as a title bar would.
             Ev::MouseDown(x, y) => {
                 let (dx, dy) = (x as f32 / w.s - M, y as f32 / w.s - M);
-                if dy >= 0.0 && dy < HEAD && dx < W - 60.0 {
-                    let frame: objc2_foundation::NSRect = unsafe { objc2::msg_send![&*w.surface.win, frame] };
-                    let origin = frame.origin;
-                    w.drag = Some((capture::mouse(), origin));
+                if (0.0..HEAD).contains(&dy) && (0.0..W - 96.0).contains(&dx) {
+                    let frame: NSRect = unsafe { msg_send![&*w.surface.win, frame] };
+                    w.drag = Some((capture::mouse(), frame.origin));
                 }
                 Act::None
             }
@@ -185,21 +412,28 @@ pub fn event(ev: Ev) {
                     // (AppKit counts upwards, the pointer downwards)
                     let to = NSPoint::new(o.x + (nx - mx), o.y - (ny - my));
                     unsafe {
-                        let _: () = objc2::msg_send![&*w.surface.win, setFrameOrigin: to];
+                        let _: () = msg_send![&*w.surface.win, setFrameOrigin: to];
                     }
                 }
                 Act::None
             }
             Ev::MouseUp(_, _) if w.drag.is_some() => {
                 w.drag = None;
-                let f: objc2_foundation::NSRect = unsafe { objc2::msg_send![&*w.surface.win, frame] };
-                super::log(&format!("history window moved to {:.0}, {:.0}", f.origin.x, f.origin.y));
+                let (x, y) = w.corner();
+                // (pinned, it opens where it was put)
+                if w.view.pinned {
+                    config::update(|c| c.history_pos = Some([x.round() as i32, y.round() as i32]));
+                }
+                super::log(&format!("history window moved to {x:.0}, {y:.0}"));
                 Act::None
             }
             Ev::MouseMove(x, y) => {
                 let h = w.item_at(x, y);
                 if h != w.view.hover {
                     w.view.hover = h;
+                    if let Some(Item::Row(i)) = h {
+                        w.view.selected = i;
+                    }
                     w.render();
                 }
                 Act::None
@@ -210,7 +444,9 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
-            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i)).unwrap_or(Act::None),
+            // A click pastes; a right click only copies.
+            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i, false)).unwrap_or(Act::None),
+            Ev::RightUp(x, y) => w.item_at(x, y).map(|i| click(w, i, true)).unwrap_or(Act::None),
             Ev::Wheel(dy, precise) => {
                 w.wheel += if precise { dy / 20.0 } else { dy.signum() };
                 while w.wheel.abs() >= 1.0 {
@@ -220,7 +456,7 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
-            // Up and Down choose, Return copies, Esc closes.
+            // Up and Down choose, Return pastes, Esc closes (the pinned window has no keys).
             Ev::Key(k) => match k.code {
                 125 | 126 if !w.view.entries.is_empty() => {
                     let n = w.view.entries.len();
@@ -230,46 +466,25 @@ pub fn event(ev: Ev) {
                     w.render();
                     Act::None
                 }
-                36 | 76 => click(w, Item::Row(w.view.selected)),
+                36 | 76 => click(w, Item::Row(w.view.selected), false),
                 53 => Act::Close,
                 _ => Act::None,
             },
-            // (clicked somewhere else: the window goes, as a menu would)
-            Ev::ResignKey => Act::Close,
+            // (clicked somewhere else: the window goes, as a menu would; a pinned one stays)
+            Ev::ResignKey if !w.view.pinned => Act::Close,
             _ => Act::None,
         }
     });
-    match act {
-        Act::None => {}
-        Act::Close => close(true),
-        Act::Copy(text) => {
-            // (the list stays open when the pasteboard would not take it)
-            if !super::clip::copy_again(&text) {
-                crate::notify("Skyshot", "That could not be copied. Try again.");
-                return;
-            }
-            close(true);
-            if crate::config::get().toasts {
-                crate::notify("Copied to the clipboard", "");
-            }
-        }
-        Act::CopyImage(e) => {
-            close(true);
-            if super::clip::copy_image_again(&e) {
-                if crate::config::get().toasts {
-                    crate::notify("Copied to the clipboard", "");
-                }
-            } else {
-                crate::notify("Skyshot", "That screenshot could not be copied.");
-            }
-        }
-    }
+    perform(act);
 }
 
 /// For the tests: `SKYSHOT_HISTORY_TEST=folder` opens the window, saves a picture of the
-/// screen, goes one entry down (`SKYSHOT_HISTORY_PICK=n`: to entry n) and copies it.
-/// `SKYSHOT_HISTORY_IMAGE=file.png` first adds that PNG as a copied screenshot; a picture copied
-/// back is written as `pasted.png` from the (test) pasteboard.
+/// screen, goes one entry down (`SKYSHOT_HISTORY_PICK=n`: to entry n) and clicks it (a test
+/// sends no Cmd+V unless `SKYSHOT_HISTORY_KEYS=1`). `SKYSHOT_HISTORY_IMAGE=file.png` first adds
+/// that PNG as a copied screenshot; a picture copied back is written as `pasted.png` from the
+/// (test) pasteboard. `SKYSHOT_HISTORY_CLEAR=1` clicks Clear all instead; `SKYSHOT_HISTORY_STAY`
+/// only opens it; `SKYSHOT_HISTORY_PIN_ROW=n` pins entry n and `SKYSHOT_HISTORY_PIN_WINDOW=1`
+/// pins the window, before the rest.
 pub fn test_drive(dir: std::path::PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
     if let Some(png) = super::test_env("SKYSHOT_HISTORY_IMAGE").and_then(|p| std::fs::read(p).ok()) {
@@ -280,17 +495,30 @@ pub fn test_drive(dir: std::path::PathBuf) {
     }
     open();
     super::later(1.0, move || {
+        if let Some(n) = super::test_env("SKYSHOT_HISTORY_PIN_ROW").and_then(|n| n.parse::<usize>().ok()) {
+            WIN.with(|c| {
+                if let Some(w) = c.borrow_mut().as_mut() {
+                    let _ = click(w, Item::RowPin(n), false);
+                }
+            });
+            let e = crate::history::entries();
+            super::log(&format!("history test: pinned row {n}; the first entry now {:?}, pinned {}", e.first().map(|e| e.text.clone()), e.first().map(|e| e.pinned).unwrap_or(false)));
+        }
+        if super::test_env("SKYSHOT_HISTORY_PIN_WINDOW").is_some() {
+            perform(Act::PinWindow);
+            let key: bool = WIN.with(|c| c.borrow().as_ref().map(|w| unsafe { msg_send![&*w.surface.win, isKeyWindow] }).unwrap_or(false));
+            super::log(&format!("history test: window pinned {}; it has the keyboard: {key}", config::get().history_pinned));
+        }
         if let Some(s) = capture::screens().first() {
             if let Some((w, h, px)) = capture::capture_points(s.x, s.y, s.w, s.h) {
                 let img = crate::output::Image { w: w as u32, h: h as u32, px };
                 let _ = std::fs::write(dir.join("history.png"), crate::output::encode_png(&img).unwrap_or_default());
             }
         }
-        // (`SKYSHOT_HISTORY_CLEAR=1`: Clear all is clicked, and the window stays)
         if super::test_env("SKYSHOT_HISTORY_CLEAR").is_some() {
             WIN.with(|c| {
                 if let Some(w) = c.borrow_mut().as_mut() {
-                    click(w, Item::Clear);
+                    let _ = click(w, Item::Clear, false);
                 }
             });
             super::log(&format!("history test: cleared; entries now {}", crate::history::entries().len()));
@@ -304,22 +532,21 @@ pub fn test_drive(dir: std::path::PathBuf) {
             let w = g.as_mut()?;
             let pick = super::test_env("SKYSHOT_HISTORY_PICK").and_then(|n| n.parse().ok()).unwrap_or(1);
             w.view.selected = pick.min(w.view.entries.len().saturating_sub(1));
-            Some(click(w, Item::Row(w.view.selected)))
+            Some(click(w, Item::Row(w.view.selected), false))
         });
-        if let Some(Act::Copy(t)) = &act {
-            close(true);
-            let ok = super::clip::copy_again(&t);
-            super::log(&format!("history test: copied again {t:?}: {ok}"));
-        }
-        if let Some(Act::CopyImage(e)) = act {
-            close(true);
-            let ok = super::clip::copy_image_again(&e);
+        let Some(Act::Paste(e)) = act else { return };
+        let pinned = config::get().history_pinned;
+        perform(Act::Paste(e.clone()));
+        if e.is_image() {
             let back = super::clip::test_png();
-            let first = crate::history::entries().first().map(|f| f.image == e.image).unwrap_or(false);
-            super::log(&format!("history test: picture copied again: {ok}; on the pasteboard: {} bytes; at the top: {first}", back.as_ref().map(|b| b.len()).unwrap_or(0)));
+            let first = crate::history::entries().iter().find(|f| !f.pinned).map(|f| f.image == e.image).unwrap_or(false);
+            super::log(&format!("history test: picture copied again; on the pasteboard: {} bytes; at the top: {first}", back.as_ref().map(|b| b.len()).unwrap_or(0)));
             if let Some(b) = back {
                 let _ = std::fs::write(dir.join("pasted.png"), b);
             }
+        } else {
+            super::log(&format!("history test: copied again {:?}", e.text));
         }
+        super::log(&format!("history test: after the click the window is open: {} (pinned {pinned})", is_open()));
     });
 }

@@ -44,10 +44,9 @@ pub const ROWS: usize = 8;
 const CARD_H: f32 = ROWS as f32 * ROW_H + 8.0;
 const FOOT_H: f32 = 56.0;
 
-/// Whether this system's window can be pinned, pins entries and pastes on a click. TODO (Mac):
-/// switch on when src/mac/history.rs does (src/win/history.rs is the model); until then the
-/// Mac's window shows no pins and says what its click does.
-pub const PINS: bool = cfg!(windows);
+/// Whether this system's window can be pinned, pins entries and pastes on a click (both do:
+/// src/win/history.rs, src/mac/history.rs).
+pub const PINS: bool = true;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Item {

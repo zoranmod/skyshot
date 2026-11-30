@@ -479,7 +479,9 @@ fn history(path: &str, s: f32) {
     } else {
         texts.iter().map(|(t, f, ago)| Entry { text: t.to_string(), at: now - ago, from: f.to_string(), ..Default::default() }).collect()
     };
-    let view = View { entries, scroll: 0, selected: 0, hover: Some(Item::Row(1)), this: "This Mac", pinned: false, flash: None };
+    // (`SKYSHOT_HISTORY_PINNED`: the window pinned, with the sign of a paste on its second row)
+    let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
+    let view = View { entries, scroll: 0, selected: 0, hover: if pinned { None } else { Some(Item::Row(1)) }, this: "This Mac", pinned, flash: pinned.then_some((1, 0.2, true)) };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
