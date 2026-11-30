@@ -357,6 +357,9 @@ fn perform(act: Action) {
         // (`Overlay::picked`) is what is copied; until then the Mac copies all the text of
         // the selection at once, as before (src/win/overlay.rs is the model).
         Action::TextPicked => copy_picked(),
+        // TODO (Mac): copy `ov.picked` (the colour, #RRGGBB) as text, close, and show the note
+        // "Copied the colour" with it (src/win/overlay.rs is the model).
+        Action::CopyColor => {}
         Action::Ocr => {
             // The text is read from the screen as it was, without the marks drawn over it, on a
             // thread of its own (the first reading after a start can take a while); the

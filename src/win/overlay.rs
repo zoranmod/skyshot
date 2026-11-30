@@ -510,6 +510,22 @@ fn perform(hwnd: HWND, act: Action) {
             }
             return;
         }
+        Action::CopyColor => {
+            let Some(hex) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
+            // (a test writes the colour to a file and leaves the clipboard alone)
+            if let Some(f) = crate::test_env("SKYSHOT_COLOR_OUT") {
+                let _ = std::fs::write(f, &hex);
+                close(hwnd);
+                return;
+            }
+            if !crate::clip::copy_again(&hex) {
+                crate::notify("Skyshot", "The colour could not be copied. Try again.");
+                return;
+            }
+            close(hwnd);
+            crate::notify("Copied the colour", &hex);
+            return;
+        }
         Action::TextPicked => {
             let Some(t) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
             // (a test writes the text to a file and leaves the clipboard alone)
