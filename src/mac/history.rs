@@ -100,7 +100,8 @@ pub fn open() {
 }
 
 /// While the window is open: what was copied meanwhile (here or on another computer) shows at
-/// once. The entry the arrow keys were on stays chosen, found again by its text.
+/// once. The entry the arrow keys were on stays chosen, found again by its text and its
+/// picture (every picture has empty text: the picture's name tells them apart).
 pub fn tick() {
     WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
@@ -110,9 +111,9 @@ pub fn tick() {
             return;
         }
         w.seen = n;
-        let chosen = w.view.entries.get(w.view.selected).map(|e| e.text.clone());
+        let chosen = w.view.entries.get(w.view.selected).map(|e| (e.text.clone(), e.image.clone()));
         w.view.entries = crate::history::entries();
-        w.view.selected = chosen.and_then(|t| w.view.entries.iter().position(|e| e.text == t)).unwrap_or(0);
+        w.view.selected = chosen.and_then(|(t, i)| w.view.entries.iter().position(|e| e.text == t && e.image == i)).unwrap_or(0);
         follow(&mut w.view);
         w.render();
         super::log(&format!("history window: {} entries now", w.view.entries.len()));

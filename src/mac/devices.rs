@@ -84,6 +84,8 @@ pub fn open() {
 
 fn close() {
     super::stop_timer(super::Timer::Devices);
+    // (a join still under way is called off: it must not put this Mac in a group afterwards)
+    sync::cancel_join();
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         if w.view.page == Page::Code {
             sync::close_pairing();
@@ -157,7 +159,10 @@ fn click(w: &mut Win, item: Item) -> Act {
             w.view.error.clear();
             w.go(Page::Join);
         }
-        (Item::Secondary, Page::Join) => w.go(Page::Main),
+        (Item::Secondary, Page::Join) => {
+            sync::cancel_join();
+            w.go(Page::Main);
+        }
         _ => {}
     }
     Act::None

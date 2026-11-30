@@ -215,20 +215,39 @@ fn start_work() {
 fn install() -> bool {
     let Some(from) = bundle() else { return false };
     let to = installed_copy();
-    let fresh = apps_dir().join(".Skyshot.app.installing");
-    let _ = std::fs::remove_dir_all(&fresh);
-    // (ditto copies an app bundle whole: its signature and attributes stay as they are)
+    let fresh = super::update::unique(&apps_dir(), ".Skyshot.app.installing");
+    // (ditto copies an app bundle whole: its signature and attributes stay as they are; the
+    // copy is checked whole before anything in Applications is touched)
     let copied = std::process::Command::new("/usr/bin/ditto").arg(&from).arg(&fresh).status().map(|s| s.success()).unwrap_or(false);
-    if !copied {
+    let whole = copied && std::process::Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&fresh).status().map(|s| s.success()).unwrap_or(false);
+    if !whole {
         let _ = std::fs::remove_dir_all(&fresh);
         return false;
     }
     quit_others();
-    if to.exists() && std::fs::remove_dir_all(&to).is_err() {
+    // The copy already there steps aside under a name of its own and comes back if the new one
+    // cannot take its place; it is thrown away once the new one has started (update.rs,
+    // `forget_backup`).
+    let mut backup = None;
+    if to.exists() {
+        let b = super::update::unique(&apps_dir(), ".Skyshot.app.old");
+        if std::fs::rename(&to, &b).is_err() {
+            let _ = std::fs::remove_dir_all(&fresh);
+            return false;
+        }
+        backup = Some(b);
+    }
+    if std::fs::rename(&fresh, &to).is_err() {
+        if let Some(b) = &backup {
+            let _ = std::fs::rename(b, &to);
+        }
         let _ = std::fs::remove_dir_all(&fresh);
         return false;
     }
-    std::fs::rename(&fresh, &to).is_ok()
+    if let Some(b) = backup {
+        super::update::remember_backup(&b, env!("CARGO_PKG_VERSION"));
+    }
+    true
 }
 
 /// Asks every other running Skyshot to quit and waits a moment for it. (Not in a test that

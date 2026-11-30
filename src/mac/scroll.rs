@@ -61,33 +61,30 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
     STOPPED.store(false, Ordering::SeqCst);
     output::PNG_SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
     crate::notify("Scrolling down the page", "Move the mouse, click or press Esc to stop here.");
-    let share = super::clip::sharing_pictures();
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
-        let mut page = None;
-        let png = run(x, y, w, h).and_then(|img| {
+        let done = run(x, y, w, h).and_then(|img| {
             super::log(&format!("scroll: {} x {} px captured in {:.1} s", img.w, img.h, t0.elapsed().as_secs_f64()));
-            let png = output::encode_png(&img);
-            page = Some(img);
-            png
+            let png = output::encode_png(&img)?;
+            // (the picture itself only if the clipboard history can keep it: for its thumbnail)
+            let keep = (png.len() <= crate::history::MAX_IMAGE_BYTES).then_some(img);
+            Some(Done { png, page: keep })
         });
         super::log(&format!("scroll: done in {:.1} s", t0.elapsed().as_secs_f64()));
-        // (a copy for the clipboard history, unless it is too big to be kept there)
-        let keep = png.as_ref().filter(|p| p.len() <= crate::history::MAX_IMAGE_BYTES).cloned();
-        let ptr = png.map(|p| Box::into_raw(Box::new(p)) as usize).unwrap_or(0);
+        let ptr = done.map(|d| Box::into_raw(Box::new(d)) as usize).unwrap_or(0);
         super::scroll_done(ptr);
-        // Into the clipboard history too, here, while the main thread copies and saves.
-        if let (Some(img), Some(png)) = (page, keep) {
-            crate::history::add_image(&img, &png, None);
-            // (and to the other computers when sharing is on; send_picture keeps to its limit)
-            if share {
-                crate::sync::send_picture(png);
-            }
-        }
     });
 }
 
+/// What the capture thread hands to the main thread: the page packed as a PNG, and the page
+/// itself when the clipboard history can keep it.
+struct Done {
+    png: Vec<u8>,
+    page: Option<Image>,
+}
+
 /// The capture thread is done (`ptr` carries the picture, or 0): copy it, save it, say so.
+/// The history and the other computers get the page only once it is really on the clipboard.
 pub fn finished(ptr: usize) {
     ACTIVE.store(false, Ordering::SeqCst);
     if ptr == 0 {
@@ -95,15 +92,32 @@ pub fn finished(ptr: usize) {
         return;
     }
     // (packed as a PNG once, on the capture's own thread: the clipboard and the file share it)
-    let png = unsafe { *Box::from_raw(ptr as *mut Vec<u8>) };
+    let Done { png, page } = unsafe { *Box::from_raw(ptr as *mut Done) };
     let t0 = std::time::Instant::now();
-    if output::copy_png(&png) {
+    let copied = output::copy_png(&png);
+    super::log(&format!("scroll: {} MB on the clipboard ({copied}) in {:.0} ms", png.len() / 1_000_000, t0.elapsed().as_secs_f64() * 1000.0));
+    if copied {
         crate::config::count(crate::config::Counted::Page);
+        // (the switch as it is now, not as it was when the capture began)
+        let share = super::clip::sharing_pictures();
+        if let Some(img) = page {
+            let png = png.clone();
+            std::thread::spawn(move || {
+                crate::history::add_image(&img, &png, None);
+                // (send_picture keeps to its own limit)
+                if share {
+                    crate::sync::send_picture(png);
+                }
+            });
+        }
     }
-    super::log(&format!("scroll: {} MB on the clipboard in {:.0} ms", png.len() / 1_000_000, t0.elapsed().as_secs_f64() * 1000.0));
     let Some(path) = output::target(false, "Screenshot", "png", 0) else {
-        // (the save dialog was cancelled: the page is still on the clipboard)
-        crate::notify("Page copied", "");
+        // (the save dialog was cancelled: the page is on the clipboard, if it got there)
+        if copied {
+            crate::notify("Page copied", "");
+        } else {
+            crate::notify("Skyshot", "The page could not be copied, and was not saved.");
+        }
         return;
     };
     let written = std::fs::write(&path, &png).is_ok();
@@ -117,12 +131,16 @@ pub fn finished(ptr: usize) {
             "Saved up to where you stopped"
         } else if part {
             "Saved part of the page"
-        } else {
+        } else if copied {
             "Page saved and copied"
+        } else {
+            "Page saved (it could not be copied)"
         };
         crate::notify(title, &path.to_string_lossy());
-    } else {
+    } else if copied {
         crate::notify("Skyshot", "The page was copied, but could not be saved.");
+    } else {
+        crate::notify("Skyshot", "The page could not be copied or saved.");
     }
 }
 

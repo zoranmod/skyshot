@@ -465,10 +465,17 @@ pub fn full_save() {
     if !ensure_allowed() {
         return;
     }
-    let Some((shot, screen)) = overlay::grab_screen() else { return };
+    let Some((shot, screen)) = overlay::grab_screen() else {
+        log("full screen: the screen could not be captured");
+        return;
+    };
     output::PNG_SCALE.store((screen.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
-    let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
+    let Some(path) = output::target(false, "Screenshot", "png", 0) else {
+        log("full screen: no place to save (cancelled)");
+        return;
+    };
+    log(&format!("full screen: saving to {}", path.display()));
     let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
@@ -704,6 +711,17 @@ pub fn start_in_place() {
     if !single_instance() {
         quit();
         return;
+    }
+    // Skyshot's own folder (settings, the clipboard history and its pictures, the group's key)
+    // is for this user only: nothing inside it can be read by another, whatever a file's own
+    // permissions say.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = config::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            log("Skyshot's folder could not be made private");
+        }
     }
     unsafe {
         let spec = EventTypeSpec { class: kEventClassKeyboard, kind: kEventHotKeyPressed };

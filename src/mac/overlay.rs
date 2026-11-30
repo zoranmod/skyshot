@@ -328,14 +328,14 @@ fn perform(act: Action) {
             }
         }
         Action::Copy => {
-            let Some(host) = close() else { return };
-            let Some(s) = host.ov.sel else { return };
-            let Some(img) = output::crop(&host.ov.shot, s.l, s.t, s.r, s.b, &host.ov.marks) else { return };
+            // (the overlay stays, with the selection and its marks, until the copy is done)
+            let Some(img) = selected() else { return };
             let png = output::encode_png(&img);
             if !png.as_deref().map(output::copy_png).unwrap_or(false) {
-                crate::notify("Skyshot", "The screenshot could not be copied.");
+                crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
+            close();
             config::count(config::Counted::Shot);
             if config::get().toasts {
                 crate::notify("Copied to the clipboard", "");
@@ -369,13 +369,24 @@ fn perform(act: Action) {
                 });
                 return;
             };
-            let Some(host) = close() else { return };
-            let Some(s) = host.ov.sel else { return };
-            let Some(img) = output::crop(&host.ov.shot, s.l, s.t, s.r, s.b, &host.ov.marks) else { return };
-            let ok = output::encode_as(&img, ext).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+            // (the overlay stays, with the selection and its marks, until the file is written)
+            let Some(img) = selected() else { return };
+            let ok = output::encode_as(&img, ext).map(|d| write_beside(&path, &d)).unwrap_or(false);
             if !ok {
-                crate::notify("Skyshot", "The screenshot could not be saved.");
+                // (a numbered name reserved for it stays empty: it goes)
+                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                OV.with(|o| {
+                    if let Ok(g) = o.try_borrow() {
+                        if let Some(h) = g.as_ref() {
+                            h.surface.show(true);
+                        }
+                    }
+                });
+                crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again or copy it.");
             } else {
+                close();
                 config::count(config::Counted::Shot);
                 if config::get().toasts {
                     crate::notify("Screenshot saved", &path.to_string_lossy());
@@ -383,6 +394,33 @@ fn perform(act: Action) {
             }
         }
     }
+}
+
+/// What is selected, with its marks, as a picture (the overlay stays as it is).
+fn selected() -> Option<output::Image> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let s = h.ov.sel?;
+        output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks)
+    })
+}
+
+/// Writes `data` to `path` through a file of its own beside it, which takes the name only once
+/// it is whole on the disk: a failed save never leaves half a file under that name.
+fn write_beside(path: &std::path::Path, data: &[u8]) -> bool {
+    use std::io::Write;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.part", crate::sync::proto::hex(&crate::sync::proto::random::<8>())));
+    let ok = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        f.sync_all()
+    });
+    if ok.is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
 }
 
 /// For the live test: selects the middle of the screen, draws an arrow in it, and saves what
