@@ -294,14 +294,14 @@ fn devices(path: &str, s: f32) {
     use crate::sync::{PeerView, View as Sync};
     use crate::ui::devices::{draw, Page, View, H, M, W};
     let n: u32 = std::env::var("SKYSHOT_DEVICES_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let peers = vec![PeerView { name: "DESKTOP-ZORAN".into(), connected: true }, PeerView { name: "OFFICE-PC".into(), connected: false }];
+    let peers = vec![PeerView { name: "HOME-PC".into(), connected: true }, PeerView { name: "OFFICE-PC".into(), connected: false }];
     let sync = Sync {
         running: true,
-        name: "Zoran's MacBook Pro".into(),
+        name: "MacBook Pro".into(),
         in_group: n != 0 && n != 3 && n != 4,
         code: if n == 2 { Some(("482915".into(), 104)) } else { None },
         peers: if n == 1 { peers } else { vec![] },
-        note: if n == 1 { "Joined through DESKTOP-ZORAN".into() } else { String::new() },
+        note: if n == 1 { "Joined through HOME-PC".into() } else { String::new() },
     };
     let (page, typed, error) = match n {
         2 => (Page::Code, "", ""),
@@ -465,12 +465,12 @@ fn history(path: &str, s: f32) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let texts = [
         ("https://github.com/zoranmod/skyshot/releases/latest", "", 20),
-        ("Meeting moved to Thursday at 10:30, room 4.", "DESKTOP-ZORAN", 300),
+        ("Meeting moved to Thursday at 10:30, room 4.", "HOME-PC", 300),
         ("cargo build --release && sh mac/bundle.sh", "", 1500),
         ("Dear Ana,\nthank you for the files; the second one is the one we need.", "", 7200),
         ("Sarajevo, Zmaja od Bosne 8", "OFFICE-PC", 90_000),
         ("1 512 × 736", "", 200_000),
-        ("čćžšđ ČĆŽŠĐ", "DESKTOP-ZORAN", 300_000),
+        ("čćžšđ ČĆŽŠĐ", "HOME-PC", 300_000),
         ("SELECT * FROM orders WHERE created_at > now() - interval '7 days';", "", 400_000),
         ("Ninth entry, under the fold", "", 500_000),
         ("Tenth", "", 600_000),

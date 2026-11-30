@@ -239,6 +239,9 @@ pub enum Action {
     /// The picked text is to be copied (`Overlay::picked`): the system copies it and closes
     /// the overlay.
     TextPicked,
+    /// The colour under the pointer is to be copied, as #RRGGBB (`Overlay::picked`): the
+    /// system copies it as text and closes the overlay.
+    CopyColor,
     /// Keep the selection (with its marks) on the screen, above the windows.
     Pin,
     Record,
@@ -250,12 +253,19 @@ pub enum Action {
 /// system sets this, opens its overlay as for a capture, and clears it again.
 pub static TEXT_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How near to the spot the overlay was opened from a click counts as the same spot, in units.
+const SAME_SPOT: f32 = 8.0;
+
 pub struct Overlay {
     pub shot: Shot,
     pub scale: f32,
     /// Opened to copy text: there is no toolbar, and as soon as an area is chosen (or moved,
     /// or resized) the text in it is read (`Action::Ocr`).
     pub text: bool,
+    /// Opened by a click on Skyshot's icon (in the tray, or the menu bar): where that click was,
+    /// in the overlay's coordinates. A plain click on the same spot again, before anything was
+    /// done, closes the overlay: the first click was a mistake.
+    pub opened_at: Option<(i32, i32)>,
     /// The words read in the selection, and where the selection's picture began when they
     /// were read. While they are there, the mouse picks words inside the selection: a drag
     /// from one word to another takes everything between them, as in a document, and a click
@@ -391,6 +401,7 @@ impl Overlay {
             shot,
             scale,
             text: !video && TEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
+            opened_at: None,
             words: None,
             pick: None,
             pick_from: None,
@@ -575,6 +586,15 @@ impl Overlay {
             self.refresh();
             return Action::None;
         }
+        // A plain click on the icon's spot again, with nothing done yet: the overlay goes.
+        if let (Drag::New { ax, ay }, Some((ox, oy))) = (&self.drag, self.opened_at) {
+            let near = |a: i32, b: i32| ((a - b).abs() as f32) <= SAME_SPOT * self.scale;
+            let plain = near(*ax, x) && near(*ay, y);
+            if plain && near(x, ox) && near(y, oy) && self.marks.is_empty() && self.words.is_none() {
+                self.drag = Drag::None;
+                return Action::Close;
+            }
+        }
         let picked = matches!(self.drag, Drag::New { .. });
         let framed = matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. });
         self.up();
@@ -657,6 +677,13 @@ impl Overlay {
             return Action::None;
         }
         let letter = |c: u8| cmd && k == Key::Letter(c);
+        // While the magnifier shows: C alone copies the colour under the pointer.
+        if !cmd && k == Key::Letter(b'C') && self.guides() {
+            if let Some(rgb) = self.color_at(self.mouse.0, self.mouse.1) {
+                self.picked = format!("#{:06X}", rgb);
+                return Action::CopyColor;
+            }
+        }
         // With words read: Enter and the copy key copy what is picked (all of it when nothing
         // is); the select-all key picks everything; Esc gives the words up (opened to copy
         // text, it closes as always).
@@ -1725,6 +1752,76 @@ impl Overlay {
 
     /// Dashed lines across the screen through the pointer, with a gap around it so that the
     /// pointer itself stays clear: light dashes on a dark line, to show on any background.
+    /// The colour of the screen (as it was captured) at a point of the overlay.
+    pub fn color_at(&self, x: i32, y: i32) -> Option<u32> {
+        if x < 0 || y < 0 || x >= self.shot.w || y >= self.shot.h {
+            return None;
+        }
+        let i = ((y * self.shot.w + x) * 4) as usize;
+        let p = self.shot.px.get(i..i + 3)?;
+        Some((p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32)
+    }
+
+    /// The magnifier beside the pointer while an area is chosen: the pixels around the pointer,
+    /// large, with the one under it framed; under them where that pixel is on the screen and
+    /// its colour (C copies it). It keeps to the screen the pointer is on.
+    fn draw_loupe(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>) {
+        let (mx, my) = self.mouse;
+        let Some(rgb) = self.color_at(mx, my) else { return };
+        let sc = self.scale;
+        const N: i32 = 15;
+        let cell = self.px(8.0).max(4);
+        let pad = self.px(8.0);
+        let grid = N * cell;
+        let (lw, lh) = (grid + 2 * pad, grid + 2 * pad + self.px(40.0));
+        let m = self.monitor_of(R { l: mx, t: my, r: mx + 1, b: my + 1 });
+        let off = self.px(24.0);
+        let mut x = mx + off;
+        if x + lw > m.r {
+            x = mx - off - lw;
+        }
+        let mut y = my + off;
+        if y + lh > m.b {
+            y = my - off - lh;
+        }
+        let (x, y) = (x.max(m.l), y.max(m.t));
+        let (w, h) = (self.shot.w as usize, self.shot.h as usize);
+        let bd = glass::backdrop(pm.as_ref().data(), w, h, x, y, lw, lh);
+        glass::panel(pm, bd.as_ref(), x as f32, y as f32, lw as f32, lh as f32, 10.0 * sc, sc, 190);
+        // The pixels, each a square; outside the screen they stay dark.
+        let (gx, gy) = (x + pad, y + pad);
+        for j in 0..N {
+            for i in 0..N {
+                let c = self.color_at(mx - N / 2 + i, my - N / 2 + j).unwrap_or(0x101010);
+                fill_rect(pm, (gx + i * cell) as f32, (gy + j * cell) as f32, cell as f32, cell as f32, c, 255);
+            }
+        }
+        stroke_rrect(pm, gx as f32 - 0.5, gy as f32 - 0.5, grid as f32 + 1.0, grid as f32 + 1.0, 0.01, 1.0, 0xffffff, 60);
+        // The pixel under the pointer: framed black and white, to show on any colour.
+        let (cx, cy) = ((gx + (N / 2) * cell) as f32, (gy + (N / 2) * cell) as f32);
+        let t = sc.round().max(1.0);
+        stroke_rrect(pm, cx - t, cy - t, cell as f32 + 2.0 * t, cell as f32 + 2.0 * t, 0.01, t, 0x000000, 200);
+        stroke_rrect(pm, cx, cy, cell as f32, cell as f32, 0.01, t, 0xffffff, 230);
+        // Under it: where the pixel is, and its colour.
+        let line_h = text::measure("Ag", Font::Small, sc).1;
+        let ty = gy + grid + self.px(7.0);
+        // (on a Mac in points from the corner of this screen, as macOS's own tools say it; on
+        // Windows in pixels of the desktop)
+        #[cfg(target_os = "macos")]
+        let at = format!("{}, {}", ((mx + self.shot.x) as f32 / sc).round() as i32, ((my + self.shot.y) as f32 / sc).round() as i32);
+        #[cfg(not(target_os = "macos"))]
+        let at = format!("{}, {}", mx + self.shot.x, my + self.shot.y);
+        labels.push((at, gx, ty, Font::Small, ink()));
+        let hex = format!("#{:06X}", rgb);
+        let (hw, _) = text::measure(&hex, Font::Small, sc);
+        let sw = self.px(12.0);
+        let hx = gx + grid - hw;
+        fill_rrect(pm, (hx - self.px(6.0) - sw) as f32, (ty + (line_h - sw) / 2) as f32, sw as f32, sw as f32, 3.0 * sc, rgb, 255);
+        stroke_rrect(pm, (hx - self.px(6.0) - sw) as f32, (ty + (line_h - sw) / 2) as f32, sw as f32, sw as f32, 3.0 * sc, 1.0, 0xffffff, 90);
+        labels.push((hex, hx, ty, Font::Small, ink()));
+        labels.push(("C copies the colour".into(), gx, ty + line_h + self.px(2.0), Font::Small, muted()));
+    }
+
     fn draw_guides(&self, pm: &mut PixmapMut) {
         let (mx, my) = self.mouse;
         let (w, h) = (self.shot.w as f32, self.shot.h as f32);
@@ -1845,6 +1942,7 @@ impl Overlay {
             }
             if self.guides() {
                 self.draw_guides(&mut pm);
+                self.draw_loupe(&mut pm, &mut labels);
             }
             if let Some(b) = &self.cur_blur {
                 let (l, t, r, bt) = (b.l as f32, b.t as f32, b.r as f32, b.b as f32);

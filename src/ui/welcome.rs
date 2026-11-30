@@ -448,7 +448,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 for (item, k, title, sub) in [
                     (Item::P(PItem::Toggle(UPDATES)), v.knobs[1], TOGGLES[UPDATES], "Asks GitHub for the newest version. Nothing about you is sent."),
-                    (Item::Guides, v.knobs[2], "Guide lines while choosing an area", ""),
+                    (Item::Guides, v.knobs[2], "Guide lines and a magnifier while selecting", ""),
                 ] {
                     let Some([x, y, w, h]) = rect_of(item) else { continue };
                     line(&mut pm, y);

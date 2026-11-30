@@ -626,8 +626,10 @@ fn status_clicked() {
     };
     if !right {
         flyout::close();
-        // (a moment for the icon's highlight to leave the screen before it is captured)
-        later(0.08, || overlay::open(false));
+        // (a moment for the icon's highlight to leave the screen before it is captured; the
+        // overlay covers the menu bar too, so a second click on the icon's spot closes it)
+        let at = capture::mouse();
+        later(0.08, move || overlay::open_from_icon(at));
         return;
     }
     if flyout::is_open() {
@@ -956,6 +958,30 @@ fn tests(args: &[String]) {
                     log("ocr test: reading");
                 }
             });
+        }
+        // `SKYSHOT_ICON_TEST=1`: the overlay opened as a click on the icon opens it, then a
+        // click on the same spot (it closes) and one 40 points away (it does not).
+        if test_env("SKYSHOT_ICON_TEST").is_some() {
+            later(1.0, || {
+                let at = (capture::screens().first().map(|s| s.w - 120.0).unwrap_or(1300.0), 12.0);
+                let same = overlay::test_icon_click(at, 4);
+                let far = overlay::test_icon_click(at, 80);
+                log(&format!("icon test: a click 2 points from the spot closed it: {same}; one 40 points away: {far}"));
+            });
+        }
+        // `SKYSHOT_LOUPE_TEST=x,y` (overlay pixels, with `SKYSHOT_COLOR_OUT=file`): the overlay
+        // opens, the pointer goes there (the magnifier shows), a picture of the screen is
+        // taken from outside meanwhile, then C copies the colour into the file.
+        if let Some(at) = test_env("SKYSHOT_LOUPE_TEST") {
+            let xy: Vec<i32> = at.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            if let [x, y] = xy[..] {
+                later(1.0, move || {
+                    overlay::open(false);
+                    overlay::test_loupe(x, y);
+                    log(&format!("loupe test: pointer at {x}, {y}; the pixel there is #{:06X}", overlay::test_colour_at(x, y).unwrap_or(0)));
+                });
+                later(4.0, || log(&format!("loupe test: C asked to copy the colour: {}; overlay open {}", overlay::test_copy_colour(), overlay::is_open())));
+            }
         }
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {

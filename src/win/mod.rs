@@ -359,7 +359,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     rec::stop();
                 } else if m == WM_LBUTTONUP {
                     flyout::close();
-                    overlay::open(false);
+                    overlay::open_from_icon();
                 } else if !overlay::is_open() {
                     flyout::open();
                 }
