@@ -60,6 +60,10 @@ pub fn screens() -> Vec<Screen> {
 pub fn mouse() -> (f64, f64) {
     unsafe {
         let e = CGEventCreate(std::ptr::null());
+        // (no event could be made: the middle of the main screen, rather than a crash)
+        if e.is_null() {
+            return screens().first().map(|s| (s.x + s.w / 2.0, s.y + s.h / 2.0)).unwrap_or((0.0, 0.0));
+        }
         let p = CGEventGetLocation(e);
         CFRelease(e);
         (p.x, p.y)
@@ -98,6 +102,60 @@ pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u
         let _: () = msg_send![class!(SCScreenshotManager), captureImageInRect: rect, completionHandler: &*done];
     }
     let held = rx.recv_timeout(Duration::from_secs(3)).ok()??;
+    to_bgra(held)
+}
+
+/// A whole screen for a screenshot, with the pointer in it when `cursor` (the "Capture the
+/// cursor in screenshots" switch). Taken through a filter for that display, whose settings
+/// say whether the pointer is drawn; None when that cannot be done.
+pub fn capture_screen(screen: &Screen, cursor: bool) -> Option<(i32, i32, Vec<u8>)> {
+    let display = display_of(screen)?;
+    let (pw, ph) = ((screen.w * screen.scale).round() as usize, (screen.h * screen.scale).round() as usize);
+    let (tx, rx) = mpsc::channel::<Option<Owned>>();
+    let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
+        let _ = tx.send(Owned::retain(image as Ref));
+    });
+    unsafe {
+        let none: Retained<NSArray<AnyObject>> = NSArray::new();
+        let filter: objc2::rc::Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
+        let filter: Retained<AnyObject> = msg_send![filter, initWithDisplay: &*display, excludingWindows: &*none];
+        let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
+        let _: () = msg_send![&*cfg, setWidth: pw];
+        let _: () = msg_send![&*cfg, setHeight: ph];
+        let _: () = msg_send![&*cfg, setShowsCursor: cursor];
+        let _: () = msg_send![&*cfg, setPixelFormat: u32::from_be_bytes(*b"BGRA")];
+        let _: () = msg_send![&*cfg, setColorSpaceName: kCGColorSpaceSRGB as *const CFString];
+        let _: () = msg_send![class!(SCScreenshotManager), captureImageWithFilter: &*filter, configuration: &*cfg, completionHandler: &*done];
+    }
+    let held = rx.recv_timeout(Duration::from_secs(3)).ok()??;
+    to_bgra(held)
+}
+
+/// The display of a screen, as ScreenCaptureKit knows it.
+fn display_of(screen: &Screen) -> Option<Retained<AnyObject>> {
+    let (tx, rx) = mpsc::channel::<Option<SendObj>>();
+    let done = RcBlock::new(move |content: *mut AnyObject, _err: *mut AnyObject| {
+        let _ = tx.send(unsafe { Retained::retain(content) }.map(SendObj));
+    });
+    unsafe {
+        let _: () = msg_send![class!(SCShareableContent), getShareableContentExcludingDesktopWindows: false, onScreenWindowsOnly: true, completionHandler: &*done];
+    }
+    let content = rx.recv_timeout(Duration::from_secs(3)).ok()??.0;
+    unsafe {
+        let displays: Retained<NSArray<AnyObject>> = msg_send![&*content, displays];
+        displays.iter().find(|d| {
+            let id: u32 = msg_send![&**d, displayID];
+            id == screen.id
+        })
+    }
+}
+
+/// An Objective-C object handed from the framework's queue to the waiting thread.
+struct SendObj(Retained<AnyObject>);
+unsafe impl Send for SendObj {}
+
+/// A captured picture as BGRA pixels in sRGB.
+fn to_bgra(held: Owned) -> Option<(i32, i32, Vec<u8>)> {
     let image = held.0;
     unsafe {
         let (pw, ph) = (CGImageGetWidth(image), CGImageGetHeight(image));

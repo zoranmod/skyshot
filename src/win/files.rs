@@ -42,7 +42,8 @@ unsafe fn dib(img: &Image) -> windows_sys::Win32::Foundation::HGLOBAL {
             return null_mut();
         }
         let size = size_of::<BITMAPINFOHEADER>() + stride * h;
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, size);
+        // (zeroed: each row ends with up to three bytes of padding that nothing else writes)
+        let hmem = GlobalAlloc(GMEM_MOVEABLE | 0x0040 /* GMEM_ZEROINIT */, size);
         if hmem.is_null() {
             return null_mut();
         }

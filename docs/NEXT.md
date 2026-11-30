@@ -11,10 +11,137 @@ za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj 
 - Stranica je uživo: https://zoranmod.github.io/skyshot/ (GitHub Pages, workflow "Deploy
   website" na `main`, pokreće se ručno nakon izmjena u `site/`).
 - `main` je ispred oznake samo za tekst i stranicu; program je isti kao u izdanju.
-- Nije isprobano: ažuriranje s 1.5.0 na 1.6.0 kroz sam program (na Zoranovim računarima je 1.6.0
-  već bio instaliran), i prvi start nakon stvarno svježe instalacije (dobrodošlica sama).
-- Sitnica za Mac sesiju: slika Mac panela na stranici (`site/assets/panel-mac.webp`) još pokazuje
-  "Skyshot 1.5.0"; napravi novu iz 1.6.0 kao prošli put (PNG s alfa kanalom) i javi.
+- Ažuriranje 1.5.0 → 1.6.0 kroz sam program: na Macu isprobano od početka do kraja (kopija
+  izgrađena iz v1.5.0 našla je 1.6.0, zamijenila se, potpis prolazi, izvršni fajl isti kao u
+  objavljenom zipu).
+- Isto na Windowsu, do samog instaliranja: kopija izgrađena iz v1.5.0 (vlastiti config,
+  `--check-update`, `SKYSHOT_UPDATE_ANSWER=update`, `SKYSHOT_UPDATE_TEST=1`) našla je 1.6.0,
+  preuzela `Skyshot-Setup.exe`, provjerila da je program, da mu je verzija 1.6.0 i da mu
+  kontrolni zbir odgovara opisanom; preuzeti fajl je isti kao objavljeni (cdd9e2ef…). Sam korak
+  `--update` (zamjena u Program Files uz dozvolu Windowsa) nije pokrenut.
+- Nije isprobano: prvi start nakon stvarno svježe instalacije (dobrodošlica sama). Na Windowsu se
+  ne može probati dok Zoranov Skyshot radi (druga kopija odmah izađe); treba ga nakratko ugasiti.
+- Slike panela na stranici (Windows i Mac) i slika za dijeljenje pokazuju 1.6.0.
+- U toku: novi nezavisni pregled cijelog programa (Codex, novi razgovor); nalazi se provjeravaju
+  u kodu prije popravke.
+
+## Drugi nezavisni pregled (Codex, 30. 11. 2026., na 1.6.0): 74 nalaza
+
+Izvještaj je kod Zorana (`Skyshot-1.6.0-audit.md`); nije u repozitoriju dok nalazi nisu
+popravljeni. Svaki nalaz se prvo provjeri u kodu. Brojevi su iz izvještaja.
+
+Visoki (7), stanje na grani `macos`:
+
+- 01 Tekst koji stigne dok je "Share copied text" isključen više se ne uzima i ne ide u istoriju
+  (`sync::take_text`, zajednički kod; oba sistema ga zovu pri startu i pri promjeni prekidača).
+  Windows: isprobano s tri probne kopije. Mac: napisano s Windows strane, izgrađeno, nije isprobano.
+- 02 Windows: Stop dok je snimanje pauzirano više ne snimi novi kadar (MP4 i GIF). Nije isprobano
+  rukom.
+- 03 Skrolanje i snimanje ne čuvaju oznake: kad oznake postoje, prvi klik (ili tipka, ili meni)
+  samo upozori na dugmetu trake, drugi nastavlja (`Overlay::gate`, zajednički kod). Nije isprobano
+  rukom ni na jednom sistemu.
+- 04 Windows: ažuriranje vjeruje onome ko upravlja izdanjem na GitHubu (nema potpisa). Zoran je
+  30. 11. 2026. odlučio da se potpisivanje NE uvodi. Ostaje kako jeste (provjera adrese,
+  kontrolnog zbira i verzije).
+- 05 Istorija briše samo vlastite fajlove (24 heks. cifre + `.png` / `-t.png`); folder se uklanja
+  samo ako je prazan (zajednički kod).
+- 06 Windows: nakon ažuriranja briše se samo preuzeti instalater i njegov folder ako je prazan,
+  i to samo za `Skyshot-Update-<16 heks.>` direktno u Temp.
+- 07 Slika s drugog računara: veličina se čita prije raspakivanja (najviše 100 MP), raspakuje se
+  red po red i jedna po jedna (zajednički kod). Isprobano: slika između tri probne kopije.
+
+Srednji (35), stanje na grani `macos`. Svi koje sam dirao potvrđeni su čitanjem koda.
+
+Popravljeno (Windows i zajednički kod):
+
+- 13 Windows: bitmapa za clipboard se pravi u memoriji popunjenoj nulama (dopuna redova).
+- 14 Windows: površina prevelika da joj se bajtovi izbroje u 32 bita se odbija (`Layer::new`).
+- 16 Snimak sačuvan na drugi disk: kopija se sada otvara za pisanje prije `sync_all` (prije je
+  na Windowsu tiho ostajao na starom mjestu); privremeni fajl ima vlastito ime.
+- 17 Kad se brojevi u imenu potroše ili su zauzeti, uzima se vlastito ime, nikad postojeći fajl.
+- 18 Windows: Copy ili Save koji ne uspije ostavlja sliku otvorenu s oznakama; Save piše pored
+  odredišta pa zamijeni cijeli fajl. Isprobano u probnoj kopiji (uspjeh i nepostojeći folder).
+- 19 Cancel kod snimka: ako se fajl ne može obrisati, vraća mu se ime i javlja se gdje je.
+- 25 Istorija se piše pored pa zamijeni (`config::write_safely`).
+- 28 Probni način je samo `SKYSHOT_TESTS=1`; `--sync-test` traži i vlastiti `SKYSHOT_CONFIG_DIR`.
+- 29 Windows: u istoriji izabrana slika ostaje izabrana po svom imenu, ne po praznom tekstu.
+- 30 Esc pri uređivanju tekstualne oznake vraća oznaku; potvrda je vraća na isto mjesto u redoslijedu.
+- 34 Kad izabrani folder nije dostupan, kaže se da se snima u uobičajeni (nota), ne tiho.
+- 36 Windows: hvatanje koje Windows nije napravio nije screenshot; takav kadar se u snimku preskače.
+- 38 Windows: odgođena provjera nove verzije ne ide ako je prekidač u međuvremenu isključen.
+- 39 Windows: slika koja stigne iz grupe dobija oznaku da je Windowsov oblak ne šalje dalje.
+- 42 Windows: instalater radi samo s cijelim putanjama iz okruženja.
+- 23 i 31: stranica više ne tvrdi "same local network" ni "beyond reading"; kaže šta program radi.
+
+Druga grupa (dijeljenje i ostalo), isto na `macos`:
+
+- 08 Veza zauzima mjesto člana tek kad stigne njegov zapečaćeni Hello (ključevima te veze), u
+  roku i u malom okviru; ponovljeni stari pozdrav više ne blokira pravog člana. Žica je ista:
+  isprobano nova kopija s objavljenom 1.6.0 u oba smjera.
+- 09 Kod se ne isprobava na više domaćina: ako ih više ima otvoren "Add device", pridruživanje
+  stane i kaže to; domaćin koji je zatvorio "Add device" odmah ispada iz liste.
+- 10 Pridruživanje se može otkazati (`sync::cancel_join`; Windows ga zove kad se zatvori prozor
+  Devices) i ne upisuje grupu ako je u međuvremenu grupa napravljena, napuštena ili otkazano.
+- 11 Ono što čeka u redu za slanje nosi broj grupe i odbacuje se ako se grupa promijenila ili je
+  ta vrsta dijeljenja u međuvremenu isključena.
+- 35 Lista računara se piše dok se stanje drži, pa dvije veze ne mogu pisati jedna preko druge.
+- 37 Windows: skrolanje staje dok sljedeća traka i donji rub još staju u granicu.
+- 22 Windows: za folder snimaka se ne može izabrati Skyshotov vlastiti folder (program ili
+  postavke), jer se oni brišu pri uklanjanju.
+
+Nije popravljeno, s razlogom:
+
+- 41 Ponovljena objava može promijeniti zapamćenu adresu člana: pogrešan pokušaj spajanja, bez
+  pristupa sadržaju (veza i dalje traži ključ grupe). Ostavljeno.
+- 15 Ime `.saving` dok je dijalog otvoren je predvidivo: ostavljeno (privremeni fajl kopije sada
+  ima vlastito ime).
+- 21 Instalater gasi svaki `skyshot.exe`, i prenosivu kopiju koja možda snima. Promjena je u
+  najosjetljivijem dijelu ažuriranja i traži probu s pravim instalacijama: čeka Zoranovu odluku.
+- 40 Neuspjelo pisanje postavki se ne prijavljuje: traži da svaka izmjena postavki vraća uspjeh;
+  ostavljeno za kasnije.
+
+Za Mac sesiju: 12, 20, 24, 26, 27, 32, 33, Mac polovine od 18, 29, 38, 39, i `sync::cancel_join()`
+kad se zatvori prozor Devices ili ode nazad s pridruživanja. Zajednički kod javi prije nego
+što ga diraš.
+
+Niski (30) i napomene (2), stanje na `macos`:
+
+Popravljeno (Windows i zajednički kod):
+
+- 43 Red ispod "Check for updates" kaže "Version X is available" kad je novija verzija poznata
+  (`update::note_found`; Windows ga zove, Mac još treba).
+- 45 Windows: Reset to defaults javi kad je neka uobičajena prečica zauzeta.
+- 46 Windows: "Try it now" se vraća tek kad je njegovo hvatanje otvoreno pa zatvoreno.
+- 49 Windows: znakovi koje Windows šalje u dvije polovine (emoji) u tekstualnoj oznaci.
+- 51 Windows: tekst iz istorije se javlja kao kopiran samo ako jeste; inače lista ostaje otvorena.
+- 54 Windows: crveni okvir ne ostaje ako se kontrola snimanja ne može napraviti.
+- 55 Stranica kaže da Skyshot traži druge računare samo dok je prozor Devices otvoren.
+- 56 Izgradnja za izdanje pada ako ikona i podaci o verziji ne uđu u program.
+- 57 Build workflow: samo čitanje, bez sačuvanih vjerodajnica, `--locked`, i pokreće testove.
+- 65 Istorija pri učitavanju prihvata samo vlastita imena slika i najviše 25 unosa. Isprobano.
+- 66 Ista slika ili tekst koji stigne ponovo nosi ime računara s kojeg je zadnji put stigao.
+- 67 Primljeni tekst se drži iste granice i nakon čitanja kao tekst.
+- 73 `docs/SYNC.md` na vrhu kaže šta je stvarno u programu.
+
+Nije popravljeno, s razlogom:
+
+- 52 Zid monitora širi od 32.767 piksela: egzotično.
+- 58 Upozorenje za `curve25519-dalek` važi samo za nightly kompajler s AVX-512; izgradnje su na
+  stabilnom. Ostaje zapisano.
+- 61 Putanja u naredbi za čišćenje: putanje su Skyshotove vlastite (Temp i Program Files).
+- 62, 71 Instalater ne prijavljuje svaki neuspjeli sporedni korak; spora instalacija: uz 21.
+- 69 Istorija kopiranog teksta se vodi i bez grupe: Zoran je 30. 11. 2026. odlučio da istorija
+  ostaje uvijek uključena, bez prekidača, i da čuva 50 unosa umjesto 25 (urađeno). Tražio je i
+  da se istorije usklade kad se računari spoje, tekst i slike: urađeno u zajedničkom kodu
+  (`Have`, `Past`, `PastPicture`; vidi docs/SYNC.md i FEATURES.md), isprobano probnim kopijama.
+  Uz to: ono što je obrisano s Clear all ne vraća se s drugih računara (pamti se kad je
+  obrisano). Zoran je odlučio i da se prekidač kursora na Macu popravi da radi (nalaz 44), ne
+  da se sakrije: to radi Mac sesija.
+- 70 Prenosiva kopija se ažurira instaliranjem: tako je zamišljeno; čeka Zorana ako želi drugačije.
+- 74 Porijeklo objavljenih datoteka: ide zajedno s 04 (potpisivanje).
+
+Za Mac sesiju: 44, 47, 48, 50, 53, 59, 60, 63, 64, 68, 72, i Mac polovine od 43 (pozovi
+`update::note_found`), 45, 46, 51.
 
 ## Gdje smo
 

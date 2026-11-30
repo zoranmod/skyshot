@@ -22,6 +22,8 @@ struct Host {
     /// The app that was in front, to hand the keyboard back to.
     before: Option<Retained<AnyObject>>,
     cross: Option<Retained<AnyObject>>,
+    /// The frame timer runs (the toolbar glides).
+    ticking: bool,
 }
 
 thread_local! {
@@ -36,7 +38,13 @@ pub fn is_open() -> bool {
 pub fn grab_screen() -> Option<(Shot, Screen)> {
     let (mx, my) = capture::mouse();
     let screen = capture::screen_at(mx, my)?;
-    let (w, h, px) = capture::capture_points(screen.x, screen.y, screen.w, screen.h)?;
+    // With "Capture the cursor in screenshots" on, the screen is taken through a filter that
+    // draws the pointer; otherwise as a plain rectangle, which never has it (and is quicker).
+    let got = if config::get().capture_cursor { capture::capture_screen(&screen, true) } else { None };
+    let (w, h, px) = match got {
+        Some(g) => g,
+        None => capture::capture_points(screen.x, screen.y, screen.w, screen.h)?,
+    };
     Some((Shot { x: 0, y: 0, w, h, px }, Screen { scale: w as f64 / screen.w, ..screen }))
 }
 
@@ -70,6 +78,8 @@ pub fn open(video: bool) {
     let Some(mut surface) = Surface::new(Kind::Overlay, screen.x, screen.y, screen.w, screen.h, screen.scale, LEVEL_OVERLAY, true, true) else { return };
     let wins = windows_on_screen(&screen, surface.number(), bounds);
     let mut ov = Overlay::new(shot, scale, video, sel, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
+    // (this window gives frames while the toolbar glides: see `frame`)
+    ov.animate = true;
     ov.compose(&mut surface.buf, bounds);
     ov.prev_ext = ov.extent();
     let t_compose = t0.elapsed();
@@ -79,7 +89,7 @@ pub fn open(video: bool) {
         msg_send![&*ws, frontmostApplication]
     };
     let cross = cross_cursor(scale);
-    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross }));
+    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, ticking: false }));
     OV.with(|o| {
         if let Some(h) = o.borrow().as_ref() {
             h.surface.show(true);
@@ -244,8 +254,30 @@ impl Host {
         };
         self.invalidate();
         self.set_cursor();
+        if self.ov.animating() && !self.ticking {
+            super::start_timer(super::Timer::OverlayFrame, 0.015);
+            self.ticking = true;
+        }
         a
     }
+}
+
+/// One frame while the toolbar glides; the last one puts it in its place and stops the timer.
+pub fn frame() {
+    OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return };
+        let Some(h) = g.as_mut() else {
+            super::stop_timer(super::Timer::OverlayFrame);
+            return;
+        };
+        let more = h.ov.animating();
+        h.ov.tick();
+        h.invalidate();
+        if !more {
+            super::stop_timer(super::Timer::OverlayFrame);
+            h.ticking = false;
+        }
+    });
 }
 
 /// An event of the overlay's window.
@@ -262,6 +294,7 @@ pub fn event(ev: Ev) {
 /// Takes the overlay off the screen and remembers its settings. Returns what it held.
 fn close() -> Option<Host> {
     let host = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.take()))?;
+    super::stop_timer(super::Timer::OverlayFrame);
     let (color, width, rect) = (host.ov.color, host.ov.width, host.ov.sel.map(|s| [s.l, s.t, s.r, s.b]));
     config::update(|c| {
         c.arrow_color = color;
@@ -301,14 +334,15 @@ fn perform(act: Action) {
             }
         }
         Action::Copy => {
-            let Some(host) = close() else { return };
-            let Some(s) = host.ov.sel else { return };
-            let Some(img) = output::crop(&host.ov.shot, s.l, s.t, s.r, s.b, &host.ov.marks) else { return };
+            // (the overlay stays, with the selection and its marks, until the copy is done)
+            let Some(img) = selected() else { return };
             let png = output::encode_png(&img);
             if !png.as_deref().map(output::copy_png).unwrap_or(false) {
-                crate::notify("Skyshot", "The screenshot could not be copied.");
+                crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
+            close();
+            config::count(config::Counted::Shot);
             if config::get().toasts {
                 crate::notify("Copied to the clipboard", "");
             }
@@ -341,17 +375,58 @@ fn perform(act: Action) {
                 });
                 return;
             };
-            let Some(host) = close() else { return };
-            let Some(s) = host.ov.sel else { return };
-            let Some(img) = output::crop(&host.ov.shot, s.l, s.t, s.r, s.b, &host.ov.marks) else { return };
-            let ok = output::encode_as(&img, ext).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+            // (the overlay stays, with the selection and its marks, until the file is written)
+            let Some(img) = selected() else { return };
+            let ok = output::encode_as(&img, ext).map(|d| write_beside(&path, &d)).unwrap_or(false);
             if !ok {
-                crate::notify("Skyshot", "The screenshot could not be saved.");
-            } else if config::get().toasts {
-                crate::notify("Screenshot saved", &path.to_string_lossy());
+                // (a numbered name reserved for it stays empty: it goes)
+                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                OV.with(|o| {
+                    if let Ok(g) = o.try_borrow() {
+                        if let Some(h) = g.as_ref() {
+                            h.surface.show(true);
+                        }
+                    }
+                });
+                crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again or copy it.");
+            } else {
+                close();
+                config::count(config::Counted::Shot);
+                if config::get().toasts {
+                    crate::notify("Screenshot saved", &path.to_string_lossy());
+                }
             }
         }
     }
+}
+
+/// What is selected, with its marks, as a picture (the overlay stays as it is).
+fn selected() -> Option<output::Image> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let s = h.ov.sel?;
+        output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks)
+    })
+}
+
+/// Writes `data` to `path` through a file of its own beside it, which takes the name only once
+/// it is whole on the disk: a failed save never leaves half a file under that name.
+fn write_beside(path: &std::path::Path, data: &[u8]) -> bool {
+    use std::io::Write;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.part", crate::sync::proto::hex(&crate::sync::proto::random::<8>())));
+    let ok = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        f.sync_all()
+    });
+    if ok.is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    false
 }
 
 /// For the live test: selects the middle of the screen, draws an arrow in it, and saves what

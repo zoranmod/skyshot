@@ -49,6 +49,9 @@ struct Win {
     ticking: bool,
     /// "Try it now" is on: the window is hidden until the capture ends.
     trying: bool,
+    /// The capture of "Try it now" has been opened (before that, no capture being open does
+    /// not mean it is over).
+    try_open: bool,
 }
 
 thread_local! {
@@ -184,7 +187,7 @@ pub fn open(page: usize) {
         let mut view = View::new();
         view.page = page.min(pages().len() - 1);
         view.dot = view.page as f32;
-        let mut w = Win { hwnd, layer, bd: None, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, dir: 1.0, ticking: false, trying: false };
+        let mut w = Win { hwnd, layer, bd: None, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, dir: 1.0, ticking: false, trying: false, try_open: false };
         w.take_backdrop();
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -254,6 +257,7 @@ fn perform(act: Act) {
         Act::Return => WIN.with(|c| {
             if let Some(w) = c.borrow_mut().as_mut() {
                 w.trying = false;
+                w.try_open = false;
                 w.take_backdrop();
                 w.shown = 0.0;
                 w.last = Instant::now();
@@ -273,6 +277,7 @@ fn perform(act: Act) {
                 Item::Try => WIN.with(|c| {
                     if let Some(w) = c.borrow_mut().as_mut() {
                         w.trying = true;
+                        w.try_open = false;
                         unsafe {
                             KillTimer(w.hwnd, T_FRAME);
                             w.ticking = false;
@@ -361,8 +366,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER => Some(match wp {
                 T_TRY => {
                     KillTimer(hwnd, T_TRY);
+                    w.try_open = true;
                     Act::Capture
                 }
+                // (the capture has not been opened yet: nothing to wait for the end of)
+                T_WATCH if w.trying && !w.try_open => Act::None,
                 T_WATCH if w.trying => {
                     if overlay::is_open() || rec::active() || scroll::active() {
                         Act::None

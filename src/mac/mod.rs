@@ -62,7 +62,7 @@ fn key_name(vk: u32) -> String {
 /// update answer, the test pasteboard, the test install folder) work only when Skyshot is also
 /// started with `SKYSHOT_TESTS=1`: an ordinary run ignores them all.
 pub fn test_mode() -> bool {
-    std::env::var_os("SKYSHOT_TESTS").is_some()
+    std::env::var("SKYSHOT_TESTS").map(|v| v == "1").unwrap_or(false)
 }
 
 /// A test switch's value, in test mode only.
@@ -92,6 +92,8 @@ pub enum Timer {
     /// The welcome: a slow look at the permissions, and its frames while something moves.
     Welcome,
     WelcomeFrame,
+    /// The overlay's frames while its toolbar glides.
+    OverlayFrame,
 }
 
 define_class!(
@@ -148,6 +150,11 @@ define_class!(
         #[unsafe(method(historyTick:))]
         fn history_tick(&self, _t: Option<&AnyObject>) {
             history::tick();
+        }
+
+        #[unsafe(method(overlayFrame:))]
+        fn overlay_frame(&self, _t: Option<&AnyObject>) {
+            overlay::frame();
         }
 
         #[unsafe(method(welcomeTick:))]
@@ -278,6 +285,22 @@ pub fn ask_accessibility() {
         let opts: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionaryWithObject: &*yes, forKey: key];
         AXIsProcessTrustedWithOptions(Retained::as_ptr(&opts) as Ref);
     }
+}
+
+/// Starts `app` as the copy that carries on (after an update, or a restart for a permission),
+/// and leaves once macOS has taken the request. If it would not start it, this copy stays,
+/// keeps being the one that runs, and says so: false then.
+pub fn start_successor(app: &std::path::Path, args: &[&str]) -> bool {
+    release_instance_lock();
+    let ok = std::process::Command::new("/usr/bin/open").arg("-n").arg(app).arg("--args").args(args).status().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        later(0.3, quit);
+        return true;
+    }
+    single_instance();
+    log(&format!("could not start {}", app.display()));
+    notify("Skyshot could not start again", "It keeps running as it is. Quit it and open it again by hand.");
+    false
 }
 
 pub fn release_instance_lock() {
@@ -412,6 +435,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::SettingsFrame => sel!(settingsFrame:),
         Timer::Welcome => sel!(welcomeTick:),
         Timer::WelcomeFrame => sel!(welcomeFrame:),
+        Timer::OverlayFrame => sel!(overlayFrame:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -457,13 +481,21 @@ pub fn full_save() {
     if !ensure_allowed() {
         return;
     }
-    let Some((shot, screen)) = overlay::grab_screen() else { return };
+    let Some((shot, screen)) = overlay::grab_screen() else {
+        log("full screen: the screen could not be captured");
+        return;
+    };
     output::PNG_SCALE.store((screen.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
-    let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
+    let Some(path) = output::target(false, "Screenshot", "png", 0) else {
+        log("full screen: no place to save (cancelled)");
+        return;
+    };
+    log(&format!("full screen: saving to {}", path.display()));
     let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
+        config::count(config::Counted::Shot);
         notify("Full screen saved", &path.to_string_lossy());
     } else {
         notify("Skyshot", "The screenshot could not be saved.");
@@ -545,8 +577,17 @@ pub fn set_autostart(on: bool) {
             msg_send![&*s, unregisterAndReturnError: std::ptr::null_mut::<*mut AnyObject>()]
         }
     };
-    if on && !ok {
-        notify("Skyshot", "Starting at login could not be switched on.");
+    if !ok {
+        notify("Skyshot", if on { "Starting at login could not be switched on." } else { "Starting at login could not be switched off." });
+        return;
+    }
+    // (2 is "requires approval": macOS waits for the user in Login Items)
+    let st: isize = unsafe { msg_send![&*s, status] };
+    if on && st == 2 {
+        notify("Allow Skyshot in Login Items", "System Settings > General > Login Items: switch Skyshot on");
+        unsafe {
+            let _: () = msg_send![class!(SMAppService), openSystemSettingsLoginItems];
+        }
     }
 }
 
@@ -695,6 +736,17 @@ pub fn start_in_place() {
     if !single_instance() {
         quit();
         return;
+    }
+    // Skyshot's own folder (settings, the clipboard history and its pictures, the group's key)
+    // is for this user only: nothing inside it can be read by another, whatever a file's own
+    // permissions say.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = config::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            log("Skyshot's folder could not be made private");
+        }
     }
     unsafe {
         let spec = EventTypeSpec { class: kEventClassKeyboard, kind: kEventHotKeyPressed };

@@ -225,7 +225,7 @@ pub fn selftest_save(path: &str, behind: &[u8], layer: &[u8], w: i32, h: i32) {
 }
 
 pub fn test_mode() -> bool {
-    std::env::var_os("SKYSHOT_TESTS").is_some()
+    std::env::var("SKYSHOT_TESTS").map(|v| v == "1").unwrap_or(false)
 }
 
 /// A test switch's value, in test mode only.
@@ -321,6 +321,7 @@ pub fn full_save() {
     let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
+        config::count(config::Counted::Shot);
         notify("Full screen saved", &path.to_string_lossy());
     } else {
         notify("Skyshot", "The screenshot could not be saved.");

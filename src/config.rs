@@ -55,6 +55,47 @@ pub struct Config {
     pub history_hotkey: Hotkey,
     /// The look: 0 dark, 1 light, 2 OLED.
     pub theme: u8,
+    /// The side of the selection the toolbar was last put on by hand: 0 its own choice, 1 below,
+    /// 2 above, 3 left, 4 right.
+    pub bar_side: u8,
+    /// How much Skyshot has been used on this computer (kept here only, never sent).
+    pub stats: Stats,
+}
+
+/// Counters of what was done, shown in Settings > About.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq)]
+#[serde(default)]
+pub struct Stats {
+    /// Screenshots copied, saved (PNG or PDF) or saved as the full screen.
+    pub shots: u64,
+    /// Whole pages captured by scrolling.
+    pub pages: u64,
+    /// Recordings finished (MP4 or GIF).
+    pub recordings: u64,
+    /// When counting began (seconds since 1970; 0: nothing counted yet).
+    pub since: u64,
+}
+
+/// What `count` adds to.
+#[derive(Clone, Copy)]
+pub enum Counted {
+    Shot,
+    Page,
+    Recording,
+}
+
+/// One more screenshot, whole page or recording: called by each system where the thing is done.
+pub fn count(what: Counted) {
+    update(|c| {
+        if c.stats.since == 0 {
+            c.stats.since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        }
+        match what {
+            Counted::Shot => c.stats.shots += 1,
+            Counted::Page => c.stats.pages += 1,
+            Counted::Recording => c.stats.recordings += 1,
+        }
+    });
 }
 
 /// Print Screen, Shift+Print Screen, Ctrl+Print Screen.
@@ -109,6 +150,8 @@ impl Default for Config {
             hotkeys: DEFAULT_HOTKEYS,
             history_hotkey: DEFAULT_HISTORY_HOTKEY,
             theme: 0,
+            bar_side: 0,
+            stats: Stats::default(),
         }
     }
 }

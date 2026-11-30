@@ -164,6 +164,14 @@ define_class!(
                 }
             }
         }
+
+        // (the stream's delegate too: it stopped by itself, a display gone or a failure)
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stopped(&self, _stream: &AnyObject, _err: *mut AnyObject) {
+            if let Ok(mut s) = self.ivars().shared.lock() {
+                s.failed = true;
+            }
+        }
     }
 );
 
@@ -309,15 +317,17 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         let _: () = msg_send![&*cfg, setShowsCursor: true];
         let _: () = msg_send![&*cfg, setQueueDepth: 5isize];
         let _: () = msg_send![&*cfg, setColorSpaceName: kCGColorSpaceSRGB as *const CFString];
-        let stream: Allocated<AnyObject> = msg_send![class!(SCStream), alloc];
-        let stream: Retained<AnyObject> = msg_send![stream, initWithFilter: &*filter, configuration: &*cfg, delegate: std::ptr::null::<AnyObject>()];
-
-        // (the class says it is a stream output, for a stream that asks)
-        if let Some(p) = AnyProtocol::get(c"SCStreamOutput") {
-            objc2::ffi::class_addProtocol(Sink::class() as *const _ as *mut _, p);
+        // (the class says it is a stream output and a stream delegate, for a stream that asks)
+        for name in [c"SCStreamOutput", c"SCStreamDelegate"] {
+            if let Some(p) = AnyProtocol::get(name) {
+                objc2::ffi::class_addProtocol(Sink::class() as *const _ as *mut _, p);
+            }
         }
         let sink = Sink::alloc().set_ivars(SinkIvars { shared: shared.clone() });
         let sink: Retained<Sink> = msg_send![super(sink), init];
+        // (the sink also hears when the stream stops by itself: see `tick`)
+        let stream: Allocated<AnyObject> = msg_send![class!(SCStream), alloc];
+        let stream: Retained<AnyObject> = msg_send![stream, initWithFilter: &*filter, configuration: &*cfg, delegate: &*sink];
         let queue = dispatch_queue_create(c"skyshot.frames".as_ptr(), std::ptr::null());
         let added: bool = msg_send![&*stream, addStreamOutput: &*sink, type: 0isize, sampleHandlerQueue: queue, error: std::ptr::null_mut::<*mut AnyObject>()];
         // (the stream keeps the queue as long as it needs it; this code's reference goes now)
@@ -363,7 +373,21 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
             py = y + h - wh;
         }
     }
-    let Some(pill) = Surface::new(Kind::Pill, px, py, ww, wh, k, LEVEL_FLOAT, false, false) else { return };
+    let Some(pill) = Surface::new(Kind::Pill, px, py, ww, wh, k, LEVEL_FLOAT, false, false) else {
+        // (no control to stop it with: the stream stops and its own file goes)
+        if let Ok(mut s) = shared.lock() {
+            s.done = true;
+        }
+        unsafe {
+            let _: () = msg_send![&*stream, stopCaptureWithCompletionHandler: std::ptr::null::<AnyObject>()];
+        }
+        if let Some(f) = &frame {
+            f.close();
+        }
+        let _ = std::fs::remove_file(&path);
+        crate::notify("Skyshot", "The recording could not be started.");
+        return;
+    };
     pill.hide_from_capture();
     let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false };
     rec.render();
@@ -425,12 +449,15 @@ pub fn finished(ok: bool) {
     }
     if ok {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {
-            Some(path) => crate::notify("Recording saved", &path.to_string_lossy()),
+            Some(path) => {
+                crate::config::count(crate::config::Counted::Recording);
+                crate::notify("Recording saved", &path.to_string_lossy())
+            }
             None => crate::notify("Recording discarded", ""),
         }
     } else {
         let _ = std::fs::remove_file(&rec.path);
-        crate::notify("Skyshot", "The recording could not be saved. Try a smaller area.");
+        crate::notify("Recording stopped", "It could not be written. Try a smaller area, or free some disk space.");
     }
 }
 
@@ -444,7 +471,11 @@ pub fn toggle_pause() {
         }
         if let Ok(mut s) = r.shared.lock() {
             match s.pause_at.take() {
-                Some(since) => s.held += since.elapsed(),
+                Some(since) => {
+                    s.held += since.elapsed();
+                    // (the GIF's next frame waits only as long as the film ran, not the pause)
+                    s.last_gif = None;
+                }
                 None => s.pause_at = Some(Instant::now()),
             }
         }
@@ -452,15 +483,19 @@ pub fn toggle_pause() {
     });
 }
 
-/// The clock of the control.
+/// The clock of the control. A recording whose writer or stream failed is not left running
+/// with its clock going: it stops at once and says so (`finished`).
 pub fn tick() {
-    REC.with(|c| {
-        if let Ok(mut g) = c.try_borrow_mut() {
-            if let Some(r) = g.as_mut() {
-                r.render();
-            }
-        }
+    let failed = REC.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(r) = g.as_mut() else { return false };
+        r.render();
+        !r.stopping && r.shared.lock().map(|s| s.failed).unwrap_or(false)
     });
+    if failed {
+        super::log("recording: the writer or the stream failed: stopped");
+        stop();
+    }
 }
 
 pub fn event(kind: Kind, ev: Ev) {

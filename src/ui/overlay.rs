@@ -147,6 +147,41 @@ pub const MENU: [(Mi, &str, &str); 9] = [
     (Mi::Cancel, "Cancel", "Esc"),
 ];
 
+/// A side of the selection the toolbar can stick to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Side {
+    Below,
+    Above,
+    Left,
+    Right,
+}
+
+impl Side {
+    fn from_saved(n: u8) -> Option<Side> {
+        [Side::Below, Side::Above, Side::Left, Side::Right].get((n as usize).wrapping_sub(1)).copied()
+    }
+    fn saved(self) -> u8 {
+        match self {
+            Side::Below => 1,
+            Side::Above => 2,
+            Side::Left => 3,
+            Side::Right => 4,
+        }
+    }
+}
+
+/// How long the toolbar takes to glide to a new place, in seconds; and to turn (to fold up,
+/// travel and unfold in the other direction).
+const BAR_GLIDE: f32 = 0.26;
+const BAR_TURN: f32 = 0.46;
+
+/// Arrives a little past its place and settles back (`over` says how far past).
+fn settle(x: f32, over: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0) - 1.0;
+    1.0 + (over + 1.0) * x * x * x + over * x * x
+}
+
+#[derive(Clone)]
 pub struct Bar {
     pub rect: R,
     pub items: Vec<(Btn, R)>,
@@ -154,6 +189,9 @@ pub struct Bar {
     pub seps: Vec<i32>,
     /// The bar stands upright beside the selection.
     pub vertical: bool,
+    /// How large each item is drawn, 0 to 1 and a little over (while the bar turns, its items
+    /// shrink away and pop back in one after the other); empty: all at their size.
+    pub grow: Vec<f32>,
 }
 
 pub enum Drag {
@@ -200,6 +238,9 @@ pub struct Overlay {
     pub tool: Tool,
     /// Text being typed with the text tool: where it starts, and what was typed so far.
     pub typing: Option<(i32, i32, String)>,
+    /// The text mark being edited (opened again with the text tool): where it was among the
+    /// marks, and the mark as it was. Esc puts it back; committing puts the new text there.
+    pub editing: Option<(usize, Mark)>,
     /// The windows that were on screen, front to back: one click selects the one under the mouse.
     pub wins: Vec<R>,
     /// The screens, in the shot's coordinates.
@@ -216,6 +257,9 @@ pub struct Overlay {
     pub selected: Option<usize>,
     /// What a click asked for; it happens when the button is let go (see WM_LBUTTONUP).
     pub pending: Action,
+    /// Scrolling capture or a recording was asked for while marks are placed, which it does
+    /// not keep: that button now says so, and asked for again it goes on.
+    pub warned: Option<Btn>,
     /// The mark as it was when a move of it began.
     pub drag_orig: Option<Mark>,
     /// The palette with more colours is open.
@@ -226,6 +270,16 @@ pub struct Overlay {
     /// upright); None is its own place.
     /// Every capture starts with None.
     pub bar_pos: Option<(i32, i32, bool)>,
+    /// The side of the selection the toolbar sticks to (put there by hand, now or at an earlier
+    /// capture: `config.bar_side`); None is its own choice. It stays with the selection when
+    /// that moves.
+    pub bar_side: Option<Side>,
+    /// While the toolbar glides to a new place: how it stood, since when, and how long the way
+    /// takes in seconds.
+    pub bar_from: Option<(Bar, std::time::Instant, f32)>,
+    /// The window gives frames while something glides (`animating`, `tick`); without, the
+    /// toolbar is at its new place at once. Each system's window sets this.
+    pub animate: bool,
     /// What needs painting (see `refresh`).
     pub inval: Option<R>,
 }
@@ -304,6 +358,7 @@ impl Overlay {
             // No tool is on at the start: the first drag inside the selection moves it.
             tool: Tool::None,
             typing: None,
+            editing: None,
             color,
             width,
             mouse: (-1, -1),
@@ -312,10 +367,14 @@ impl Overlay {
             prev_key: (None, None, None),
             selected: None,
             pending: Action::None,
+            warned: None,
             drag_orig: None,
             palette: false,
             move_marks: Vec::new(),
             bar_pos: None,
+            bar_side: Side::from_saved(crate::config::get().bar_side),
+            bar_from: None,
+            animate: false,
             inval: None,
         }
     }
@@ -325,8 +384,37 @@ impl Overlay {
         // What the click asks for happens when the button is let go. Closing on the
         // press let the release fall through to whatever lay underneath: over the
         // tray icon that opened the overlay again.
+        // (a click anywhere else takes the warning about the marks back)
+        if self.warned.is_some() && self.bar_hit(x, y).0 != self.warned {
+            self.warned = None;
+        }
         self.pending = self.down(x, y);
         self.refresh();
+    }
+
+    /// Scrolling capture and recordings take the screen afresh and keep none of the marks: a
+    /// blur over something private would be gone from the result. With marks placed, the
+    /// first asking only says so (on the toolbar's button); the second goes on.
+    fn gate(&mut self, a: Action) -> Action {
+        let live = match a {
+            Action::Scroll => Some(Btn::Scroll),
+            Action::Record => Some(Btn::Record),
+            Action::Gif => Some(Btn::Gif),
+            _ => None,
+        };
+        match live {
+            Some(b) if !self.marks.is_empty() && self.warned != Some(b) => {
+                self.warned = Some(b);
+                self.refresh();
+                Action::None
+            }
+            _ => {
+                if a != Action::None {
+                    self.warned = None;
+                }
+                a
+            }
+        }
     }
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
@@ -349,7 +437,7 @@ impl Overlay {
         if a == Action::None && self.video && picked && self.sel.is_some() {
             a = Action::Record;
         }
-        a
+        self.gate(a)
     }
 
     pub fn rbutton_up(&mut self, x: i32, y: i32) {
@@ -373,11 +461,20 @@ impl Overlay {
 
     /// A key went down. `cmd` is Ctrl (Cmd on a Mac), `shift` is Shift.
     pub fn key_down(&mut self, k: Key, cmd: bool, shift: bool) -> Action {
+        let a = self.key_action(k, cmd, shift);
+        self.gate(a)
+    }
+
+    fn key_action(&mut self, k: Key, cmd: bool, shift: bool) -> Action {
         // While text is being typed: Esc drops it, Enter keeps it, and a shortcut
         // keeps it first and then does its own thing.
         if self.typing.is_some() {
             if k == Key::Esc {
                 self.typing = None;
+                // (an edit that is given up leaves the mark as it was, where it was)
+                if let Some((at, mark)) = self.editing.take() {
+                    self.marks.insert(at.min(self.marks.len()), mark);
+                }
                 self.refresh();
                 return Action::None;
             }
@@ -605,9 +702,13 @@ impl Overlay {
     /// Turns the text being typed into a mark on the picture.
     pub fn commit_text(&mut self) {
         if let Some((x, y, s)) = self.typing.take() {
+            // (an edited mark goes back to its own place among the marks, not on top of them)
+            let at = self.editing.take().map(|(at, _)| at.min(self.marks.len()));
             if !s.trim().is_empty() {
-                self.marks.push(Mark::Text { x: x as f32, y: y as f32, text: s, color: self.color, px: self.text_px() });
-                self.selected = Some(self.marks.len() - 1);
+                let mark = Mark::Text { x: x as f32, y: y as f32, text: s, color: self.color, px: self.text_px() };
+                let at = at.unwrap_or(self.marks.len());
+                self.marks.insert(at, mark);
+                self.selected = Some(at);
             }
         }
     }
@@ -804,7 +905,7 @@ impl Overlay {
                         // With the text tool, a click on text opens it for typing again.
                         if self.tool == Tool::Text {
                             if let Mark::Text { x: tx, y: ty, text, color, px } = self.marks[idx].clone() {
-                                self.marks.remove(idx);
+                                self.editing = Some((idx, self.marks.remove(idx)));
                                 self.selected = None;
                                 self.color = color;
                                 self.width = ((px / self.scale - 10.0) / 2.4).clamp(1.0, SIZE_MAX);
@@ -907,8 +1008,33 @@ impl Overlay {
                 }
             }
             Drag::Bar { dx, dy } => {
-                let vertical = self.layout().map(|b| b.vertical).unwrap_or(false);
-                self.bar_pos = Some((x - dx, y - dy, vertical));
+                // Near a side of the selection the bar sticks to it (upright at the left and
+                // the right); away from all of them it follows the mouse, lying down.
+                let was = (self.bar_side, self.bar_pos.is_some());
+                let shown = self.layout();
+                match self.side_near(x, y) {
+                    Some(side) => {
+                        self.bar_side = Some(side);
+                        self.bar_pos = None;
+                    }
+                    None => {
+                        // (it was upright: held by its grip from here on)
+                        let (dx, dy) = if shown.as_ref().map(|b| b.vertical).unwrap_or(false) {
+                            let held = (self.px(12.0), self.px(20.0));
+                            self.drag = Drag::Bar { dx: held.0, dy: held.1 };
+                            held
+                        } else {
+                            (dx, dy)
+                        };
+                        self.bar_side = None;
+                        self.bar_pos = Some((x - dx, y - dy, false));
+                    }
+                }
+                if was != (self.bar_side, self.bar_pos.is_some()) && self.animate && !crate::ui::anim::reduced() {
+                    // (a turn takes longer than a glide)
+                    let turns = self.layout_target().map(|b| b.vertical) != shown.as_ref().map(|b| b.vertical);
+                    self.bar_from = shown.map(|b| (b, std::time::Instant::now(), if turns { BAR_TURN } else { BAR_GLIDE }));
+                }
             }
             Drag::Slider => {
                 if let Some(r) = self.layout().and_then(|b| b.items.into_iter().find(|(b, _)| *b == Btn::Slider).map(|(_, r)| r)) {
@@ -944,6 +1070,14 @@ impl Overlay {
     }
 
     pub fn up(&mut self) {
+        // The side the toolbar was left on is remembered for the next capture (left away from
+        // every side, it goes back to choosing its own place next time).
+        if matches!(self.drag, Drag::Bar { .. }) {
+            let side = self.bar_side.map(Side::saved).unwrap_or(0);
+            if crate::config::get().bar_side != side {
+                crate::config::update(|c| c.bar_side = side);
+            }
+        }
         match self.drag {
             Drag::New { .. } | Drag::Resize { .. } => {
                 if let Some(s) = self.sel {
@@ -1047,6 +1181,141 @@ impl Overlay {
     /// has room does it lie inside the selection, at the bottom. Dragged by hand, it stays where
     /// it was put, in the direction it had.
     pub fn layout(&self) -> Option<Bar> {
+        let to = self.layout_target()?;
+        let Some((from, since, time)) = &self.bar_from else { return Some(to) };
+        let t = since.elapsed().as_secs_f32() / time;
+        if t >= 1.0 || from.items.len() != to.items.len() {
+            return Some(to);
+        }
+        let ease = crate::ui::anim::ease_in_out;
+        if from.vertical == to.vertical {
+            // A glide: every part between where it was and where it goes, arriving a little
+            // past its place and settling back.
+            let k = settle(t, 0.9);
+            let mix = |a: i32, b: i32| a + ((b - a) as f32 * k).round() as i32;
+            let between = |a: R, b: R| R { l: mix(a.l, b.l), t: mix(a.t, b.t), r: mix(a.r, b.r), b: mix(a.b, b.b) };
+            return Some(Bar {
+                rect: between(from.rect, to.rect),
+                items: from.items.iter().zip(&to.items).map(|((_, a), (btn, b))| (*btn, between(*a, *b))).collect(),
+                seps: from.seps.iter().zip(&to.seps).map(|(a, b)| mix(*a, *b)).collect(),
+                vertical: to.vertical,
+                grow: Vec::new(),
+            });
+        }
+        // A turn: the bar folds up along its length into a small puck while its items shrink
+        // away, the puck travels to the new place, and there it unfolds in the other direction,
+        // its items popping back in one after the other from the grip's end.
+        let fold = ease(t / 0.5); // 0 to 1 over the first half
+        let open = ((t - 0.38) / 0.62).clamp(0.0, 1.0); // 0 to 1 from a little before the middle
+        let unfold = settle(open, 0.7);
+        let mid = |r: R| ((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0);
+        let (c0, c1) = (mid(from.rect), mid(to.rect));
+        let go = ease(t);
+        let c = (c0.0 + (c1.0 - c0.0) * go, c0.1 + (c1.1 - c0.1) * go);
+        let (long0, thick) = if from.vertical { (from.rect.h() as f32, from.rect.w() as f32) } else { (from.rect.w() as f32, from.rect.h() as f32) };
+        let long1 = if to.vertical { to.rect.h() as f32 } else { to.rect.w() as f32 };
+        // (along the old direction it shrinks to the puck; along the new one it grows from it)
+        let old_len = long0 + (thick - long0) * fold;
+        let new_len = thick + (long1 - thick) * unfold;
+        let (w, h) = if to.vertical { (old_len, new_len) } else { (new_len, old_len) };
+        let rect = R { l: (c.0 - w / 2.0).round() as i32, t: (c.1 - h / 2.0).round() as i32, r: (c.0 + w / 2.0).round() as i32, b: (c.1 + h / 2.0).round() as i32 };
+        // The items of the old direction until the puck is closed, then those of the new one:
+        // each keeps its share of the way along the bar as that shortens or lengthens.
+        let closing = open <= 0.0;
+        let (src, src_rect, len, full, upright) = if closing { (&from.items, from.rect, old_len, long0, from.vertical) } else { (&to.items, to.rect, new_len, long1, to.vertical) };
+        let sc = mid(src_rect);
+        let squeeze = ((len - thick) / (full - thick).max(1.0)).clamp(0.0, 1.2);
+        let n = src.len() as f32;
+        let mut grow = Vec::with_capacity(src.len());
+        let items = src
+            .iter()
+            .enumerate()
+            .map(|(i, (btn, r))| {
+                let m = mid(*r);
+                let g = if closing {
+                    1.0 - ease(t / 0.3)
+                } else {
+                    // (a wave from the grip's end to the far end)
+                    settle((open - 0.12 - 0.5 * i as f32 / n) / 0.36, 1.4).max(0.0)
+                };
+                grow.push(g);
+                let (mx, my) = if upright { (c.0, c.1 + (m.1 - sc.1) * squeeze) } else { (c.0 + (m.0 - sc.0) * squeeze, c.1) };
+                let (hw, hh) = (r.w() as f32 / 2.0, r.h() as f32 / 2.0);
+                (*btn, R { l: (mx - hw).round() as i32, t: (my - hh).round() as i32, r: (mx + hw).round() as i32, b: (my + hh).round() as i32 })
+            })
+            .collect();
+        Some(Bar { rect, items, seps: Vec::new(), vertical: upright, grow })
+    }
+
+    /// True while the toolbar is gliding: the window then calls `tick` for every frame.
+    pub fn animating(&self) -> bool {
+        self.bar_from.as_ref().map(|(_, since, time)| since.elapsed().as_secs_f32() < *time).unwrap_or(false)
+    }
+
+    /// One frame of whatever is gliding.
+    pub fn tick(&mut self) {
+        if self.bar_from.is_some() && !self.animating() {
+            self.bar_from = None;
+        }
+        self.refresh();
+    }
+
+    /// The side of the selection whose band the point is in, if the toolbar has room there:
+    /// the nearest one when two bands meet at a corner.
+    fn side_near(&self, x: i32, y: i32) -> Option<Side> {
+        let sel = self.sel?;
+        let (long, thick) = self.bar_size();
+        let (gap, reach, inside) = (self.px(10.0), self.px(18.0), self.px(8.0));
+        let along = self.px(24.0);
+        let mut best: Option<(i32, Side)> = None;
+        for side in [Side::Below, Side::Above, Side::Right, Side::Left] {
+            if self.side_place(side, sel, long, thick).is_none() {
+                continue;
+            }
+            // How far the point is from the side's line, outwards; and whether it is beside it.
+            let (out, beside) = match side {
+                Side::Below => (y - sel.b, x >= sel.l - along && x <= sel.r + along),
+                Side::Above => (sel.t - y, x >= sel.l - along && x <= sel.r + along),
+                Side::Right => (x - sel.r, y >= sel.t - along && y <= sel.b + along),
+                Side::Left => (sel.l - x, y >= sel.t - along && y <= sel.b + along),
+            };
+            if beside && out >= -inside && out <= gap + thick + reach {
+                let d = (out - gap - thick / 2).abs();
+                if best.map(|(b, _)| d < b).unwrap_or(true) {
+                    best = Some((d, side));
+                }
+            }
+        }
+        best.map(|(_, s)| s)
+    }
+
+    /// How long and how thick the toolbar is.
+    fn bar_size(&self) -> (i32, i32) {
+        let (bs, cw, pad, sep) = (self.px(31.0), self.px(24.0), self.px(5.0), self.px(9.0));
+        // (the grip, five tools, five colours and the palette, the slider, undo, six actions,
+        // close; five separators between the six groups)
+        let long = pad + self.px(13.0) + 5 * bs + 6 * cw + self.px(116.0) + bs + 6 * bs + bs + 5 * sep + pad;
+        (long, bs + 2 * pad)
+    }
+
+    /// Where the toolbar stands at a side of the selection (its corner, and whether upright),
+    /// centred on that side and kept on the screen; None when it has no room there.
+    fn side_place(&self, side: Side, sel: R, long: i32, thick: i32) -> Option<(i32, i32, bool)> {
+        let m = self.monitor_of(sel);
+        let (edge, gap) = (self.px(8.0), self.px(10.0));
+        let hx = ((sel.l + sel.r) / 2 - long / 2).min(m.r - long - edge).max(m.l + edge);
+        let vy = ((sel.t + sel.b) / 2 - long / 2).min(m.b - long - edge).max(m.t + edge);
+        let fits_upright = long + 2 * edge <= m.b - m.t;
+        match side {
+            Side::Below => (sel.b + gap + thick <= m.b - edge).then_some((hx, sel.b + gap, false)),
+            Side::Above => (sel.t - gap - thick >= m.t + edge).then_some((hx, sel.t - gap - thick, false)),
+            Side::Right => (fits_upright && sel.r + gap + thick <= m.r - edge).then_some((sel.r + gap, vy, true)),
+            Side::Left => (fits_upright && sel.l - gap - thick >= m.l + edge).then_some((sel.l - gap - thick, vy, true)),
+        }
+    }
+
+    /// Where the toolbar is going (see `layout`, which also glides it there).
+    fn layout_target(&self) -> Option<Bar> {
         let sel = self.sel?;
         if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
@@ -1096,20 +1365,17 @@ impl Overlay {
                 (x.min(b.r - w).max(b.l), y.min(b.b - h).max(b.t), vertical)
             }
             None => {
-                // Centred on the selection, lying down or standing up, and kept on the screen.
-                let hx = ((sel.l + sel.r) / 2 - long / 2).min(m.r - long - edge).max(m.l + edge);
-                let vy = ((sel.t + sel.b) / 2 - long / 2).min(m.b - long - edge).max(m.t + edge);
-                let fits_upright = long + 2 * edge <= m.b - m.t;
-                if sel.b + gap + thick <= m.b - edge {
-                    (hx, sel.b + gap, false)
-                } else if sel.t - gap - thick >= m.t + edge {
-                    (hx, sel.t - gap - thick, false)
-                } else if fits_upright && sel.r + gap + thick <= m.r - edge {
-                    (sel.r + gap, vy, true)
-                } else if fits_upright && sel.l - gap - thick >= m.l + edge {
-                    (sel.l - gap - thick, vy, true)
-                } else {
-                    (hx, sel.b - gap - thick, false)
+                // The side it was put on by hand, when it has room there; otherwise its own
+                // choice: below, above, right, left; and inside at the bottom when no side has
+                // room. Centred on the selection and kept on the screen.
+                let own = [Side::Below, Side::Above, Side::Right, Side::Left];
+                let wanted = self.bar_side.and_then(|s| self.side_place(s, sel, long, thick));
+                match wanted.or_else(|| own.into_iter().find_map(|s| self.side_place(s, sel, long, thick))) {
+                    Some(place) => place,
+                    None => {
+                        let hx = ((sel.l + sel.r) / 2 - long / 2).min(m.r - long - edge).max(m.l + edge);
+                        (hx, sel.b - gap - thick, false)
+                    }
                 }
             }
         };
@@ -1129,6 +1395,7 @@ impl Overlay {
                 .collect(),
             seps: seps_rel.into_iter().map(|v| if vertical { by + v } else { bx + v }).collect(),
             vertical,
+            grow: Vec::new(),
         })
     }
 
@@ -1439,9 +1706,16 @@ impl Overlay {
                 } else {
                     None
                 };
-                for (b, br) in &bar.items {
+                for (n, (b, br)) in bar.items.iter().enumerate() {
                     let (x, y, bw_, bh_) = (br.l as f32, br.t as f32, br.w() as f32, br.h() as f32);
                     let (cx, cy) = (x + bw_ / 2.0, y + bh_ / 2.0);
+                    // (while the bar turns: how large this item is drawn; gone, it is skipped,
+                    // and only at its size does it get its highlight, its label and its slider)
+                    let g = bar.grow.get(n).copied().unwrap_or(1.0);
+                    if g < 0.04 {
+                        continue;
+                    }
+                    let whole = g > 0.9;
                     let active = match b {
                         Btn::Arrow => self.tool == Tool::Arrow,
                         Btn::Rect => self.tool == Tool::Rect,
@@ -1452,7 +1726,9 @@ impl Overlay {
                     };
                     let main = *b == Btn::Record && self.video;
                     let is_tool = matches!(b, Btn::Arrow | Btn::Rect | Btn::Text | Btn::Step | Btn::Blur);
-                    if active && is_tool {
+                    if !whole {
+                        // (no highlights on an item that is still arriving)
+                    } else if active && is_tool {
                         // (the accent marks the tool; a chosen width gets a quiet layer)
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, ACCENT, 64);
                         stroke_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 1.0, 0x97c0ff, 90);
@@ -1462,11 +1738,11 @@ impl Overlay {
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, VIDEO, 60);
                         stroke_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, 1.0, VIDEO, 110);
                     }
-                    if hover == Some(*b) && *b != Btn::Slider {
+                    if whole && hover == Some(*b) && *b != Btn::Slider {
                         fill_rrect(&mut pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 7.0 * sc, layer(), la(20));
                     }
                     let fg = if active && is_tool { tool_ink() } else { ink() };
-                    let isz = 16.5 * sc;
+                    let isz = 16.5 * sc * g;
                     match b {
                         Btn::Arrow => draw_icon(&mut pm, Icon::Arrow, cx, cy, isz, fg),
                         Btn::Blur => draw_icon(&mut pm, Icon::Blur, cx, cy, isz, fg),
@@ -1482,6 +1758,8 @@ impl Overlay {
                         Btn::Save => draw_icon(&mut pm, Icon::Save, cx, cy, isz, fg),
                         Btn::Pdf => draw_icon(&mut pm, Icon::Pdf, cx, cy, isz, fg),
                         Btn::Record => draw_icon(&mut pm, Icon::Video, cx, cy, isz, VIDEO),
+                        Btn::Gif if !whole => fill_circle(&mut pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
+                        Btn::Slider if !whole => fill_circle(&mut pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
                         Btn::Gif => {
                             // The word itself in a small frame, in the recording colour.
                             let (gw, gh) = text::measure("GIF", Font::Small, sc);
@@ -1492,17 +1770,17 @@ impl Overlay {
                         Btn::Palette => {
                             // A small colour wheel for "more colours"; a ring in the colour in use
                             // when that colour came from the palette.
-                            draw_color_wheel(&mut pm, cx, cy, 7.6 * sc);
-                            if !COLORS.contains(&self.color) {
+                            draw_color_wheel(&mut pm, cx, cy, 7.6 * sc * g);
+                            if whole && !COLORS.contains(&self.color) {
                                 stroke_circle(&mut pm, cx, cy, 10.4 * sc, 1.5 * sc, self.color, 255);
                             }
                         }
                         Btn::Close => draw_icon(&mut pm, Icon::Close, cx, cy, isz, muted()),
                         Btn::Color(i) => {
                             let c = COLORS[*i];
-                            fill_circle(&mut pm, cx, cy, 6.3 * sc, c, 255);
-                            stroke_circle(&mut pm, cx, cy, 6.3 * sc, 1.0, layer(), la(70));
-                            if c == self.color {
+                            fill_circle(&mut pm, cx, cy, 6.3 * sc * g, c, 255);
+                            stroke_circle(&mut pm, cx, cy, 6.3 * sc * g, 1.0, layer(), la(70));
+                            if whole && c == self.color {
                                 stroke_circle(&mut pm, cx, cy, 9.2 * sc, 1.5 * sc, ink(), 255);
                             }
                         }
@@ -1529,8 +1807,14 @@ impl Overlay {
                         }
                     }
                 }
-                if let Some(b) = hover {
-                    let txt = if sliding { format!("Size {}", self.width as i32) } else { crate::ui::keys(b.tip()) };
+                if let Some(b) = self.warned.or(hover) {
+                    let txt = if self.warned == Some(b) {
+                        "Marks are not kept in this. Click again to go on without them".to_string()
+                    } else if sliding {
+                        format!("Size {}", self.width as i32)
+                    } else {
+                        crate::ui::keys(b.tip())
+                    };
                     let (pw, ph) = self.pill_size(&txt);
                     let br = bar.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r).unwrap_or(r);
                     let m = self.monitor_of(r);

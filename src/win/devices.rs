@@ -117,6 +117,8 @@ fn close() {
         if w.view.page == Page::Code {
             sync::close_pairing();
         }
+        // (a joining still on its way does not join behind a closed window)
+        sync::cancel_join();
         if !sync::view().in_group {
             sync::stop();
         }
@@ -165,6 +167,8 @@ fn click(w: &mut Win, item: Item) -> Act {
         (Item::ShareClip, _) => {
             crate::config::update(|c| c.share_clip = !c.share_clip);
             w.view.share_clip = crate::config::get().share_clip;
+            // (off: text from the others is refused here too)
+            crate::sync::take_text(w.view.share_clip);
             w.render();
         }
         (Item::SharePictures, _) => {

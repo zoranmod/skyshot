@@ -19,6 +19,10 @@ pub struct Layer {
 
 impl Layer {
     pub fn new(w: i32, h: i32) -> Option<Layer> {
+        // (its bytes are counted in 32 bits below: more than that is refused, not wrapped)
+        if w <= 0 || h <= 0 || (w as i64) * (h as i64) * 4 > i32::MAX as i64 {
+            return None;
+        }
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             let mut bi: BITMAPINFO = zeroed();

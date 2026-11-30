@@ -39,6 +39,7 @@ pub fn start(tray: HWND) {
     sync::on_clip(arrived);
     sync::on_picture(arrived_picture);
     sync::take_pictures(config::get().share_pictures);
+    crate::sync::take_text(config::get().share_clip);
 }
 
 /// (on a connection's thread) Hands the screenshot to the main thread.
@@ -56,8 +57,21 @@ pub fn deliver_picture() {
         return;
     }
     if let Some(img) = crate::output::decode_png(&png) {
-        if crate::output::copy_with_png(TRAY.load(Ordering::SeqCst) as HWND, &img, Some(&png)) {
-            OURS.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+        let tray = TRAY.load(Ordering::SeqCst) as HWND;
+        if crate::output::copy_with_png(tray, &img, Some(&png)) {
+            unsafe {
+                // (what came from the group stays with the group, as with text: Windows' cloud
+                // clipboard is told not to take it further. This window still owns the
+                // clipboard, so the mark can be added to what was just put there.)
+                if open(tray) {
+                    let no = global_dword(0);
+                    if !no.is_null() && SetClipboardData(format("CanUploadToCloudClipboard"), no).is_null() {
+                        GlobalFree(no);
+                    }
+                    CloseClipboard();
+                }
+                OURS.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
+            }
         }
     }
 }
@@ -114,10 +128,12 @@ fn copied(t: &str) {
 
 /// (main thread) Puts an entry of the clipboard history back on the clipboard, as if it was
 /// copied here.
-pub fn copy_again(text: &str) {
-    if set_text(&text.replace("\r\n", "\n").replace('\n', "\r\n"), true) {
+pub fn copy_again(text: &str) -> bool {
+    let ok = set_text(&text.replace("\r\n", "\n").replace('\n', "\r\n"), true);
+    if ok {
         copied(text);
     }
+    ok
 }
 
 /// Another program may hold the clipboard for a moment: a few tries.

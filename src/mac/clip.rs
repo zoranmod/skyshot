@@ -146,17 +146,21 @@ fn copied(t: &str) {
 
 /// Puts text from the clipboard history back on the pasteboard: as if it was copied here (it
 /// goes to the top of the history and, with sharing on, to the other computers).
-pub fn copy_again(text: &str) {
+/// False when the pasteboard would not take it: then nothing goes to the history or the group.
+pub fn copy_again(text: &str) -> bool {
     let pb = pasteboard();
-    unsafe {
+    let ok: bool = unsafe {
         let _: isize = msg_send![&*pb, clearContents];
         let kind = NSString::from_str("public.utf8-plain-text");
-        let _: bool = msg_send![&*pb, setString: &*NSString::from_str(text), forType: &*kind];
-    }
+        msg_send![&*pb, setString: &*NSString::from_str(text), forType: &*kind]
+    };
     let n = change_count(&pb);
     OURS.with(|o| o.set(n));
     SEEN.with(|s| s.set(n));
-    copied(text);
+    if ok {
+        copied(text);
+    }
+    ok
 }
 
 /// Puts a screenshot from the clipboard history back on the pasteboard, as a PNG; it goes to
@@ -206,28 +210,46 @@ fn tell_once() {
 
 /// A clip arrived from another computer (on a connection's thread): to the main thread.
 fn arrived(text: String) {
-    super::clip_arrived(Box::into_raw(Box::new(text)) as usize);
+    // (only the newest waits: the clipboard holds one thing, so older ones are let go)
+    let was = PENDING_TEXT.lock().map(|mut p| p.replace(text).is_some()).unwrap_or(true);
+    if !was {
+        super::clip_arrived(0);
+    }
+}
+
+/// What came from another computer and waits for the main thread: at most one text and one
+/// screenshot, the newest of each, however fast they come.
+static PENDING_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static PENDING_PICTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// Empties the pasteboard for what came from the group, and says it stays on this Mac: not
+/// handed on by Universal Clipboard to other Apple devices outside the group.
+fn prepare_local(pb: &AnyObject) {
+    unsafe {
+        // (NSPasteboardContentsCurrentHostOnly)
+        let _: isize = msg_send![pb, prepareForNewContentsWithOptions: 1usize];
+    }
 }
 
 /// A screenshot arrived from another computer (on a connection's thread; sync has already put
 /// it in the history): to the main thread.
 fn arrived_picture(png: Vec<u8>) {
-    super::picture_arrived(Box::into_raw(Box::new(png)) as usize);
+    let was = PENDING_PICTURE.lock().map(|mut p| p.replace(png).is_some()).unwrap_or(true);
+    if !was {
+        super::picture_arrived(0);
+    }
 }
 
 /// Puts a screenshot that arrived on the pasteboard, as a PNG (on the main thread).
-pub fn put_picture(ptr: usize) {
-    if ptr == 0 {
-        return;
-    }
-    let png = unsafe { *Box::from_raw(ptr as *mut Vec<u8>) };
+pub fn put_picture(_ptr: usize) {
+    let Some(png) = PENDING_PICTURE.lock().ok().and_then(|mut p| p.take()) else { return };
     // (the switch may have been turned off while the picture was on its way)
     if !config::get().share_pictures || !crate::sync::active() {
         return;
     }
     let pb = pasteboard();
+    prepare_local(&pb);
     unsafe {
-        let _: isize = msg_send![&*pb, clearContents];
         let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
         let _: bool = msg_send![&*pb, setData: &*data, forType: &*NSString::from_str("public.png")];
     }
@@ -248,18 +270,15 @@ pub fn sharing_pictures() -> bool {
 }
 
 /// Puts a clip that arrived on the pasteboard (on the main thread).
-pub fn put(ptr: usize) {
-    if ptr == 0 {
-        return;
-    }
-    let text = unsafe { *Box::from_raw(ptr as *mut String) };
+pub fn put(_ptr: usize) {
+    let Some(text) = PENDING_TEXT.lock().ok().and_then(|mut p| p.take()) else { return };
     // (sharing may have been switched off, or the group left, while the clip was on its way)
     if !config::get().share_clip || !crate::sync::active() {
         return;
     }
     let pb = pasteboard();
+    prepare_local(&pb);
     unsafe {
-        let _: isize = msg_send![&*pb, clearContents];
         let kind = NSString::from_str("public.utf8-plain-text");
         let _: bool = msg_send![&*pb, setString: &*NSString::from_str(&text), forType: &*kind];
     }
@@ -274,6 +293,7 @@ pub fn start() {
     crate::sync::on_clip(arrived);
     crate::sync::on_picture(arrived_picture);
     crate::sync::take_pictures(config::get().share_pictures);
+    crate::sync::take_text(config::get().share_clip);
     SEEN.with(|s| s.set(change_count(&pasteboard())));
     super::start_timer(super::Timer::Clip, 0.5);
 }

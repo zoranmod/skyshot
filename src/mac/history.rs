@@ -100,7 +100,8 @@ pub fn open() {
 }
 
 /// While the window is open: what was copied meanwhile (here or on another computer) shows at
-/// once. The entry the arrow keys were on stays chosen, found again by its text.
+/// once. The entry the arrow keys were on stays chosen, found again by its text and its
+/// picture (every picture has empty text: the picture's name tells them apart).
 pub fn tick() {
     WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
@@ -110,9 +111,9 @@ pub fn tick() {
             return;
         }
         w.seen = n;
-        let chosen = w.view.entries.get(w.view.selected).map(|e| e.text.clone());
+        let chosen = w.view.entries.get(w.view.selected).map(|e| (e.text.clone(), e.image.clone()));
         w.view.entries = crate::history::entries();
-        w.view.selected = chosen.and_then(|t| w.view.entries.iter().position(|e| e.text == t)).unwrap_or(0);
+        w.view.selected = chosen.and_then(|(t, i)| w.view.entries.iter().position(|e| e.text == t && e.image == i)).unwrap_or(0);
         follow(&mut w.view);
         w.render();
         super::log(&format!("history window: {} entries now", w.view.entries.len()));
@@ -240,8 +241,12 @@ pub fn event(ev: Ev) {
         Act::None => {}
         Act::Close => close(true),
         Act::Copy(text) => {
+            // (the list stays open when the pasteboard would not take it)
+            if !super::clip::copy_again(&text) {
+                crate::notify("Skyshot", "That could not be copied. Try again.");
+                return;
+            }
             close(true);
-            super::clip::copy_again(&text);
             if crate::config::get().toasts {
                 crate::notify("Copied to the clipboard", "");
             }
@@ -279,6 +284,16 @@ pub fn test_drive(dir: std::path::PathBuf) {
                 let _ = std::fs::write(dir.join("history.png"), crate::output::encode_png(&img).unwrap_or_default());
             }
         }
+        // (`SKYSHOT_HISTORY_CLEAR=1`: Clear all is clicked, and the window stays)
+        if super::test_env("SKYSHOT_HISTORY_CLEAR").is_some() {
+            WIN.with(|c| {
+                if let Some(w) = c.borrow_mut().as_mut() {
+                    click(w, Item::Clear);
+                }
+            });
+            super::log(&format!("history test: cleared; entries now {}", crate::history::entries().len()));
+            return;
+        }
         if super::test_env("SKYSHOT_HISTORY_STAY").is_some() {
             return;
         }
@@ -291,8 +306,8 @@ pub fn test_drive(dir: std::path::PathBuf) {
         });
         if let Some(Act::Copy(t)) = &act {
             close(true);
-            super::clip::copy_again(&t);
-            super::log(&format!("history test: copied again {t:?}"));
+            let ok = super::clip::copy_again(&t);
+            super::log(&format!("history test: copied again {t:?}: {ok}"));
         }
         if let Some(Act::CopyImage(e)) = act {
             close(true);

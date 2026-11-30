@@ -41,15 +41,30 @@ pub fn checking() -> bool {
     CHECKING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The newer version the last look found, if it found one (put off or skipped, it is still
+/// there: the line under "Check for updates" says so instead of "Up to date").
+static AVAILABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Each system tells what its look found: the release's version, or None when GitHub gave
+/// no answer or no release.
+pub fn note_found(version: Option<&str>) {
+    let v = version.filter(|v| newer(v, current())).map(|v| v.to_string());
+    *AVAILABLE.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
+
 /// What the panel says under "Check for updates".
 pub fn status() -> String {
     if checking() {
         return "Asking GitHub…".into();
     }
     let c = crate::config::get();
+    let available = AVAILABLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match (c.update_checked_at, c.update_check_ok) {
         (0, _) => "Not checked yet".into(),
-        (at, true) => format!("Up to date · {}", ago(at)),
+        (at, true) => match available {
+            Some(v) => format!("Version {v} is available · {}", ago(at)),
+            None => format!("Up to date · {}", ago(at)),
+        },
         (at, false) => format!("No answer · {}", ago(at)),
     }
 }

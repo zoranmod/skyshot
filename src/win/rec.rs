@@ -129,7 +129,15 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
             hinst,
             null_mut(),
         );
-        let Some(layer) = Layer::new(ww, wh) else { return };
+        let Some(layer) = Layer::new(ww, wh) else {
+            // (nothing will be recorded: the frame and the control go too)
+            for w in [frame, pill] {
+                if !w.is_null() {
+                    DestroyWindow(w);
+                }
+            }
+            return;
+        };
         if !pill.is_null() {
             SetWindowDisplayAffinity(pill, WDA_EXCLUDEFROMCAPTURE);
         }
@@ -203,7 +211,10 @@ pub fn finished(ok: bool) {
     }
     if ok {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {
-            Some(path) => crate::notify("Recording saved", &path.to_string_lossy()),
+            Some(path) => {
+                crate::config::count(crate::config::Counted::Recording);
+                crate::notify("Recording saved", &path.to_string_lossy())
+            }
             None => crate::notify("Recording discarded", ""),
         }
     } else {
@@ -338,8 +349,24 @@ mod gif_rec {
                         continue;
                     }
                     let last = stop.load(Ordering::SeqCst);
+                    if last && paused.load(Ordering::SeqCst) {
+                        // Stopped while paused: what is on the screen now was not meant to be
+                        // recorded. The file ends with the frames it has.
+                        let file = enc.into_inner().ok()?.into_inner().ok()?;
+                        file.sync_all().ok()?;
+                        return Some(());
+                    }
                     let tick = Instant::now();
-                    gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT);
+                    // (a frame Windows did not give is left out, not written again as the last one)
+                    if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                        if last {
+                            let file = enc.into_inner().ok()?.into_inner().ok()?;
+                            file.sync_all().ok()?;
+                            return Some(());
+                        }
+                        std::thread::sleep(step);
+                        continue;
+                    }
                     crate::capture::draw_cursor(mem, x, y);
                     gdi::GdiFlush();
                     let src = std::slice::from_raw_parts(bits as *const u8, len);
@@ -458,7 +485,19 @@ mod mf {
                     continue;
                 }
                 let last = stop.load(Ordering::SeqCst);
-                gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT);
+                if last && paused.load(Ordering::SeqCst) {
+                    // Stopped while paused: what is on the screen now was not meant to be
+                    // recorded. The film ends with the frames it has.
+                    break;
+                }
+                // (a frame Windows did not give is left out, not written again as the last one)
+                if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                    if last {
+                        break;
+                    }
+                    std::thread::sleep(frame);
+                    continue;
+                }
                 crate::capture::draw_cursor(mem, x, y);
                 gdi::GdiFlush();
                 let ts = (t0.elapsed().saturating_sub(held).as_nanos() / 100) as i64;

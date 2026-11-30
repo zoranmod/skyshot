@@ -161,10 +161,14 @@ fn perform(act: Act) {
         Act::None => {}
         Act::Close => close(true),
         Act::Copy(text) => {
-            close(true);
-            super::clip::copy_again(&text);
-            if crate::config::get().toasts {
-                crate::notify("Copied to the clipboard", "");
+            // (the list stays open when the clipboard would not take it: it can be chosen again)
+            if super::clip::copy_again(&text) {
+                close(true);
+                if crate::config::get().toasts {
+                    crate::notify("Copied to the clipboard", "");
+                }
+            } else {
+                crate::notify("Skyshot", "The clipboard is in use by another program. Try again.");
             }
         }
         Act::CopyImage(e) => {
@@ -254,9 +258,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if now != w.seen {
                     w.seen = now;
                     // (the entry the keys were on stays chosen, wherever it went in the list)
-                    let chosen = w.view.entries.get(w.view.selected).map(|e| e.text.clone());
+                    // (a picture is known by its own name: every picture's text is empty)
+                    let chosen = w.view.entries.get(w.view.selected).map(|e| (e.image.clone(), e.text.clone()));
                     w.view.entries = crate::history::entries();
-                    w.view.selected = chosen.and_then(|t| w.view.entries.iter().position(|e| e.text == t)).unwrap_or(0);
+                    w.view.selected = chosen.and_then(|c| w.view.entries.iter().position(|e| (e.image.clone(), e.text.clone()) == c)).unwrap_or(0);
                     follow(&mut w.view);
                     w.render();
                 }

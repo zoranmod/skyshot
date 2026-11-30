@@ -6,15 +6,25 @@ on:
   push:
   pull_request:
 
+# (it only reads the repository, and keeps no credentials around for the steps that follow)
+permissions:
+  contents: read
+
 jobs:
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
 
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo build --release
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked

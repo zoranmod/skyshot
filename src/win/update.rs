@@ -123,7 +123,11 @@ pub fn timer(id: usize) {
             }
             T_AGAIN => {
                 KillTimer(crate::tray_hwnd(), T_AGAIN);
-                check(AGAIN_MANUAL.load(Ordering::SeqCst));
+                // (asked for by hand it happens; Skyshot's own look only with the switch still on)
+                let manual = AGAIN_MANUAL.load(Ordering::SeqCst);
+                if manual || config::get().check_updates {
+                    check(manual);
+                }
                 return;
             }
             _ => {}
@@ -171,6 +175,7 @@ pub fn found() {
     let Some(Found { manual, release }) = FOUND.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     LOOKING.store(false, Ordering::SeqCst);
     upd::done(release.is_some());
+    upd::note_found(release.as_ref().map(|r| r.version.as_str()));
     // (an open panel shows the answer itself: no note on top of it)
     let quiet = super::flyout::is_open();
     if quiet {

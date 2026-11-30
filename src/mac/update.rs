@@ -68,7 +68,17 @@ pub fn check(manual: bool) {
 /// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer.)
 fn ask() -> Option<Release> {
     let url = super::test_env("SKYSHOT_UPDATE_URL").ok_or(()).unwrap_or_else(|_| upd::LATEST.to_string());
-    let out = Command::new("/usr/bin/curl").args(["-fsSL", "--max-time", "15", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).arg(&url).output().ok()?;
+    // (at most 2 MB of answer; https all the way, redirects included, unless a test points at
+    // its own made-up answer)
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args(["-fsSL", "--max-time", "15", "--max-filesize", "2000000", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]);
+    if url.starts_with("https://") {
+        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
+    }
+    let out = cmd.arg(&url).output().ok()?;
+    if out.stdout.len() > 2_000_000 {
+        return None;
+    }
     if !out.status.success() {
         return None;
     }
@@ -83,6 +93,7 @@ pub fn found(ptr: usize) {
     }
     let Found { manual, release } = unsafe { *Box::from_raw(ptr as *mut Found) };
     upd::done(release.is_some());
+    upd::note_found(release.as_ref().map(|r| r.version.as_str()));
     // (an open panel or Settings window shows the answer itself)
     let quiet = super::flyout::is_open() || super::settings::is_open();
     if quiet {
@@ -91,10 +102,23 @@ pub fn found(ptr: usize) {
     }
     super::log(&format!("update: found {:?} (this is {}; asked by hand: {manual})", release.as_ref().map(|r| r.version.as_str()), upd::current()));
     match release {
+        // A copy that cannot be replaced in place (not in an app bundle, or signed without a
+        // signer: an ad hoc build) is not offered a download that would fail at the end.
+        Some(r) if upd::worth_offering(&r.version, manual) && !in_place() => {
+            super::log("update: this copy cannot be updated in place (no bundle, or no signer)");
+            if manual {
+                crate::notify(&format!("Skyshot {} is out", r.version), "This copy cannot update itself: download it from the GitHub page in Settings > About.");
+            }
+        }
         Some(r) if upd::worth_offering(&r.version, manual) => {
             // (not over a capture or a recording: then a little later)
             if super::overlay::is_open() || super::rec::active() || super::scroll::active() {
-                super::later(600.0, move || check(manual));
+                // (a look Skyshot took by itself asks again only if the switch is still on)
+                super::later(600.0, move || {
+                    if manual || config::get().check_updates {
+                        check(manual);
+                    }
+                });
             } else {
                 open(r);
             }
@@ -254,6 +278,12 @@ fn signer(app: &Path) -> Option<String> {
     (!req.starts_with("cdhash")).then_some(req)
 }
 
+/// Whether this copy can be replaced by a downloaded one: it is an app bundle signed by a
+/// signer (an update must come from the same one).
+fn in_place() -> bool {
+    super::setup::bundle().map(|me| signer(&me).is_some()).unwrap_or(false)
+}
+
 /// The SHA-256 of a file, as 64 hex digits.
 fn sha256(file: &Path) -> Option<String> {
     let out = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(file).output().ok().filter(|o| o.status.success())?;
@@ -265,17 +295,33 @@ fn sha256(file: &Path) -> Option<String> {
 fn fetch_and_replace(release: &Release) -> bool {
     let url = release.url.as_str();
     let Some(me) = super::setup::bundle() else { return false };
-    let dir = std::env::temp_dir().join(format!("skyshot-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    if std::fs::create_dir_all(&dir).is_err() {
-        return false;
+    // (a folder of its own, that only this user may enter)
+    let dir = unique(&std::env::temp_dir(), "skyshot-update");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if std::fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
+            return false;
+        }
     }
     let ok = (|| -> Option<()> {
         let zip = dir.join("Skyshot-mac.zip");
-        Command::new("/usr/bin/curl").args(["-fsSL", "--max-time", "180", "-A", "Skyshot", "-o"]).arg(&zip).arg(url).status().ok().filter(|s| s.success())?;
+        // (at most 100 MB, over https only, redirects included)
+        Command::new("/usr/bin/curl")
+            .args(["-fsSL", "--max-time", "180", "--max-filesize", "100000000", "--proto", "=https", "--proto-redir", "=https", "-A", "Skyshot", "-o"])
+            .arg(&zip)
+            .arg(url)
+            .status()
+            .ok()
+            .filter(|s| s.success())?;
         // The file is the one GitHub lists for the release: its checksum is the listed one.
         if !upd::digest_matches(release, sha256(&zip).as_deref()) {
             super::log("update: the download's checksum is not the release's: refused");
+            return None;
+        }
+        // Only an app, and not too much of it, is unpacked: every entry inside Skyshot.app,
+        // none climbing out, and at most 300 MB in all.
+        if !zip_is_sound(&zip) {
+            super::log("update: the download holds something other than the app, or too much: refused");
             return None;
         }
         Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&dir).status().ok().filter(|s| s.success())?;
@@ -293,7 +339,7 @@ fn fetch_and_replace(release: &Release) -> bool {
             super::log(&format!("update: the download is {id} {version}, not com.zoranmod.skyshot {}: refused", release.version));
             return None;
         }
-        replace(&me, &new, &mine).then_some(())
+        replace(&me, &new, &mine, &release.version).then_some(())
     })()
     .is_some();
     let _ = std::fs::remove_dir_all(&dir);
@@ -306,19 +352,56 @@ fn plist(app: &Path, key: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Where the copy that was replaced waits, beside the new one, until the new one has started.
-fn backup_of(me: &Path) -> Option<std::path::PathBuf> {
-    Some(me.parent()?.join(".Skyshot.app.old"))
+/// Whether the zip holds only Skyshot.app and not too much of it (looked at before unpacking).
+fn zip_is_sound(zip: &Path) -> bool {
+    let Ok(list) = Command::new("/usr/bin/zipinfo").arg("-1").arg(zip).output() else { return false };
+    if !list.status.success() {
+        return false;
+    }
+    let names = String::from_utf8_lossy(&list.stdout);
+    let mut n = 0;
+    for name in names.lines() {
+        n += 1;
+        if !name.starts_with("Skyshot.app/") || name.split('/').any(|part| part == "..") || n > 10_000 {
+            return false;
+        }
+    }
+    // (the last line of `zipinfo -t`: "N files, X bytes uncompressed, ...")
+    let Ok(t) = Command::new("/usr/bin/zipinfo").arg("-t").arg(zip).output() else { return false };
+    let total = String::from_utf8_lossy(&t.stdout);
+    let bytes = total.split(',').find(|p| p.contains("bytes uncompressed")).and_then(|p| p.split_whitespace().next()).and_then(|v| v.parse::<u64>().ok());
+    n > 0 && matches!(bytes, Some(b) if b <= 300_000_000)
 }
 
-/// Puts the new app where this copy is. The old one steps aside first and stays there (see
-/// `forget_backup`); it comes back if the new one cannot take its place or is not whole and
-/// Skyshot's own once it is there.
-fn replace(me: &Path, new: &Path, signer_of_me: &str) -> bool {
-    let (Some(parent), Some(old)) = (me.parent(), backup_of(me)) else { return false };
-    let fresh = parent.join(".Skyshot.app.updating");
-    let _ = std::fs::remove_dir_all(&fresh);
-    let _ = std::fs::remove_dir_all(&old);
+/// A path beside `parent` that nothing else has: `base` and a random part.
+pub fn unique(parent: &Path, base: &str) -> std::path::PathBuf {
+    loop {
+        let p = parent.join(format!("{base}-{}", crate::sync::proto::hex(&crate::sync::proto::random::<8>())));
+        if !p.exists() {
+            return p;
+        }
+    }
+}
+
+/// Where Skyshot writes down which copy stepped aside for which version (see `forget_backup`).
+fn record() -> std::path::PathBuf {
+    config::dir().join("replaced.txt")
+}
+
+/// Remembers the copy that stepped aside (`old`) and the version that took its place: once
+/// that version has started, the old copy is thrown away, and only that one.
+pub fn remember_backup(old: &Path, version: &str) {
+    let _ = std::fs::create_dir_all(config::dir());
+    config::write_safely(&record(), format!("{}\n{version}\n", old.display()).as_bytes());
+}
+
+/// Puts the new app where this copy is. The old one steps aside first, under a name of its
+/// own, and stays there until the new one has started (see `forget_backup`); it comes back if
+/// the new one cannot take its place or is not whole and Skyshot's own once it is there.
+fn replace(me: &Path, new: &Path, signer_of_me: &str, version: &str) -> bool {
+    let Some(parent) = me.parent() else { return false };
+    let fresh = unique(parent, ".Skyshot.app.updating");
+    let old = unique(parent, ".Skyshot.app.old");
     let copied = Command::new("/usr/bin/ditto").arg(new).arg(&fresh).status().map(|s| s.success()).unwrap_or(false);
     if !copied || std::fs::rename(me, &old).is_err() {
         let _ = std::fs::remove_dir_all(&fresh);
@@ -335,20 +418,42 @@ fn replace(me: &Path, new: &Path, signer_of_me: &str) -> bool {
     }
     // (checked again where it now is: the copy that will run)
     let whole = Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(me).status().map(|s| s.success()).unwrap_or(false);
-    if !whole || signer(me).as_deref() != Some(signer_of_me) {
+    // (and it is still this app, in the version that was offered)
+    let same = plist(me, "CFBundleIdentifier").as_deref() == Some("com.zoranmod.skyshot") && plist(me, "CFBundleShortVersionString").as_deref() == Some(version);
+    if !whole || !same || signer(me).as_deref() != Some(signer_of_me) {
         super::log("update: the copy in place is not whole or not Skyshot's own: put back");
         back();
         return false;
     }
+    remember_backup(&old, version);
     true
 }
 
-/// The copy that an update replaced is thrown away once the new one has started (called when
-/// Skyshot starts).
+/// The copy that an update or the installer replaced is thrown away once the version that
+/// took its place has started (called when Skyshot starts): only the one written down for
+/// this version, beside this copy. (An older Skyshot's fixed-name backup goes too, but only if
+/// it is an older Skyshot.)
 pub fn forget_backup() {
-    if let Some(old) = super::setup::bundle().and_then(|me| backup_of(&me)).filter(|o| o.exists()) {
-        let _ = std::fs::remove_dir_all(&old);
-        super::log("update: the replaced copy is gone now that this one runs");
+    let Some(me) = super::setup::bundle() else { return };
+    let Some(parent) = me.parent() else { return };
+    if let Ok(t) = std::fs::read_to_string(record()) {
+        let mut lines = t.lines();
+        let (old, version) = (std::path::PathBuf::from(lines.next().unwrap_or_default()), lines.next().unwrap_or_default().to_string());
+        if version == upd::current() {
+            let ours = old.parent() == Some(parent) && old.file_name().map(|n| n.to_string_lossy().starts_with(".Skyshot.app.old-")).unwrap_or(false);
+            if ours && old.exists() {
+                let _ = std::fs::remove_dir_all(&old);
+                super::log("update: the replaced copy is gone now that this one runs");
+            }
+            let _ = std::fs::remove_file(record());
+        }
+    }
+    let legacy = parent.join(".Skyshot.app.old");
+    if legacy.exists() && plist(&legacy, "CFBundleIdentifier").as_deref() == Some("com.zoranmod.skyshot") {
+        if plist(&legacy, "CFBundleShortVersionString").map(|v| upd::newer(upd::current(), &v)).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&legacy);
+            super::log("update: an older Skyshot's replaced copy is gone");
+        }
     }
 }
 
@@ -381,9 +486,7 @@ fn restart() {
         super::later(0.5, super::quit);
         return;
     }
-    super::release_instance_lock();
-    let _ = Command::new("/usr/bin/open").arg("-n").arg(&me).spawn();
-    super::later(0.3, super::quit);
+    super::start_successor(&me, &[]);
 }
 
 /// The timer of the travelling bar.

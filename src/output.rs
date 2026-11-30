@@ -82,25 +82,44 @@ pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A PNG back to a picture (BGRA); None when it is not one this can read.
+/// The width and height a PNG says it has, without unpacking it.
+pub fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    let reader = png::Decoder::new(std::io::Cursor::new(data)).read_info().ok()?;
+    let info = reader.info();
+    Some((info.width, info.height))
+}
+
+/// A PNG back to a picture (BGRA); None when it is not one this can read. Unpacked a row at
+/// a time, so that only the picture itself is held, not a second copy in the file's own layout.
 pub fn decode_png(data: &[u8]) -> Option<Image> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(data));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let (w, h) = (info.width, info.height);
-    let mut px = Vec::with_capacity(w as usize * h as usize * 4);
-    let n = match info.color_type {
+    let (w, h) = (reader.info().width, reader.info().height);
+    if reader.info().interlaced {
+        // (rows of an interlaced picture do not come in order; Skyshot never writes one)
+        return None;
+    }
+    let (color, _) = reader.output_color_type();
+    let n = match color {
         png::ColorType::Rgb => 3,
         png::ColorType::Rgba => 4,
         png::ColorType::Grayscale => 1,
         png::ColorType::GrayscaleAlpha => 2,
         _ => return None,
     };
-    for p in buf[..info.buffer_size()].chunks_exact(n) {
-        let (r, g, b) = if n >= 3 { (p[0], p[1], p[2]) } else { (p[0], p[0], p[0]) };
-        px.extend_from_slice(&[b, g, r, 255]);
+    let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut px = Vec::new();
+    px.try_reserve_exact(bytes).ok()?;
+    for _ in 0..h {
+        let row = reader.next_row().ok()??;
+        for p in row.data().chunks_exact(n).take(w as usize) {
+            let (r, g, b) = if n >= 3 { (p[0], p[1], p[2]) } else { (p[0], p[0], p[0]) };
+            px.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    if px.len() != bytes {
+        return None;
     }
     Some(Image { w, h, px })
 }
@@ -196,12 +215,12 @@ pub fn encode_as(img: &Image, ext: &str) -> Option<Vec<u8>> {
 /// named "<prefix> <number>" (whatever their extension), starting from 1.
 pub fn numbered(dir: &std::path::Path, prefix: &str, ext: &str) -> String {
     let want = prefix.to_lowercase() + " ";
-    let mut top = 0u32;
+    let mut top = 0u64;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_lowercase();
             let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
-            if let Some(n) = stem.strip_prefix(&want).and_then(|n| n.trim().parse::<u32>().ok()) {
+            if let Some(n) = stem.strip_prefix(&want).and_then(|n| n.trim().parse::<u64>().ok()) {
                 top = top.max(n);
             }
         }
@@ -218,10 +237,22 @@ pub fn reserve(dir: &std::path::Path, prefix: &str, ext: &str) -> PathBuf {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(_) => return p,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // (the folder cannot be written: the save that follows says so)
             Err(_) => return p,
         }
     }
-    dir.join(numbered(dir, prefix, ext))
+    // Every numbered name it tried is taken (the numbers have run out, or others keep taking
+    // them): a name of its own, never a file that is already there.
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    for n in 0..1000u32 {
+        let p = dir.join(format!("{prefix} {secs}-{n}.{ext}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return p,
+        }
+    }
+    dir.join(format!("{prefix} {secs}-{:016x}.{ext}", u64::from_le_bytes(crate::sync::proto::random())))
 }
 
 /// What the save dialog came to.
@@ -239,6 +270,13 @@ pub enum Saved {
 /// `owner` is the window the dialog belongs to (0 for none).
 pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<PathBuf> {
     let dir = if videos { videos_dir() } else { pictures_dir() };
+    // The folder chosen in Settings cannot be used (a drive that is not there, a folder that
+    // may not be written): the file goes to the usual folder, and that is said, not done quietly.
+    let cfg = crate::config::get();
+    let wanted = if videos { cfg.videos_dir } else { cfg.shots_dir };
+    if !wanted.is_empty() && crate::test_env("SKYSHOT_OUT_DIR").is_none() && dir != PathBuf::from(&wanted) {
+        crate::notify("The chosen folder is not available", &format!("Saving to {} instead", dir.display()));
+    }
     if crate::config::get().ask_save {
         let name = numbered(&dir, prefix, ext);
         match save_dialog(&dir, &name, ext, owner) {
@@ -270,8 +308,15 @@ pub fn ask_where_recording(path: PathBuf) -> Option<PathBuf> {
     let to = match save_dialog(&dir, &name, &ext, 0) {
         Saved::To(p) => p,
         Saved::Cancelled => {
-            let _ = std::fs::remove_file(&from);
-            return None;
+            if std::fs::remove_file(&from).is_ok() || !from.exists() {
+                return None;
+            }
+            // (it could not be deleted: it is still there, under its own name if that can be
+            // given back, and the note says where)
+            if parked && std::fs::rename(&from, &path).is_ok() {
+                return Some(path);
+            }
+            return Some(from);
         }
         Saved::Failed => path.clone(),
     };
@@ -289,8 +334,12 @@ pub fn ask_where_recording(path: PathBuf) -> Option<PathBuf> {
 /// Copies a file to another disk: into a temporary file beside the place it goes, then put
 /// in place; only then is the original removed. A failure halfway leaves both as they were.
 fn copy_whole(from: &std::path::Path, to: &std::path::Path) -> bool {
-    let part = to.with_extension("part");
-    let ok = std::fs::copy(from, &part).is_ok() && std::fs::File::open(&part).and_then(|f| f.sync_all()).is_ok() && std::fs::rename(&part, to).is_ok();
+    // (a name of its own beside the place it goes, so that no file already there is touched)
+    let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let part = to.with_file_name(format!(".{name}.{:016x}.part", u64::from_le_bytes(crate::sync::proto::random())));
+    // (opened for writing to be put on the disk: Windows refuses that through a read-only handle)
+    let on_disk = |p: &std::path::Path| std::fs::OpenOptions::new().write(true).open(p).and_then(|f| f.sync_all()).is_ok();
+    let ok = std::fs::copy(from, &part).is_ok() && on_disk(&part) && std::fs::rename(&part, to).is_ok();
     if !ok {
         let _ = std::fs::remove_file(&part);
         return false;
