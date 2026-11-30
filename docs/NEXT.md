@@ -4,6 +4,21 @@ Zajednička lista za Zorana i obje sesije (Mac i Windows). Pisana na bosanskom j
 za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj dio i briše ono
 što je urađeno. Zadnja izmjena: 30. 11. 2026.
 
+## Objavljeno: 1.10.0 (30. 11. 2026.)
+
+- **v1.10.0** je najnovije izdanje (oznaka na c259ea4), tri datoteke; Zoran je potvrdio u oba
+  razgovora. `main` je ca2a54d; stranica ponovo objavljena, s novom slikom s oznakama
+  (izmišljena prodavnica s greškom pri plaćanju) umjesto plana bašte.
+- Šta donosi: lupa pri odabiru (koordinate, #RRGGBB, C kopira boju; na Macu tačke) i drugi
+  klik na ikonu zatvara hvatanje.
+- Ni 1.10.0 nije instalirana na Zoranove računare: ažurira je iz programa.
+- Od 1.10.0 izgrađeni programi nemaju putanje s korisničkim imenom (lična Rust postavka
+  `--remap-path-prefix` na oba računara, van repoa). Historija repoa je 30. 11. 2026.
+  prepisana: svi commitovi su pod zoranmod i skrivenom adresom.
+- Sljedeće (Zoranova ideja): dugme pravougaonika sa strelicom za izbor oblika (elipsa, linija,
+  marker, popunjeni pravougaonik), zadnji izabrani se pamti. Codex pravi prijedlog slika za
+  stranicu, da Zoran uporedi.
+
 ## Objavljeno: 1.9.0 (30. 11. 2026.)
 
 - **v1.9.0** je najnovije izdanje (oznaka na 3cdda67), tri datoteke; Zoran je potvrdio u oba
