@@ -1802,14 +1802,20 @@ impl Overlay {
             for m in &self.marks {
                 draw_mark(&mut pm, m, 0.0, 0.0);
             }
-            // The words read: each on a faint ground, the picked ones on a strong one.
+            // The words read: a thin line under each (this can be picked); the picked ones on a
+            // coloured ground. Two different signs, so that one is not taken for the other.
             if let Some((words, (ox, oy))) = &self.words {
                 let picked = self.pick.map(|(a, b)| (a.min(b), a.max(b)));
                 let pad = sc.round().max(1.0);
+                let thick = (1.5 * sc).round().max(1.0);
                 for (i, wd) in words.list.iter().enumerate() {
                     let on = picked.map(|(a, b)| i >= a && i <= b).unwrap_or(false);
-                    let (x, y) = (*ox as f32 + wd.x - pad, *oy as f32 + wd.y - pad);
-                    fill_rrect(&mut pm, x, y, wd.w + 2.0 * pad, wd.h + 2.0 * pad, 2.0 * sc, ACCENT, if on { 120 } else { 34 });
+                    let (x, y) = (*ox as f32 + wd.x, *oy as f32 + wd.y);
+                    if on {
+                        fill_rrect(&mut pm, x - pad, y - pad, wd.w + 2.0 * pad, wd.h + 2.0 * pad, 2.0 * sc, ACCENT, 120);
+                    } else {
+                        fill_rect(&mut pm, x, (y + wd.h + pad).round(), wd.w, thick, ACCENT, 110);
+                    }
                 }
             }
             // The selected mark: a thin frame around text and blur, round handles where an
