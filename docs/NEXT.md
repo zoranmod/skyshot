@@ -4,6 +4,19 @@ Zajednička lista za Zorana i obje sesije (Mac i Windows). Pisana na bosanskom j
 za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj dio i briše ono
 što je urađeno. Zadnja izmjena: 30. 11. 2026.
 
+## U radu poslije 1.8.0 (grana `macos`, nije objavljeno)
+
+Zoran je 30. 11. 2026. izabrao dvije sljedeće mogućnosti (vidi docs/FEATURES.md):
+
+- **Tekst iz odabira (OCR)**: dugme na traci, Ctrl+T / ⌘T. Windows gotov, Mac nije
+  (`ui::overlay::EXTRAS`). Naša slova (č ć ž š đ) na Windowsu traže da se u Windows doda
+  prepoznavanje teksta za hrvatski ili bosanski; samo s engleskim izlaze bez kvačica.
+- **Zakačen screenshot**: dugme na traci, Ctrl+F / ⌘F; slika pluta iznad prozora, točkić je
+  povećava, dupli klik zatvara. Windows gotov, Mac nije.
+- Sljedeću verziju (1.9.0) sesije NE instaliraju na Zoranove računare: kad izađe, Zoran je
+  ažurira iz samog programa (prva prava proba ažuriranja na Windowsu do kraja). Probne
+  izgradnje dok se razvija i dalje nose broj 1.8.0.
+
 ## Objavljeno: 1.8.0 (30. 11. 2026.)
 
 - **v1.8.0** je najnovije izdanje (oznaka na 123cafd), tri datoteke; Zoran je potvrdio u oba
@@ -230,9 +243,7 @@ Redoslijed koji preporučujem (Mac sesija, 29. 11.):
 
 ## Nove mogućnosti (prijedlozi, po vrijednosti)
 
-1. **OCR**: označiš dio ekrana, tekst ide u međuspremnik (oba sistema imaju ugrađeno
-   prepoznavanje teksta).
-2. **Pin**: screenshot pluta iznad prozora dok radiš.
+1. ~~OCR~~ i 2. ~~Pin~~: u radu, vidi vrh ovog dokumenta.
 3. ~~Slike između računara~~: urađeno (kopirani screenshotovi, poseban prekidač). Snimljeni fajlovi i PDF se neće dijeliti (Zoranova odluka, 29. 11.).
 4. **Rezanje videa**: odrezati početak i kraj prije spremanja.
 5. **Automatsko zamućivanje** mailova, brojeva i sličnog teksta jednim klikom.

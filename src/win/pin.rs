@@ -1,0 +1,314 @@
+//! The windows of pinned screenshots (how one is drawn: ui/pin.rs). A pinned picture stays above
+//! the other windows, where it was taken, and never takes the keyboard. Dragged, it moves; the
+//! wheel makes it larger or smaller; a double click or the middle button closes it; its buttons
+//! copy it, save it and close it.
+
+use crate::glass::Layer;
+use crate::output::{self, Image};
+use crate::ui::pin::{self, Item, View, M};
+use crate::{config, wide};
+use std::cell::RefCell;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+use std::sync::Once;
+use tiny_skia::Pixmap;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+struct Pin {
+    hwnd: HWND,
+    img: Image,
+    pm: Pixmap,
+    zoom: f32,
+    /// Where the picture's top-left corner is on the screen.
+    x: i32,
+    y: i32,
+    s: f32,
+    layer: Option<Layer>,
+    over: bool,
+    hover: Option<Item>,
+    /// The button the mouse went down on.
+    press: Option<Item>,
+    /// Being dragged: where the mouse holds the picture.
+    drag: Option<(i32, i32)>,
+}
+
+enum Act {
+    None,
+    Copy,
+    Save,
+    Close,
+}
+
+thread_local! {
+    static PINS: RefCell<Vec<Pin>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Pin {
+    fn size(&self) -> (i32, i32) {
+        pin::size(self.img.w, self.img.h, self.zoom)
+    }
+
+    fn m(&self) -> i32 {
+        (M * self.s).round() as i32
+    }
+
+    /// Draws the picture and puts it on the screen where it stands.
+    fn show(&mut self) {
+        let (pw, ph) = self.size();
+        let m = self.m();
+        let (lw, lh) = (pw + 2 * m, ph + 2 * m);
+        if self.layer.as_ref().map(|l| (l.w, l.h)) != Some((lw, lh)) {
+            self.layer = Layer::new(lw, lh);
+        }
+        let Some(layer) = self.layer.as_mut() else { return };
+        let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover };
+        pin::draw(layer.bytes(), lw, lh, self.s, pw, ph, &v);
+        layer.present(self.hwnd, self.x - m, self.y - m, 255);
+    }
+
+    /// The button at a point of the window.
+    fn item_at(&self, cx: i32, cy: i32) -> Option<Item> {
+        let (pw, ph) = self.size();
+        let (x, y) = ((cx - self.m()) as f32, (cy - self.m()) as f32);
+        pin::items(pw, ph, self.s).into_iter().find(|(_, [bx, by, bw, bh])| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|(it, _)| it)
+    }
+}
+
+/// How many pictures are pinned.
+pub fn count() -> usize {
+    PINS.with(|p| p.try_borrow().map(|p| p.len()).unwrap_or(0))
+}
+
+/// (main thread) Pins a picture with its top-left corner at (x, y) on the screen. False when
+/// it could not be (too many are pinned already, or Windows made no window).
+pub fn open(img: Image, x: i32, y: i32) -> bool {
+    if count() >= pin::MAX {
+        return false;
+    }
+    let Some(pm) = pin::prepare(&img) else { return false };
+    unsafe {
+        let hinst = GetModuleHandleW(null_mut());
+        let class = wide("SkyshotPin");
+        static REG: Once = Once::new();
+        REG.call_once(|| {
+            let mut wc: WNDCLASSW = zeroed();
+            wc.style = CS_DBLCLKS;
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+            RegisterClassW(&wc);
+        });
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            x,
+            y,
+            img.w as i32,
+            img.h as i32,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            return false;
+        }
+        let s = crate::scale_at(x + img.w as i32 / 2, y + img.h as i32 / 2);
+        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None };
+        p.show();
+        if p.layer.is_none() {
+            DestroyWindow(hwnd);
+            return false;
+        }
+        PINS.with(|pins| pins.borrow_mut().push(p));
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    true
+}
+
+fn close(hwnd: HWND) {
+    let gone = PINS.with(|p| {
+        let mut p = p.try_borrow_mut().ok()?;
+        let i = p.iter().position(|x| x.hwnd == hwnd)?;
+        Some(p.remove(i))
+    });
+    if gone.is_some() {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn perform(hwnd: HWND, act: Act) {
+    let copy = || PINS.with(|p| p.try_borrow().ok()?.iter().find(|x| x.hwnd == hwnd).map(|x| Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() }));
+    match act {
+        Act::None => {}
+        Act::Close => close(hwnd),
+        Act::Copy => {
+            let Some(img) = copy() else { return };
+            if crate::overlay::copy_out(img) {
+                if config::get().toasts {
+                    crate::notify("Copied to the clipboard", "");
+                }
+            } else {
+                crate::notify("Skyshot", "The picture could not be copied. It is still pinned: try again.");
+            }
+        }
+        Act::Save => {
+            let Some(img) = copy() else { return };
+            let Some(path) = output::target(false, "Screenshot", "png", hwnd as isize) else { return };
+            let ok = output::encode_as(&img, "png").map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+            if !ok {
+                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                crate::notify("Skyshot", "The picture could not be saved. It is still pinned: try again, or copy it.");
+                return;
+            }
+            config::count(config::Counted::Shot);
+            if config::get().toasts {
+                crate::notify("Screenshot saved", &path.to_string_lossy());
+            }
+        }
+    }
+}
+
+fn point(lp: LPARAM) -> (i32, i32) {
+    ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return 3; // MA_NOACTIVATE
+    }
+    let handled = PINS.with(|pins| {
+        let mut pins = pins.try_borrow_mut().ok()?;
+        let p = pins.iter_mut().find(|p| p.hwnd == hwnd)?;
+        let (pw, ph) = p.size();
+        match msg {
+            WM_NCHITTEST => {
+                // Only the picture itself takes the mouse: its shadow lets clicks through.
+                let (sx, sy) = point(lp);
+                let inside = sx >= p.x && sx < p.x + pw && sy >= p.y && sy < p.y + ph;
+                Some((if inside { HTCLIENT as isize } else { HTTRANSPARENT as isize }, Act::None))
+            }
+            WM_MOUSEMOVE => {
+                let (cx, cy) = point(lp);
+                if let Some((dx, dy)) = p.drag {
+                    let mut at: POINT = zeroed();
+                    GetCursorPos(&mut at);
+                    (p.x, p.y) = (at.x - dx, at.y - dy);
+                    p.show();
+                    return Some((0, Act::None));
+                }
+                let hover = p.item_at(cx, cy);
+                if !p.over || hover != p.hover {
+                    p.over = true;
+                    p.hover = hover;
+                    let mut t: TRACKMOUSEEVENT = zeroed();
+                    t.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+                    t.dwFlags = TME_LEAVE;
+                    t.hwndTrack = hwnd;
+                    TrackMouseEvent(&mut t);
+                    p.show();
+                }
+                Some((0, Act::None))
+            }
+            WM_MOUSELEAVE => {
+                if p.drag.is_none() {
+                    p.over = false;
+                    p.hover = None;
+                    p.press = None;
+                    p.show();
+                }
+                Some((0, Act::None))
+            }
+            WM_LBUTTONDOWN => {
+                let (cx, cy) = point(lp);
+                p.press = p.item_at(cx, cy);
+                if p.press.is_none() {
+                    let mut at: POINT = zeroed();
+                    GetCursorPos(&mut at);
+                    p.drag = Some((at.x - p.x, at.y - p.y));
+                    SetCapture(hwnd);
+                }
+                Some((0, Act::None))
+            }
+            WM_LBUTTONUP => {
+                let (cx, cy) = point(lp);
+                if p.drag.take().is_some() {
+                    ReleaseCapture();
+                    // (it may have been dropped on a screen with another scaling)
+                    p.s = crate::scale_at(p.x + pw / 2, p.y + ph / 2);
+                    p.show();
+                    return Some((0, Act::None));
+                }
+                let act = match p.press.take().filter(|it| p.item_at(cx, cy) == Some(*it)) {
+                    Some(Item::Copy) => Act::Copy,
+                    Some(Item::Save) => Act::Save,
+                    Some(Item::Close) => Act::Close,
+                    None => Act::None,
+                };
+                Some((0, act))
+            }
+            WM_CAPTURECHANGED => {
+                p.drag = None;
+                Some((0, Act::None))
+            }
+            WM_LBUTTONDBLCLK => {
+                let (cx, cy) = point(lp);
+                p.drag = None;
+                ReleaseCapture();
+                Some((0, if p.item_at(cx, cy).is_none() { Act::Close } else { Act::None }))
+            }
+            WM_MBUTTONUP => Some((0, Act::Close)),
+            WM_MOUSEWHEEL => {
+                // Larger or smaller, about the point under the mouse.
+                let up = ((wp >> 16) & 0xffff) as i16 > 0;
+                let (sx, sy) = point(lp);
+                let zoom = pin::zoomed(p.zoom, up, p.img.w, p.img.h);
+                if zoom != p.zoom {
+                    let (fx, fy) = ((sx - p.x) as f32 / pw as f32, (sy - p.y) as f32 / ph as f32);
+                    p.zoom = zoom;
+                    let (nw, nh) = p.size();
+                    p.x = sx - (fx * nw as f32).round() as i32;
+                    p.y = sy - (fy * nh as f32).round() as i32;
+                    p.show();
+                }
+                Some((0, Act::None))
+            }
+            _ => None,
+        }
+    });
+    match handled {
+        Some((res, act)) => {
+            perform(hwnd, act);
+            res
+        }
+        None => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Renders a picture as it looks pinned, with the pointer on its copy button (for checking the
+/// look); `SKYSHOT_SELFTEST_ZOOM` shows it larger or smaller.
+pub fn selftest(picture: &str, out: &str) {
+    let Some(img) = std::fs::read(picture).ok().and_then(|d| output::decode_png(&d)) else { return };
+    let Some(pm) = pin::prepare(&img) else { return };
+    let s = crate::selftest_scale();
+    let zoom = std::env::var("SKYSHOT_SELFTEST_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
+    let (pw, ph) = pin::size(img.w, img.h, zoom);
+    let m = (M * s).round() as i32;
+    let (lw, lh) = (pw + 2 * m, ph + 2 * m);
+    let Some(mut layer) = Layer::new(lw, lh) else { return };
+    pin::draw(layer.bytes(), lw, lh, s, pw, ph, &View { pm: &pm, zoom, over: true, hover: Some(Item::Copy) });
+    let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
+    crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
+}

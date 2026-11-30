@@ -406,6 +406,8 @@ pub enum Icon {
     Keys,
     /// A push pin: keeps a window open, or an entry in the list.
     Pin,
+    /// Lines of text inside the corners of a frame: reads the text in the selection.
+    Ocr,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -674,6 +676,32 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             }
             pb.move_to(7.0, 11.8);
             pb.line_to(13.0, 11.8);
+        }
+        Icon::Ocr => {
+            // The four corners of a frame...
+            pb.move_to(3.0, 6.5);
+            pb.line_to(3.0, 4.5);
+            pb.cubic_to(3.0, 3.7, 3.7, 3.0, 4.5, 3.0);
+            pb.line_to(6.5, 3.0);
+            pb.move_to(13.5, 3.0);
+            pb.line_to(15.5, 3.0);
+            pb.cubic_to(16.3, 3.0, 17.0, 3.7, 17.0, 4.5);
+            pb.line_to(17.0, 6.5);
+            pb.move_to(17.0, 13.5);
+            pb.line_to(17.0, 15.5);
+            pb.cubic_to(17.0, 16.3, 16.3, 17.0, 15.5, 17.0);
+            pb.line_to(13.5, 17.0);
+            pb.move_to(6.5, 17.0);
+            pb.line_to(4.5, 17.0);
+            pb.cubic_to(3.7, 17.0, 3.0, 16.3, 3.0, 15.5);
+            pb.line_to(3.0, 13.5);
+            // ...and three lines of text in it.
+            pb.move_to(6.5, 7.2);
+            pb.line_to(13.5, 7.2);
+            pb.move_to(6.5, 10.0);
+            pb.line_to(13.5, 10.0);
+            pb.move_to(6.5, 12.8);
+            pb.line_to(10.8, 12.8);
         }
         Icon::Pin => {
             pb.move_to(6.8, 3.4);

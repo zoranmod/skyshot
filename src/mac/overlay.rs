@@ -318,6 +318,9 @@ fn close() -> Option<Host> {
 fn perform(act: Action) {
     match act {
         Action::None => {}
+        // TODO (Mac): read the text in the selection, and pin it above the windows
+        // (ui/overlay.rs `EXTRAS` is off here; src/win/overlay.rs, ocr.rs and pin.rs are the models)
+        Action::Ocr | Action::Pin => {}
         Action::Close => {
             close();
         }

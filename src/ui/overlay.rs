@@ -91,6 +91,10 @@ pub enum Btn {
     Save,
     /// Saves as a PDF instead of a PNG.
     Pdf,
+    /// Reads the text in the selection and copies it.
+    Ocr,
+    /// Keeps the selection on the screen, above the windows.
+    Pin,
     Record,
     Gif,
     /// Opens the palette with more colours.
@@ -113,6 +117,8 @@ impl Btn {
             Btn::Copy => "Copy (Ctrl+C)",
             Btn::Save => "Save (Ctrl+S)",
             Btn::Pdf => "Save as PDF (Ctrl+P)",
+            Btn::Ocr => "Copy the text in it (Ctrl+T)",
+            Btn::Pin => "Pin it above the windows (Ctrl+F)",
             Btn::Record => "Record video (Ctrl+R)",
             Btn::Gif => "Record a GIF (Ctrl+G)",
             Btn::Palette => "More colours",
@@ -127,6 +133,8 @@ pub enum Mi {
     Copy,
     Save,
     Pdf,
+    Ocr,
+    Pin,
     Record,
     Gif,
     Scroll,
@@ -135,10 +143,18 @@ pub enum Mi {
     Cancel,
 }
 
-pub const MENU: [(Mi, &str, &str); 9] = [
+/// Whether this system reads text from the selection and pins it above the windows. TODO
+/// (Mac): switch on when src/mac/overlay.rs performs `Action::Ocr` and `Action::Pin`
+/// (src/win/ocr.rs and src/win/pin.rs are the models); until then the Mac's toolbar has no such
+/// buttons and its menu shows the two lines greyed.
+pub const EXTRAS: bool = cfg!(windows);
+
+pub const MENU: [(Mi, &str, &str); 11] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),
     (Mi::Pdf, "Save as PDF", "Ctrl+P"),
+    (Mi::Ocr, "Copy the text", "Ctrl+T"),
+    (Mi::Pin, "Pin above the windows", "Ctrl+F"),
     (Mi::Record, "Record video", "Ctrl+R"),
     (Mi::Gif, "Record GIF", "Ctrl+G"),
     (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
@@ -219,6 +235,10 @@ pub enum Action {
     Save,
     /// Save as a PDF.
     SavePdf,
+    /// Read the text in the selection and copy it.
+    Ocr,
+    /// Keep the selection (with its marks) on the screen, above the windows.
+    Pin,
     Record,
     Gif,
     Scroll,
@@ -533,6 +553,10 @@ impl Overlay {
             Action::Save
         } else if letter(b'P') {
             Action::SavePdf
+        } else if letter(b'T') && EXTRAS {
+            Action::Ocr
+        } else if letter(b'F') && EXTRAS {
+            Action::Pin
         } else if letter(b'R') {
             Action::Record
         } else if letter(b'L') {
@@ -757,6 +781,9 @@ impl Overlay {
     }
 
     pub fn menu_enabled(&self, m: Mi) -> bool {
+        if matches!(m, Mi::Ocr | Mi::Pin) && !EXTRAS {
+            return false;
+        }
         matches!(m, Mi::Full | Mi::Cancel) || self.sel.is_some()
     }
 
@@ -765,6 +792,8 @@ impl Overlay {
             Mi::Copy => return Action::Copy,
             Mi::Save => return Action::Save,
             Mi::Pdf => return Action::SavePdf,
+            Mi::Ocr => return Action::Ocr,
+            Mi::Pin => return Action::Pin,
             Mi::Record => return Action::Record,
             Mi::Gif => return Action::Gif,
             Mi::Scroll => return Action::Scroll,
@@ -1151,6 +1180,8 @@ impl Overlay {
             Btn::Copy => return Action::Copy,
             Btn::Save => return Action::Save,
             Btn::Pdf => return Action::SavePdf,
+            Btn::Ocr => return Action::Ocr,
+            Btn::Pin => return Action::Pin,
             Btn::Record => return Action::Record,
             Btn::Gif => return Action::Gif,
             Btn::Palette => self.palette = !self.palette,
@@ -1325,12 +1356,17 @@ impl Overlay {
         let pad = self.px(5.0);
         let sep = self.px(9.0);
         let gap = self.px(10.0);
+        let out: &[Btn] = if EXTRAS {
+            &[Btn::Copy, Btn::Save, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif]
+        } else {
+            &[Btn::Copy, Btn::Save, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif]
+        };
         let groups: [&[Btn]; 6] = [
             &[Btn::Arrow, Btn::Rect, Btn::Text, Btn::Step, Btn::Blur],
             &[Btn::Color(0), Btn::Color(1), Btn::Color(2), Btn::Color(3), Btn::Color(4), Btn::Palette],
             &[Btn::Slider],
             &[Btn::Undo],
-            &[Btn::Copy, Btn::Save, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif],
+            out,
             &[Btn::Close],
         ];
         // Along the bar: every button's offset and length, and the offsets of the separators.
@@ -1757,6 +1793,8 @@ impl Overlay {
                         Btn::Copy => draw_icon(&mut pm, Icon::Copy, cx, cy, isz, fg),
                         Btn::Save => draw_icon(&mut pm, Icon::Save, cx, cy, isz, fg),
                         Btn::Pdf => draw_icon(&mut pm, Icon::Pdf, cx, cy, isz, fg),
+                        Btn::Ocr => draw_icon(&mut pm, Icon::Ocr, cx, cy, isz, fg),
+                        Btn::Pin => draw_icon(&mut pm, Icon::Pin, cx, cy, isz, fg),
                         Btn::Record => draw_icon(&mut pm, Icon::Video, cx, cy, isz, VIDEO),
                         Btn::Gif if !whole => fill_circle(&mut pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
                         Btn::Slider if !whole => fill_circle(&mut pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
