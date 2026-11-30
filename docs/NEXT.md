@@ -4,17 +4,20 @@ Zajednička lista za Zorana i obje sesije (Mac i Windows). Pisana na bosanskom j
 za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj dio i briše ono
 što je urađeno. Zadnja izmjena: 30. 11. 2026.
 
-## Objavljeno: 1.7.0 (30. 11. 2026.), i šta je na grani poslije
+## Objavljeno: 1.8.0 (30. 11. 2026.)
 
-- **v1.7.0** je najnovije izdanje (oznaka na 2c7b22b), tri datoteke; stranica ponovo objavljena.
-  Ažuriranje 1.6.0 → 1.7.0 isprobano na Macu do kraja, na Windowsu do instaliranja.
-- Poslije 1.7.0, na `macos` (nije objavljeno): dorada istorije po Zoranovim odlukama od
-  30. 11. 2026. Windows i zajednički kod su gotovi, Mac prozor nije (`ui::history::PINS`):
-  zakačen prozor (ostaje iznad svega, providan dok miš nije na njemu), lijevi klik lijepi a
-  desni samo kopira, znak "Pasted/Copied" na redu, zakačene stavke (ne ispadaju, preživljavaju
-  Clear all, usklađuju se između računara). Meni na desktopu se NE radi (Zoranova odluka).
-- Zoran je 30. 11. 2026. potvrdio novu istoriju na PC-ju i na Macu (klik koji lijepi, desni
-  klik, zakačen prozor, pribadače) i rekao da se pripremi 1.8.0.
+- **v1.8.0** je najnovije izdanje (oznaka na 123cafd), tri datoteke; Zoran je potvrdio u oba
+  razgovora. `main` je 0bd414f (1.8.0 i slike stranice iz 14c946d); stranica ponovo objavljena.
+- Šta donosi: istorija sa zakačenim prozorom (iznad svega, providan dok miš nije na njemu),
+  lijevi klik lijepi a desni samo kopira, znak "Pasted/Copied", zakačene stavke (ne ispadaju,
+  preživljavaju Clear all, usklađuju se između računara). Meni na desktopu se NE radi (Zoranova
+  odluka).
+- Nije isprobano: ažuriranje 1.7.0 → 1.8.0 iz samog programa na Windowsu.
+
+## Objavljeno: 1.7.0 (30. 11. 2026.)
+
+- **v1.7.0** (oznaka na 2c7b22b), tri datoteke. Ažuriranje 1.6.0 → 1.7.0 isprobano na Macu do
+  kraja, na Windowsu do instaliranja.
 
 ## Objavljeno: 1.6.0 (30. 11. 2026.)
 
