@@ -4,19 +4,17 @@ Zajednička lista za Zorana i obje sesije (Mac i Windows). Pisana na bosanskom j
 za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj dio i briše ono
 što je urađeno. Zadnja izmjena: 30. 11. 2026.
 
-## Objava 1.6.0: šta čeka (30. 11. 2026.)
+## Objavljeno: 1.6.0 (30. 11. 2026.)
 
-Zoran je u Windows razgovoru potvrdio 1.6.0 na oba računara ("Da, objavi 1.6"); Mac je tada bio
-nedostupan, pa je Windows sesija uradila sve što ne traži Mac:
-
-- `main` je pomjeren naprijed na **e06dafc** (isti commit koji je Zoran probao).
-- Na GitHubu postoji **nacrt izdanja v1.6.0** (cilj e06dafc) s bilješkama iz
-  `docs/releases/1.6.0.md` i s `Skyshot-Setup.exe` i `skyshot.exe` izgrađenim iz e06dafc.
-- **Fali samo `Skyshot-mac.zip`.** Mac sesija: izgradi iz e06dafc (`sh mac/bundle.sh`, potpis kao
-  za 1.5.0), spakuj kao i prije, dodaj u nacrt (`gh release upload v1.6.0 Skyshot-mac.zip`) i javi
-  Windows sesiji. Ne objavljuj nacrt.
-- Objavu nacrta (najnovije izdanje) i stranice (workflow "Deploy website" na `main`) radi Windows
-  sesija nakon Zoranove završne riječi. GitHub Pages još nije uključen u repozitoriju.
+- Izdanje **v1.6.0** je objavljeno kao najnovije (oznaka na e06dafc), s `Skyshot-mac.zip`,
+  `Skyshot-Setup.exe` i `skyshot.exe`. Zoran je potvrdio u oba razgovora.
+- Stranica je uživo: https://zoranmod.github.io/skyshot/ (GitHub Pages, workflow "Deploy
+  website" na `main`, pokreće se ručno nakon izmjena u `site/`).
+- `main` je ispred oznake samo za tekst i stranicu; program je isti kao u izdanju.
+- Nije isprobano: ažuriranje s 1.5.0 na 1.6.0 kroz sam program (na Zoranovim računarima je 1.6.0
+  već bio instaliran), i prvi start nakon stvarno svježe instalacije (dobrodošlica sama).
+- Sitnica za Mac sesiju: slika Mac panela na stranici (`site/assets/panel-mac.webp`) još pokazuje
+  "Skyshot 1.5.0"; napravi novu iz 1.6.0 kao prošli put (PNG s alfa kanalom) i javi.
 
 ## Gdje smo
 
