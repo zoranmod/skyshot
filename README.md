@@ -1,4 +1,34 @@
-# Skyshot
+<p align="center">
+  <img src="site/assets/icon-192.png" width="96" alt="Skyshot logo">
+</p>
+
+<h1 align="center">Skyshot</h1>
+
+<p align="center">
+  <b>Fast screenshots and screen recording for Windows and macOS.</b><br>
+  A free, open-source tray tool: press one key, drag, mark it up, copy or save.
+</p>
+
+<p align="center">
+  <a href="https://zoranmod.github.io/skyshot/"><img alt="Website" src="https://img.shields.io/badge/website-zoranmod.github.io%2Fskyshot-8fb8ff"></a>
+  <a href="../../releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/zoranmod/skyshot?label=download"></a>
+  <a href="../../releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/zoranmod/skyshot/total?label=downloads"></a>
+  <a href="LICENSE"><img alt="License: GPL v3" src="https://img.shields.io/badge/license-GPLv3-blue"></a>
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4">
+  <img alt="macOS 26 or later" src="https://img.shields.io/badge/macOS-26%2B-555555">
+</p>
+
+<p align="center">
+  <img src="site/assets/panel.webp" width="300" alt="The Skyshot tray panel on Windows">
+  &nbsp;
+  <img src="site/assets/panel-mac.webp" width="300" alt="The Skyshot panel on a Mac">
+</p>
+
+<p align="center">
+  <a href="https://zoranmod.github.io/skyshot/"><b>Website and a 48-second video</b></a>
+</p>
+
+---
 
 Fast screenshots and screen recording for Windows 10 and 11 and for macOS, in one small program
 (under 2 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
