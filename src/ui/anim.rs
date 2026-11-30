@@ -83,3 +83,38 @@ pub fn blend_from(dst: &mut [u8], old: &[u8], t: f32) {
 pub fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
+
+/// A value that glides to where it is sent: fast at first, settling at the end.
+#[derive(Clone, Copy)]
+pub struct Glide {
+    from: f32,
+    to: f32,
+    since: std::time::Instant,
+    time: f32,
+}
+
+impl Glide {
+    pub fn at(v: f32) -> Glide {
+        Glide { from: v, to: v, since: std::time::Instant::now(), time: 0.0 }
+    }
+
+    /// Sends it to `v` over `time` seconds (at once when nothing is animated).
+    pub fn go(&mut self, v: f32, time: f32, animate: bool) {
+        if self.to == v {
+            return;
+        }
+        *self = Glide { from: if animate { self.val() } else { v }, to: v, since: std::time::Instant::now(), time };
+    }
+
+    pub fn val(&self) -> f32 {
+        if self.time <= 0.0 || self.from == self.to {
+            return self.to;
+        }
+        let t = self.since.elapsed().as_secs_f32() / self.time;
+        self.from + (self.to - self.from) * ease_out(t)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.from != self.to && self.since.elapsed().as_secs_f32() < self.time
+    }
+}

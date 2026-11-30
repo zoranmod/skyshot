@@ -34,6 +34,9 @@ thread_local! {
     static FLY: RefCell<Option<Flyout>> = const { RefCell::new(None) };
 }
 
+/// The timer that asks for frames while something on the panel moves.
+const T_MOVE: usize = 8;
+
 pub fn is_open() -> bool {
     FLY.with(|f| f.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }
@@ -99,6 +102,7 @@ pub fn open() {
             return;
         };
         let mut f = Flyout { hwnd, layer, bd, scale: s, hover: None, x, y, tracking: false, fade: super::fade::Fade::new() };
+        panel::opened();
         f.render();
         FLY.with(|c| *c.borrow_mut() = Some(f));
         ShowWindow(hwnd, SW_SHOW);
@@ -138,6 +142,7 @@ pub fn end_capture() {
 
 pub fn close() {
     end_capture();
+    panel::closed();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         unsafe {
             DestroyWindow(f.hwnd);
@@ -377,6 +382,11 @@ impl Flyout {
                     self.render();
                     Some(Act::None)
                 }
+                // (a frame of what moves on the panel: the highlight, the rows arriving)
+                WM_TIMER if wp == T_MOVE => {
+                    self.render();
+                    Some(Act::None)
+                }
                 WM_TIMER if wp == 7 => {
                     if !crate::update::checking() {
                         KillTimer(self.hwnd, 7);
@@ -394,6 +404,14 @@ impl Flyout {
         if !self.hwnd.is_null() {
             let (a, dy) = self.fade.step(self.hwnd, self.scale);
             self.layer.present(self.hwnd, self.x, self.y + dy, a);
+            // (frames for as long as something on the panel moves)
+            unsafe {
+                if panel::animating() {
+                    SetTimer(self.hwnd, T_MOVE, 15, None);
+                } else {
+                    KillTimer(self.hwnd, T_MOVE);
+                }
+            }
         }
     }
 }

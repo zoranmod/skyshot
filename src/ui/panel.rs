@@ -29,6 +29,40 @@ thread_local! {
     pub static CAPTURING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// What moves on the panel: the highlight that follows the mouse from row to row (where it
+/// is, how high, how much it shows), and since when the panel is open (its rows arrive one
+/// after the other).
+struct Motion {
+    y: crate::ui::anim::Glide,
+    h: crate::ui::anim::Glide,
+    on: crate::ui::anim::Glide,
+    opened: std::time::Instant,
+}
+
+thread_local! {
+    static MOTION: std::cell::RefCell<Option<Motion>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How long the rows take to arrive, the last of them included.
+const ARRIVE: f32 = 0.4;
+
+/// The panel was just opened: its window calls this, and then draws again for as long as
+/// `animating` says so. Without the call nothing on the panel moves.
+pub fn opened() {
+    use crate::ui::anim::Glide;
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0), opened: std::time::Instant::now() }));
+}
+
+/// The panel was closed.
+pub fn closed() {
+    MOTION.with(|m| *m.borrow_mut() = None);
+}
+
+/// True while something on the panel is moving: its window draws it again for every frame.
+pub fn animating() -> bool {
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy() || m.opened.elapsed().as_secs_f32() < ARRIVE).unwrap_or(false))
+}
+
 pub fn capturing() -> Option<usize> {
     CAPTURING.with(|c| c.get())
 }
@@ -319,15 +353,39 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
             }
         }
 
+        // The row under the mouse: a highlight that glides from row to row. And since when
+        // the panel is open, while its rows are still arriving.
+        let row = items.iter().find(|(it, _)| hover == Some(*it) && matches!(it, Item::Act(_) | Item::Toggle(_) | Item::Folder(_) | Item::Devices)).map(|(_, r)| *r);
+        let (lit, since) = MOTION.with(|m| match m.borrow_mut().as_mut() {
+            Some(mo) if !crate::ui::anim::reduced() => {
+                match row {
+                    Some(r) => {
+                        if mo.on.val() <= 0.0 {
+                            (mo.y, mo.h) = (crate::ui::anim::Glide::at(r[1]), crate::ui::anim::Glide::at(r[3]));
+                        }
+                        mo.y.go(r[1], 0.12, true);
+                        mo.h.go(r[3], 0.12, true);
+                        mo.on.go(1.0, 0.09, true);
+                    }
+                    None => mo.on.go(0.0, 0.12, true),
+                }
+                let t = mo.opened.elapsed().as_secs_f32();
+                (Some((mo.y.val(), mo.h.val(), mo.on.val())), (t < ARRIVE).then_some(t))
+            }
+            _ => (row.map(|r| (r[1], r[3], 1.0)), None),
+        });
+        if let Some((y, h, on)) = lit.filter(|l| l.2 > 0.01) {
+            fill_rrect(&mut pm, u(P + 2.0), u(y + 2.0), (W - 2.0 * P - 4.0) * s, (h - 4.0) * s, 8.0 * s, layer(), (la(20) as f32 * on) as u8);
+        }
+
         for (item, r) in &items {
             let [x, y, w, h] = *r;
             let hot = hover == Some(*item);
-            if hot && matches!(item, Item::Act(_) | Item::Toggle(_) | Item::Folder(_) | Item::Devices) {
-                fill_rrect(&mut pm, u(x + 2.0), u(y + 2.0), (w - 4.0) * s, (h - 4.0) * s, 8.0 * s, layer(), la(20));
-            }
             match item {
                 Item::Act(i) => {
                     let (_, _, icon, tint) = ACTS[*i];
+                    // (each action a moment after the one above it, rising into its place)
+                    let y = y + since.map(|t| (1.0 - crate::ui::anim::ease_out((t - *i as f32 * 0.03) / 0.2)) * 8.0).unwrap_or(0.0);
                     let (title, sub) = (act_text[*i].0.as_str(), act_text[*i].1.as_str());
                     fill_rrect(&mut pm, u(x + 10.0), u(y + 11.0), 32.0 * s, 32.0 * s, 8.0 * s, tint, 46);
                     stroke_rrect(&mut pm, u(x + 10.0), u(y + 11.0), 32.0 * s, 32.0 * s, 8.0 * s, 1.0, tint, 60);

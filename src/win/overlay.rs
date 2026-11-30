@@ -197,7 +197,7 @@ pub fn selftest(path: &str) {
             // (room around the selection for the toolbar: more while it is shown turning)
             let room = if std::env::var_os("SKYSHOT_SELFTEST_TURN").is_some() { 130 } else { 0 };
             let (l, t) = ((s.l - 60 - room).max(0), (s.t - 70 - room).max(0));
-            return output::crop(&full, l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + 110 + room).min(ov.shot.h), &[]);
+            return output::crop(&full, l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + if ov.row_layout().is_some() { 160 } else { 110 } + room).min(ov.shot.h), &[]);
         }
         let (w, h) = (ov.shot.w.min(1400), ov.shot.h.min(900));
         let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };

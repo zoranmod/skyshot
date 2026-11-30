@@ -48,6 +48,8 @@ pub fn crop(shot: &Shot, l: i32, t: i32, r: i32, b: i32, arrows: &[Mark]) -> Opt
     }
     if !arrows.is_empty() {
         if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut px, w as u32, h as u32) {
+            // (the spotlights dim the rest of the picture, under everything else drawn on it)
+            crate::draw::draw_spots(&mut pm, arrows, (0.0, 0.0, w as f32, h as f32), l as f32, t as f32, 1.0);
             for a in arrows {
                 draw_mark(&mut pm, a, l as f32, t as f32);
             }
