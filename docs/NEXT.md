@@ -4,32 +4,17 @@ Zajednička lista za Zorana i obje sesije (Mac i Windows). Pisana na bosanskom j
 za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj dio i briše ono
 što je urađeno. Zadnja izmjena: 30. 11. 2026.
 
-## U radu poslije 1.8.0 (grana `macos`, nije objavljeno)
+## Objavljeno: 1.9.0 (30. 11. 2026.)
 
-Zoran je 30. 11. 2026. izabrao dvije sljedeće mogućnosti (vidi docs/FEATURES.md):
-
-- **Tekst iz odabira (OCR)**: dugme na traci, Ctrl+T / ⌘T. Windows gotov, Mac nije
-  (`ui::overlay::EXTRAS`). Naša slova (č ć ž š đ) na Windowsu traže da se u Windows doda
-  prepoznavanje teksta za hrvatski ili bosanski; samo s engleskim izlaze bez kvačica.
-- **Copy text u meniju** (Zoran, 30. 11. 2026.): peta stavka panela sa svojom prečicom
-  (Ctrl+Shift+PrtSc; na Macu Option+Shift+T). Povučeš okvir oko teksta, pustiš miš, tekst je u
-  clipboardu, bez trake alata. Windows isproban u probnoj kopiji; Mac napisan s Windows strane,
-  nije isproban. Sljedeći korak ako zatreba: označavanje riječi kao u dokumentu.
-- Na Zoranov PC je 30. 11. 2026. dodat Windowsov bosanski čitač teksta (`dist\add-ocr-bs.cmd`,
-  uz njegovu potvrdu): naša slova se sada čitaju tačno. Na Macu Apple nema hr/bs čitač, pa dio
-  kvačica ispada (Zoran je to vidio); rješenja zasad nema.
-- Zoran je 30. 11. 2026. probao rukom: zakačena slika radi (i kopiranje i čuvanje). OCR ostaje
-  na sva tri mjesta. Tražio je drugačiji tok: prvo okvir, pa se u njemu mišem označi koji tekst
-  se kopira (kao u Wordu), kopira čim pusti miš. Windows i zajednički kod gotovi i isprobani u
-  probnim kopijama; Mac nije (i dalje kopira sve odjednom). Na Macu prazno mjesto kopira smeće
-  umjesto "No text found": Mac sesija popravlja.
-- Čitač na Windowsu griješi poneki znak u sitnom tekstu (j kao l i slično); uvećanja 1x do 4x i
-  obrnute boje su upoređeni, ništa nije pouzdano bolje od 2x. To je granica Windowsovog čitača.
-- **Zakačen screenshot**: dugme na traci, Ctrl+F / ⌘F; slika pluta iznad prozora, točkić je
-  povećava, dupli klik zatvara. Windows gotov, Mac nije.
-- Sljedeću verziju (1.9.0) sesije NE instaliraju na Zoranove računare: kad izađe, Zoran je
-  ažurira iz samog programa (prva prava proba ažuriranja na Windowsu do kraja). Probne
-  izgradnje dok se razvija i dalje nose broj 1.8.0.
+- **v1.9.0** je najnovije izdanje (oznaka na 3cdda67), tri datoteke; Zoran je potvrdio u oba
+  razgovora. `main` je 00616d5 (1.9.0 i stranica); stranica ponovo objavljena.
+- Šta donosi: Copy text (peta stavka panela, Ctrl+Shift+PrtSc / Option+Shift+T, dugme Ctrl+T:
+  okvir, riječi s linijom, biranje mišem, Copy ili Enter) i zakačen screenshot (Ctrl+F).
+- Po Zoranovoj odluci 1.9.0 NIJE instalirana ni na PC ni na Mac: oba imaju probnu 1.8.0 i trebaju
+  sama ponuditi 1.9.0. To je prva prava proba ažuriranja na Windowsu do kraja: Zoran javlja ishod.
+- Naša slova: Windows čita tačno uz jezički paket (na Zoranovom PC-u dodat bosanski); Mac (Vision)
+  nema bs/hr i sitan tekst gubi dio kvačica.
+- Kod ostaje otvoren (GPL) za sada: Zoranova odluka 30. 11. 2026.
 
 ## Objavljeno: 1.8.0 (30. 11. 2026.)
 
