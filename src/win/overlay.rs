@@ -684,6 +684,24 @@ impl Host {
                     let (x, y) = xy(lp);
                     let a = self.ov.lbutton_up(x, y);
                     ReleaseCapture();
+                    // (a test reads where the toolbar's buttons and the shapes menu are:
+                    // `SKYSHOT_BAR_OUT=file`, one "name x y" a line, the middle of each)
+                    if let Some(f) = crate::test_env("SKYSHOT_BAR_OUT") {
+                        let mut out = String::new();
+                        if let Some(bar) = self.ov.layout() {
+                            for (b, r) in &bar.items {
+                                out.push_str(&format!("{} {} {}
+", self.ov.btn_name(*b), (r.l + r.r) / 2, (r.t + r.b) / 2));
+                            }
+                        }
+                        if let Some((_, cells)) = self.ov.shapes_layout() {
+                            for (i, r) in cells {
+                                out.push_str(&format!("shape{} {} {}
+", i, (r.l + r.r) / 2, (r.t + r.b) / 2));
+                            }
+                        }
+                        let _ = std::fs::write(f, out);
+                    }
                     (Some(0), a)
                 }
                 WM_RBUTTONUP => {

@@ -60,6 +60,9 @@ pub struct Config {
     /// The side of the selection the toolbar was last put on by hand: 0 its own choice, 1 below,
     /// 2 above, 3 left, 4 right.
     pub bar_side: u8,
+    /// The shape the rectangle button draws (chosen from its menu): 0 rectangle, 1 ellipse,
+    /// 2 line, 3 highlighter, 4 filled rectangle.
+    pub shape: u8,
     /// How much Skyshot has been used on this computer (kept here only, never sent).
     pub stats: Stats,
     /// The clipboard history window is pinned: it stays open, above everything.
@@ -169,6 +172,7 @@ impl Default for Config {
             text_hotkey: DEFAULT_TEXT_HOTKEY,
             theme: 0,
             bar_side: 0,
+            shape: 0,
             stats: Stats::default(),
             history_pinned: false,
             history_pos: None,

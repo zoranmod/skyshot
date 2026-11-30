@@ -157,6 +157,25 @@ pub struct Arrow {
     pub width: f32,
 }
 
+/// The shapes besides the rectangle, from the rectangle button's menu.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ShapeKind {
+    Ellipse,
+    /// A straight line from (l, t) to (r, b), in the direction it was drawn.
+    Line,
+    /// A see-through marker over text, like a highlighter pen.
+    Highlight,
+    /// A rectangle filled with the colour: hides what is under it completely.
+    Filled,
+}
+
+impl ShapeKind {
+    /// As `config.shape` counts them (0 is the plain rectangle).
+    pub fn from_saved(n: u8) -> Option<ShapeKind> {
+        [ShapeKind::Ellipse, ShapeKind::Line, ShapeKind::Highlight, ShapeKind::Filled].get((n as usize).wrapping_sub(1)).copied()
+    }
+}
+
 /// Something drawn over the screenshot, in the order it was made.
 #[derive(Clone)]
 pub enum Mark {
@@ -169,6 +188,8 @@ pub enum Mark {
     Step { x: f32, y: f32, n: u32, color: u32, r: f32 },
     /// A line of text with its top-left corner at (x, y), `px` pixels high.
     Text { x: f32, y: f32, text: String, color: u32, px: f32 },
+    /// One of the other shapes (see `ShapeKind`), in the box (l, t) to (r, b).
+    Shape { l: f32, t: f32, r: f32, b: f32, color: u32, width: f32, kind: ShapeKind },
 }
 
 /// The radius of a numbered step for a size setting (1 to 30) at a display scaling.
@@ -186,7 +207,7 @@ impl Mark {
     pub fn bbox(&self) -> (f32, f32, f32, f32) {
         match self {
             Mark::Arrow(a) => (a.x1.min(a.x2), a.y1.min(a.y2), a.x1.max(a.x2), a.y1.max(a.y2)),
-            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } => (l.min(*r), t.min(*b), l.max(*r), t.max(*b)),
+            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => (l.min(*r), t.min(*b), l.max(*r), t.max(*b)),
             Mark::Text { x, y, text, px, .. } => {
                 let (w, h) = crate::text::measure_px(text, *px);
                 (*x, *y, x + w as f32, y + h as f32)
@@ -205,7 +226,14 @@ impl Mark {
                 let (px, py) = (a.x1 + t * dx - x, a.y1 + t * dy - y);
                 (px * px + py * py).sqrt() <= tol.max(a.width * 0.9)
             }
-            Mark::Rect { width, .. } => {
+            Mark::Shape { l, t, r, b, width, kind: ShapeKind::Line, .. } => {
+                let (dx, dy) = (r - l, b - t);
+                let len2 = (dx * dx + dy * dy).max(1.0);
+                let k = (((x - l) * dx + (y - t) * dy) / len2).clamp(0.0, 1.0);
+                let (px, py) = (l + k * dx - x, t + k * dy - y);
+                (px * px + py * py).sqrt() <= tol.max(width * 0.9)
+            }
+            Mark::Rect { width, .. } | Mark::Shape { width, kind: ShapeKind::Ellipse, .. } => {
                 // (the outline only: the inside stays free for other things)
                 let (l, t, r, b) = self.bbox();
                 let m = tol.max(width * 0.5);
@@ -224,7 +252,8 @@ impl Mark {
     pub fn handles(&self) -> Vec<(f32, f32)> {
         match self {
             Mark::Arrow(a) => vec![(a.x1, a.y1), (a.x2, a.y2)],
-            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)],
+            Mark::Shape { l, t, r, b, kind: ShapeKind::Line, .. } => vec![(*l, *t), (*r, *b)],
+            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)],
             Mark::Text { .. } | Mark::Step { .. } => Vec::new(),
         }
     }
@@ -237,7 +266,7 @@ impl Mark {
                 a.y1 += dy;
                 a.y2 += dy;
             }
-            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 *l += dx;
                 *r += dx;
                 *t += dy;
@@ -263,7 +292,14 @@ impl Mark {
                     a.y2 = y;
                 }
             }
-            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } => {
+            Mark::Shape { l, t, r, b, kind: ShapeKind::Line, .. } => {
+                if i == 0 {
+                    (*l, *t) = (x, y);
+                } else {
+                    (*r, *b) = (x, y);
+                }
+            }
+            Mark::Blur { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 if i.is_multiple_of(2) {
                     *l = x;
                 } else {
@@ -282,7 +318,7 @@ impl Mark {
     pub fn set_color(&mut self, c: u32) {
         match self {
             Mark::Arrow(a) => a.color = c,
-            Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Step { color, .. } => *color = c,
+            Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } => *color = c,
             Mark::Blur { .. } => {}
         }
     }
@@ -291,7 +327,7 @@ impl Mark {
     pub fn set_size(&mut self, size: f32, scale: f32) {
         match self {
             Mark::Arrow(a) => a.width = size * scale,
-            Mark::Rect { width, .. } => *width = size * scale,
+            Mark::Rect { width, .. } | Mark::Shape { width, .. } => *width = size * scale,
             Mark::Text { px, .. } => *px = text_px(size, scale),
             Mark::Step { r, .. } => *r = step_r(size, scale),
             Mark::Blur { .. } => {}
@@ -337,6 +373,35 @@ pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
         Mark::Text { x, y, text, color, px } => {
             let (w, h) = (pm.width() as i32, pm.height() as i32);
             crate::text::draw_px(pm.data_mut(), w, h, (x - ox).round() as i32, (y - oy).round() as i32, text, *px, *color);
+        }
+        Mark::Shape { l, t, r, b, color, width, kind } => {
+            let sw = (width * 0.6).max(1.0);
+            match kind {
+                ShapeKind::Line => {
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(l - ox, t - oy);
+                    pb.line_to(r - ox, b - oy);
+                    if let Some(p) = pb.finish() {
+                        let stroke = Stroke { width: sw, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
+                        pm.stroke_path(&p, &paint(*color, 255), &stroke, Transform::identity(), None);
+                    }
+                }
+                ShapeKind::Ellipse => {
+                    let (l, t, r, b) = m.bbox();
+                    if let Some(p) = tiny_skia::Rect::from_ltrb(l - ox, t - oy, r - ox, b - oy).and_then(PathBuilder::from_oval) {
+                        let stroke = Stroke { width: sw, ..Default::default() };
+                        pm.stroke_path(&p, &paint(*color, 255), &stroke, Transform::identity(), None);
+                    }
+                }
+                ShapeKind::Highlight => {
+                    let (l, t, r, b) = m.bbox();
+                    fill_rect(pm, l - ox, t - oy, r - l, b - t, *color, 96);
+                }
+                ShapeKind::Filled => {
+                    let (l, t, r, b) = m.bbox();
+                    fill_rect(pm, l - ox, t - oy, r - l, b - t, *color, 255);
+                }
+            }
         }
     }
 }
@@ -406,6 +471,13 @@ pub enum Icon {
     Keys,
     /// A push pin: keeps a window open, or an entry in the list.
     Pin,
+    /// An ellipse, a line, a highlighter, a filled box: the other shapes.
+    Ellipse,
+    Line,
+    Highlight,
+    Filled,
+    /// A small chevron pointing down: opens a menu.
+    Chevron,
     /// Lines of text inside the corners of a frame: reads the text in the selection.
     Ocr,
 }
@@ -545,6 +617,39 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.cubic_to(13.0, 17.5, 15.5, 15.5, 15.5, 12.5);
             pb.cubic_to(15.5, 9.5, 12.5, 6.0, 10.0, 3.0);
             pb.close();
+        }
+        Icon::Ellipse => {
+            if let Some(p) = tiny_skia::Rect::from_ltrb(3.5, 5.0, 16.5, 15.0).and_then(PathBuilder::from_oval) {
+                pb.push_path(&p);
+            }
+        }
+        Icon::Line => {
+            pb.move_to(4.5, 15.5);
+            pb.line_to(15.5, 4.5);
+        }
+        Icon::Highlight => {
+            // A marker pen, slanted, with its broad tip down.
+            pb.move_to(9.0, 4.0);
+            pb.line_to(15.5, 10.5);
+            pb.line_to(10.5, 15.5);
+            pb.line_to(4.0, 9.0);
+            pb.close();
+        }
+        Icon::Filled => {
+            if let Some(p) = rrect(3.5, 5.0, 13.0, 10.0, 2.0) {
+                pb.push_path(&p);
+            }
+            pb.move_to(6.0, 8.0);
+            pb.line_to(14.0, 8.0);
+            pb.move_to(6.0, 10.0);
+            pb.line_to(14.0, 10.0);
+            pb.move_to(6.0, 12.0);
+            pb.line_to(14.0, 12.0);
+        }
+        Icon::Chevron => {
+            pb.move_to(6.0, 8.5);
+            pb.line_to(10.0, 12.5);
+            pb.line_to(14.0, 8.5);
         }
         Icon::Rect => {
             if let Some(p) = rrect(3.5, 5.0, 13.0, 10.0, 2.0) {

@@ -78,6 +78,8 @@ pub enum Tool {
 pub enum Btn {
     Arrow,
     Rect,
+    /// The small chevron beside the rectangle: opens the menu of shapes.
+    Shapes,
     Text,
     Step,
     Blur,
@@ -106,7 +108,8 @@ impl Btn {
     pub fn tip(&self) -> &'static str {
         match self {
             Btn::Arrow => "Arrow",
-            Btn::Rect => "Rectangle",
+            Btn::Rect => "Shape",
+            Btn::Shapes => "More shapes",
             Btn::Text => "Text (click, then type)",
             Btn::Step => "Numbered step (click to place 1, 2, 3...)",
             Btn::Blur => "Blur an area",
@@ -160,6 +163,17 @@ pub const MENU: [(Mi, &str, &str); 11] = [
     (Mi::Clear, "Clear selection", ""),
     (Mi::Cancel, "Cancel", "Esc"),
 ];
+
+/// The icon of a shape, as `Overlay::shape` counts them.
+fn shape_icon(i: u8) -> Icon {
+    match ShapeKind::from_saved(i) {
+        Some(ShapeKind::Ellipse) => Icon::Ellipse,
+        Some(ShapeKind::Line) => Icon::Line,
+        Some(ShapeKind::Highlight) => Icon::Highlight,
+        Some(ShapeKind::Filled) => Icon::Filled,
+        None => Icon::Rect,
+    }
+}
 
 /// A side of the selection the toolbar can stick to.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -317,6 +331,11 @@ pub struct Overlay {
     pub drag_orig: Option<Mark>,
     /// The palette with more colours is open.
     pub palette: bool,
+    /// The menu of shapes is open (the chevron beside the rectangle).
+    pub shapes: bool,
+    /// The shape the rectangle button draws, as `config.shape` counts them: 0 the rectangle,
+    /// then the `ShapeKind`s. The last one chosen stays for the next capture.
+    pub shape: u8,
     /// The marks as they were when a move of the frame began.
     pub move_marks: Vec<Mark>,
     /// Where the toolbar was dragged to by hand (its top-left corner, and whether it stood
@@ -429,6 +448,8 @@ impl Overlay {
             warned: None,
             drag_orig: None,
             palette: false,
+            shapes: false,
+            shape: crate::config::get().shape.min(4),
             move_marks: Vec::new(),
             bar_pos: None,
             bar_side: Side::from_saved(crate::config::get().bar_side),
@@ -566,7 +587,7 @@ impl Overlay {
         }
         self.moved(x, y);
         // With no button down, nothing changes until the mouse reaches something new.
-        if !matches!(self.drag, Drag::None) || self.palette || self.hover_key() != self.prev_key || self.guides() {
+        if !matches!(self.drag, Drag::None) || self.palette || self.shapes || self.hover_key() != self.prev_key || self.guides() {
             self.refresh();
         }
     }
@@ -702,7 +723,11 @@ impl Overlay {
                 return Action::None;
             }
         }
-        if k == Key::Esc && self.palette {
+        if k == Key::Esc && self.shapes {
+            self.shapes = false;
+            self.refresh();
+            Action::None
+        } else if k == Key::Esc && self.palette {
             self.palette = false;
             self.refresh();
             Action::None
@@ -778,7 +803,7 @@ impl Overlay {
     /// Whether the guide lines show: dashed lines across the whole screen through the pointer,
     /// while an area is being chosen (before there is a selection, and while one is dragged).
     pub fn guides(&self) -> bool {
-        self.menu.is_none() && !self.palette && (self.sel.is_none() || matches!(self.drag, Drag::New { .. })) && crate::config::get().guides
+        self.menu.is_none() && !self.palette && !self.shapes && (self.sel.is_none() || matches!(self.drag, Drag::New { .. })) && crate::config::get().guides
     }
 
     pub fn bounds(&self) -> R {
@@ -917,6 +942,63 @@ impl Overlay {
 
     /// The palette: its panel and every swatch, above the toolbar (or under it at the top of
     /// the screen).
+    /// The menu of shapes: its panel and a cell for each shape (as `shape` counts them), in a
+    /// row above the toolbar (or under it at the top of the screen; beside a standing one).
+    pub fn shapes_layout(&self) -> Option<(R, Vec<(u8, R)>)> {
+        if !self.shapes {
+            return None;
+        }
+        let bar = self.layout()?;
+        let anchor = bar.items.iter().find(|(b, _)| *b == Btn::Rect)?.1;
+        let (cell, pad) = (self.px(34.0), self.px(6.0));
+        let n = 5;
+        let (w, h) = if bar.vertical { (cell + 2 * pad, n * cell + 2 * pad) } else { (n * cell + 2 * pad, cell + 2 * pad) };
+        let m = self.monitor_of(bar.rect);
+        let e = self.px(8.0);
+        let (x, y) = if bar.vertical {
+            let mut x = bar.rect.r + self.px(10.0);
+            if x + w > m.r - e {
+                x = bar.rect.l - self.px(10.0) - w;
+            }
+            (x, (anchor.t - pad).min(m.b - h - e).max(m.t + e))
+        } else {
+            let x = (anchor.l - pad).min(m.r - w - e).max(m.l + e);
+            let mut y = bar.rect.t - self.px(10.0) - h;
+            if y < m.t + e {
+                y = bar.rect.b + self.px(10.0);
+            }
+            (x, y)
+        };
+        let cells = (0..n)
+            .map(|i| {
+                let (cx, cy) = if bar.vertical { (x + pad, y + pad + i * cell) } else { (x + pad + i * cell, y + pad) };
+                (i as u8, R { l: cx, t: cy, r: cx + cell, b: cy + cell })
+            })
+            .collect();
+        Some((R { l: x, t: y, r: x + w, b: y + h }, cells))
+    }
+
+    /// A button's name, for the tests.
+    pub fn btn_name(&self, b: Btn) -> &'static str {
+        match b {
+            Btn::Rect => "rect",
+            Btn::Shapes => "shapes",
+            Btn::Arrow => "arrow",
+            Btn::Close => "close",
+            _ => "other",
+        }
+    }
+
+    /// The mark the rectangle button makes from (x1, y1) to (x2, y2), in the shape chosen.
+    pub fn shape_mark(&self, x1: f32, y1: f32, x2: f32, y2: f32) -> Mark {
+        let (color, width) = (self.color, self.width * self.scale);
+        match ShapeKind::from_saved(self.shape) {
+            Some(ShapeKind::Line) => Mark::Shape { l: x1, t: y1, r: x2, b: y2, color, width, kind: ShapeKind::Line },
+            Some(kind) => Mark::Shape { l: x1.min(x2), t: y1.min(y2), r: x1.max(x2), b: y1.max(y2), color, width, kind },
+            None => Mark::Rect { l: x1.min(x2), t: y1.min(y2), r: x1.max(x2), b: y1.max(y2), color, width },
+        }
+    }
+
     pub fn palette_layout(&self) -> Option<(R, Vec<(u32, R)>)> {
         if !self.palette {
             return None;
@@ -1062,6 +1144,23 @@ impl Overlay {
                 Some(m) if self.menu_enabled(m) => self.menu_pick(m),
                 _ => Action::None,
             };
+        }
+        if let Some((_, cells)) = self.shapes_layout() {
+            // A shape is chosen (and drawn from now on, remembered for the next capture); a
+            // click anywhere else just closes the menu.
+            let hit = cells.into_iter().find(|(_, r)| r.has(x, y)).map(|(i, _)| i);
+            self.shapes = false;
+            if let Some(i) = hit {
+                self.shape = i;
+                self.tool = Tool::Rect;
+                if crate::config::get().shape != i {
+                    crate::config::update(|c| c.shape = i);
+                }
+                return Action::None;
+            }
+            if self.bar_hit(x, y).0 == Some(Btn::Shapes) {
+                return Action::None;
+            }
         }
         if let Some((_, swatches)) = self.palette_layout() {
             // A swatch sets the colour; a click anywhere else just closes the palette.
@@ -1301,13 +1400,16 @@ impl Overlay {
                     }
                 }
             }
-            Drag::Blur { .. } => {
+            Drag::Blur { ax, ay } => {
                 if let Some(b) = self.cur_blur.take() {
-                    if b.w() >= 4 && b.h() >= 4 {
+                    let line = self.tool == Tool::Rect && ShapeKind::from_saved(self.shape) == Some(ShapeKind::Line);
+                    let (ex, ey) = self.drag_end(ax, ay);
+                    let long = ((ex - ax) as f32).hypot((ey - ay) as f32) >= 6.0;
+                    if if line { long } else { b.w() >= 4 && b.h() >= 4 } {
                         let (l, t, r, b) = (b.l as f32, b.t as f32, b.r as f32, b.b as f32);
                         self.selected = Some(self.marks.len());
                         self.marks.push(if self.tool == Tool::Rect {
-                            Mark::Rect { l, t, r, b, color: self.color, width: self.width * self.scale }
+                            self.shape_mark(ax as f32, ay as f32, ex as f32, ey as f32)
                         } else {
                             Mark::Blur { l, t, r, b }
                         });
@@ -1336,6 +1438,10 @@ impl Overlay {
             // A second click on the tool in use switches it off again.
             Btn::Arrow => self.tool = if self.tool == Tool::Arrow { Tool::None } else { Tool::Arrow },
             Btn::Rect => self.tool = if self.tool == Tool::Rect { Tool::None } else { Tool::Rect },
+            Btn::Shapes => {
+                self.shapes = !self.shapes;
+                self.palette = false;
+            }
             Btn::Text => self.tool = if self.tool == Tool::Text { Tool::None } else { Tool::Text },
             Btn::Step => self.tool = if self.tool == Tool::Step { Tool::None } else { Tool::Step },
             Btn::Blur => self.tool = if self.tool == Tool::Blur { Tool::None } else { Tool::Blur },
@@ -1368,10 +1474,21 @@ impl Overlay {
             Btn::Pin => return Action::Pin,
             Btn::Record => return Action::Record,
             Btn::Gif => return Action::Gif,
-            Btn::Palette => self.palette = !self.palette,
+            Btn::Palette => {
+                self.palette = !self.palette;
+                self.shapes = false;
+            }
             Btn::Close => return Action::Close,
         }
         Action::None
+    }
+
+    /// Where a drag that began at (ax, ay) has reached: the mouse, kept inside the selection.
+    fn drag_end(&self, ax: i32, ay: i32) -> (i32, i32) {
+        match self.sel {
+            Some(s) => (self.mouse.0.clamp(s.l, s.r), self.mouse.1.clamp(s.t, s.b)),
+            None => (ax, ay),
+        }
     }
 
     /// The monitor the selection is on, in overlay coordinates: the one that holds most of
@@ -1554,7 +1671,7 @@ impl Overlay {
             vec![&[Btn::Copy], &[Btn::Close]]
         } else {
             vec![
-                &[Btn::Arrow, Btn::Rect, Btn::Text, Btn::Step, Btn::Blur],
+                &[Btn::Arrow, Btn::Rect, Btn::Shapes, Btn::Text, Btn::Step, Btn::Blur],
                 &[Btn::Color(0), Btn::Color(1), Btn::Color(2), Btn::Color(3), Btn::Color(4), Btn::Palette],
                 &[Btn::Slider],
                 &[Btn::Undo],
@@ -1575,6 +1692,7 @@ impl Overlay {
             for b in g.iter() {
                 let w = match b {
                     Btn::Color(_) | Btn::Palette => cw,
+                    Btn::Shapes => self.px(14.0),
                     Btn::Slider => self.px(116.0),
                     _ => bs,
                 };
@@ -1722,6 +1840,9 @@ impl Overlay {
             add(r, self.px(50.0));
         }
         if let Some((r, _)) = self.palette_layout() {
+            add(r, self.px(50.0));
+        }
+        if let Some((r, _)) = self.shapes_layout() {
             add(r, self.px(50.0));
         }
         e
@@ -1947,7 +2068,14 @@ impl Overlay {
             if let Some(b) = &self.cur_blur {
                 let (l, t, r, bt) = (b.l as f32, b.t as f32, b.r as f32, b.b as f32);
                 if self.tool == Tool::Rect {
-                    draw_mark(&mut pm, &Mark::Rect { l, t, r, b: bt, color: self.color, width: self.width * sc }, 0.0, 0.0);
+                    let m = match self.drag {
+                        Drag::Blur { ax, ay } => {
+                            let (ex, ey) = self.drag_end(ax, ay);
+                            self.shape_mark(ax as f32, ay as f32, ex as f32, ey as f32)
+                        }
+                        _ => self.shape_mark(l, t, r, bt),
+                    };
+                    draw_mark(&mut pm, &m, 0.0, 0.0);
                 } else {
                     glass::blur_rect(&mut pm, l, t, r - l, bt - t);
                     stroke_rrect(&mut pm, l, t, r - l, bt - t, 0.01, 1.0, 0xffffff, 150);
@@ -2073,7 +2201,8 @@ impl Overlay {
                         Btn::Blur => draw_icon(&mut pm, Icon::Blur, cx, cy, isz, fg),
                         Btn::Step => draw_icon(&mut pm, Icon::Step, cx, cy, isz, fg),
                         Btn::Scroll => draw_icon(&mut pm, Icon::Scroll, cx, cy, isz, fg),
-                        Btn::Rect => draw_icon(&mut pm, Icon::Rect, cx, cy, isz, fg),
+                        Btn::Rect => draw_icon(&mut pm, shape_icon(self.shape), cx, cy, isz, fg),
+                        Btn::Shapes => draw_icon(&mut pm, Icon::Chevron, cx, cy, 13.0 * sc * g, if self.shapes { ink() } else { muted() }),
                         Btn::Text => draw_icon(&mut pm, Icon::Text, cx, cy, isz, fg),
                         Btn::Undo => {
                             let c = if self.marks.is_empty() { dimmed() } else { ink() };
@@ -2161,6 +2290,32 @@ impl Overlay {
                     };
                     let (lx, ly) = self.pill(&mut pm, &txt, tx, ty);
                     labels.push((txt, lx, ly, Font::Small, ink()));
+                }
+            }
+            if let Some((r, cells)) = self.shapes_layout() {
+                let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
+                glass::panel(&mut pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 10.0 * sc, sc, 160);
+                let g = (2.0 * sc).round();
+                for (i, cr) in &cells {
+                    let (x, y, cw_, ch_) = (cr.l as f32 + g, cr.t as f32 + g, cr.w() as f32 - 2.0 * g, cr.h() as f32 - 2.0 * g);
+                    if *i == self.shape {
+                        fill_rrect(&mut pm, x, y, cw_, ch_, 7.0 * sc, ACCENT, 64);
+                        stroke_rrect(&mut pm, x, y, cw_, ch_, 7.0 * sc, 1.0, 0x97c0ff, 90);
+                    } else if cr.has(self.mouse.0, self.mouse.1) {
+                        fill_rrect(&mut pm, x, y, cw_, ch_, 7.0 * sc, layer(), la(24));
+                    }
+                    let (cx, cy) = ((cr.l + cr.r) as f32 / 2.0, (cr.t + cr.b) as f32 / 2.0);
+                    // (the highlighter and the filled box show their colour, as they draw)
+                    if *i == 3 {
+                        // (a stroke of the highlighter under the pen)
+                        fill_rect(&mut pm, cx - 9.0 * sc, cy + 5.0 * sc, 18.0 * sc, 4.0 * sc, self.color, 150);
+                    } else if *i == 4 {
+                        fill_rrect(&mut pm, cx - 7.0 * sc, cy - 5.0 * sc, 14.0 * sc, 10.0 * sc, 2.0 * sc, self.color, 255);
+                    }
+                    if *i != 4 {
+                        let up = if *i == 3 { 2.0 * sc } else { 0.0 };
+                        draw_icon(&mut pm, shape_icon(*i), cx, cy - up, 17.0 * sc, ink());
+                    }
                 }
             }
             if let Some((r, swatches)) = self.palette_layout() {
