@@ -969,6 +969,20 @@ fn tests(args: &[String]) {
                 log(&format!("icon test: a click 2 points from the spot closed it: {same}; one 40 points away: {far}"));
             });
         }
+        // `SKYSHOT_LOUPE_TEST=x,y` (overlay pixels, with `SKYSHOT_COLOR_OUT=file`): the overlay
+        // opens, the pointer goes there (the magnifier shows), a picture of the screen is
+        // taken from outside meanwhile, then C copies the colour into the file.
+        if let Some(at) = test_env("SKYSHOT_LOUPE_TEST") {
+            let xy: Vec<i32> = at.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            if let [x, y] = xy[..] {
+                later(1.0, move || {
+                    overlay::open(false);
+                    overlay::test_loupe(x, y);
+                    log(&format!("loupe test: pointer at {x}, {y}; the pixel there is #{:06X}", overlay::test_colour_at(x, y).unwrap_or(0)));
+                });
+                later(4.0, || log(&format!("loupe test: C asked to copy the colour: {}; overlay open {}", overlay::test_copy_colour(), overlay::is_open())));
+            }
+        }
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {
             later(1.0, pin::test_drive);

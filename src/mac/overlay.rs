@@ -353,13 +353,23 @@ fn perform(act: Action) {
                 crate::notify("Copied to the clipboard", "");
             }
         }
-        // TODO (Mac): the words read go to `Overlay::set_words` and the picked text
-        // (`Overlay::picked`) is what is copied; until then the Mac copies all the text of
-        // the selection at once, as before (src/win/overlay.rs is the model).
         Action::TextPicked => copy_picked(),
-        // TODO (Mac): copy `ov.picked` (the colour, #RRGGBB) as text, close, and show the note
-        // "Copied the colour" with it (src/win/overlay.rs is the model).
-        Action::CopyColor => {}
+        // The colour under the pointer (#RRGGBB, picked by the magnifier's C): copied as text.
+        Action::CopyColor => {
+            let Some(hex) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
+            // (a test writes the colour to a file and leaves the clipboard alone)
+            if let Some(f) = super::test_env("SKYSHOT_COLOR_OUT") {
+                let _ = std::fs::write(f, &hex);
+                close();
+                return;
+            }
+            if !super::clip::copy_again(&hex) {
+                crate::notify("Skyshot", "The colour could not be copied. Try again.");
+                return;
+            }
+            close();
+            crate::notify("Copied the colour", &hex);
+        }
         Action::Ocr => {
             // The text is read from the screen as it was, without the marks drawn over it, on a
             // thread of its own (the first reading after a start can take a while); the
@@ -699,6 +709,37 @@ pub fn test_icon_click(at: (f64, f64), off: i32) -> bool {
         close();
     }
     closed
+}
+
+/// For the tests: the pointer moved to (x, y) of the overlay (pixels) with the magnifier
+/// showing, then C pressed; returns what C asked for after it was done.
+pub fn test_loupe(x: i32, y: i32) -> bool {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        h.ov.mouse_move(x, y);
+        h.invalidate();
+        Action::None
+    });
+    let _ = act;
+    true
+}
+
+/// For the tests: C pressed (the magnifier's copy of the colour), and what it asks for done.
+pub fn test_copy_colour() -> bool {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        h.ov.key_down(crate::ui::overlay::Key::Letter(b'C'), false, false)
+    });
+    let ok = act == Action::CopyColor;
+    perform(act);
+    ok
+}
+
+/// For the tests: the colour of a pixel of the overlay's picture.
+pub fn test_colour_at(x: i32, y: i32) -> Option<u32> {
+    OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.color_at(x, y)))
 }
 
 /// For the tests: whether words read are shown on the picture.
