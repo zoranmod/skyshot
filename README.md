@@ -74,7 +74,9 @@ has a **Restart** button.
 Everything below works the same, with these keys instead: Option+Shift+4 captures an area,
 Option+Shift+3 saves the full screen, Option+Shift+5 records video, Option+Shift+V opens the
 clipboard history, and Cmd takes the place of Ctrl. A click on the feather in the menu bar
-captures; a right click opens the panel, where Cmd+, opens Settings.
+captures; a right click opens the panel, where Cmd+, opens Settings. A click in the clipboard
+history pastes when Skyshot is allowed under **Accessibility** (as for scrolling capture);
+without it, a click copies and you paste with Cmd+V.
 
 To remove it, turn off **Start at login** in Settings > General, quit Skyshot and move it from
 Applications to the Bin.
