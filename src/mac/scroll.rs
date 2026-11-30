@@ -97,7 +97,9 @@ pub fn finished(ptr: usize) {
     // (packed as a PNG once, on the capture's own thread: the clipboard and the file share it)
     let png = unsafe { *Box::from_raw(ptr as *mut Vec<u8>) };
     let t0 = std::time::Instant::now();
-    output::copy_png(&png);
+    if output::copy_png(&png) {
+        crate::config::count(crate::config::Counted::Page);
+    }
     super::log(&format!("scroll: {} MB on the clipboard in {:.0} ms", png.len() / 1_000_000, t0.elapsed().as_secs_f64() * 1000.0));
     let Some(path) = output::target(false, "Screenshot", "png", 0) else {
         // (the save dialog was cancelled: the page is still on the clipboard)

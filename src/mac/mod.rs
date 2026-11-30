@@ -92,6 +92,8 @@ pub enum Timer {
     /// The welcome: a slow look at the permissions, and its frames while something moves.
     Welcome,
     WelcomeFrame,
+    /// The overlay's frames while its toolbar glides.
+    OverlayFrame,
 }
 
 define_class!(
@@ -148,6 +150,11 @@ define_class!(
         #[unsafe(method(historyTick:))]
         fn history_tick(&self, _t: Option<&AnyObject>) {
             history::tick();
+        }
+
+        #[unsafe(method(overlayFrame:))]
+        fn overlay_frame(&self, _t: Option<&AnyObject>) {
+            overlay::frame();
         }
 
         #[unsafe(method(welcomeTick:))]
@@ -412,6 +419,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::SettingsFrame => sel!(settingsFrame:),
         Timer::Welcome => sel!(welcomeTick:),
         Timer::WelcomeFrame => sel!(welcomeFrame:),
+        Timer::OverlayFrame => sel!(overlayFrame:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -464,6 +472,7 @@ pub fn full_save() {
     let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
+        config::count(config::Counted::Shot);
         notify("Full screen saved", &path.to_string_lossy());
     } else {
         notify("Skyshot", "The screenshot could not be saved.");

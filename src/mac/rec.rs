@@ -425,7 +425,10 @@ pub fn finished(ok: bool) {
     }
     if ok {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {
-            Some(path) => crate::notify("Recording saved", &path.to_string_lossy()),
+            Some(path) => {
+                crate::config::count(crate::config::Counted::Recording);
+                crate::notify("Recording saved", &path.to_string_lossy())
+            }
             None => crate::notify("Recording discarded", ""),
         }
     } else {
