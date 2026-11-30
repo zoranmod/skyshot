@@ -927,9 +927,24 @@ fn tests(args: &[String]) {
             later(1.0, move || {
                 overlay::open(false);
                 overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
-                if what == "text" {
+                if what == "text" || what == "pick" {
                     overlay::close_for_test();
                     overlay::test_text_drag();
+                    // (once the words are shown: all of them copied, or the first two picked)
+                    fn wait(pick: bool, n: u32) {
+                        if overlay::test_words() > 0 {
+                            log(&format!("ocr test: {} words shown", overlay::test_words()));
+                            // (`SKYSHOT_OCR_HOLD=seconds`: the words stay shown that long first)
+                            let hold = test_env("SKYSHOT_OCR_HOLD").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                            later(hold, move || overlay::test_pick_and_copy(pick));
+                        } else if n < 600 {
+                            later(0.1, move || wait(pick, n + 1));
+                        } else {
+                            log(&format!("ocr test: no words shown; overlay open {}", overlay::is_open()));
+                        }
+                    }
+                    let pick = what == "pick";
+                    later(0.1, move || wait(pick, 0));
                 } else if what == "pin" {
                     overlay::test_pin();
                     log(&format!("ocr test: pinned {}, overlay still open {}", pin::count(), overlay::is_open()));

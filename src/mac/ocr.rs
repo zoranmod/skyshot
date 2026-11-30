@@ -6,34 +6,35 @@ use crate::output::Image;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
-use objc2_foundation::{NSArray, NSRect, NSString};
+use crate::ui::words::{Word, Words};
+use objc2_foundation::{NSArray, NSRange, NSRect, NSString};
 
 #[link(name = "Vision", kind = "framework")]
 extern "C" {}
 
 pub enum Read {
-    /// The lines of text found, top to bottom.
-    Text(String),
+    /// The words found, each with where it stands in the picture (ui/words.rs puts them into
+    /// lines).
+    Words(Vec<Word>),
     /// The picture has no text that could be read.
     Nothing,
     /// The text could not be read (the recognition failed).
     Unavailable,
 }
 
-/// One line found: where it is (Vision's box: from the bottom left, 0 to 1) and its text.
-struct Line {
-    x: f64,
-    y: f64,
-    h: f64,
-    text: String,
-}
+/// How sure Vision has to be of a line for it to count (0 to 1). Below it is what an empty
+/// part of the screen gives: a few strokes taken for letters.
+const SURE: f32 = 0.45;
 
-/// Reads the text in a picture (BGRA, top row first). The languages are found by themselves,
-/// so text with č, ć, ž, š and đ keeps its letters.
+/// Reads the words in a picture (BGRA, top row first), with where each one is, in pixels from
+/// the picture's top-left corner. The languages are found by themselves, so text with č, ć, ž,
+/// š keeps its letters (Vision has no Bosnian or Croatian: small print loses some of them).
+/// A line Vision is unsure of, or one without a letter or a digit, is left out.
 pub fn read(img: Image) -> Read {
     if img.w == 0 || img.h == 0 {
         return Read::Nothing;
     }
+    let (iw, ih) = (img.w as f64, img.h as f64);
     unsafe {
         let Some(cg) = cg_image(&img) else { return Read::Unavailable };
         let none: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionary];
@@ -54,44 +55,66 @@ pub fn read(img: Image) -> Read {
             return Read::Unavailable;
         }
         let results: Option<Retained<NSArray<AnyObject>>> = msg_send![&*req, results];
-        let mut lines = Vec::new();
+        let mut words = Vec::new();
         for obs in results.iter().flat_map(|r| r.iter()) {
             let cands: Retained<NSArray<AnyObject>> = msg_send![&*obs, topCandidates: 1usize];
             let Some(best) = cands.iter().next() else { continue };
+            let sure: f32 = msg_send![&*best, confidence];
             let s: Retained<NSString> = msg_send![&*best, string];
-            let text = s.to_string();
-            if text.trim().is_empty() {
+            let line = s.to_string();
+            if sure < SURE || !line.chars().any(|c| c.is_alphanumeric()) {
                 continue;
             }
-            let b: NSRect = msg_send![&*obs, boundingBox];
-            lines.push(Line { x: b.origin.x, y: b.origin.y + b.size.height, h: b.size.height, text });
+            // Each word of the line with its own box (Vision's boxes: 0 to 1, from the bottom
+            // left; the ranges count UTF-16 units).
+            let line_box: NSRect = msg_send![&*obs, boundingBox];
+            let mut at16 = 0usize;
+            for (start, word) in split_words(&line) {
+                let off16 = line[..start].encode_utf16().count();
+                at16 = at16.max(off16);
+                let len16 = word.encode_utf16().count();
+                let range = NSRange { location: at16, length: len16 };
+                at16 += len16;
+                let rect: Option<Retained<AnyObject>> = msg_send![&*best, boundingBoxForRange: range, error: std::ptr::null_mut::<*mut AnyObject>()];
+                let b: NSRect = match rect {
+                    Some(r) => msg_send![&*r, boundingBox],
+                    None => line_box,
+                };
+                words.push(Word {
+                    x: (b.origin.x * iw) as f32,
+                    y: ((1.0 - b.origin.y - b.size.height) * ih) as f32,
+                    w: (b.size.width * iw) as f32,
+                    h: (b.size.height * ih) as f32,
+                    text: word.to_string(),
+                });
+            }
         }
-        if lines.is_empty() {
-            return Read::Nothing;
+        if words.is_empty() {
+            Read::Nothing
+        } else {
+            Read::Words(words)
         }
-        Read::Text(join(lines))
     }
 }
 
-/// The lines in reading order: top to bottom, and left to right where two sit on one line (they
-/// are joined with a space then).
-fn join(mut lines: Vec<Line>) -> String {
-    lines.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal));
-    let mut rows: Vec<Vec<Line>> = Vec::new();
-    for l in lines {
-        match rows.last_mut() {
-            // (on the same line when its top is within half a line of the row's)
-            Some(row) if (row[0].y - l.y).abs() < row[0].h.min(l.h) * 0.5 => row.push(l),
-            _ => rows.push(vec![l]),
+/// The words of a line (split at white space), with where each begins (in bytes).
+fn split_words(line: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in line.char_indices() {
+        match (c.is_whitespace(), start) {
+            (true, Some(b)) => {
+                out.push((b, &line[b..i]));
+                start = None;
+            }
+            (false, None) => start = Some(i),
+            _ => {}
         }
     }
-    rows.into_iter()
-        .map(|mut row| {
-            row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
-            row.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    if let Some(b) = start {
+        out.push((b, &line[b..]));
+    }
+    out
 }
 
 /// The picture as a Core Graphics image (the caller releases it).
@@ -117,7 +140,7 @@ pub fn selftest(out: &str) {
     let Some(img) = std::env::var("SKYSHOT_OCR_IN").ok().and_then(|p| std::fs::read(p).ok()).and_then(|d| crate::output::decode_png(&d)) else { return };
     let t0 = std::time::Instant::now();
     let text = match read(img) {
-        Read::Text(t) => t,
+        Read::Words(w) => Words::arrange(w).all(),
         Read::Nothing => "(nothing)".into(),
         Read::Unavailable => "(unavailable)".into(),
     };

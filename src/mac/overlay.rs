@@ -356,7 +356,7 @@ fn perform(act: Action) {
         // TODO (Mac): the words read go to `Overlay::set_words` and the picked text
         // (`Overlay::picked`) is what is copied; until then the Mac copies all the text of
         // the selection at once, as before (src/win/overlay.rs is the model).
-        Action::TextPicked => {}
+        Action::TextPicked => copy_picked(),
         Action::Ocr => {
             // The text is read from the screen as it was, without the marks drawn over it, on a
             // thread of its own (the first reading after a start can take a while); the
@@ -456,34 +456,52 @@ fn ocr_wait() {
     };
     READING.store(false, std::sync::atomic::Ordering::SeqCst);
     super::log(&format!("ocr: read: {}", match &read {
-        super::ocr::Read::Text(t) => format!("{} lines", t.lines().count()),
+        super::ocr::Read::Words(w) => format!("{} words", w.len()),
         super::ocr::Read::Nothing => "nothing".into(),
         super::ocr::Read::Unavailable => "unavailable".into(),
     }));
+    if !is_open() {
+        return;
+    }
     match read {
-        super::ocr::Read::Text(t) => {
-            // (a test writes the text to a file and leaves the clipboard alone)
-            if let Some(f) = super::test_env("SKYSHOT_OCR_OUT") {
-                let _ = std::fs::write(f, &t);
-                close();
-                return;
+        // The words found are shown on the picture, to be picked with the mouse; Copy (or
+        // Enter) copies them (`Action::TextPicked`).
+        super::ocr::Read::Words(words) => {
+            let shown = OV.with(|o| {
+                let Ok(mut g) = o.try_borrow_mut() else { return false };
+                let Some(h) = g.as_mut() else { return false };
+                let ok = h.ov.set_words(words);
+                h.invalidate();
+                ok
+            });
+            if !shown {
+                crate::notify("No text found", "Nothing in the selection could be read as text.");
             }
-            if !is_open() {
-                return;
-            }
-            if !super::clip::copy_again(&t) {
-                crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
-                return;
-            }
-            close();
-            // (the note shows how the text begins)
-            let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
-            let more = t.chars().count() > first.chars().count();
-            crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));
         }
         super::ocr::Read::Nothing => crate::notify("No text found", "Nothing in the selection could be read as text."),
         super::ocr::Read::Unavailable => crate::notify("Text cannot be read here", "The text recognition of macOS did not answer. Try again."),
     }
+}
+
+/// Copies the words picked (all of them when none were), closes the overlay and says how the
+/// text begins.
+fn copy_picked() {
+    let Some(t) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
+    // (a test writes the text to a file and leaves the clipboard alone)
+    if let Some(f) = super::test_env("SKYSHOT_OCR_OUT") {
+        let _ = std::fs::write(f, &t);
+        close();
+        return;
+    }
+    // (the picture stays open until the text is on the clipboard)
+    if !super::clip::copy_again(&t) {
+        crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
+        return;
+    }
+    close();
+    let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
+    let more = t.chars().count() > first.chars().count();
+    crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));
 }
 
 /// What is selected, without the marks (the screen as it was), as a picture.
@@ -637,6 +655,38 @@ pub fn test_text_drag() {
         a
     });
     super::log(&format!("ocr test: letting go asked for Ocr: {}", act == Action::Ocr));
+    perform(act);
+}
+
+/// For the tests: whether words read are shown on the picture.
+pub fn test_words() -> usize {
+    OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.words.as_ref().map(|(w, _)| w.list.len())).unwrap_or(0))
+}
+
+/// For the tests: the first two words picked with the mouse (`pick`), then what Enter asks for
+/// done (Copy).
+pub fn test_pick_and_copy(pick: bool) {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        if pick {
+            let at = h.ov.words.as_ref().and_then(|(w, (ox, oy))| {
+                let a = w.list.first()?;
+                let b = w.list.get(1).unwrap_or(a);
+                let mid = |x: &crate::ui::words::Word| (ox + (x.x + x.w / 2.0) as i32, oy + (x.y + x.h / 2.0) as i32);
+                Some((mid(a), mid(b)))
+            });
+            if let Some(((ax, ay), (bx, by))) = at {
+                h.ov.lbutton_down(ax, ay);
+                h.ov.mouse_move(bx, by);
+                let _ = h.ov.lbutton_up(bx, by);
+            }
+        }
+        let a = h.ov.key_down(crate::ui::overlay::Key::Enter, false, false);
+        h.invalidate();
+        a
+    });
+    super::log(&format!("ocr test: Enter asked for TextPicked: {}", act == Action::TextPicked));
     perform(act);
 }
 
