@@ -36,8 +36,11 @@ struct Win {
     cross: f32,
     dir: f32,
     ticking: bool,
-    /// "Try it now" is on: the window is hidden until the capture ends.
+    /// "Try it now" is on: the window is hidden until the capture it opened has been open and
+    /// has ended (or did not open within a few seconds).
     trying: bool,
+    tried_open: bool,
+    try_at: Instant,
     /// Dragging by the header: where the pointer and the window were when it began.
     drag: Option<((f64, f64), NSPoint)>,
 }
@@ -81,8 +84,7 @@ fn probe() {
     }
     std::thread::spawn(|| {
         if let Ok(me) = std::env::current_exe() {
-            if let Ok(out) = std::process::Command::new(me).arg("--access-probe").output() {
-                let t = String::from_utf8_lossy(&out.stdout);
+            if let Some(t) = probe_output(&me) {
                 let mut bits = 0u8;
                 if t.contains("screen") {
                     bits |= 1;
@@ -95,6 +97,28 @@ fn probe() {
         }
         PROBING.store(false, Ordering::SeqCst);
     });
+}
+
+/// Runs the fresh copy and reads what it says; one that does not answer within three seconds
+/// is stopped and counts as no answer.
+fn probe_output(me: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(me).arg("--access-probe").stdout(std::process::Stdio::piped()).spawn().ok()?;
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t0.elapsed().as_secs() < 3 => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out)
 }
 
 /// `skyshot --access-probe`: says what this new process is allowed (for the welcome's
@@ -252,12 +276,15 @@ pub fn open(page: usize) {
         view.pop[i] = if view.access[i] == Access::Needs { 0.0 } else { 1.0 };
     }
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
-    let mut w = Win { surface, bd: None, s: screen.scale as f32, view, last: Instant::now(), shown, old: None, cross: 1.0, dir: 1.0, ticking: false, trying: false, drag: None };
+    let mut w = Win { surface, bd: None, s: screen.scale as f32, view, last: Instant::now(), shown, old: None, cross: 1.0, dir: 1.0, ticking: false, trying: false, tried_open: false, try_at: Instant::now(), drag: None };
     w.take_backdrop();
     w.render();
     w.surface.show(true);
+    let on_access = w.view.current() == Page::Access;
     WIN.with(|c| *c.borrow_mut() = Some(w));
-    probe();
+    if on_access {
+        probe();
+    }
     // (the permissions, and whether a capture "Try it now" opened has ended)
     super::start_timer(super::Timer::Welcome, 1.0);
 }
@@ -294,10 +321,17 @@ pub fn watch() {
         let Some(w) = g.as_mut() else { return Act::None };
         if w.trying {
             let busy = super::overlay::is_open() || super::rec::active() || super::scroll::active();
-            return if busy { Act::None } else { Act::Return };
+            if busy {
+                w.tried_open = true;
+                return Act::None;
+            }
+            // (back only once the capture was really there and is gone, or never came)
+            let back = w.tried_open || w.try_at.elapsed().as_secs_f32() > 5.0;
+            return if back { Act::Return } else { Act::None };
         }
         let a = access_now();
-        if a.iter().any(|x| *x != Access::Granted) {
+        // (a fresh copy is asked only while the permissions step shows)
+        if w.view.current() == Page::Access && a.iter().any(|x| *x != Access::Granted) {
             probe();
         }
         if a != w.view.access || w.view.knobs != knob_targets() {
@@ -360,6 +394,8 @@ fn perform(act: Act) {
                     WIN.with(|c| {
                         if let Some(w) = c.borrow_mut().as_mut() {
                             w.trying = true;
+                            w.tried_open = false;
+                            w.try_at = Instant::now();
                             super::stop_timer(super::Timer::WelcomeFrame);
                             w.ticking = false;
                             unsafe {
@@ -414,9 +450,10 @@ fn restart_here() {
     let Some(me) = super::setup::bundle() else { return };
     let at = pages().iter().position(|p| *p == Page::Access).unwrap_or(0);
     close();
-    super::release_instance_lock();
-    let _ = std::process::Command::new("/usr/bin/open").arg("-n").arg(&me).arg("--args").arg("--welcome").arg(at.to_string()).spawn();
-    super::later(0.3, super::quit);
+    if !super::start_successor(&me, &["--welcome", &at.to_string()]) {
+        // (still this copy: the welcome comes back on the same step)
+        open(at);
+    }
 }
 
 fn set_level(level: isize) {

@@ -318,7 +318,11 @@ fn launch_installed(autostart: bool) {
     if super::test_env("SKYSHOT_INSTALL_DIR").is_some() {
         return;
     }
-    let _ = std::process::Command::new("/usr/bin/open").arg("-n").arg(&app).arg("--args").arg("--after-install").arg(if autostart { "on" } else { "off" }).spawn();
+    let started = std::process::Command::new("/usr/bin/open").arg("-n").arg(&app).arg("--args").arg("--after-install").arg(if autostart { "on" } else { "off" }).status().map(|s| s.success()).unwrap_or(false);
+    if !started {
+        super::log("setup: the installed copy would not start");
+        crate::notify("Skyshot is installed", "It could not be started from here: open it from Applications.");
+    }
 }
 
 /// For the tests: `SKYSHOT_SETUP_TEST=folder` presses the buttons by itself (Install, then

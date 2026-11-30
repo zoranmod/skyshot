@@ -373,7 +373,21 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
             py = y + h - wh;
         }
     }
-    let Some(pill) = Surface::new(Kind::Pill, px, py, ww, wh, k, LEVEL_FLOAT, false, false) else { return };
+    let Some(pill) = Surface::new(Kind::Pill, px, py, ww, wh, k, LEVEL_FLOAT, false, false) else {
+        // (no control to stop it with: the stream stops and its own file goes)
+        if let Ok(mut s) = shared.lock() {
+            s.done = true;
+        }
+        unsafe {
+            let _: () = msg_send![&*stream, stopCaptureWithCompletionHandler: std::ptr::null::<AnyObject>()];
+        }
+        if let Some(f) = &frame {
+            f.close();
+        }
+        let _ = std::fs::remove_file(&path);
+        crate::notify("Skyshot", "The recording could not be started.");
+        return;
+    };
     pill.hide_from_capture();
     let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false };
     rec.render();
@@ -457,7 +471,11 @@ pub fn toggle_pause() {
         }
         if let Ok(mut s) = r.shared.lock() {
             match s.pause_at.take() {
-                Some(since) => s.held += since.elapsed(),
+                Some(since) => {
+                    s.held += since.elapsed();
+                    // (the GIF's next frame waits only as long as the film ran, not the pause)
+                    s.last_gif = None;
+                }
                 None => s.pause_at = Some(Instant::now()),
             }
         }

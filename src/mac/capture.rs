@@ -60,6 +60,10 @@ pub fn screens() -> Vec<Screen> {
 pub fn mouse() -> (f64, f64) {
     unsafe {
         let e = CGEventCreate(std::ptr::null());
+        // (no event could be made: the middle of the main screen, rather than a crash)
+        if e.is_null() {
+            return screens().first().map(|s| (s.x + s.w / 2.0, s.y + s.h / 2.0)).unwrap_or((0.0, 0.0));
+        }
         let p = CGEventGetLocation(e);
         CFRelease(e);
         (p.x, p.y)

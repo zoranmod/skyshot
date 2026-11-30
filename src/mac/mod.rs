@@ -287,6 +287,22 @@ pub fn ask_accessibility() {
     }
 }
 
+/// Starts `app` as the copy that carries on (after an update, or a restart for a permission),
+/// and leaves once macOS has taken the request. If it would not start it, this copy stays,
+/// keeps being the one that runs, and says so: false then.
+pub fn start_successor(app: &std::path::Path, args: &[&str]) -> bool {
+    release_instance_lock();
+    let ok = std::process::Command::new("/usr/bin/open").arg("-n").arg(app).arg("--args").args(args).status().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        later(0.3, quit);
+        return true;
+    }
+    single_instance();
+    log(&format!("could not start {}", app.display()));
+    notify("Skyshot could not start again", "It keeps running as it is. Quit it and open it again by hand.");
+    false
+}
+
 pub fn release_instance_lock() {
     LOCK.with(|l| *l.borrow_mut() = None);
 }
@@ -561,8 +577,17 @@ pub fn set_autostart(on: bool) {
             msg_send![&*s, unregisterAndReturnError: std::ptr::null_mut::<*mut AnyObject>()]
         }
     };
-    if on && !ok {
-        notify("Skyshot", "Starting at login could not be switched on.");
+    if !ok {
+        notify("Skyshot", if on { "Starting at login could not be switched on." } else { "Starting at login could not be switched off." });
+        return;
+    }
+    // (2 is "requires approval": macOS waits for the user in Login Items)
+    let st: isize = unsafe { msg_send![&*s, status] };
+    if on && st == 2 {
+        notify("Allow Skyshot in Login Items", "System Settings > General > Login Items: switch Skyshot on");
+        unsafe {
+            let _: () = msg_send![class!(SMAppService), openSystemSettingsLoginItems];
+        }
     }
 }
 

@@ -93,6 +93,7 @@ pub fn found(ptr: usize) {
     }
     let Found { manual, release } = unsafe { *Box::from_raw(ptr as *mut Found) };
     upd::done(release.is_some());
+    upd::note_found(release.as_ref().map(|r| r.version.as_str()));
     // (an open panel or Settings window shows the answer itself)
     let quiet = super::flyout::is_open() || super::settings::is_open();
     if quiet {
@@ -101,6 +102,14 @@ pub fn found(ptr: usize) {
     }
     super::log(&format!("update: found {:?} (this is {}; asked by hand: {manual})", release.as_ref().map(|r| r.version.as_str()), upd::current()));
     match release {
+        // A copy that cannot be replaced in place (not in an app bundle, or signed without a
+        // signer: an ad hoc build) is not offered a download that would fail at the end.
+        Some(r) if upd::worth_offering(&r.version, manual) && !in_place() => {
+            super::log("update: this copy cannot be updated in place (no bundle, or no signer)");
+            if manual {
+                crate::notify(&format!("Skyshot {} is out", r.version), "This copy cannot update itself: download it from the GitHub page in Settings > About.");
+            }
+        }
         Some(r) if upd::worth_offering(&r.version, manual) => {
             // (not over a capture or a recording: then a little later)
             if super::overlay::is_open() || super::rec::active() || super::scroll::active() {
@@ -269,6 +278,12 @@ fn signer(app: &Path) -> Option<String> {
     (!req.starts_with("cdhash")).then_some(req)
 }
 
+/// Whether this copy can be replaced by a downloaded one: it is an app bundle signed by a
+/// signer (an update must come from the same one).
+fn in_place() -> bool {
+    super::setup::bundle().map(|me| signer(&me).is_some()).unwrap_or(false)
+}
+
 /// The SHA-256 of a file, as 64 hex digits.
 fn sha256(file: &Path) -> Option<String> {
     let out = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(file).output().ok().filter(|o| o.status.success())?;
@@ -403,7 +418,9 @@ fn replace(me: &Path, new: &Path, signer_of_me: &str, version: &str) -> bool {
     }
     // (checked again where it now is: the copy that will run)
     let whole = Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(me).status().map(|s| s.success()).unwrap_or(false);
-    if !whole || signer(me).as_deref() != Some(signer_of_me) {
+    // (and it is still this app, in the version that was offered)
+    let same = plist(me, "CFBundleIdentifier").as_deref() == Some("com.zoranmod.skyshot") && plist(me, "CFBundleShortVersionString").as_deref() == Some(version);
+    if !whole || !same || signer(me).as_deref() != Some(signer_of_me) {
         super::log("update: the copy in place is not whole or not Skyshot's own: put back");
         back();
         return false;
@@ -469,9 +486,7 @@ fn restart() {
         super::later(0.5, super::quit);
         return;
     }
-    super::release_instance_lock();
-    let _ = Command::new("/usr/bin/open").arg("-n").arg(&me).spawn();
-    super::later(0.3, super::quit);
+    super::start_successor(&me, &[]);
 }
 
 /// The timer of the travelling bar.

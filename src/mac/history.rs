@@ -241,8 +241,12 @@ pub fn event(ev: Ev) {
         Act::None => {}
         Act::Close => close(true),
         Act::Copy(text) => {
+            // (the list stays open when the pasteboard would not take it)
+            if !super::clip::copy_again(&text) {
+                crate::notify("Skyshot", "That could not be copied. Try again.");
+                return;
+            }
             close(true);
-            super::clip::copy_again(&text);
             if crate::config::get().toasts {
                 crate::notify("Copied to the clipboard", "");
             }
@@ -292,8 +296,8 @@ pub fn test_drive(dir: std::path::PathBuf) {
         });
         if let Some(Act::Copy(t)) = &act {
             close(true);
-            super::clip::copy_again(&t);
-            super::log(&format!("history test: copied again {t:?}"));
+            let ok = super::clip::copy_again(&t);
+            super::log(&format!("history test: copied again {t:?}: {ok}"));
         }
         if let Some(Act::CopyImage(e)) = act {
             close(true);

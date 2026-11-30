@@ -146,17 +146,21 @@ fn copied(t: &str) {
 
 /// Puts text from the clipboard history back on the pasteboard: as if it was copied here (it
 /// goes to the top of the history and, with sharing on, to the other computers).
-pub fn copy_again(text: &str) {
+/// False when the pasteboard would not take it: then nothing goes to the history or the group.
+pub fn copy_again(text: &str) -> bool {
     let pb = pasteboard();
-    unsafe {
+    let ok: bool = unsafe {
         let _: isize = msg_send![&*pb, clearContents];
         let kind = NSString::from_str("public.utf8-plain-text");
-        let _: bool = msg_send![&*pb, setString: &*NSString::from_str(text), forType: &*kind];
-    }
+        msg_send![&*pb, setString: &*NSString::from_str(text), forType: &*kind]
+    };
     let n = change_count(&pb);
     OURS.with(|o| o.set(n));
     SEEN.with(|s| s.set(n));
-    copied(text);
+    if ok {
+        copied(text);
+    }
+    ok
 }
 
 /// Puts a screenshot from the clipboard history back on the pasteboard, as a PNG; it goes to
