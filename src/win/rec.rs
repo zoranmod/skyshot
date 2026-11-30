@@ -129,7 +129,15 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
             hinst,
             null_mut(),
         );
-        let Some(layer) = Layer::new(ww, wh) else { return };
+        let Some(layer) = Layer::new(ww, wh) else {
+            // (nothing will be recorded: the frame and the control go too)
+            for w in [frame, pill] {
+                if !w.is_null() {
+                    DestroyWindow(w);
+                }
+            }
+            return;
+        };
         if !pill.is_null() {
             SetWindowDisplayAffinity(pill, WDA_EXCLUDEFROMCAPTURE);
         }

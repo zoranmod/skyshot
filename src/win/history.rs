@@ -161,10 +161,14 @@ fn perform(act: Act) {
         Act::None => {}
         Act::Close => close(true),
         Act::Copy(text) => {
-            close(true);
-            super::clip::copy_again(&text);
-            if crate::config::get().toasts {
-                crate::notify("Copied to the clipboard", "");
+            // (the list stays open when the clipboard would not take it: it can be chosen again)
+            if super::clip::copy_again(&text) {
+                close(true);
+                if crate::config::get().toasts {
+                    crate::notify("Copied to the clipboard", "");
+                }
+            } else {
+                crate::notify("Skyshot", "The clipboard is in use by another program. Try again.");
             }
         }
         Act::CopyImage(e) => {

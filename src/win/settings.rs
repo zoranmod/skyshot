@@ -252,7 +252,9 @@ fn perform(act: Act) {
                         config::set_hotkey(i, *h);
                     }
                     config::set_hotkey(3, config::DEFAULT_HISTORY_HOTKEY);
-                    crate::register_hotkeys();
+                    if !crate::register_hotkeys() {
+                        crate::notify("A shortcut is taken", "Another app already uses one of the usual shortcuts. Close it, or choose other keys here.");
+                    }
                 }
                 Item::ShareClip => {
                     config::update(|c| c.share_clip = !c.share_clip);

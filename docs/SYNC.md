@@ -8,6 +8,22 @@ version 2: the announcement's tag covers its port and its Add device mark, and t
 no longer shows the group's id; a connection counts only after a sealed Hello. Screenshots
 (phase 3) are not built.
 
+## What is in the program (1.6)
+
+This comes first because the rest of the document is the design as it was agreed and built in
+phases, and parts of it describe plans that were dropped. What Skyshot sends between the
+computers of a group is exactly this:
+
+- `Hello` (name, version, whether it takes screenshots), `Ping`,
+- `Clip`: copied text, up to 1 MB,
+- `Picture`: a screenshot copied with Skyshot (a PNG), up to 25 MB.
+
+Not built, and not planned: sending saved files, PDFs or recordings; catching up on what was
+copied while a computer was away; images copied in other programs. Where a section below
+speaks of those, it is history. Each kind has its own switch ("Share copied text", "Share
+copied screenshots"); with a switch off, that kind is neither sent nor taken, nor kept in the
+history when it comes.
+
 ## What the owner asked for
 
 - Several computers in any mix (two PCs and a Mac, two Macs and a PC, more), not just a pair.

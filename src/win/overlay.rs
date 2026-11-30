@@ -27,6 +27,8 @@ struct Host {
     ov: Overlay,
     /// The frame timer is on (the toolbar is gliding).
     gliding: bool,
+    /// The first half of a character Windows sends in two (WM_CHAR, UTF-16), waiting for the second.
+    half: u32,
 }
 
 /// The timer that asks for frames while the toolbar glides.
@@ -272,7 +274,7 @@ pub fn open(video: bool) {
         let t_wins = t0.elapsed();
         let mons = monitors(&shot);
         let ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
-        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false };
+        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, half: 0 };
         host.ov.animate = true;
         host.ov.compose(host.frame(), host.ov.bounds());
         let t_compose = t0.elapsed();
@@ -594,7 +596,20 @@ impl Host {
                     (Some(0), self.ov.key_down(k, ctrl, shift))
                 }
                 WM_CHAR => {
-                    self.ov.type_char(wp as u32);
+                    let c = wp as u32;
+                    match c {
+                        0xD800..=0xDBFF => self.half = c,
+                        0xDC00..=0xDFFF => {
+                            if self.half != 0 {
+                                self.ov.type_char(0x10000 + ((self.half - 0xD800) << 10) + (c - 0xDC00));
+                            }
+                            self.half = 0;
+                        }
+                        _ => {
+                            self.half = 0;
+                            self.ov.type_char(c);
+                        }
+                    }
                     (Some(0), Action::None)
                 }
                 WM_TIMER if wp == T_GLIDE => {

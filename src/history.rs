@@ -63,7 +63,11 @@ fn file() -> std::path::PathBuf {
 
 fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     LIST.get_or_init(|| {
-        let l: Vec<Entry> = std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut l: Vec<Entry> = std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        // (the file may have been restored or edited: a picture's name has to be one of this
+        // folder's own, never a path to somewhere else; and no more entries than are kept)
+        l.retain(|e| e.image.is_empty() || own_name(&e.image));
+        l.truncate(MAX_ITEMS);
         Mutex::new(l)
     })
     .lock()
@@ -96,7 +100,12 @@ pub fn thumb(e: &Entry) -> Option<(u32, u32, Vec<u8>)> {
 /// 24 hex digits, then ".png" or "-t.png". Anything else in the folder is not Skyshot's.
 fn own_file(file: &str) -> Option<&str> {
     let stem = file.strip_suffix("-t.png").or_else(|| file.strip_suffix(".png"))?;
-    (stem.len() == 24 && stem.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).then_some(stem)
+    own_name(stem).then_some(stem)
+}
+
+/// Whether this is a picture entry's own kind of name: 24 lowercase hex digits.
+fn own_name(name: &str) -> bool {
+    name.len() == 24 && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Deletes the files of picture entries that are no longer in the list: only files with a
@@ -129,6 +138,8 @@ pub fn add_image(img: &crate::output::Image, png: &[u8], from: Option<&str>) {
     if let Some(i) = l.iter().position(|e| e.image == name) {
         let mut e = l.remove(i);
         e.at = now();
+        // (it says where it came from last: this computer, or the one that sent it now)
+        e.from = from.unwrap_or_default().to_string();
         l.insert(0, e);
     } else {
         let _ = std::fs::create_dir_all(folder());
@@ -186,6 +197,7 @@ pub fn add(text: &str, from: Option<&str>) {
         // (copied again, or the clipboard change that a clip from another computer caused)
         if let Some(f) = from {
             l[0].from = f.to_string();
+            save(&l);
             CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         return;

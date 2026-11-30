@@ -103,7 +103,39 @@ Za Mac sesiju: 12, 20, 24, 26, 27, 32, 33, Mac polovine od 18, 29, 38, 39, i `sy
 kad se zatvori prozor Devices ili ode nazad s pridruživanja. Zajednički kod javi prije nego
 što ga diraš.
 
-Niski (30) i napomene (2): još nisu pregledani.
+Niski (30) i napomene (2), stanje na `macos`:
+
+Popravljeno (Windows i zajednički kod):
+
+- 43 Red ispod "Check for updates" kaže "Version X is available" kad je novija verzija poznata
+  (`update::note_found`; Windows ga zove, Mac još treba).
+- 45 Windows: Reset to defaults javi kad je neka uobičajena prečica zauzeta.
+- 46 Windows: "Try it now" se vraća tek kad je njegovo hvatanje otvoreno pa zatvoreno.
+- 49 Windows: znakovi koje Windows šalje u dvije polovine (emoji) u tekstualnoj oznaci.
+- 51 Windows: tekst iz istorije se javlja kao kopiran samo ako jeste; inače lista ostaje otvorena.
+- 54 Windows: crveni okvir ne ostaje ako se kontrola snimanja ne može napraviti.
+- 55 Stranica kaže da Skyshot traži druge računare samo dok je prozor Devices otvoren.
+- 56 Izgradnja za izdanje pada ako ikona i podaci o verziji ne uđu u program.
+- 57 Build workflow: samo čitanje, bez sačuvanih vjerodajnica, `--locked`, i pokreće testove.
+- 65 Istorija pri učitavanju prihvata samo vlastita imena slika i najviše 25 unosa. Isprobano.
+- 66 Ista slika ili tekst koji stigne ponovo nosi ime računara s kojeg je zadnji put stigao.
+- 67 Primljeni tekst se drži iste granice i nakon čitanja kao tekst.
+- 73 `docs/SYNC.md` na vrhu kaže šta je stvarno u programu.
+
+Nije popravljeno, s razlogom:
+
+- 52 Zid monitora širi od 32.767 piksela: egzotično.
+- 58 Upozorenje za `curve25519-dalek` važi samo za nightly kompajler s AVX-512; izgradnje su na
+  stabilnom. Ostaje zapisano.
+- 61 Putanja u naredbi za čišćenje: putanje su Skyshotove vlastite (Temp i Program Files).
+- 62, 71 Instalater ne prijavljuje svaki neuspjeli sporedni korak; spora instalacija: uz 21.
+- 69 Istorija kopiranog teksta se vodi i bez grupe: to je odluka o funkciji (prekidač "Keep
+  clipboard history"), čeka Zorana.
+- 70 Prenosiva kopija se ažurira instaliranjem: tako je zamišljeno; čeka Zorana ako želi drugačije.
+- 74 Porijeklo objavljenih datoteka: ide zajedno s 04 (potpisivanje).
+
+Za Mac sesiju: 44, 47, 48, 50, 53, 59, 60, 63, 64, 68, 72, i Mac polovine od 43 (pozovi
+`update::note_found`), 45, 46, 51.
 
 ## Gdje smo
 

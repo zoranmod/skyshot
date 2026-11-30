@@ -175,6 +175,7 @@ pub fn found() {
     let Some(Found { manual, release }) = FOUND.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     LOOKING.store(false, Ordering::SeqCst);
     upd::done(release.is_some());
+    upd::note_found(release.as_ref().map(|r| r.version.as_str()));
     // (an open panel shows the answer itself: no note on top of it)
     let quiet = super::flyout::is_open();
     if quiet {

@@ -128,10 +128,12 @@ fn copied(t: &str) {
 
 /// (main thread) Puts an entry of the clipboard history back on the clipboard, as if it was
 /// copied here.
-pub fn copy_again(text: &str) {
-    if set_text(&text.replace("\r\n", "\n").replace('\n', "\r\n"), true) {
+pub fn copy_again(text: &str) -> bool {
+    let ok = set_text(&text.replace("\r\n", "\n").replace('\n', "\r\n"), true);
+    if ok {
         copied(text);
     }
+    ok
 }
 
 /// Another program may hold the clipboard for a moment: a few tries.

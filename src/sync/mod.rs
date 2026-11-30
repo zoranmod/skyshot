@@ -885,7 +885,8 @@ fn received(text: String, from: &Id) {
         return;
     }
     let t = lf(&text);
-    if t.is_empty() {
+    // (bytes that were not text become longer when read as text: the limit is the text's)
+    if t.is_empty() || t.len() > CLIP_MAX {
         return;
     }
     *LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((digest(&t), Instant::now()));
