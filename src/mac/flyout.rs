@@ -18,6 +18,8 @@ struct Flyout {
     bd: Option<Pixmap>,
     scale: f32,
     hover: Option<Item>,
+    /// The panel's timer runs at frames (something on it moves).
+    frames: bool,
     /// The app that was in front, to hand the keyboard back to.
     before: Option<Retained<AnyObject>>,
 }
@@ -63,7 +65,9 @@ pub fn open(x: f64, y: f64) {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, frontmostApplication]
     };
-    let mut f = Flyout { surface, bd, scale: s, hover: None, before };
+    let mut f = Flyout { surface, bd, scale: s, hover: None, frames: false, before };
+    // (its actions arrive one after the other, and the highlight glides from row to row)
+    panel::opened();
     f.render();
     FLY.with(|c| *c.borrow_mut() = Some(f));
     FLY.with(|c| {
@@ -83,6 +87,10 @@ pub fn end_capture() {
 pub fn close() {
     end_capture();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        panel::closed();
+        if !crate::update::checking() {
+            super::stop_timer(super::Timer::Panel);
+        }
         CLOSED.with(|c| c.set(Some(Instant::now())));
         f.surface.close();
         unsafe {
@@ -98,10 +106,19 @@ pub fn refresh() {
     rerender();
 }
 
-/// The turning mark while an update look is under way; stops with the look or the panel.
+/// The turning mark while an update look is under way, and the frames while something on the
+/// panel moves; stops when neither is left, or with the panel.
 pub fn tick() {
-    if !crate::update::checking() || !is_open() {
+    let moving = panel::animating();
+    if !is_open() || (!crate::update::checking() && !moving) {
         super::stop_timer(super::Timer::Panel);
+        FLY.with(|c| {
+            if let Ok(mut g) = c.try_borrow_mut() {
+                if let Some(f) = g.as_mut() {
+                    f.frames = false;
+                }
+            }
+        });
     }
     rerender();
 }
@@ -276,8 +293,15 @@ impl Flyout {
 
     fn render(&mut self) {
         let (lw, lh) = (self.surface.w, self.surface.h);
+        let t0 = Instant::now();
         panel::render(&mut self.surface.buf, lw, lh, self.scale, self.hover, self.bd.as_ref());
         self.surface.invalidate(None);
+        DRAWN.with(|d| d.set(d.get() + 1));
+        SPENT.with(|d| d.set(d.get() + t0.elapsed().as_secs_f64()));
+        if panel::animating() && !self.frames {
+            super::start_timer(super::Timer::Panel, 0.015);
+            self.frames = true;
+        }
     }
 }
 
@@ -297,4 +321,42 @@ pub fn carbon_mods(k: &KeyEv) -> u32 {
         m |= 0x1000;
     }
     m
+}
+
+thread_local! {
+    /// How many times the panel was drawn (for the tests).
+    static DRAWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How long the drawing took in all (seconds, for the tests).
+    static SPENT: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// For the tests (`SKYSHOT_PANEL_TEST=folder`): opens the panel and says in the log whether it
+/// moves and how often it was drawn while it did; saves it a moment after opening
+/// (`opening.png`) and once still (`open.png`), then closes it.
+pub fn test_motion(dir: std::path::PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    let save = |dir: &std::path::Path, name: &str| {
+        FLY.with(|c| {
+            if let Some(f) = c.borrow().as_ref() {
+                let img = crate::output::Image { w: f.surface.w as u32, h: f.surface.h as u32, px: f.surface.buf.clone() };
+                let _ = std::fs::write(dir.join(name), crate::output::encode_png(&img).unwrap_or_default());
+            }
+        });
+    };
+    DRAWN.with(|d| d.set(0));
+    SPENT.with(|d| d.set(0.0));
+    let at = capture::mouse();
+    open(at.0.max(400.0), 30.0);
+    super::log(&format!("panel test: open {}, moving {}", is_open(), panel::animating()));
+    let d = dir.clone();
+    super::later(0.08, move || save(&d, "opening.png"));
+    let d = dir.clone();
+    super::later(1.5, move || {
+        let frames = FLY.with(|c| c.borrow().as_ref().map(|f| f.frames).unwrap_or(false));
+        let n = DRAWN.with(|d| d.get());
+        super::log(&format!("panel test: after 1.5 s moving {}, frame timer on {frames}, drawn {n} times, {:.1} ms a time", panel::animating(), SPENT.with(|d| d.get()) * 1000.0 / n.max(1) as f64));
+        save(&d, "open.png");
+        close();
+        super::log(&format!("panel test: closed, open {}", is_open()));
+    });
 }

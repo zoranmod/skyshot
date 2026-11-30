@@ -983,6 +983,10 @@ fn tests(args: &[String]) {
                 later(4.0, || log(&format!("loupe test: C asked to copy the colour: {}; overlay open {}", overlay::test_copy_colour(), overlay::is_open())));
             }
         }
+        // `SKYSHOT_PANEL_TEST=folder`: the panel opened and its motion watched (flyout.rs).
+        if let Some(dir) = test_env("SKYSHOT_PANEL_TEST") {
+            later(1.0, move || flyout::test_motion(std::path::PathBuf::from(dir)));
+        }
         // `SKYSHOT_TOOLS_TEST=folder`: every tool and variant picked and used (see
         // overlay::test_tools), then the overlay closed.
         if let Some(dir) = test_env("SKYSHOT_TOOLS_TEST") {
