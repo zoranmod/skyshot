@@ -13,8 +13,8 @@ za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj 
   zakačen prozor (ostaje iznad svega, providan dok miš nije na njemu), lijevi klik lijepi a
   desni samo kopira, znak "Pasted/Copied" na redu, zakačene stavke (ne ispadaju, preživljavaju
   Clear all, usklađuju se između računara). Meni na desktopu se NE radi (Zoranova odluka).
-- Nije isprobano na Windowsu: sam klik koji lijepi i desni klik koji kopira (traže pravi
-  clipboard i tastaturu): Zoran.
+- Zoran je 30. 11. 2026. potvrdio novu istoriju na PC-ju i na Macu (klik koji lijepi, desni
+  klik, zakačen prozor, pribadače) i rekao da se pripremi 1.8.0.
 
 ## Objavljeno: 1.6.0 (30. 11. 2026.)
 
