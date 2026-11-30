@@ -10,6 +10,8 @@ pub mod flyout;
 pub mod overlay;
 pub mod rec;
 pub mod scroll;
+pub mod ocr;
+pub mod pin;
 pub mod secret;
 pub mod settings;
 pub mod welcome;
@@ -411,6 +413,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::History => history::event(ev),
         Kind::Settings => settings::event(ev),
         Kind::Welcome => welcome::event(ev),
+        Kind::Pinned(id) => pin::event(id, ev),
     }
 }
 
@@ -520,6 +523,7 @@ fn hotkey(id: u32) {
     flyout::close();
     match id {
         4 => history::toggle(),
+        5 => overlay::open_text(),
         1 => overlay::open(false),
         3 => overlay::open(true),
         2 if !overlay::is_open() => full_save(),
@@ -538,7 +542,7 @@ extern "C" fn hotkey_handler(_next: Ref, event: Ref, _user: *mut c_void) -> i32 
     0
 }
 
-/// (Re)registers the four global shortcuts from the settings. False when one is taken.
+/// (Re)registers the global shortcuts from the settings. False when one is taken.
 pub fn register_hotkeys() -> bool {
     unregister_hotkeys();
     let mut ok = true;
@@ -914,6 +918,48 @@ fn tests(args: &[String]) {
                 welcome::test_click(WItem::Close);
                 log(&format!("welcome test: closed: {}", !welcome::is_open()));
             });
+        }
+        // `SKYSHOT_OCR_TEST=1` (with `SKYSHOT_OCR_OUT=file`): the overlay opens, the middle of
+        // the screen is selected, its text is read into the file; then the same selection is
+        // pinned and the pinned picture closed.
+        // (`SKYSHOT_OCR_TEST=pin`: the selection is pinned instead)
+        if let Some(what) = test_env("SKYSHOT_OCR_TEST") {
+            later(1.0, move || {
+                overlay::open(false);
+                overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
+                if what == "empty" {
+                    overlay::test_nothing_read();
+                    log(&format!("ocr test: nothing read; overlay open {}", overlay::is_open()));
+                } else if what == "text" || what == "pick" {
+                    overlay::close_for_test();
+                    overlay::test_text_drag();
+                    // (once the words are shown: all of them copied, or the first two picked)
+                    fn wait(pick: bool, n: u32) {
+                        if overlay::test_words() > 0 {
+                            log(&format!("ocr test: {} words shown", overlay::test_words()));
+                            // (`SKYSHOT_OCR_HOLD=seconds`: the words stay shown that long first)
+                            let hold = test_env("SKYSHOT_OCR_HOLD").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                            later(hold, move || overlay::test_pick_and_copy(pick));
+                        } else if n < 600 {
+                            later(0.1, move || wait(pick, n + 1));
+                        } else {
+                            log(&format!("ocr test: no words shown; overlay open {}", overlay::is_open()));
+                        }
+                    }
+                    let pick = what == "pick";
+                    later(0.1, move || wait(pick, 0));
+                } else if what == "pin" {
+                    overlay::test_pin();
+                    log(&format!("ocr test: pinned {}, overlay still open {}", pin::count(), overlay::is_open()));
+                } else {
+                    overlay::test_ocr();
+                    log("ocr test: reading");
+                }
+            });
+        }
+        // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
+        if test_env("SKYSHOT_PIN_TEST").is_some() {
+            later(1.0, pin::test_drive);
         }
         // `SKYSHOT_SETTINGS_TEST=1`: opens the panel, its Settings button, goes to Capture,
         // turns the guide lines over, and closes (pictures are taken from outside).

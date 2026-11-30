@@ -53,6 +53,8 @@ pub struct Config {
     /// The shortcut that opens the clipboard history (apart from the three above, so that
     /// settings written before it existed still read).
     pub history_hotkey: Hotkey,
+    /// The shortcut of "Copy text" (the text in an area of the screen, to the clipboard).
+    pub text_hotkey: Hotkey,
     /// The look: 0 dark, 1 light, 2 OLED.
     pub theme: u8,
     /// The side of the selection the toolbar was last put on by hand: 0 its own choice, 1 below,
@@ -120,16 +122,27 @@ pub const DEFAULT_HISTORY_HOTKEY: Hotkey = Hotkey { mods: 1 | 8, vk: 0x56 };
 #[cfg(target_os = "macos")]
 pub const DEFAULT_HISTORY_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 9 };
 
-/// All four shortcuts, in the order of the panel's actions: capture area, full screen, record
-/// video, clipboard history.
-pub fn hotkeys() -> [Hotkey; 4] {
+/// "Copy text": Ctrl+Shift+Print Screen on Windows (beside the three Print Screen shortcuts),
+/// Option+Shift+T on a Mac.
+#[cfg(windows)]
+pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 2 | 4, vk: 0x2C };
+#[cfg(target_os = "macos")]
+pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 17 };
+
+/// All five shortcuts, in the order of the panel's actions: capture area, full screen, record
+/// video, clipboard history, copy text.
+pub fn hotkeys() -> [Hotkey; 5] {
     let c = get();
-    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey]
+    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey, c.text_hotkey]
 }
 
 /// Sets the shortcut of the panel's action `i` (as `hotkeys` counts them).
 pub fn set_hotkey(i: usize, h: Hotkey) {
-    update(|c| if i < 3 { c.hotkeys[i] = h } else { c.history_hotkey = h });
+    update(|c| match i {
+        0..=2 => c.hotkeys[i] = h,
+        3 => c.history_hotkey = h,
+        _ => c.text_hotkey = h,
+    });
 }
 
 impl Default for Config {
@@ -153,6 +166,7 @@ impl Default for Config {
             update_check_ok: false,
             hotkeys: DEFAULT_HOTKEYS,
             history_hotkey: DEFAULT_HISTORY_HOTKEY,
+            text_hotkey: DEFAULT_TEXT_HOTKEY,
             theme: 0,
             bar_side: 0,
             stats: Stats::default(),

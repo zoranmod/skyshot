@@ -8,7 +8,9 @@ pub mod files;
 pub mod history;
 pub mod flyout;
 pub mod layer;
+pub mod ocr;
 pub mod overlay;
+pub mod pin;
 pub mod rec;
 pub mod scroll;
 pub mod secret;
@@ -63,7 +65,7 @@ pub fn scale_at(x: i32, y: i32) -> f32 {
     }
 }
 
-/// (Re)registers the four global shortcuts from the settings. False when one is taken.
+/// (Re)registers the global shortcuts from the settings. False when one is taken.
 pub fn register_hotkeys() -> bool {
     unsafe {
         let hwnd = tray_hwnd();
@@ -78,7 +80,7 @@ pub fn register_hotkeys() -> bool {
 
 pub fn unregister_hotkeys() {
     unsafe {
-        for id in 1..=4 {
+        for id in 1..=5 {
             UnregisterHotKey(tray_hwnd(), id);
         }
     }
@@ -339,6 +341,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             flyout::close();
             match wp as i32 {
                 4 => open_history(),
+                5 => overlay::open_text(),
                 HK_REGION => overlay::open(false),
                 HK_VIDEO => overlay::open(true),
                 HK_FULL
@@ -403,9 +406,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             update::timer(wp);
             0
         }
-        // One-shot mode: quit when the overlay, a recording and the last note are all gone.
+        // One-shot mode: quit when the overlay, a recording, the last note and the pinned
+        // pictures are all gone.
         WM_TIMER if wp == 99 => {
-            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() && !update::busy() {
+            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() && !update::busy() && pin::count() == 0 {
                 PostQuitMessage(0);
             }
             0
@@ -548,11 +552,43 @@ pub fn run() {
             flyout::selftest(&args[2]);
             return;
         }
+        // `--selftest-ocr picture.png text.txt`: the text read from a picture, into a file
+        // (the clipboard is not touched). `--selftest-pin picture.png out.png`: the picture as
+        // it looks pinned, with the pointer on it.
+        if args.len() == 4 && args[1] == "--selftest-ocr" {
+            let out = match std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)).map(ocr::read) {
+                Some(ocr::Read::Words(w)) => crate::ui::words::Words::arrange(w).all(),
+                Some(ocr::Read::Nothing) => "(nothing)".into(),
+                Some(ocr::Read::Unavailable) => "(unavailable)".into(),
+                None => "(no picture)".into(),
+            };
+            let _ = std::fs::write(&args[3], out);
+            return;
+        }
+        if args.len() == 4 && args[1] == "--selftest-pin" {
+            pin::selftest(&args[2], &args[3]);
+            return;
+        }
+        // `--pin picture.png` (test mode): the picture pinned on the screen, until it is closed.
+        if args.len() == 3 && args[1] == "--pin" && test_mode() {
+            let Some(img) = std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)) else { return };
+            if !pin::open(img, 240, 180) {
+                return;
+            }
+            let mut msg: MSG = zeroed();
+            while pin::count() > 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return;
+        }
 
         // `skyshot --shot`: one capture and exit, without the tray icon or hotkeys.
         // `skyshot --check-update`: one look for a newer version, by hand, and exit (for tests).
         let checking = args.len() == 2 && args[1] == "--check-update";
-        let oneshot = checking || (args.len() == 2 && args[1] == "--shot");
+        // `skyshot --shot-text`: as --shot, opened to copy text.
+        let text_shot = args.len() == 2 && args[1] == "--shot-text";
+        let oneshot = checking || text_shot || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
 
         if !oneshot {
@@ -583,7 +619,11 @@ pub fn run() {
             update::check(true);
             SetTimer(hwnd, 99, 200, None);
         } else if oneshot {
-            overlay::open(false);
+            if text_shot {
+                overlay::open_text();
+            } else {
+                overlay::open(false);
+            }
             if !overlay::is_open() {
                 return;
             }

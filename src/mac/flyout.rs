@@ -171,6 +171,7 @@ pub fn click(item: Item) {
             super::later(0.17, move || match i {
                 0 => super::overlay::open(false),
                 1 => crate::full_save(),
+                4 => super::overlay::open_text(),
                 _ => super::overlay::open(true),
             });
         }

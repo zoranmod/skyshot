@@ -1,0 +1,151 @@
+//! Reading the text in a picture, with the text recognition that comes with Windows
+//! (Windows.Media.Ocr). Nothing leaves the computer. It reads in the languages Windows has
+//! recognition for: a language of the user's profile other than English first (its reader
+//! knows the English letters too, and its own besides), then any other reader of Latin script
+//! that was installed, then the profile's own choice.
+
+use crate::output::Image;
+use crate::ui::words::Word;
+use windows::Globalization::Language;
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+use windows::Media::Ocr::OcrEngine;
+use windows::Storage::Streams::DataWriter;
+use windows::System::UserProfile::GlobalizationPreferences;
+
+pub enum Read {
+    /// The words found, each with where it stands in the picture (ui/words.rs puts them into
+    /// lines).
+    Words(Vec<Word>),
+    /// The picture has no text that could be read.
+    Nothing,
+    /// Windows has no text recognition for any of the user's languages, or it failed.
+    Unavailable,
+}
+
+/// A border put around the picture before it is read, in its own pixels.
+const PAD: usize = 12;
+
+/// (any thread; waits for the result) Reads the text in the picture.
+pub fn read(img: Image) -> Read {
+    // (a test keeps the picture that was read)
+    if let Some(f) = crate::test_env("SKYSHOT_OCR_DUMP") {
+        if let Some(d) = crate::output::encode_png(&img) {
+            let _ = std::fs::write(f, d);
+        }
+    }
+    // On a thread of its own: the recognition is waited for, and the thread of the windows
+    // must not wait on Windows' own machinery.
+    std::thread::spawn(move || recognise(&img).unwrap_or(Read::Unavailable)).join().unwrap_or(Read::Unavailable)
+}
+
+/// The reader to use (see the top of this file).
+fn engine() -> windows::core::Result<OcrEngine> {
+    let english = |l: &Language| l.LanguageTag().map(|t| t.to_string().to_lowercase().starts_with("en")).unwrap_or(true);
+    if let Ok(tags) = GlobalizationPreferences::Languages() {
+        for tag in tags {
+            let Ok(l) = Language::CreateLanguage(&tag) else { continue };
+            if !english(&l) && OcrEngine::IsLanguageSupported(&l).unwrap_or(false) {
+                if let Ok(e) = OcrEngine::TryCreateFromLanguage(&l) {
+                    return Ok(e);
+                }
+            }
+        }
+    }
+    if let Ok(have) = OcrEngine::AvailableRecognizerLanguages() {
+        for l in have {
+            if !english(&l) && l.Script().map(|s| s == "Latn").unwrap_or(false) {
+                if let Ok(e) = OcrEngine::TryCreateFromLanguage(&l) {
+                    return Ok(e);
+                }
+            }
+        }
+    }
+    OcrEngine::TryCreateFromUserProfileLanguages()
+}
+
+fn recognise(img: &Image) -> windows::core::Result<Read> {
+    let engine = engine()?;
+    if crate::test_env("SKYSHOT_OCR_LANGS").is_some() {
+        let have: Vec<String> = OcrEngine::AvailableRecognizerLanguages()?.into_iter().filter_map(|l| l.LanguageTag().ok()).map(|t| t.to_string()).collect();
+        let used = engine.RecognizerLanguage().and_then(|l| l.LanguageTag()).map(|t| t.to_string()).unwrap_or_default();
+        let text = format!("used {}; available {}", used, have.join(", "));
+        return Ok(Read::Words(vec![Word { x: 0.0, y: 0.0, w: 1.0, h: 1.0, text }]));
+    }
+    let max = OcrEngine::MaxImageDimension()?.max(1) as usize;
+    // Letters that touch the edge of the picture are misread: the picture gets a border, each
+    // side continued outwards.
+    let padded = pad(img, PAD);
+    // Small print reads far better enlarged (text on a screen is small for a reader made for
+    // scans); a picture too large for the reader is made smaller instead. `k` is how many
+    // pixels of what is read there are to one of the picture.
+    let (pw, ph) = (padded.w as usize, padded.h as usize);
+    let times = crate::test_env("SKYSHOT_OCR_TIMES").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 4);
+    let (given, k) = if times > 1 && pw.max(ph) * times <= max && pw * ph * times * times <= 40_000_000 {
+        (enlarge(&padded, times), times as f32)
+    } else if pw.max(ph) > max {
+        let small = crate::output::shrink(&padded, max as u32, max as u32);
+        let k = small.w as f32 / padded.w as f32;
+        (small, k)
+    } else {
+        (padded, 1.0)
+    };
+    let writer = DataWriter::new()?;
+    writer.WriteBytes(&given.px)?;
+    let buffer = writer.DetachBuffer()?;
+    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&buffer, BitmapPixelFormat::Bgra8, given.w as i32, given.h as i32, BitmapAlphaMode::Ignore)?;
+    let result = engine.RecognizeAsync(&bitmap)?.get()?;
+    let mut words = Vec::new();
+    for line in result.Lines()? {
+        for word in line.Words()? {
+            let r = word.BoundingRect()?;
+            let text = word.Text()?.to_string();
+            if !text.trim().is_empty() {
+                // (back to the picture's own pixels)
+                words.push(Word { x: r.X / k - PAD as f32, y: r.Y / k - PAD as f32, w: r.Width / k, h: r.Height / k, text });
+            }
+        }
+    }
+    Ok(if words.is_empty() { Read::Nothing } else { Read::Words(words) })
+}
+
+/// The picture with `n` more pixels on every side, each the nearest pixel of the picture.
+fn pad(img: &Image, n: usize) -> Image {
+    let (w, h) = (img.w as usize, img.h as usize);
+    let (nw, nh) = (w + 2 * n, h + 2 * n);
+    let mut px = vec![255u8; nw * nh * 4];
+    for y in 0..nh {
+        let sy = y.saturating_sub(n).min(h - 1);
+        for x in 0..nw {
+            let sx = x.saturating_sub(n).min(w - 1);
+            let (o, i) = ((y * nw + x) * 4, (sy * w + sx) * 4);
+            px[o..o + 3].copy_from_slice(&img.px[i..i + 3]);
+        }
+    }
+    Image { w: nw as u32, h: nh as u32, px }
+}
+
+/// The picture at `k` times its size, smoothly (each new pixel between its neighbours).
+fn enlarge(img: &Image, k: usize) -> Image {
+    let (w, h) = (img.w as usize, img.h as usize);
+    let (nw, nh) = (w * k, h * k);
+    let mut px = vec![255u8; nw * nh * 4];
+    for y in 0..nh {
+        // (the centre of the new pixel, in the old picture)
+        let fy = ((y as f32 + 0.5) / k as f32 - 0.5).max(0.0);
+        let (y0, ty) = (fy as usize, fy.fract());
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..nw {
+            let fx = ((x as f32 + 0.5) / k as f32 - 0.5).max(0.0);
+            let (x0, tx) = (fx as usize, fx.fract());
+            let x1 = (x0 + 1).min(w - 1);
+            let o = (y * nw + x) * 4;
+            for c in 0..3 {
+                let p = |xx: usize, yy: usize| img.px[(yy * w + xx) * 4 + c] as f32;
+                let top = p(x0, y0) + (p(x1, y0) - p(x0, y0)) * tx;
+                let bot = p(x0, y1) + (p(x1, y1) - p(x0, y1)) * tx;
+                px[o + c] = (top + (bot - top) * ty).round() as u8;
+            }
+        }
+    }
+    Image { w: nw as u32, h: nh as u32, px }
+}

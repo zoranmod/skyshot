@@ -507,7 +507,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 // A piece of the taskbar (the menu bar on a Mac) with Skyshot's icon, which
                 // pulses once every few seconds.
                 let mac = cfg!(target_os = "macos");
-                let (bx, by, bw_, bh) = ((W - 300.0) / 2.0 + dx, 40.0, 300.0, 44.0);
+                let (bx, by, bw_, bh) = ((W - 300.0) / 2.0 + dx, 22.0, 300.0, 44.0);
                 fill_rrect(&mut pm, u(bx), u(by), bw_ * s, bh * s, 10.0 * s, 0x000000, la(60));
                 stroke_rrect(&mut pm, u(bx), u(by), bw_ * s, bh * s, 10.0 * s, 1.0, layer(), la(22));
                 for i in 0..4 {
@@ -524,23 +524,24 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 fill_circle(&mut pm, u(ix), u(iy), 14.0 * s, ACCENT, 46);
                 draw_logo(&mut pm, u(ix - 10.0), u(iy - 10.0), 20.0 * s);
                 let title = if mac { "Skyshot is in the menu bar" } else { "Skyshot is in the tray" };
-                big.push((title.into(), (W - bw(title, 22.0)) / 2.0 + dx, 102.0, 22.0, ink()));
+                big.push((title.into(), (W - bw(title, 22.0)) / 2.0 + dx, 80.0, 22.0, ink()));
                 let sub = if mac { "Click its icon for the panel and Settings." } else { "Right-click its icon for the panel and Settings." };
-                labels.push((sub.into(), (W - tw(sub, Font::Body)) / 2.0 + dx, 134.0, Font::Body, muted(), 255));
-                let top = 168.0;
-                card(&mut pm, top, ACTS.len() as f32 * 44.0);
+                labels.push((sub.into(), (W - tw(sub, Font::Body)) / 2.0 + dx, 111.0, Font::Body, muted(), 255));
+                // (five rows: a little lower each than the panel's, so that they fit the page)
+                let (top, row) = (142.0, 40.0);
+                card(&mut pm, top, ACTS.len() as f32 * row);
                 for (i, (name, what, icon, tint)) in ACTS.iter().enumerate() {
-                    let y = top + i as f32 * 44.0;
+                    let y = top + i as f32 * row;
                     if i > 0 {
                         line(&mut pm, y);
                     }
-                    fill_rrect(&mut pm, u(P + dx + 12.0), u(y + 8.0), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
-                    draw_icon(&mut pm, *icon, u(P + dx + 26.0), u(y + 22.0), 16.0 * s, *tint);
-                    labels.push(((*name).into(), P + dx + 50.0, y + 5.0, Font::Body, soft(), 255));
-                    labels.push(((*what).into(), P + dx + 50.0, y + 24.0, Font::Small, muted(), 255));
+                    fill_rrect(&mut pm, u(P + dx + 12.0), u(y + 6.0), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
+                    draw_icon(&mut pm, *icon, u(P + dx + 26.0), u(y + 20.0), 16.0 * s, *tint);
+                    labels.push(((*name).into(), P + dx + 50.0, y + 3.0, Font::Body, soft(), 255));
+                    labels.push(((*what).into(), P + dx + 50.0, y + 21.0, Font::Small, muted(), 255));
                     if let Some(k) = keys.get(i) {
                         let kw = tw(k, Font::Small) + 16.0;
-                        let (x, ky) = (P + dx + cw - 12.0 - kw, y + 11.0);
+                        let (x, ky) = (P + dx + cw - 12.0 - kw, y + 9.0);
                         fill_rrect(&mut pm, u(x), u(ky), kw * s, 22.0 * s, 6.0 * s, layer(), la(18));
                         stroke_rrect(&mut pm, u(x), u(ky), kw * s, 22.0 * s, 6.0 * s, 1.0, layer(), la(24));
                         labels.push((k.clone(), x + 8.0, ky + (22.0 - th(Font::Small)) / 2.0, Font::Small, ink(), 255));

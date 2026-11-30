@@ -196,6 +196,13 @@ pub fn selftest(path: &str) {
     }
 }
 
+/// Opens the overlay to copy text: an area is chosen and the text in it is copied.
+pub fn open_text() {
+    crate::ui::overlay::TEXT_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(false);
+    crate::ui::overlay::TEXT_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn open(video: bool) {
     if is_open() || crate::rec::active() || crate::scroll::active() {
         return;
@@ -445,20 +452,88 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
-    let img = OV.with(|o| {
-        o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
-            let s = ov.sel?;
-            output::crop(&ov.shot, s.l, s.t, s.r, s.b, &ov.marks)
+    // The selection as a picture, with its marks or without them, and where it is on the screen.
+    let cut = |marks: bool| {
+        OV.with(|o| {
+            o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
+                let s = ov.sel?;
+                let img = output::crop(&ov.shot, s.l, s.t, s.r, s.b, if marks { &ov.marks } else { &[] })?;
+                Some((img, s.l.max(0) + ov.shot.x, s.t.max(0) + ov.shot.y))
+            })
         })
-    });
-    let Some(img) = img else { return };
+    };
     let notify = config::get().toasts;
+    match act {
+        Action::Ocr => {
+            // The text is read from the screen as it was, without the marks drawn over it; the
+            // words found are shown on the picture, to be picked with the mouse.
+            let Some((img, _, _)) = cut(false) else { return };
+            unsafe {
+                SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
+            }
+            match crate::ocr::read(img) {
+                crate::ocr::Read::Words(words) => {
+                    let shown = OV.with(|o| o.borrow_mut().as_mut().map(|h| h.ov.set_words(words)).unwrap_or(false));
+                    if shown {
+                        unsafe {
+                            InvalidateRect(hwnd, null_mut(), 0);
+                        }
+                    } else {
+                        crate::notify("No text found", "Nothing in the selection could be read as text.");
+                    }
+                }
+                crate::ocr::Read::Nothing => {
+                    crate::notify("No text found", "Nothing in the selection could be read as text.");
+                }
+                crate::ocr::Read::Unavailable => {
+                    crate::notify("Text cannot be read here", "Windows has no text recognition installed for your languages (Settings, Time & language, Language).");
+                }
+            }
+            return;
+        }
+        Action::TextPicked => {
+            let Some(t) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
+            // (a test writes the text to a file and leaves the clipboard alone)
+            if let Some(f) = crate::test_env("SKYSHOT_OCR_OUT") {
+                let _ = std::fs::write(f, &t);
+                close(hwnd);
+                return;
+            }
+            // (the picture stays open until the text is on the clipboard)
+            if !crate::clip::copy_again(&t) {
+                crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
+                return;
+            }
+            close(hwnd);
+            // (the note shows how the text begins)
+            let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
+            let more = t.chars().count() > first.chars().count();
+            crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));
+            return;
+        }
+        Action::Pin => {
+            let Some((img, x, y)) = cut(true) else { return };
+            if crate::pin::count() >= crate::ui::pin::MAX {
+                crate::notify("Skyshot", "That many pictures are pinned already. Close one first.");
+                return;
+            }
+            // (pinned first, then the overlay goes: a picture that could not be pinned is
+            // still open)
+            if !crate::pin::open(img, x, y) {
+                crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
+                return;
+            }
+            close(hwnd);
+            return;
+        }
+        _ => {}
+    }
+    let Some((img, _, _)) = cut(true) else { return };
     match act {
         Action::Copy => {
             // (the picture stays open until it is on the clipboard: a copy that fails loses
             // nothing, and can be tried again)
-            let ok = output::copy_to_clipboard(crate::tray_hwnd(), &img);
-            if !ok {
+            if !copy_out(img) {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
             } else {
                 close(hwnd);
@@ -466,17 +541,6 @@ fn perform(hwnd: HWND, act: Action) {
                 if notify {
                     crate::notify("Copied to the clipboard", "");
                 }
-                // (into the clipboard history too, and to the other computers when sharing is
-                // on: packed on a thread of its own)
-                let share = config::get().share_pictures && crate::sync::active();
-                std::thread::spawn(move || {
-                    if let Some(png) = output::encode_png(&img) {
-                        crate::history::add_image(&img, &png, None);
-                        if share {
-                            crate::sync::send_picture(png);
-                        }
-                    }
-                });
             }
         }
         Action::Save | Action::SavePdf => {
@@ -504,6 +568,24 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
+}
+
+/// Puts a picture on the clipboard; and, when that worked, into the clipboard history and out
+/// to the other computers when sharing is on (packed on a thread of its own).
+pub fn copy_out(img: output::Image) -> bool {
+    if !output::copy_to_clipboard(crate::tray_hwnd(), &img) {
+        return false;
+    }
+    let share = config::get().share_pictures && crate::sync::active();
+    std::thread::spawn(move || {
+        if let Some(png) = output::encode_png(&img) {
+            crate::history::add_image(&img, &png, None);
+            if share {
+                crate::sync::send_picture(png);
+            }
+        }
+    });
+    true
 }
 
 /// The Windows cursor for what the overlay asks for.

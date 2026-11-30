@@ -252,6 +252,7 @@ fn perform(act: Act) {
                         config::set_hotkey(i, *h);
                     }
                     config::set_hotkey(3, config::DEFAULT_HISTORY_HOTKEY);
+                    config::set_hotkey(4, config::DEFAULT_TEXT_HOTKEY);
                     if !crate::register_hotkeys() {
                         crate::notify("A shortcut is taken", "Another app already uses one of the usual shortcuts. Close it, or choose other keys here.");
                     }

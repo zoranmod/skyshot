@@ -217,6 +217,7 @@ pub fn click(item: Item) {
                 match i {
                     0 => overlay::open(false),
                     1 => crate::full_save(),
+                    4 => overlay::open_text(),
                     _ => overlay::open(true),
                 }
             }

@@ -4,17 +4,47 @@ Zajednička lista za Zorana i obje sesije (Mac i Windows). Pisana na bosanskom j
 za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj dio i briše ono
 što je urađeno. Zadnja izmjena: 30. 11. 2026.
 
-## Objavljeno: 1.7.0 (30. 11. 2026.), i šta je na grani poslije
+## U radu poslije 1.8.0 (grana `macos`, nije objavljeno)
 
-- **v1.7.0** je najnovije izdanje (oznaka na 2c7b22b), tri datoteke; stranica ponovo objavljena.
-  Ažuriranje 1.6.0 → 1.7.0 isprobano na Macu do kraja, na Windowsu do instaliranja.
-- Poslije 1.7.0, na `macos` (nije objavljeno): dorada istorije po Zoranovim odlukama od
-  30. 11. 2026. Windows i zajednički kod su gotovi, Mac prozor nije (`ui::history::PINS`):
-  zakačen prozor (ostaje iznad svega, providan dok miš nije na njemu), lijevi klik lijepi a
-  desni samo kopira, znak "Pasted/Copied" na redu, zakačene stavke (ne ispadaju, preživljavaju
-  Clear all, usklađuju se između računara). Meni na desktopu se NE radi (Zoranova odluka).
-- Zoran je 30. 11. 2026. potvrdio novu istoriju na PC-ju i na Macu (klik koji lijepi, desni
-  klik, zakačen prozor, pribadače) i rekao da se pripremi 1.8.0.
+Zoran je 30. 11. 2026. izabrao dvije sljedeće mogućnosti (vidi docs/FEATURES.md):
+
+- **Tekst iz odabira (OCR)**: dugme na traci, Ctrl+T / ⌘T. Windows gotov, Mac nije
+  (`ui::overlay::EXTRAS`). Naša slova (č ć ž š đ) na Windowsu traže da se u Windows doda
+  prepoznavanje teksta za hrvatski ili bosanski; samo s engleskim izlaze bez kvačica.
+- **Copy text u meniju** (Zoran, 30. 11. 2026.): peta stavka panela sa svojom prečicom
+  (Ctrl+Shift+PrtSc; na Macu Option+Shift+T). Povučeš okvir oko teksta, pustiš miš, tekst je u
+  clipboardu, bez trake alata. Windows isproban u probnoj kopiji; Mac napisan s Windows strane,
+  nije isproban. Sljedeći korak ako zatreba: označavanje riječi kao u dokumentu.
+- Na Zoranov PC je 30. 11. 2026. dodat Windowsov bosanski čitač teksta (`dist\add-ocr-bs.cmd`,
+  uz njegovu potvrdu): naša slova se sada čitaju tačno. Na Macu Apple nema hr/bs čitač, pa dio
+  kvačica ispada (Zoran je to vidio); rješenja zasad nema.
+- Zoran je 30. 11. 2026. probao rukom: zakačena slika radi (i kopiranje i čuvanje). OCR ostaje
+  na sva tri mjesta. Tražio je drugačiji tok: prvo okvir, pa se u njemu mišem označi koji tekst
+  se kopira (kao u Wordu), kopira čim pusti miš. Windows i zajednički kod gotovi i isprobani u
+  probnim kopijama; Mac nije (i dalje kopira sve odjednom). Na Macu prazno mjesto kopira smeće
+  umjesto "No text found": Mac sesija popravlja.
+- Čitač na Windowsu griješi poneki znak u sitnom tekstu (j kao l i slično); uvećanja 1x do 4x i
+  obrnute boje su upoređeni, ništa nije pouzdano bolje od 2x. To je granica Windowsovog čitača.
+- **Zakačen screenshot**: dugme na traci, Ctrl+F / ⌘F; slika pluta iznad prozora, točkić je
+  povećava, dupli klik zatvara. Windows gotov, Mac nije.
+- Sljedeću verziju (1.9.0) sesije NE instaliraju na Zoranove računare: kad izađe, Zoran je
+  ažurira iz samog programa (prva prava proba ažuriranja na Windowsu do kraja). Probne
+  izgradnje dok se razvija i dalje nose broj 1.8.0.
+
+## Objavljeno: 1.8.0 (30. 11. 2026.)
+
+- **v1.8.0** je najnovije izdanje (oznaka na 123cafd), tri datoteke; Zoran je potvrdio u oba
+  razgovora. `main` je 0bd414f (1.8.0 i slike stranice iz 14c946d); stranica ponovo objavljena.
+- Šta donosi: istorija sa zakačenim prozorom (iznad svega, providan dok miš nije na njemu),
+  lijevi klik lijepi a desni samo kopira, znak "Pasted/Copied", zakačene stavke (ne ispadaju,
+  preživljavaju Clear all, usklađuju se između računara). Meni na desktopu se NE radi (Zoranova
+  odluka).
+- Nije isprobano: ažuriranje 1.7.0 → 1.8.0 iz samog programa na Windowsu.
+
+## Objavljeno: 1.7.0 (30. 11. 2026.)
+
+- **v1.7.0** (oznaka na 2c7b22b), tri datoteke. Ažuriranje 1.6.0 → 1.7.0 isprobano na Macu do
+  kraja, na Windowsu do instaliranja.
 
 ## Objavljeno: 1.6.0 (30. 11. 2026.)
 
@@ -227,9 +257,7 @@ Redoslijed koji preporučujem (Mac sesija, 29. 11.):
 
 ## Nove mogućnosti (prijedlozi, po vrijednosti)
 
-1. **OCR**: označiš dio ekrana, tekst ide u međuspremnik (oba sistema imaju ugrađeno
-   prepoznavanje teksta).
-2. **Pin**: screenshot pluta iznad prozora dok radiš.
+1. ~~OCR~~ i 2. ~~Pin~~: u radu, vidi vrh ovog dokumenta.
 3. ~~Slike između računara~~: urađeno (kopirani screenshotovi, poseban prekidač). Snimljeni fajlovi i PDF se neće dijeliti (Zoranova odluka, 29. 11.).
 4. **Rezanje videa**: odrezati početak i kraj prije spremanja.
 5. **Automatsko zamućivanje** mailova, brojeva i sličnog teksta jednim klikom.

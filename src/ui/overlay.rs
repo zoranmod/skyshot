@@ -91,6 +91,10 @@ pub enum Btn {
     Save,
     /// Saves as a PDF instead of a PNG.
     Pdf,
+    /// Reads the text in the selection and copies it.
+    Ocr,
+    /// Keeps the selection on the screen, above the windows.
+    Pin,
     Record,
     Gif,
     /// Opens the palette with more colours.
@@ -113,6 +117,8 @@ impl Btn {
             Btn::Copy => "Copy (Ctrl+C)",
             Btn::Save => "Save (Ctrl+S)",
             Btn::Pdf => "Save as PDF (Ctrl+P)",
+            Btn::Ocr => "Copy the text in it (Ctrl+T)",
+            Btn::Pin => "Pin it above the windows (Ctrl+F)",
             Btn::Record => "Record video (Ctrl+R)",
             Btn::Gif => "Record a GIF (Ctrl+G)",
             Btn::Palette => "More colours",
@@ -127,6 +133,8 @@ pub enum Mi {
     Copy,
     Save,
     Pdf,
+    Ocr,
+    Pin,
     Record,
     Gif,
     Scroll,
@@ -135,10 +143,16 @@ pub enum Mi {
     Cancel,
 }
 
-pub const MENU: [(Mi, &str, &str); 9] = [
+/// Whether this system reads text from the selection and pins it above the windows (both do:
+/// src/win/ocr.rs and pin.rs, src/mac/ocr.rs and pin.rs).
+pub const EXTRAS: bool = true;
+
+pub const MENU: [(Mi, &str, &str); 11] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),
     (Mi::Pdf, "Save as PDF", "Ctrl+P"),
+    (Mi::Ocr, "Copy the text", "Ctrl+T"),
+    (Mi::Pin, "Pin above the windows", "Ctrl+F"),
     (Mi::Record, "Record video", "Ctrl+R"),
     (Mi::Gif, "Record GIF", "Ctrl+G"),
     (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
@@ -219,14 +233,43 @@ pub enum Action {
     Save,
     /// Save as a PDF.
     SavePdf,
+    /// Read the text in the selection: the system reads it (without the marks) and gives the
+    /// words to `set_words`; then some of them are picked with the mouse.
+    Ocr,
+    /// The picked text is to be copied (`Overlay::picked`): the system copies it and closes
+    /// the overlay.
+    TextPicked,
+    /// Keep the selection (with its marks) on the screen, above the windows.
+    Pin,
     Record,
     Gif,
     Scroll,
 }
 
+/// The next overlay is opened to copy text ("Copy text" in the panel, or its shortcut): the
+/// system sets this, opens its overlay as for a capture, and clears it again.
+pub static TEXT_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct Overlay {
     pub shot: Shot,
     pub scale: f32,
+    /// Opened to copy text: there is no toolbar, and as soon as an area is chosen (or moved,
+    /// or resized) the text in it is read (`Action::Ocr`).
+    pub text: bool,
+    /// The words read in the selection, and where the selection's picture began when they
+    /// were read. While they are there, the mouse picks words inside the selection: a drag
+    /// from one word to another takes everything between them, as in a document, and a click
+    /// takes one word. What is picked stays picked, to be put right: a drag that starts on its
+    /// first or last word moves that end. The small toolbar's Copy, Enter or Ctrl+C copy it
+    /// (`Action::TextPicked`); with nothing picked they copy all of it.
+    pub words: Option<(crate::ui::words::Words, (i32, i32))>,
+    /// The words picked: where the pick began and where it reaches (in either order).
+    pub pick: Option<(usize, usize)>,
+    /// While the mouse is down on the words: where it went down, whether it has left that
+    /// spot since, and whether it took hold of an end of what was picked already.
+    pick_from: Option<(i32, i32, bool, bool)>,
+    /// The text that was picked.
+    pub picked: String,
     /// Opened to record: the Record button is the main one and Enter starts recording.
     pub video: bool,
     pub sel: Option<R>,
@@ -347,6 +390,11 @@ impl Overlay {
         Overlay {
             shot,
             scale,
+            text: !video && TEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
+            words: None,
+            pick: None,
+            pick_from: None,
+            picked: String::new(),
             video,
             sel,
             drag: Drag::None,
@@ -388,8 +436,82 @@ impl Overlay {
         if self.warned.is_some() && self.bar_hit(x, y).0 != self.warned {
             self.warned = None;
         }
+        // With words read: inside the selection the mouse picks words; anywhere else the
+        // words go, and the click does what it always does (a new area, in the first place).
+        if self.words.is_some() && self.menu.is_none() {
+            if self.bar_hit(x, y).1 {
+                // (the small toolbar: its buttons, and its grip)
+                self.pending = self.down(x, y);
+                self.refresh();
+                return;
+            }
+            if self.sel.map(|s| s.has(x, y)).unwrap_or(false) {
+                let (fx, fy) = self.word_point(x, y);
+                let room = self.px(3.0) as f32;
+                let hit = self.words.as_ref().and_then(|(w, _)| w.at(fx, fy, room));
+                // On the first or the last word of what is picked: that end is taken hold of,
+                // and the other one stays. Anywhere else a new pick begins.
+                let ends = self.pick.map(|(a, b)| (a.min(b), a.max(b)));
+                let held = match (ends, hit) {
+                    (Some((lo, hi)), Some(i)) if i == hi => Some((lo, hi)),
+                    (Some((lo, hi)), Some(i)) if i == lo => Some((hi, lo)),
+                    _ => None,
+                };
+                match held {
+                    Some(p) => self.pick = Some(p),
+                    None => {
+                        let i = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy));
+                        self.pick = i.map(|i| (i, i));
+                    }
+                }
+                self.pick_from = Some((x, y, false, held.is_some()));
+                self.refresh();
+                return;
+            }
+            self.drop_words();
+        }
         self.pending = self.down(x, y);
         self.refresh();
+    }
+
+    /// The words the system read in the selection (in pixels of the selection's picture).
+    /// False when there are none: the overlay stays as it is.
+    pub fn set_words(&mut self, raw: Vec<crate::ui::words::Word>) -> bool {
+        let Some(s) = self.sel else { return false };
+        let words = crate::ui::words::Words::arrange(raw);
+        if words.is_empty() {
+            return false;
+        }
+        self.words = Some((words, (s.l.max(0), s.t.max(0))));
+        self.pick = None;
+        self.pick_from = None;
+        self.tool = Tool::None;
+        self.selected = None;
+        self.refresh();
+        true
+    }
+
+    fn drop_words(&mut self) {
+        self.words = None;
+        self.pick = None;
+        self.pick_from = None;
+    }
+
+    /// A point of the overlay in the coordinates of the words.
+    fn word_point(&self, x: i32, y: i32) -> (f32, f32) {
+        let (ox, oy) = self.words.as_ref().map(|(_, o)| *o).unwrap_or((0, 0));
+        ((x - ox) as f32, (y - oy) as f32)
+    }
+
+    /// What is to be copied: the words picked, or all of them when none is. False when there
+    /// are no words.
+    fn take_picked(&mut self) -> bool {
+        match (&self.words, self.pick) {
+            (Some((w, _)), Some((a, b))) => self.picked = w.text(a, b),
+            (Some((w, _)), None) => self.picked = w.all(),
+            _ => return false,
+        }
+        !self.picked.is_empty()
     }
 
     /// Scrolling capture and recordings take the screen afresh and keep none of the marks: a
@@ -419,6 +541,18 @@ impl Overlay {
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        if let (Some((px, py, moved, held)), Some((a, b0))) = (self.pick_from, self.pick) {
+            // Picking words: up to the word nearest to the mouse (once it has left its spot).
+            let far = moved || (x - px).abs() > self.px(3.0) || (y - py).abs() > self.px(3.0);
+            if far {
+                let (fx, fy) = self.word_point(x, y);
+                let b = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy)).unwrap_or(b0);
+                self.pick = Some((a, b));
+            }
+            self.pick_from = Some((px, py, far, held));
+            self.refresh();
+            return;
+        }
         self.moved(x, y);
         // With no button down, nothing changes until the mouse reaches something new.
         if !matches!(self.drag, Drag::None) || self.palette || self.hover_key() != self.prev_key || self.guides() {
@@ -429,13 +563,30 @@ impl Overlay {
     pub fn lbutton_up(&mut self, x: i32, y: i32) -> Action {
         self.mouse = (x, y);
         self.moved(x, y);
+        if let Some((px, py, moved, held)) = self.pick_from.take() {
+            // The words between the two ends stay picked. A plain click picks the word under
+            // it (on an end of what is picked it changes nothing), and beside every word it
+            // picks nothing.
+            if !moved && !held {
+                let (fx, fy) = self.word_point(px, py);
+                let hit = self.words.as_ref().and_then(|(w, _)| w.at(fx, fy, self.px(3.0) as f32));
+                self.pick = hit.map(|i| (i, i));
+            }
+            self.refresh();
+            return Action::None;
+        }
         let picked = matches!(self.drag, Drag::New { .. });
+        let framed = matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. });
         self.up();
         self.refresh();
         // Opened to record: the recording starts as soon as the area is chosen.
         let mut a = std::mem::replace(&mut self.pending, Action::None);
         if a == Action::None && self.video && picked && self.sel.is_some() {
             a = Action::Record;
+        }
+        // Opened to copy text: the text is read as soon as the area is chosen or changed.
+        if a == Action::None && self.text && framed && self.sel.is_some() {
+            a = Action::Ocr;
         }
         self.gate(a)
     }
@@ -506,6 +657,24 @@ impl Overlay {
             return Action::None;
         }
         let letter = |c: u8| cmd && k == Key::Letter(c);
+        // With words read: Enter and the copy key copy what is picked (all of it when nothing
+        // is); the select-all key picks everything; Esc gives the words up (opened to copy
+        // text, it closes as always).
+        if let Some(n) = self.words.as_ref().map(|(w, _)| w.list.len()) {
+            if k == Key::Enter || letter(b'C') {
+                return if self.take_picked() { Action::TextPicked } else { Action::None };
+            }
+            if letter(b'A') {
+                self.pick = Some((0, n.saturating_sub(1)));
+                self.refresh();
+                return Action::None;
+            }
+            if k == Key::Esc && !self.text && self.menu.is_none() {
+                self.drop_words();
+                self.refresh();
+                return Action::None;
+            }
+        }
         if k == Key::Esc && self.palette {
             self.palette = false;
             self.refresh();
@@ -524,6 +693,8 @@ impl Overlay {
         } else if k == Key::Enter {
             if self.video {
                 Action::Record
+            } else if self.text {
+                Action::Ocr
             } else {
                 Action::Copy
             }
@@ -533,6 +704,10 @@ impl Overlay {
             Action::Save
         } else if letter(b'P') {
             Action::SavePdf
+        } else if letter(b'T') && EXTRAS {
+            Action::Ocr
+        } else if letter(b'F') && EXTRAS {
+            Action::Pin
         } else if letter(b'R') {
             Action::Record
         } else if letter(b'L') {
@@ -757,14 +932,20 @@ impl Overlay {
     }
 
     pub fn menu_enabled(&self, m: Mi) -> bool {
+        if matches!(m, Mi::Ocr | Mi::Pin) && !EXTRAS {
+            return false;
+        }
         matches!(m, Mi::Full | Mi::Cancel) || self.sel.is_some()
     }
 
     pub fn menu_pick(&mut self, m: Mi) -> Action {
+        self.drop_words();
         match m {
             Mi::Copy => return Action::Copy,
             Mi::Save => return Action::Save,
             Mi::Pdf => return Action::SavePdf,
+            Mi::Ocr => return Action::Ocr,
+            Mi::Pin => return Action::Pin,
             Mi::Record => return Action::Record,
             Mi::Gif => return Action::Gif,
             Mi::Scroll => return Action::Scroll,
@@ -787,6 +968,9 @@ impl Overlay {
         if let Some((_, items)) = self.menu_layout() {
             let on = items.iter().any(|(m, r)| r.has(x, y) && self.menu_enabled(*m));
             return if on { Cursor::Hand } else { Cursor::Arrow };
+        }
+        if self.words.is_some() && (self.pick_from.is_some() || self.sel.map(|s| s.has(x, y)).unwrap_or(false)) {
+            return Cursor::IBeam;
         }
         match self.drag {
             Drag::Move { .. } => return Cursor::Move,
@@ -1148,9 +1332,13 @@ impl Overlay {
                 self.marks.pop();
                 self.selected = None;
             }
+            // (with words read, the toolbar's Copy copies the text picked)
+            Btn::Copy if self.words.is_some() => return if self.take_picked() { Action::TextPicked } else { Action::None },
             Btn::Copy => return Action::Copy,
             Btn::Save => return Action::Save,
             Btn::Pdf => return Action::SavePdf,
+            Btn::Ocr => return Action::Ocr,
+            Btn::Pin => return Action::Pin,
             Btn::Record => return Action::Record,
             Btn::Gif => return Action::Gif,
             Btn::Palette => self.palette = !self.palette,
@@ -1317,6 +1505,10 @@ impl Overlay {
     /// Where the toolbar is going (see `layout`, which also glides it there).
     fn layout_target(&self) -> Option<Bar> {
         let sel = self.sel?;
+        // (opened to copy text: nothing to choose until the words are read, so no toolbar)
+        if self.text && self.words.is_none() {
+            return None;
+        }
         if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
         }
@@ -1325,14 +1517,24 @@ impl Overlay {
         let pad = self.px(5.0);
         let sep = self.px(9.0);
         let gap = self.px(10.0);
-        let groups: [&[Btn]; 6] = [
-            &[Btn::Arrow, Btn::Rect, Btn::Text, Btn::Step, Btn::Blur],
-            &[Btn::Color(0), Btn::Color(1), Btn::Color(2), Btn::Color(3), Btn::Color(4), Btn::Palette],
-            &[Btn::Slider],
-            &[Btn::Undo],
-            &[Btn::Copy, Btn::Save, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif],
-            &[Btn::Close],
-        ];
+        let out: &[Btn] = if EXTRAS {
+            &[Btn::Copy, Btn::Save, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif]
+        } else {
+            &[Btn::Copy, Btn::Save, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif]
+        };
+        let groups: Vec<&[Btn]> = if self.words.is_some() {
+            // With words read: only what there is to do with them.
+            vec![&[Btn::Copy], &[Btn::Close]]
+        } else {
+            vec![
+                &[Btn::Arrow, Btn::Rect, Btn::Text, Btn::Step, Btn::Blur],
+                &[Btn::Color(0), Btn::Color(1), Btn::Color(2), Btn::Color(3), Btn::Color(4), Btn::Palette],
+                &[Btn::Slider],
+                &[Btn::Undo],
+                out,
+                &[Btn::Close],
+            ]
+        };
         // Along the bar: every button's offset and length, and the offsets of the separators.
         let mut rel: Vec<(Btn, i32, i32)> = Vec::new();
         let mut seps_rel = Vec::new();
@@ -1402,7 +1604,13 @@ impl Overlay {
     /// The label with the selection's size (and the move sign), and where it sits: above the
     /// top-left corner, or just inside it at the top of the screen.
     pub fn label_rect(&self, s: R) -> (R, String) {
-        let txt = format!("{} × {}", s.w(), s.h());
+        let txt = if self.words.is_some() {
+            "Drag over the text you want, then Copy (Enter)".to_string()
+        } else if self.text {
+            format!("Text in {} × {}", s.w(), s.h())
+        } else {
+            format!("{} × {}", s.w(), s.h())
+        };
         let (tw, th) = text::measure(&txt, Font::Small, self.scale);
         let (pw, ph) = (tw + self.px(36.0), th + 2 * self.px(5.0));
         let mut y = s.t - ph - self.px(9.0);
@@ -1473,6 +1681,9 @@ impl Overlay {
         }
         if let Some(s) = self.sel {
             add(s, self.px(130.0)); // handles, and the size label beside it
+            if self.words.is_some() {
+                add(self.label_rect(s).0, self.px(30.0)); // (a long label over a narrow selection)
+            }
         } else if let Some(hv) = self.hover_win() {
             add(hv, self.px(6.0));
         }
@@ -1590,6 +1801,22 @@ impl Overlay {
             let Some(mut pm) = PixmapMut::from_bytes(frame, w as u32, h as u32) else { return };
             for m in &self.marks {
                 draw_mark(&mut pm, m, 0.0, 0.0);
+            }
+            // The words read: a thin line under each (this can be picked); the picked ones on a
+            // coloured ground. Two different signs, so that one is not taken for the other.
+            if let Some((words, (ox, oy))) = &self.words {
+                let picked = self.pick.map(|(a, b)| (a.min(b), a.max(b)));
+                let pad = sc.round().max(1.0);
+                let thick = (1.5 * sc).round().max(1.0);
+                for (i, wd) in words.list.iter().enumerate() {
+                    let on = picked.map(|(a, b)| i >= a && i <= b).unwrap_or(false);
+                    let (x, y) = (*ox as f32 + wd.x, *oy as f32 + wd.y);
+                    if on {
+                        fill_rrect(&mut pm, x - pad, y - pad, wd.w + 2.0 * pad, wd.h + 2.0 * pad, 2.0 * sc, ACCENT, 120);
+                    } else {
+                        fill_rect(&mut pm, x, (y + wd.h + pad).round(), wd.w, thick, ACCENT, 110);
+                    }
+                }
             }
             // The selected mark: a thin frame around text and blur, round handles where an
             // arrow or a rectangle can be reshaped. None of this is part of the picture.
@@ -1757,6 +1984,8 @@ impl Overlay {
                         Btn::Copy => draw_icon(&mut pm, Icon::Copy, cx, cy, isz, fg),
                         Btn::Save => draw_icon(&mut pm, Icon::Save, cx, cy, isz, fg),
                         Btn::Pdf => draw_icon(&mut pm, Icon::Pdf, cx, cy, isz, fg),
+                        Btn::Ocr => draw_icon(&mut pm, Icon::Ocr, cx, cy, isz, fg),
+                        Btn::Pin => draw_icon(&mut pm, Icon::Pin, cx, cy, isz, fg),
                         Btn::Record => draw_icon(&mut pm, Icon::Video, cx, cy, isz, VIDEO),
                         Btn::Gif if !whole => fill_circle(&mut pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
                         Btn::Slider if !whole => fill_circle(&mut pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),

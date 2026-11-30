@@ -87,6 +87,7 @@ extern "C" {
     pub fn CGColorSpaceRelease(s: Ref);
 
     pub fn CGBitmapContextCreate(data: *mut c_void, w: usize, h: usize, bits: usize, row: usize, space: Ref, info: u32) -> Ref;
+    pub fn CGBitmapContextCreateImage(ctx: Ref) -> Ref;
     pub fn CGContextRelease(c: Ref);
     pub fn CGContextSetTextPosition(c: Ref, x: f64, y: f64);
     pub fn CGContextDrawImage(c: Ref, r: NSRect, image: Ref);

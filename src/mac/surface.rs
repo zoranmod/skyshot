@@ -24,6 +24,8 @@ pub enum Kind {
     History,
     Settings,
     Welcome,
+    /// A pinned screenshot (its number: there can be several).
+    Pinned(u32),
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.
@@ -33,6 +35,8 @@ pub enum Ev {
     MouseMove(i32, i32),
     MouseUp(i32, i32),
     RightUp(i32, i32),
+    /// The middle button (or a third one) was let go.
+    MiddleUp,
     /// The wheel or two fingers: positive is up. `precise` is a trackpad's fine movement.
     Wheel(f64, bool),
     Key(KeyEv),
@@ -118,6 +122,11 @@ define_class!(
         fn right_mouse_up(&self, e: &NSEvent) {
             let (x, y) = self.at(e);
             self.send(Ev::RightUp(x, y));
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, _e: &NSEvent) {
+            self.send(Ev::MiddleUp);
         }
 
         // (taken here so the system does not show its own menu on a right click)
@@ -323,6 +332,29 @@ impl Surface {
             let _: () = msg_send![&*anim, setAlphaValue: 1.0f64];
             let _: () = msg_send![&*anim, setFrame: frame, display: true];
             let _: () = msg_send![class!(NSAnimationContext), endGrouping];
+        }
+    }
+
+    /// A new number of pixels to the point (the window went to another screen).
+    pub fn set_scale(&mut self, k: f64) {
+        self.scale = k;
+        self.view.ivars().scale.set(k);
+    }
+
+    /// Puts the window at (x, y), `w` x `h` points (from the top-left of the main screen), with
+    /// a buffer of that size; what it shows is drawn again by the caller.
+    pub fn resize(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        let main_h = super::capture::screens().first().map(|s| s.h).unwrap_or(0.0);
+        let frame = NSRect::new(NSPoint::new(x, main_h - (y + h)), NSSize::new(w, h));
+        let (pw, ph) = ((w * self.scale).round() as i32, (h * self.scale).round() as i32);
+        if (pw, ph) != (self.w, self.h) {
+            self.buf = vec![0u8; (pw * ph * 4) as usize];
+            self.w = pw;
+            self.h = ph;
+        }
+        unsafe {
+            let _: () = msg_send![&*self.win, setFrame: frame, display: false];
+            let _: () = msg_send![&*self.view, setFrameSize: NSSize::new(w, h)];
         }
     }
 

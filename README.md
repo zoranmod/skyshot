@@ -73,7 +73,9 @@ has a **Restart** button.
 
 Everything below works the same, with these keys instead: Option+Shift+4 captures an area,
 Option+Shift+3 saves the full screen, Option+Shift+5 records video, Option+Shift+V opens the
-clipboard history, and Cmd takes the place of Ctrl. A click on the feather in the menu bar
+clipboard history, Option+Shift+T copies text from an area, and Cmd takes the place of Ctrl.
+Text is read by macOS's own text recognition, which has no Bosnian or Croatian: small print may
+lose some of its č, ć, ž, š and đ. A click on the feather in the menu bar
 captures; a right click opens the panel, where Cmd+, opens Settings. A click in the clipboard
 history pastes when Skyshot is allowed under **Accessibility** (as for scrolling capture);
 without it, a click copies and you paste with Cmd+V.
@@ -92,9 +94,11 @@ Applications to the Bin.
 | **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
 | **Record video** | Ctrl+Print Screen, then drag: recording starts at once. MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. |
 | **Save as PDF** | Ctrl+P saves the screenshot as a one-page PDF. |
+| **Copy text** | Ctrl+Shift+Print Screen (Option+Shift+T on a Mac), or Ctrl+T on a selection: drag over an area and the text in it is read; a thin line marks each word read. Drag over the words you want (or take them all), then Copy or Enter. It is read on your computer; nothing is sent. |
+| **Pin a screenshot** | Ctrl+F on a selection: it stays above the other windows where it was taken, with its marks. Drag it to move it, turn the wheel to make it larger or smaller, double-click or middle-click to close it; its buttons copy and save it. |
 | **Clipboard history** | Win+Alt+V (Option+Shift+V on a Mac): the last 50 things: the text you copied and the screenshots Skyshot copied, each with a small picture. A click pastes an entry where you are typing; a right click only copies it. The window can be pinned (it stays open above everything, see-through until the pointer is on it), and so can entries you use often: they stay at the top, through Clear all too. Computers in a group bring each other's list, and its pins, up to date. |
 | **Devices** | Put your computers in a group with a six-digit code: copied text, and screenshots copied with Skyshot, are there on the others. Directly on your network, no account. |
-| **Tray panel** | Right-click the feather: the four actions with their shortcuts, and Settings. |
+| **Tray panel** | Right-click the feather: the five actions with their shortcuts, and Settings. |
 | **Settings** | One window with tabs: starting with the system, the theme (Dark, Light or OLED), updates, guide lines, where files go and whether to ask each time, your own shortcuts, devices. |
 | **Welcome** | The first start shows a few steps with the things worth choosing; every step that is not needed can be skipped. Settings > About shows it again. |
 
@@ -106,6 +110,9 @@ Applications to the Bin.
 | Shift+Print Screen | Full screen to a file |
 | Ctrl+Print Screen | Record video |
 | Win+Alt+V | Clipboard history |
+| Ctrl+Shift+Print Screen | Copy text from an area |
+| Ctrl+T | Copy the text in the selection |
+| Ctrl+F | Pin the selection above the windows |
 | Ctrl+C, Enter | Copy |
 | Ctrl+S | Save |
 | Ctrl+P | Save as PDF |
