@@ -1826,8 +1826,8 @@ impl Overlay {
                 self.tool = if self.tool == t { Tool::None } else { t };
                 self.palette = false;
             }
-            // A variant: the tool draws it from now on (and at the next capture); a selected
-            // arrow turns into it.
+            // A variant: the tool draws it from now on (and at the next capture). What is
+            // already drawn stays as it is, also the mark that is selected.
             Btn::Var(v) => {
                 let t = self.row_shown;
                 if t != Tool::None && v < t.count() {
@@ -1836,9 +1836,6 @@ impl Overlay {
                     if crate::config::get().vars != self.vars {
                         let vars = self.vars;
                         crate::config::update(|c| c.vars = vars);
-                    }
-                    if let (Tool::Arrow, Some(Mark::Arrow(a))) = (t, self.selected.and_then(|i| self.marks.get_mut(i))) {
-                        a.heads = [1, 2, 0][v.min(2) as usize];
                     }
                 }
             }
