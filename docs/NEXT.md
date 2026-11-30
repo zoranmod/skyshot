@@ -18,6 +18,11 @@ Zoran je 30. 11. 2026. izabrao dvije sljedeće mogućnosti (vidi docs/FEATURES.m
 - Na Zoranov PC je 30. 11. 2026. dodat Windowsov bosanski čitač teksta (`dist\add-ocr-bs.cmd`,
   uz njegovu potvrdu): naša slova se sada čitaju tačno. Na Macu Apple nema hr/bs čitač, pa dio
   kvačica ispada (Zoran je to vidio); rješenja zasad nema.
+- STANJE 30. 11. 2026. navečer (Zoran je stao, nastavlja kasnije, "ići ćemo redom"):
+  zakačena slika mu radi. Za OCR pita koja mu je poenta kad se tekst inače može kopirati.
+  Čeka njegovu odluku: (a) ostaje kako jeste, (b) maknuti stavku "Copy text" iz menija a
+  ostaviti prečicu i dugme na traci (preporuka Windows sesije), (c) izbaciti OCR iz 1.9.0.
+  Poslije odluke: njegova proba rukom na oba računara, pa priprema 1.9.0 (ne instaliramo je).
 - **Zakačen screenshot**: dugme na traci, Ctrl+F / ⌘F; slika pluta iznad prozora, točkić je
   povećava, dupli klik zatvara. Windows gotov, Mac nije.
 - Sljedeću verziju (1.9.0) sesije NE instaliraju na Zoranove računare: kad izađe, Zoran je
