@@ -149,7 +149,7 @@ pub fn stroke_circle(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, w: f32, rgb: 
 
 /// An arrow, a double arrow or a plain line from (x1, y1) to (x2, y2); bent when its middle
 /// was pulled aside.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Arrow {
     pub x1: f32,
     pub y1: f32,
@@ -208,7 +208,7 @@ pub enum ShapeKind {
 pub const LENS_ZOOM: f32 = 2.0;
 
 /// Something drawn over the screenshot, in the order it was made.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Mark {
     Arrow(Arrow),
     /// A rectangle whose contents are blurred; `k` is how strongly (1: beyond reading at the
@@ -503,7 +503,8 @@ impl Mark {
 
     /// Whether the size means anything for it (for a blur and for pixels: how strong).
     pub fn sized(&self) -> bool {
-        !matches!(self, Mark::Spot { .. } | Mark::Lens { .. })
+        // (a filled box has no line to make thicker)
+        !matches!(self, Mark::Spot { .. } | Mark::Lens { .. } | Mark::Shape { kind: ShapeKind::Filled, .. })
     }
 
     pub fn set_color(&mut self, c: u32) {
@@ -533,11 +534,18 @@ pub fn strength(size: f32, scale: f32) -> f32 {
     size * scale / 5.0
 }
 
+/// The whole pixel a coordinate falls on. Halves always go up, so that a mark lands on the
+/// same pixels wherever the picture is cut (`round` sends 100.5 to 101 but -199.5 to -200:
+/// a mark half a pixel off left a strip of the screen unblurred in the copied picture).
+fn whole(v: f32) -> i32 {
+    (v + 0.5).floor() as i32
+}
+
 /// Blurs what is in the box, `radius` pixels wide (three passes of a plain average, which
 /// together come close to a soft blur).
 fn blur_box(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, radius: f32) {
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
-    let (l, t, r, b) = ((l.round() as i32).clamp(0, pw), (t.round() as i32).clamp(0, ph), (r.round() as i32).clamp(0, pw), (b.round() as i32).clamp(0, ph));
+    let (l, t, r, b) = (whole(l).clamp(0, pw), whole(t).clamp(0, ph), whole(r).clamp(0, pw), whole(b).clamp(0, ph));
     let (w, h) = (r - l, b - t);
     if w < 2 || h < 2 {
         return;
@@ -617,7 +625,7 @@ pub fn draw_spots(pm: &mut PixmapMut, marks: &[Mark], area: (f32, f32, f32, f32)
 /// Turns the box into squares of `cell` pixels, each the average of what was in it.
 fn pixelate(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, cell: f32) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
-    let (l, t, r, b) = ((l.round() as i32).clamp(0, w), (t.round() as i32).clamp(0, h), (r.round() as i32).clamp(0, w), (b.round() as i32).clamp(0, h));
+    let (l, t, r, b) = (whole(l).clamp(0, w), whole(t).clamp(0, h), whole(r).clamp(0, w), whole(b).clamp(0, h));
     if r - l < 2 || b - t < 2 {
         return;
     }
@@ -1505,3 +1513,7 @@ pub fn draw_color_wheel(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32) {
 pub fn draw_logo(pm: &mut PixmapMut, x: f32, y: f32, s: f32) {
     crate::icon::draw_shapes(pm, &crate::icon::logo(), x, y, s);
 }
+
+#[cfg(test)]
+#[path = "draw_tests.rs"]
+mod tests;

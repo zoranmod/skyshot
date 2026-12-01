@@ -304,7 +304,9 @@ pub fn ask_where_recording(path: PathBuf) -> Option<PathBuf> {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // (while the dialog is up the file waits under another name: offered its own name in its
     // own folder, the dialog would ask whether to replace it)
-    let held = dir.join(format!(".{name}.saving"));
+    // (a name of its own each time: a recording left waiting by a dialog that never came
+    // back, with the same name, was written over by the next one)
+    let held = dir.join(format!(".{name}.{:016x}.saving", u64::from_le_bytes(crate::sync::proto::random())));
     let parked = std::fs::rename(&path, &held).is_ok();
     let from = if parked { held } else { path.clone() };
     let to = match save_dialog(&dir, &name, &ext, 0) {

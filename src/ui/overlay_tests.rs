@@ -1,0 +1,2243 @@
+//! Tests of the capture overlay, driven as the mouse and the keyboard drive it: selecting,
+//! every tool and every variant, moving and reshaping marks, the toolbar and its row at
+//! every edge of the screen and every scaling, the menu, the keys, and that the picture
+//! copied is the picture shown.
+
+use super::*;
+use crate::config;
+use crate::output;
+
+const SW: i32 = 1600;
+const SH: i32 = 1000;
+const SCREEN: R = R { l: 0, t: 0, r: SW, b: SH };
+/// The selection most tests work in: room for the toolbar under it and for the label above.
+const SEL: R = R { l: 200, t: 150, r: 1200, b: 650 };
+
+/// A screen with something different in every pixel.
+fn shot() -> Shot {
+    Shot { x: 0, y: 0, w: SW, h: SH, px: (0..SW * SH).flat_map(|i| [(i % 251) as u8, (i / SW % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() }
+}
+
+fn overlay_at(scale: f32) -> Overlay {
+    Overlay::new(shot(), scale, false, None, Vec::new(), vec![SCREEN], COLORS[0], 5.0)
+}
+
+fn select(o: &mut Overlay, s: R) {
+    o.lbutton_down(s.l, s.t);
+    o.mouse_move((s.l + s.r) / 2, (s.t + s.b) / 2);
+    o.mouse_move(s.r, s.b);
+    o.lbutton_up(s.r, s.b);
+}
+
+/// An overlay with `SEL` selected.
+fn ov() -> Overlay {
+    let mut o = overlay_at(1.0);
+    select(&mut o, SEL);
+    o
+}
+
+fn click(o: &mut Overlay, x: i32, y: i32) -> Action {
+    o.mouse_move(x, y);
+    o.lbutton_down(x, y);
+    o.lbutton_up(x, y)
+}
+
+fn drag(o: &mut Overlay, a: (i32, i32), b: (i32, i32)) -> Action {
+    o.mouse_move(a.0, a.1);
+    o.lbutton_down(a.0, a.1);
+    o.mouse_move((a.0 + b.0) / 2, (a.1 + b.1) / 2);
+    o.mouse_move(b.0, b.1);
+    o.lbutton_up(b.0, b.1)
+}
+
+/// The middle of a button, on the toolbar or on its row.
+fn spot(o: &Overlay, b: Btn) -> (i32, i32) {
+    let r = o
+        .row_layout()
+        .and_then(|row| row.items.iter().find(|(x, _)| *x == b).map(|(_, r)| *r))
+        .or_else(|| o.layout().and_then(|bar| bar.items.iter().find(|(x, _)| *x == b).map(|(_, r)| *r)))
+        .expect("the button is neither on the toolbar nor on its row");
+    ((r.l + r.r) / 2, (r.t + r.b) / 2)
+}
+
+fn press(o: &mut Overlay, b: Btn) -> Action {
+    let (x, y) = spot(o, b);
+    click(o, x, y)
+}
+
+/// Takes a tool and one of its variants, as a user does: the tool's button, then the variant
+/// in its row.
+fn take(o: &mut Overlay, tool: Tool, var: u8) {
+    if o.tool != tool {
+        press(o, Btn::Tool(tool));
+        // (with frames the row slides out first: nobody clicks in it before it is there)
+        if o.animate {
+            std::thread::sleep(std::time::Duration::from_millis(280));
+            o.tick();
+        }
+    }
+    if tool.count() > 1 {
+        press(o, Btn::Var(var));
+    }
+}
+
+fn type_text(o: &mut Overlay, text: &str) {
+    for c in text.chars() {
+        o.type_char(c as u32);
+    }
+}
+
+/// Draws with the tool in use from `a` to `b` (a step is placed at `a`, text typed there).
+fn draw_at(o: &mut Overlay, a: (i32, i32), b: (i32, i32)) {
+    match o.tool {
+        Tool::Step => {
+            click(o, a.0, a.1);
+        }
+        Tool::Text => {
+            click(o, a.0, a.1);
+            type_text(o, "Hi");
+            o.key_down(Key::Enter, false, false);
+        }
+        _ => {
+            drag(o, a, b);
+        }
+    }
+}
+
+fn make(o: &mut Overlay, tool: Tool, var: u8) {
+    take(o, tool, var);
+    draw_at(o, (450, 300), (700, 450));
+}
+
+fn ctrl(o: &mut Overlay, c: u8) -> Action {
+    o.key_down(Key::Letter(c), true, false)
+}
+
+/// A point of mark `i` that a drag takes hold of (not one of its handles).
+fn grip(o: &Overlay, i: usize) -> (i32, i32) {
+    let (l, t, r, b) = o.marks[i].bbox();
+    for y in ((t as i32 - 2)..=(b as i32 + 2)).step_by(2) {
+        for x in ((l as i32 - 2)..=(r as i32 + 2)).step_by(2) {
+            if o.mark_at(x, y) == Some(i) && o.handle_at(x, y).is_none() {
+                return (x, y);
+            }
+        }
+    }
+    panic!("there is nowhere to take hold of the mark");
+}
+
+fn inside(r: R, of: R) -> bool {
+    r.l >= of.l && r.t >= of.t && r.r <= of.r && r.b <= of.b
+}
+
+fn apart(a: R, b: R) -> bool {
+    a.r <= b.l || b.r <= a.l || a.b <= b.t || b.b <= a.t
+}
+
+fn frame(o: &Overlay) -> Vec<u8> {
+    let mut f = vec![0u8; (SW * SH * 4) as usize];
+    o.compose(&mut f, SCREEN);
+    f
+}
+
+fn boxes_close(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    (a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.6 && (a.2 - b.2).abs() < 0.6 && (a.3 - b.3).abs() < 0.6
+}
+
+// ---------------------------------------------------------------- every tool, every variant
+
+macro_rules! tool_tests {
+    ($($name:ident: $tool:expr, $var:expr => $is:pat,)*) => {
+        $(mod $name {
+            use super::*;
+
+            fn made() -> Overlay {
+                let mut o = ov();
+                make(&mut o, $tool, $var);
+                o
+            }
+
+            #[test]
+            fn it_makes_its_mark() {
+                let o = made();
+                assert_eq!(o.marks.len(), 1);
+                assert!(matches!(&o.marks[0], $is));
+            }
+
+            #[test]
+            fn its_row_is_open_while_it_is_in_use() {
+                let o = made();
+                assert_eq!(o.tool, $tool);
+                let row = o.row_layout().expect("a row beside the toolbar");
+                let vars = row.items.iter().filter(|(b, _)| matches!(b, Btn::Var(_))).count();
+                assert_eq!(vars, if $tool.count() > 1 { $tool.count() as usize } else { 0 });
+                assert_eq!(row.items.iter().any(|(b, _)| matches!(b, Btn::Color(_))), $tool.style() & 1 != 0);
+                assert_eq!(row.items.iter().any(|(b, _)| *b == Btn::Slider), $tool.style() & 2 != 0);
+            }
+
+            #[test]
+            fn it_is_remembered() {
+                let o = made();
+                assert_eq!(o.vars[$tool.idx()], $var);
+                if $tool.count() > 1 {
+                    assert_eq!(config::get().vars[$tool.idx()], $var);
+                }
+            }
+
+            #[test]
+            fn ctrl_z_takes_it_away() {
+                let mut o = made();
+                ctrl(&mut o, b'Z');
+                assert!(o.marks.is_empty() && o.selected.is_none());
+            }
+
+            #[test]
+            fn the_undo_button_takes_it_away() {
+                let mut o = made();
+                press(&mut o, Btn::Undo);
+                assert!(o.marks.is_empty() && o.selected.is_none());
+            }
+
+            #[test]
+            fn delete_takes_it_away_when_it_is_selected() {
+                let mut o = made();
+                o.selected = Some(0);
+                o.key_down(Key::Delete, false, false);
+                assert!(o.marks.is_empty() && o.selected.is_none());
+            }
+
+            #[test]
+            fn it_lies_inside_the_selection() {
+                let o = made();
+                let (l, t, r, b) = o.marks[0].bbox();
+                assert!(l >= SEL.l as f32 - 1.0 && t >= SEL.t as f32 - 1.0 && r <= SEL.r as f32 + 1.0 && b <= SEL.b as f32 + 1.0, "{l} {t} {r} {b}");
+            }
+
+            #[test]
+            fn it_is_in_the_copied_picture() {
+                let o = made();
+                let with = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
+                let without = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &[]).unwrap();
+                assert!(with.px != without.px);
+            }
+
+            #[test]
+            fn the_copied_picture_is_what_the_overlay_shows() {
+                let mut o = made();
+                // (nothing but the picture: no handles, no tooltip)
+                o.selected = None;
+                o.mouse = (-1, -1);
+                let shown = frame(&o);
+                let copied = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
+                let (w, h) = (SEL.w(), SEL.h());
+                let mut off = 0;
+                let mut bad = (i32::MAX, i32::MAX, 0, 0);
+                // (but for a band along the edge, where the frame's line and handles lie and
+                // the soft shadows of the toolbar and of the size label fall)
+                for y in 45..h - 45 {
+                    for x in 45..w - 45 {
+                        let a = (((SEL.t + y) * SW + SEL.l + x) * 4) as usize;
+                        let c = ((y * w + x) * 4) as usize;
+                        // (a smooth edge may differ by a shade: the same curve is worked out
+                        // from other numbers. A whole pixel that differs is a real fault.)
+                        if (0..3).any(|k| (shown[a + k] as i32 - copied.px[c + k] as i32).abs() > 3) {
+                            off += 1;
+                            bad = (bad.0.min(x), bad.1.min(y), bad.2.max(x), bad.3.max(y));
+                        }
+                    }
+                }
+                // (a handful of pixels on a curve's edge may fall the other way: a row of them
+                // would be a fault)
+                assert!(off <= 16, "{off} pixels of the copied picture differ from what the overlay shows, within {:?} of the selection; the mark is at {:?}", bad, o.marks[0].bbox());
+                let _ = (w, h);
+            }
+
+            #[test]
+            fn a_drag_moves_it() {
+                let mut o = made();
+                let before = o.marks[0].bbox();
+                let g = grip(&o, 0);
+                drag(&mut o, g, (g.0 + 40, g.1 + 30));
+                assert_eq!(o.marks.len(), 1);
+                assert!(boxes_close(o.marks[0].bbox(), (before.0 + 40.0, before.1 + 30.0, before.2 + 40.0, before.3 + 30.0)), "{:?} then {:?}", before, o.marks[0].bbox());
+                assert_eq!(o.selected, Some(0));
+            }
+
+            #[test]
+            fn a_drag_cannot_take_it_out_of_the_selection() {
+                let mut o = made();
+                let g = grip(&o, 0);
+                drag(&mut o, g, (g.0 + 3000, g.1 + 3000));
+                let (_, _, r, b) = o.marks[0].bbox();
+                assert!(r <= SEL.r as f32 + 1.0 && b <= SEL.b as f32 + 1.0);
+            }
+
+            #[test]
+            fn the_arrow_keys_nudge_it_when_it_is_selected() {
+                let mut o = made();
+                o.selected = Some(0);
+                let before = o.marks[0].bbox();
+                o.key_down(Key::Right, false, false);
+                o.key_down(Key::Down, false, true);
+                assert!(boxes_close(o.marks[0].bbox(), (before.0 + 1.0, before.1 + 10.0, before.2 + 1.0, before.3 + 10.0)));
+                assert_eq!(o.sel, Some(SEL));
+            }
+
+            #[test]
+            fn drawing_again_makes_a_second_one() {
+                let mut o = made();
+                draw_at(&mut o, (240, 520), (400, 620));
+                assert_eq!(o.marks.len(), 2);
+                assert!(matches!(&o.marks[1], $is) || matches!(&o.marks[1], Mark::Step { n: 2, .. }));
+            }
+
+            #[test]
+            fn it_travels_with_the_frame() {
+                let mut o = made();
+                let before = o.marks[0].bbox();
+                o.nudge(15, 10);
+                assert!(boxes_close(o.marks[0].bbox(), (before.0 + 15.0, before.1 + 10.0, before.2 + 15.0, before.3 + 10.0)));
+                assert_eq!(o.sel, Some(R { l: SEL.l + 15, t: SEL.t + 10, r: SEL.r + 15, b: SEL.b + 10 }));
+            }
+
+            #[test]
+            fn clearing_the_selection_takes_it_away() {
+                let mut o = made();
+                o.menu_pick(Mi::Clear);
+                assert!(o.marks.is_empty() && o.sel.is_none() && o.selected.is_none());
+            }
+
+            #[test]
+            fn the_overlay_draws_with_it_selected_and_with_the_menu_open() {
+                let mut o = made();
+                o.selected = Some(0);
+                frame(&o);
+                o.rbutton_up(600, 400);
+                o.mouse_move(640, 460);
+                frame(&o);
+            }
+
+            #[test]
+            fn nothing_moves_when_the_window_gives_no_frames() {
+                let o = made();
+                assert!(!o.animating());
+            }
+
+            #[test]
+            fn it_settles_and_then_stands_still() {
+                let mut o = ov();
+                o.animate = true;
+                make(&mut o, $tool, $var);
+                frame(&o);
+                std::thread::sleep(std::time::Duration::from_millis(520));
+                o.tick();
+                assert!(!o.animating());
+                assert!(o.born.is_none());
+            }
+        })*
+    };
+}
+
+tool_tests! {
+    the_arrow: Tool::Arrow, 0 => Mark::Arrow(Arrow { heads: 1, .. }),
+    the_double_arrow: Tool::Arrow, 1 => Mark::Arrow(Arrow { heads: 2, .. }),
+    the_line: Tool::Arrow, 2 => Mark::Arrow(Arrow { heads: 0, .. }),
+    the_rectangle: Tool::Shape, 0 => Mark::Rect { .. },
+    the_ellipse: Tool::Shape, 1 => Mark::Shape { kind: ShapeKind::Ellipse, .. },
+    the_filled_box: Tool::Shape, 2 => Mark::Shape { kind: ShapeKind::Filled, .. },
+    the_triangle: Tool::Shape, 3 => Mark::Shape { kind: ShapeKind::Triangle, .. },
+    the_star: Tool::Shape, 4 => Mark::Shape { kind: ShapeKind::Star, .. },
+    the_check_mark: Tool::Shape, 5 => Mark::Shape { kind: ShapeKind::Check, .. },
+    the_pen: Tool::Pen, 0 => Mark::Pen { marker: false, .. },
+    the_highlighter: Tool::Pen, 1 => Mark::Pen { marker: true, .. },
+    the_text: Tool::Text, 0 => Mark::Text { .. },
+    the_callout: Tool::Text, 1 => Mark::Callout { .. },
+    the_text_on_a_plate: Tool::Text, 2 => Mark::Label { .. },
+    the_step: Tool::Step, 0 => Mark::Step { n: 1, .. },
+    the_blur: Tool::Hide, 0 => Mark::Blur { .. },
+    the_pixels: Tool::Hide, 1 => Mark::Pixel { .. },
+    the_spotlight: Tool::Focus, 0 => Mark::Spot { .. },
+    the_magnifier: Tool::Focus, 1 => Mark::Lens { .. },
+}
+
+// ---------------------------------------------------------------- every place, every scaling
+
+macro_rules! place_tests {
+    ($($name:ident: $sel:expr, $scale:expr;)*) => {
+        $(mod $name {
+            use super::*;
+
+            fn o() -> Overlay {
+                let mut o = overlay_at($scale);
+                select(&mut o, $sel);
+                o
+            }
+
+            #[test]
+            fn the_selection_is_made() {
+                assert_eq!(o().sel, Some($sel));
+            }
+
+            #[test]
+            fn the_toolbar_is_on_the_screen() {
+                let bar = o().layout().expect("a toolbar");
+                assert!(inside(bar.rect, SCREEN), "{} {} {} {}", bar.rect.l, bar.rect.t, bar.rect.r, bar.rect.b);
+                assert!(bar.items.iter().all(|(_, r)| inside(*r, bar.rect)));
+            }
+
+            #[test]
+            fn the_toolbars_buttons_do_not_overlap() {
+                let bar = o().layout().unwrap();
+                for (i, (_, a)) in bar.items.iter().enumerate() {
+                    for (_, b) in &bar.items[i + 1..] {
+                        assert!(apart(*a, *b));
+                    }
+                }
+            }
+
+            #[test]
+            fn every_tools_row_is_on_the_screen_and_clear_of_the_toolbar() {
+                for tool in Tool::ALL {
+                    let mut o = o();
+                    press(&mut o, Btn::Tool(tool));
+                    let bar = o.layout().unwrap();
+                    let row = o.row_layout().expect("a row for the tool");
+                    assert!(inside(row.rect, SCREEN), "{:?}: {} {} {} {}", tool, row.rect.l, row.rect.t, row.rect.r, row.rect.b);
+                    assert!(apart(row.rect, bar.rect), "{:?}: the row lies over the toolbar", tool);
+                    assert!(row.items.iter().all(|(_, r)| inside(*r, row.rect)));
+                    for (i, (_, a)) in row.items.iter().enumerate() {
+                        for (_, b) in &row.items[i + 1..] {
+                            assert!(apart(*a, *b));
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn every_button_is_hit_where_it_is_drawn() {
+                let mut o = o();
+                press(&mut o, Btn::Tool(Tool::Arrow));
+                let mut all = o.layout().unwrap().items;
+                all.extend(o.row_layout().unwrap().items);
+                for (b, r) in all {
+                    assert!(o.bar_hit((r.l + r.r) / 2, (r.t + r.b) / 2).0 == Some(b));
+                }
+            }
+
+            #[test]
+            fn the_palette_is_on_the_screen_and_clear_of_the_toolbar() {
+                let mut o = o();
+                press(&mut o, Btn::Tool(Tool::Arrow));
+                press(&mut o, Btn::Palette);
+                let (r, swatches) = o.palette_layout().expect("the palette");
+                assert!(inside(r, SCREEN), "{} {} {} {}", r.l, r.t, r.r, r.b);
+                assert_eq!(swatches.len(), 60);
+                assert!(swatches.iter().all(|(_, s)| inside(*s, r)));
+                assert!(apart(r, o.layout().unwrap().rect) && apart(r, o.row_layout().unwrap().rect));
+            }
+
+            #[test]
+            fn the_menu_is_on_the_screen_wherever_it_is_opened() {
+                for (x, y) in [(0, 0), (SW - 1, 0), (0, SH - 1), (SW - 1, SH - 1), (SW / 2, SH / 2), (($sel.l + $sel.r) / 2, ($sel.t + $sel.b) / 2)] {
+                    let mut o = o();
+                    o.rbutton_up(x, y);
+                    let (r, items) = o.menu_layout().expect("the menu");
+                    assert!(inside(r, SCREEN));
+                    assert_eq!(items.len(), MENU.len());
+                    assert!(items.iter().all(|(_, i)| inside(*i, r)));
+                }
+            }
+
+            #[test]
+            fn the_size_label_is_on_the_screen() {
+                let o = o();
+                let (r, text) = o.label_rect($sel);
+                assert!(inside(r, SCREEN), "{} {} {} {}", r.l, r.t, r.r, r.b);
+                assert_eq!(text, format!("{} × {}", $sel.w(), $sel.h()));
+            }
+
+            #[test]
+            fn the_overlay_draws_with_every_tool_in_use() {
+                for tool in Tool::ALL {
+                    let mut o = o();
+                    press(&mut o, Btn::Tool(tool));
+                    let (x, y) = spot(&o, Btn::Tool(tool));
+                    o.mouse_move(x, y);
+                    frame(&o);
+                }
+            }
+
+            #[test]
+            fn a_mark_can_be_drawn_and_is_copied() {
+                let mut o = o();
+                let s: R = $sel;
+                take(&mut o, Tool::Arrow, 0);
+                drag(&mut o, (s.l + s.w() / 4, s.t + s.h() / 4), (s.l + s.w() * 3 / 4, s.t + s.h() * 3 / 4));
+                assert_eq!(o.marks.len(), 1);
+                let img = output::crop(&o.shot, s.l, s.t, s.r, s.b, &o.marks).unwrap();
+                assert_eq!((img.w as i32, img.h as i32), (s.w(), s.h()));
+            }
+        })*
+    };
+}
+
+macro_rules! places {
+    ($($scale_name:ident: $scale:expr;)*) => {
+        $(mod $scale_name {
+            use super::*;
+            place_tests! {
+                at_the_top_left: R { l: 0, t: 0, r: 500, b: 300 }, $scale;
+                at_the_top: R { l: 550, t: 0, r: 1050, b: 300 }, $scale;
+                at_the_top_right: R { l: 1100, t: 0, r: 1600, b: 300 }, $scale;
+                at_the_left: R { l: 0, t: 350, r: 500, b: 650 }, $scale;
+                in_the_middle: R { l: 550, t: 350, r: 1050, b: 650 }, $scale;
+                at_the_right: R { l: 1100, t: 350, r: 1600, b: 650 }, $scale;
+                at_the_bottom_left: R { l: 0, t: 700, r: 500, b: 1000 }, $scale;
+                at_the_bottom: R { l: 550, t: 700, r: 1050, b: 1000 }, $scale;
+                at_the_bottom_right: R { l: 1100, t: 700, r: 1600, b: 1000 }, $scale;
+                the_whole_screen: R { l: 0, t: 0, r: 1600, b: 1000 }, $scale;
+                a_small_one: R { l: 770, t: 470, r: 850, b: 530 }, $scale;
+                a_wide_one: R { l: 100, t: 450, r: 1500, b: 530 }, $scale;
+                a_tall_one: R { l: 760, t: 50, r: 850, b: 950 }, $scale;
+                a_narrow_one_at_the_right_edge: R { l: 1540, t: 400, r: 1600, b: 600 }, $scale;
+            }
+        })*
+    };
+}
+
+places! {
+    at_100_percent: 1.0;
+    at_125_percent: 1.25;
+    at_150_percent: 1.5;
+    at_200_percent: 2.0;
+}
+
+// ---------------------------------------------------------------- a standing toolbar
+
+fn standing(side: Side) -> Overlay {
+    let mut o = overlay_at(1.0);
+    o.bar_side = Some(side);
+    select(&mut o, R { l: 500, t: 100, r: 1100, b: 900 });
+    o
+}
+
+#[test]
+fn put_at_the_right_or_the_left_the_toolbar_stands_upright() {
+    for side in [Side::Right, Side::Left] {
+        let bar = standing(side).layout().unwrap();
+        assert!(bar.vertical && bar.rect.h() > bar.rect.w());
+        assert!(inside(bar.rect, SCREEN));
+    }
+}
+
+#[test]
+fn beside_a_standing_toolbar_the_row_is_a_column_centred_on_it() {
+    for side in [Side::Right, Side::Left] {
+        for tool in Tool::ALL {
+            let mut o = standing(side);
+            press(&mut o, Btn::Tool(tool));
+            let (bar, row) = (o.layout().unwrap(), o.row_layout().unwrap());
+            assert!(row.vertical && row.rect.h() >= row.rect.w());
+            assert!(inside(row.rect, SCREEN) && apart(row.rect, bar.rect));
+            assert!(((row.rect.t + row.rect.b) / 2 - (bar.rect.t + bar.rect.b) / 2).abs() <= 1, "{:?}: the row is not centred on the toolbar", tool);
+        }
+    }
+}
+
+#[test]
+fn beside_a_standing_toolbar_the_row_is_on_the_side_away_from_the_selection() {
+    let mut o = standing(Side::Right);
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    assert!(o.row_layout().unwrap().rect.l >= o.layout().unwrap().rect.r);
+    let mut o = standing(Side::Left);
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    assert!(o.row_layout().unwrap().rect.r <= o.layout().unwrap().rect.l);
+}
+
+#[test]
+fn under_a_lying_toolbar_the_row_is_centred_on_it() {
+    let mut o = ov();
+    for tool in Tool::ALL {
+        if o.tool != tool {
+            press(&mut o, Btn::Tool(tool));
+        }
+        let (bar, row) = (o.layout().unwrap(), o.row_layout().unwrap());
+        assert!(!row.vertical && row.rect.t >= bar.rect.b);
+        assert!(((row.rect.l + row.rect.r) / 2 - (bar.rect.l + bar.rect.r) / 2).abs() <= 1);
+    }
+}
+
+#[test]
+fn above_the_selection_the_row_is_above_the_toolbar() {
+    let mut o = overlay_at(1.0);
+    o.bar_side = Some(Side::Above);
+    select(&mut o, R { l: 300, t: 400, r: 1300, b: 800 });
+    press(&mut o, Btn::Tool(Tool::Shape));
+    let (bar, row) = (o.layout().unwrap(), o.row_layout().unwrap());
+    assert!(bar.rect.b <= 400 && row.rect.b <= bar.rect.t);
+}
+
+#[test]
+fn the_palette_opens_beside_a_standing_toolbar_too() {
+    for side in [Side::Right, Side::Left] {
+        let mut o = standing(side);
+        press(&mut o, Btn::Tool(Tool::Pen));
+        press(&mut o, Btn::Palette);
+        let (r, _) = o.palette_layout().unwrap();
+        assert!(inside(r, SCREEN) && apart(r, o.layout().unwrap().rect) && apart(r, o.row_layout().unwrap().rect));
+    }
+}
+
+#[test]
+fn the_slider_works_on_a_standing_row() {
+    let mut o = standing(Side::Right);
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    let r = o.row_layout().unwrap().items.into_iter().find(|(b, _)| *b == Btn::Slider).unwrap().1;
+    assert!(r.h() > r.w());
+    drag(&mut o, ((r.l + r.r) / 2, r.t + 12), ((r.l + r.r) / 2, r.b - 2));
+    assert_eq!(o.width, SIZE_MAX);
+}
+
+// ---------------------------------------------------------------- selecting
+
+#[test]
+fn a_drag_selects_an_area() {
+    assert_eq!(ov().sel, Some(SEL));
+}
+
+#[test]
+fn a_drag_the_other_way_selects_the_same_area() {
+    let mut o = overlay_at(1.0);
+    drag(&mut o, (SEL.r, SEL.b), (SEL.l, SEL.t));
+    assert_eq!(o.sel, Some(SEL));
+}
+
+#[test]
+fn a_plain_click_on_nothing_selects_nothing() {
+    let mut o = overlay_at(1.0);
+    click(&mut o, 500, 500);
+    assert!(o.sel.is_none() && o.layout().is_none());
+}
+
+#[test]
+fn a_plain_click_on_a_window_selects_that_window() {
+    let win = R { l: 300, t: 200, r: 900, b: 700 };
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+    assert_eq!(o.hover_win(), None);
+    o.mouse_move(500, 400);
+    assert_eq!(o.hover_win(), Some(win));
+    click(&mut o, 500, 400);
+    assert_eq!(o.sel, Some(win));
+}
+
+#[test]
+fn the_window_in_front_is_the_one_taken() {
+    let (front, back) = (R { l: 300, t: 200, r: 900, b: 700 }, R { l: 100, t: 100, r: 1500, b: 900 });
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![front, back], vec![SCREEN], COLORS[0], 5.0);
+    click(&mut o, 500, 400);
+    assert_eq!(o.sel, Some(front));
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![front, back], vec![SCREEN], COLORS[0], 5.0);
+    click(&mut o, 1200, 400);
+    assert_eq!(o.sel, Some(back));
+}
+
+#[test]
+fn a_drag_past_the_edge_of_the_screen_stops_at_the_edge() {
+    let mut o = overlay_at(1.0);
+    drag(&mut o, (1000, 600), (5000, 5000));
+    assert_eq!(o.sel, Some(R { l: 1000, t: 600, r: SW, b: SH }));
+    let mut o = overlay_at(1.0);
+    drag(&mut o, (1000, 600), (-500, -500));
+    assert_eq!(o.sel, Some(R { l: 0, t: 0, r: 1000, b: 600 }));
+}
+
+#[test]
+fn there_is_no_toolbar_while_the_area_is_being_dragged() {
+    let mut o = overlay_at(1.0);
+    o.lbutton_down(300, 300);
+    o.mouse_move(800, 600);
+    assert!(o.layout().is_none());
+    o.lbutton_up(800, 600);
+    assert!(o.layout().is_some());
+}
+
+#[test]
+fn ctrl_a_selects_the_whole_screen() {
+    let mut o = overlay_at(1.0);
+    o.mouse_move(400, 400);
+    assert!(ctrl(&mut o, b'A') == Action::None);
+    assert_eq!(o.sel, Some(SCREEN));
+}
+
+#[test]
+fn the_arrow_keys_move_the_frame_by_one_and_with_shift_by_ten() {
+    let mut o = ov();
+    o.key_down(Key::Left, false, false);
+    o.key_down(Key::Up, false, true);
+    assert_eq!(o.sel, Some(R { l: SEL.l - 1, t: SEL.t - 10, r: SEL.r - 1, b: SEL.b - 10 }));
+}
+
+#[test]
+fn the_frame_cannot_be_nudged_off_the_screen() {
+    let mut o = overlay_at(1.0);
+    select(&mut o, R { l: 0, t: 0, r: 300, b: 200 });
+    o.key_down(Key::Left, false, true);
+    o.key_down(Key::Up, false, true);
+    assert_eq!(o.sel, Some(R { l: 0, t: 0, r: 300, b: 200 }));
+}
+
+#[test]
+fn a_drag_inside_with_no_tool_moves_the_frame() {
+    let mut o = ov();
+    drag(&mut o, (600, 400), (650, 430));
+    assert_eq!(o.sel, Some(R { l: SEL.l + 50, t: SEL.t + 30, r: SEL.r + 50, b: SEL.b + 30 }));
+}
+
+#[test]
+fn a_drag_on_the_size_label_moves_the_frame() {
+    let mut o = ov();
+    let r = o.label_rect(SEL).0;
+    drag(&mut o, ((r.l + r.r) / 2, (r.t + r.b) / 2), ((r.l + r.r) / 2 + 20, (r.t + r.b) / 2 + 40));
+    assert_eq!(o.sel, Some(R { l: SEL.l + 20, t: SEL.t + 40, r: SEL.r + 20, b: SEL.b + 40 }));
+}
+
+#[test]
+fn a_drag_on_an_edge_resizes_the_frame() {
+    let mut o = ov();
+    drag(&mut o, (SEL.r, 400), (SEL.r + 60, 400));
+    assert_eq!(o.sel, Some(R { r: SEL.r + 60, ..SEL }));
+    drag(&mut o, (700, SEL.t), (700, SEL.t - 40));
+    assert_eq!(o.sel, Some(R { t: SEL.t - 40, r: SEL.r + 60, ..SEL }));
+}
+
+#[test]
+fn a_drag_on_a_corner_resizes_both_ways() {
+    let mut o = ov();
+    drag(&mut o, (SEL.l, SEL.t), (SEL.l - 30, SEL.t - 20));
+    assert_eq!(o.sel, Some(R { l: SEL.l - 30, t: SEL.t - 20, ..SEL }));
+}
+
+#[test]
+fn resized_to_nothing_the_selection_goes() {
+    let mut o = ov();
+    drag(&mut o, (SEL.r, 400), (SEL.l + 1, 400));
+    assert!(o.sel.is_none());
+}
+
+#[test]
+fn a_second_click_on_the_icons_spot_closes_the_overlay() {
+    let mut o = overlay_at(1.0);
+    o.opened_at = Some((1500, 980));
+    assert!(click(&mut o, 1502, 978) == Action::Close);
+    let mut o = overlay_at(1.0);
+    o.opened_at = Some((1500, 980));
+    assert!(click(&mut o, 900, 500) != Action::Close);
+}
+
+#[test]
+fn opened_to_record_the_recording_starts_when_the_area_is_chosen() {
+    let mut o = Overlay::new(shot(), 1.0, true, None, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+    assert!(drag(&mut o, (300, 300), (900, 700)) == Action::Record);
+    assert!(o.key_down(Key::Enter, false, false) == Action::Record);
+}
+
+// ---------------------------------------------------------------- the keys
+
+#[test]
+fn every_shortcut_asks_for_its_action() {
+    for (c, want) in [(b'C', Action::Copy), (b'S', Action::Save), (b'P', Action::SavePdf), (b'T', Action::Ocr), (b'F', Action::Pin), (b'R', Action::Record), (b'L', Action::Scroll), (b'G', Action::Gif)] {
+        assert!(ctrl(&mut ov(), c) == want);
+    }
+}
+
+#[test]
+fn enter_copies_and_esc_closes() {
+    assert!(ov().key_down(Key::Enter, false, false) == Action::Copy);
+    assert!(ov().key_down(Key::Esc, false, false) == Action::Close);
+}
+
+#[test]
+fn a_letter_without_ctrl_does_nothing() {
+    for c in [b'S', b'P', b'T', b'F', b'R', b'L', b'G', b'Z', b'A'] {
+        assert!(ov().key_down(Key::Letter(c), false, false) == Action::None);
+    }
+}
+
+#[test]
+fn recording_and_scrolling_warn_once_when_marks_would_be_lost() {
+    for (c, b) in [(b'R', Btn::Record), (b'L', Btn::Scroll), (b'G', Btn::Gif)] {
+        let mut o = ov();
+        make(&mut o, Tool::Arrow, 0);
+        assert!(ctrl(&mut o, c) == Action::None);
+        assert!(o.warned == Some(b));
+        assert!(ctrl(&mut o, c) != Action::None);
+        assert!(o.warned.is_none());
+    }
+}
+
+#[test]
+fn copying_and_saving_never_warn() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    assert!(ctrl(&mut o, b'C') == Action::Copy && ctrl(&mut o, b'S') == Action::Save && o.warned.is_none());
+}
+
+#[test]
+fn every_button_of_the_toolbar_asks_for_its_action() {
+    for (b, want) in [(Btn::Copy, Action::Copy), (Btn::Save, Action::Save), (Btn::Pdf, Action::SavePdf), (Btn::Ocr, Action::Ocr), (Btn::Pin, Action::Pin), (Btn::Record, Action::Record), (Btn::Gif, Action::Gif), (Btn::Scroll, Action::Scroll), (Btn::Close, Action::Close)] {
+        assert!(press(&mut ov(), b) == want);
+    }
+}
+
+#[test]
+fn undo_and_delete_with_nothing_to_take_do_nothing() {
+    let mut o = ov();
+    assert!(ctrl(&mut o, b'Z') == Action::None);
+    assert!(o.key_down(Key::Delete, false, false) == Action::None);
+    press(&mut o, Btn::Undo);
+    assert!(o.marks.is_empty());
+}
+
+#[test]
+fn the_colour_under_the_pointer_is_copied_with_c_before_anything_is_selected() {
+    let mut o = overlay_at(1.0);
+    o.mouse_move(123, 45);
+    if o.guides() {
+        assert!(o.key_down(Key::Letter(b'C'), false, false) == Action::CopyColor);
+        assert_eq!(o.picked, format!("#{:06X}", o.color_at(123, 45).unwrap()));
+    }
+}
+
+#[test]
+fn the_colour_of_a_point_off_the_screen_is_none() {
+    let o = overlay_at(1.0);
+    assert!(o.color_at(-1, 5).is_none() && o.color_at(5, SH).is_none() && o.color_at(SW, 0).is_none());
+    assert!(o.color_at(0, 0).is_some() && o.color_at(SW - 1, SH - 1).is_some());
+}
+
+// ---------------------------------------------------------------- the toolbar and its row
+
+#[test]
+fn the_toolbar_has_seven_tools_undo_the_actions_and_close() {
+    let bar = ov().layout().unwrap();
+    let tools: Vec<Tool> = bar.items.iter().filter_map(|(b, _)| if let Btn::Tool(t) = b { Some(*t) } else { None }).collect();
+    assert_eq!(tools, Tool::ALL.to_vec());
+    assert_eq!(bar.items.len(), 7 + 1 + 8 + 1);
+    assert_eq!(bar.seps.len(), 3);
+    assert!(bar.items.last().unwrap().0 == Btn::Close);
+}
+
+#[test]
+fn no_tool_is_on_at_the_start_and_there_is_no_row() {
+    let o = ov();
+    assert_eq!(o.tool, Tool::None);
+    assert!(o.row_layout().is_none());
+}
+
+#[test]
+fn a_second_click_on_a_tool_switches_it_off() {
+    for tool in Tool::ALL {
+        let mut o = ov();
+        press(&mut o, Btn::Tool(tool));
+        assert_eq!(o.tool, tool);
+        press(&mut o, Btn::Tool(tool));
+        assert_eq!(o.tool, Tool::None);
+        assert!(o.row_layout().is_none());
+    }
+}
+
+#[test]
+fn taking_another_tool_changes_the_row() {
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    let a = o.row_layout().unwrap().items.len();
+    press(&mut o, Btn::Tool(Tool::Shape));
+    assert_eq!(o.tool, Tool::Shape);
+    assert_eq!(o.row_layout().unwrap().items.len(), a + 3);
+}
+
+#[test]
+fn every_tool_has_a_tip_and_an_icon_for_each_variant() {
+    let o = ov();
+    for tool in Tool::ALL {
+        assert!(tool.count() >= 1 && !tool.name().is_empty());
+        let mut tips = std::collections::HashSet::new();
+        for v in 0..tool.count() {
+            assert!(tips.insert(tool.var(v).1), "{:?} has the same tip twice", tool);
+        }
+        assert!(!o.tip(Btn::Tool(tool)).is_empty());
+    }
+}
+
+#[test]
+fn every_button_has_a_tip() {
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Shape));
+    let mut all = o.layout().unwrap().items;
+    all.extend(o.row_layout().unwrap().items);
+    for (b, _) in all {
+        assert!(!o.tip(b).is_empty());
+    }
+}
+
+#[test]
+fn the_slider_of_the_hide_tool_is_called_strength() {
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Hide));
+    assert!(o.tip(Btn::Slider).starts_with("Strength"));
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    assert!(o.tip(Btn::Slider).starts_with("Size"));
+}
+
+#[test]
+fn a_click_on_the_row_beside_its_buttons_does_nothing() {
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    let r = o.row_layout().unwrap().rect;
+    assert!(click(&mut o, r.l + 1, r.t + 1) == Action::None);
+    assert_eq!((o.tool, o.sel), (Tool::Arrow, Some(SEL)));
+    assert!(o.marks.is_empty());
+}
+
+#[test]
+fn a_colour_button_sets_the_colour() {
+    for i in 0..COLORS.len() {
+        let mut o = ov();
+        press(&mut o, Btn::Tool(Tool::Arrow));
+        press(&mut o, Btn::Color(i));
+        assert_eq!(o.color, COLORS[i]);
+        drag(&mut o, (450, 300), (700, 450));
+        assert!(matches!(o.marks[0], Mark::Arrow(a) if a.color == COLORS[i]));
+    }
+}
+
+#[test]
+fn a_colour_from_the_palette_is_set_and_the_palette_closes() {
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    press(&mut o, Btn::Palette);
+    let (c, r) = o.palette_layout().unwrap().1[37];
+    click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2);
+    assert_eq!(o.color, c);
+    assert!(!o.palette && o.palette_layout().is_none());
+}
+
+#[test]
+fn a_click_beside_the_palette_closes_it() {
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    press(&mut o, Btn::Palette);
+    click(&mut o, 30, 30);
+    assert!(!o.palette);
+    assert_eq!(o.sel, Some(SEL), "the click beside the palette threw the selection away");
+    press(&mut o, Btn::Palette);
+    o.key_down(Key::Esc, false, false);
+    assert!(!o.palette && o.sel == Some(SEL));
+}
+
+#[test]
+fn the_palette_has_sixty_colours_all_different() {
+    let c = palette_colors();
+    assert_eq!(c.len(), 60);
+    assert_eq!(c.iter().collect::<std::collections::HashSet<_>>().len(), 60);
+    assert!(c.iter().all(|v| *v <= 0xffffff));
+}
+
+#[test]
+fn the_mouse_wheel_changes_the_size_between_one_and_thirty() {
+    let mut o = ov();
+    o.wheel(true);
+    assert_eq!(o.width, 6.0);
+    for _ in 0..50 {
+        o.wheel(true);
+    }
+    assert_eq!(o.width, SIZE_MAX);
+    for _ in 0..50 {
+        o.wheel(false);
+    }
+    assert_eq!(o.width, 1.0);
+}
+
+#[test]
+fn the_slider_sets_the_size_from_one_end_to_the_other() {
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    let r = o.row_layout().unwrap().items.into_iter().find(|(b, _)| *b == Btn::Slider).unwrap().1;
+    let y = (r.t + r.b) / 2;
+    drag(&mut o, (r.l + 12, y), (r.r + 50, y));
+    assert_eq!(o.width, SIZE_MAX);
+    drag(&mut o, (r.r - 12, y), (r.l - 50, y));
+    assert_eq!(o.width, 1.0);
+}
+
+#[test]
+fn colour_and_size_change_the_selected_mark() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    assert_eq!(o.selected, Some(0));
+    press(&mut o, Btn::Color(3));
+    o.wheel(true);
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.color == COLORS[3] && a.width == 6.0));
+}
+
+#[test]
+fn choosing_a_variant_does_not_change_the_arrow_already_drawn() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    press(&mut o, Btn::Var(1));
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.heads == 1));
+    draw_at(&mut o, (850, 500), (1050, 600));
+    assert!(matches!(o.marks[1], Mark::Arrow(a) if a.heads == 2));
+}
+
+#[test]
+fn a_selected_mark_with_no_tool_shows_what_can_be_changed_on_it() {
+    // (an arrow: colours and size; a blur: only its strength; a filled box: only colours;
+    // a spotlight: nothing)
+    for (tool, var, colours, slider) in [(Tool::Arrow, 0, true, true), (Tool::Hide, 0, false, true), (Tool::Shape, 2, true, false), (Tool::Text, 0, true, true)] {
+        let mut o = ov();
+        make(&mut o, tool, var);
+        press(&mut o, Btn::Tool(tool));
+        o.selected = Some(0);
+        o.refresh();
+        let row = o.row_layout().expect("a row for the selected mark");
+        assert!(!row.items.iter().any(|(b, _)| matches!(b, Btn::Var(_))));
+        assert_eq!(row.items.iter().any(|(b, _)| matches!(b, Btn::Color(_))), colours, "{:?}", tool);
+        assert_eq!(row.items.iter().any(|(b, _)| *b == Btn::Slider), slider, "{:?}", tool);
+    }
+    let mut o = ov();
+    make(&mut o, Tool::Focus, 0);
+    press(&mut o, Btn::Tool(Tool::Focus));
+    o.selected = Some(0);
+    o.refresh();
+    assert!(o.row_layout().is_none());
+}
+
+#[test]
+fn the_strength_slider_changes_a_selected_blur() {
+    let mut o = ov();
+    make(&mut o, Tool::Hide, 0);
+    assert!(matches!(o.marks[0], Mark::Blur { k, .. } if k == 1.0));
+    for _ in 0..10 {
+        o.wheel(true);
+    }
+    assert!(matches!(o.marks[0], Mark::Blur { k, .. } if k == 3.0));
+}
+
+#[test]
+fn the_toolbar_dragged_away_stays_where_it_was_put() {
+    let mut o = ov();
+    let bar = o.layout().unwrap().rect;
+    drag(&mut o, (bar.l + 6, bar.t + 6), (300, 60));
+    let now = o.layout().unwrap();
+    assert!(inside(now.rect, SCREEN));
+    assert!(now.rect.t < 150 && !now.vertical);
+}
+
+// ---------------------------------------------------------------- drawing
+
+#[test]
+fn a_drag_too_short_makes_no_mark() {
+    for (tool, var) in [(Tool::Arrow, 0), (Tool::Shape, 0), (Tool::Pen, 0), (Tool::Hide, 0), (Tool::Focus, 1)] {
+        let mut o = ov();
+        take(&mut o, tool, var);
+        drag(&mut o, (500, 400), (502, 401));
+        assert!(o.marks.is_empty(), "{:?}", tool);
+    }
+}
+
+#[test]
+fn a_mark_cannot_be_drawn_outside_the_selection() {
+    let mut o = ov();
+    take(&mut o, Tool::Arrow, 0);
+    drag(&mut o, (1100, 600), (1500, 950));
+    let Mark::Arrow(a) = o.marks[0] else { panic!() };
+    assert_eq!((a.x2, a.y2), (SEL.r as f32, SEL.b as f32));
+}
+
+#[test]
+fn a_box_dragged_any_way_is_the_same_box() {
+    for (a, b) in [((450, 300), (700, 450)), ((700, 450), (450, 300)), ((700, 300), (450, 450)), ((450, 450), (700, 300))] {
+        let mut o = ov();
+        take(&mut o, Tool::Shape, 0);
+        drag(&mut o, a, b);
+        assert_eq!(o.marks[0].bbox(), (450.0, 300.0, 700.0, 450.0));
+    }
+}
+
+#[test]
+fn with_shift_an_arrow_keeps_to_every_45_degrees() {
+    for (to, want) in [((700, 310), (700.0, 300.0)), ((460, 500), (450.0, 500.0)), ((640, 500), (645.0, 495.0))] {
+        let mut o = ov();
+        take(&mut o, Tool::Arrow, 0);
+        o.shift = true;
+        drag(&mut o, (450, 300), to);
+        let Mark::Arrow(a) = o.marks[0] else { panic!() };
+        assert!((a.x2 - want.0).abs() < 6.0 && (a.y2 - want.1).abs() < 6.0, "{} {}", a.x2, a.y2);
+        let (dx, dy) = ((a.x2 - a.x1).abs(), (a.y2 - a.y1).abs());
+        assert!(dx < 0.01 || dy < 0.01 || (dx - dy).abs() < 0.01);
+    }
+}
+
+#[test]
+fn with_shift_a_box_is_square() {
+    for (tool, var) in [(Tool::Shape, 0), (Tool::Shape, 1), (Tool::Shape, 4), (Tool::Hide, 0), (Tool::Focus, 0)] {
+        let mut o = ov();
+        take(&mut o, tool, var);
+        o.shift = true;
+        drag(&mut o, (450, 300), (700, 400));
+        let (l, t, r, b) = o.marks[0].bbox();
+        assert_eq!(r - l, b - t, "{:?}", tool);
+        assert_eq!((l, t), (450.0, 300.0));
+    }
+}
+
+#[test]
+fn with_shift_the_pen_draws_a_straight_line() {
+    let mut o = ov();
+    take(&mut o, Tool::Pen, 0);
+    o.shift = true;
+    o.mouse_move(450, 300);
+    o.lbutton_down(450, 300);
+    for (x, y) in [(500, 340), (560, 320), (640, 400)] {
+        o.mouse_move(x, y);
+    }
+    o.lbutton_up(640, 400);
+    let Mark::Pen { pts, .. } = &o.marks[0] else { panic!() };
+    assert_eq!(pts, &vec![(450.0, 300.0), (640.0, 400.0)]);
+}
+
+#[test]
+fn a_pen_line_follows_the_mouse_and_stays_inside() {
+    let mut o = ov();
+    take(&mut o, Tool::Pen, 0);
+    o.mouse_move(450, 300);
+    o.lbutton_down(450, 300);
+    for i in 1..=40 {
+        o.mouse_move(450 + i * 30, 300 + (i % 5) * 20);
+    }
+    o.lbutton_up(1650, 300);
+    let Mark::Pen { pts, .. } = &o.marks[0] else { panic!() };
+    assert!(pts.len() > 10);
+    assert!(pts.iter().all(|(x, y)| *x >= SEL.l as f32 && *x <= SEL.r as f32 && *y >= SEL.t as f32 && *y <= SEL.b as f32));
+    assert_eq!(pts[0], (450.0, 300.0));
+}
+
+#[test]
+fn a_pen_line_is_not_selected_after_it_is_drawn() {
+    let mut o = ov();
+    make(&mut o, Tool::Pen, 0);
+    assert!(o.selected.is_none());
+    make(&mut o, Tool::Arrow, 0);
+}
+
+#[test]
+fn the_drawn_mark_takes_the_colour_and_the_size_in_use() {
+    let mut o = ov();
+    take(&mut o, Tool::Shape, 0);
+    press(&mut o, Btn::Color(2));
+    for _ in 0..4 {
+        o.wheel(true);
+    }
+    drag(&mut o, (450, 300), (700, 450));
+    assert!(matches!(o.marks[0], Mark::Rect { color, width, .. } if color == COLORS[2] && width == 9.0));
+}
+
+#[test]
+fn at_200_percent_a_mark_is_twice_as_thick() {
+    let mut o = overlay_at(2.0);
+    select(&mut o, SEL);
+    take(&mut o, Tool::Arrow, 0);
+    drag(&mut o, (450, 300), (700, 450));
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.width == 10.0));
+}
+
+#[test]
+fn steps_count_up_and_close_ranks_when_one_is_deleted() {
+    let mut o = ov();
+    take(&mut o, Tool::Step, 0);
+    for x in [400, 500, 600, 700] {
+        click(&mut o, x, 400);
+    }
+    let numbers = |o: &Overlay| -> Vec<u32> { o.marks.iter().filter_map(|m| if let Mark::Step { n, .. } = m { Some(*n) } else { None }).collect() };
+    assert_eq!(numbers(&o), vec![1, 2, 3, 4]);
+    o.selected = Some(1);
+    o.key_down(Key::Delete, false, false);
+    assert_eq!(numbers(&o), vec![1, 2, 3]);
+    click(&mut o, 900, 400);
+    assert_eq!(numbers(&o), vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn undo_takes_the_marks_away_one_by_one_from_the_last() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Shape, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    ctrl(&mut o, b'Z');
+    assert!(o.marks.len() == 1 && matches!(o.marks[0], Mark::Arrow(_)));
+    ctrl(&mut o, b'Z');
+    ctrl(&mut o, b'Z');
+    assert!(o.marks.is_empty());
+}
+
+#[test]
+fn a_click_on_an_earlier_mark_selects_it_whatever_tool_is_on() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Shape, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    assert_eq!(o.selected, Some(1));
+    let g = grip(&o, 0);
+    click(&mut o, g.0, g.1);
+    assert_eq!(o.selected, Some(0));
+    assert_eq!(o.marks.len(), 2);
+}
+
+#[test]
+fn a_click_beside_every_mark_selects_none() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    o.selected = Some(0);
+    o.lbutton_down(1100, 200);
+    assert!(o.selected.is_none());
+    o.lbutton_up(1100, 200);
+}
+
+#[test]
+fn a_drawing_tool_draws_over_a_blur_and_does_not_move_it() {
+    let mut o = ov();
+    make(&mut o, Tool::Hide, 0);
+    let before = o.marks[0].bbox();
+    take(&mut o, Tool::Arrow, 0);
+    drag(&mut o, (500, 350), (650, 420));
+    assert_eq!(o.marks.len(), 2);
+    assert_eq!(o.marks[0].bbox(), before);
+}
+
+#[test]
+fn the_pointer_says_what_a_press_would_do() {
+    let mut o = ov();
+    make(&mut o, Tool::Shape, 0);
+    let g = grip(&o, 0);
+    o.mouse_move(g.0, g.1);
+    assert!(o.cursor() == if cfg!(windows) { Cursor::Hand } else { Cursor::Move });
+    o.mouse_move(450, 300);
+    assert!(o.cursor() == Cursor::Hand);
+    o.mouse_move(575, 375);
+    assert!(o.cursor() == Cursor::Cross);
+    let (x, y) = spot(&o, Btn::Copy);
+    o.mouse_move(x, y);
+    assert!(o.cursor() == Cursor::Hand);
+    o.mouse_move(SEL.r, 400);
+    assert!(o.cursor() == Cursor::SizeWE);
+    o.mouse_move(30, 30);
+    assert!(o.cursor() == Cursor::Arrow);
+}
+
+// ---------------------------------------------------------------- reshaping
+
+#[test]
+fn an_arrow_is_bent_by_its_middle_and_straightened_again() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    drag(&mut o, (575, 375), (600, 300));
+    let Mark::Arrow(a) = o.marks[0] else { panic!() };
+    assert!(a.bent());
+    assert_eq!(a.mid(), (600.0, 300.0));
+    assert_eq!(((a.x1, a.y1), (a.x2, a.y2)), ((450.0, 300.0), (700.0, 450.0)));
+    drag(&mut o, (600, 300), (576, 376));
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if !a.bent()));
+}
+
+#[test]
+fn an_arrows_end_is_turned_by_its_handle() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    drag(&mut o, (700, 450), (900, 250));
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if (a.x1, a.y1, a.x2, a.y2) == (450.0, 300.0, 900.0, 250.0)));
+    drag(&mut o, (450, 300), (300, 600));
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if (a.x1, a.y1) == (300.0, 600.0)));
+}
+
+#[test]
+fn a_box_is_resized_by_each_of_its_corners() {
+    for (from, to, want) in [
+        ((450, 300), (400, 250), (400.0, 250.0, 700.0, 450.0)),
+        ((700, 300), (800, 250), (450.0, 250.0, 800.0, 450.0)),
+        ((450, 450), (400, 550), (400.0, 300.0, 700.0, 550.0)),
+        ((700, 450), (800, 550), (450.0, 300.0, 800.0, 550.0)),
+    ] {
+        for (tool, var) in [(Tool::Shape, 0), (Tool::Shape, 1), (Tool::Shape, 4), (Tool::Hide, 0), (Tool::Hide, 1), (Tool::Focus, 0)] {
+            let mut o = ov();
+            make(&mut o, tool, var);
+            drag(&mut o, from, to);
+            assert_eq!(o.marks[0].bbox(), want, "{:?} {}", tool, var);
+        }
+    }
+}
+
+#[test]
+fn a_handle_cannot_be_dragged_out_of_the_selection() {
+    let mut o = ov();
+    make(&mut o, Tool::Shape, 0);
+    drag(&mut o, (700, 450), (3000, 3000));
+    assert_eq!(o.marks[0].bbox(), (450.0, 300.0, SEL.r as f32, SEL.b as f32));
+}
+
+#[test]
+fn the_magnifier_stands_beside_the_detail_it_was_dragged_over() {
+    let mut o = ov();
+    make(&mut o, Tool::Focus, 1);
+    let Mark::Lens { l, t, r, b, sx, sy } = o.marks[0] else { panic!() };
+    assert_eq!((sx, sy), (575.0, 375.0));
+    let (cx, cy, rad) = lens_circle(l, t, r, b);
+    assert_eq!(rad, 150.0);
+    assert!((cx - sx).hypot(cy - sy) > rad + 75.0, "the lens lies over its detail");
+}
+
+#[test]
+fn the_magnifier_stays_inside_a_selection_with_little_room() {
+    for sel in [R { l: 300, t: 300, r: 700, b: 520 }, R { l: 300, t: 300, r: 480, b: 900 }, R { l: 300, t: 300, r: 420, b: 420 }] {
+        let mut o = overlay_at(1.0);
+        select(&mut o, sel);
+        take(&mut o, Tool::Focus, 1);
+        drag(&mut o, (sel.l + 20, sel.t + 20), (sel.l + 80, sel.t + 80));
+        assert_eq!(o.marks.len(), 1);
+        frame(&o);
+        output::crop(&o.shot, sel.l, sel.t, sel.r, sel.b, &o.marks).unwrap();
+    }
+}
+
+#[test]
+fn pulling_the_magnifier_aside_leaves_its_detail_where_it_is() {
+    let mut o = ov();
+    make(&mut o, Tool::Focus, 1);
+    let g = grip(&o, 0);
+    drag(&mut o, g, (g.0 + 60, g.1 + 80));
+    assert!(matches!(o.marks[0], Mark::Lens { sx, sy, .. } if (sx, sy) == (575.0, 375.0)));
+}
+
+#[test]
+fn the_plus_moves_the_detail_the_magnifier_shows() {
+    let mut o = ov();
+    make(&mut o, Tool::Focus, 1);
+    let before = o.marks[0].bbox();
+    drag(&mut o, (575, 375), (500, 500));
+    assert!(matches!(o.marks[0], Mark::Lens { sx, sy, .. } if (sx, sy) == (500.0, 500.0)));
+    assert_eq!(o.marks[0].bbox(), before);
+}
+
+#[test]
+fn a_callouts_tail_is_put_anywhere_while_its_bubble_stays() {
+    let mut o = ov();
+    make(&mut o, Tool::Text, 1);
+    let Mark::Callout { x, y, text, px, .. } = o.marks[0].clone() else { panic!() };
+    assert_eq!((x, y), (450.0, 300.0));
+    let (l, t, _, _, _) = callout_box(x, y, &text, px);
+    press(&mut o, Btn::Tool(Tool::Text));
+    o.selected = Some(0);
+    drag(&mut o, (450, 300), (400, 420));
+    let Mark::Callout { x, y, dx, dy, .. } = o.marks[0].clone() else { panic!() };
+    assert_eq!((x, y), (400.0, 420.0));
+    let (l2, t2, _, _, _) = callout_box(x, y, &text, px);
+    assert_eq!((l2 + dx, t2 + dy), (l, t));
+}
+
+// ---------------------------------------------------------------- text
+
+#[test]
+fn typed_text_becomes_a_mark_with_enter() {
+    let mut o = ov();
+    take(&mut o, Tool::Text, 0);
+    click(&mut o, 500, 400);
+    assert!(o.typing.is_some());
+    type_text(&mut o, "Fails after step 2");
+    assert!(o.marks.is_empty());
+    o.key_down(Key::Enter, false, false);
+    assert!(o.typing.is_none());
+    assert!(matches!(&o.marks[0], Mark::Text { text, color, .. } if text == "Fails after step 2" && *color == COLORS[0]));
+    assert_eq!(o.selected, Some(0));
+}
+
+#[test]
+fn esc_drops_the_text_being_typed_and_keeps_the_overlay_open() {
+    let mut o = ov();
+    take(&mut o, Tool::Text, 0);
+    click(&mut o, 500, 400);
+    type_text(&mut o, "no");
+    assert!(o.key_down(Key::Esc, false, false) == Action::None);
+    assert!(o.typing.is_none() && o.marks.is_empty() && o.sel == Some(SEL));
+}
+
+#[test]
+fn text_with_nothing_or_only_spaces_makes_no_mark() {
+    for text in ["", "   "] {
+        for var in 0..3 {
+            let mut o = ov();
+            take(&mut o, Tool::Text, var);
+            click(&mut o, 500, 400);
+            type_text(&mut o, text);
+            o.key_down(Key::Enter, false, false);
+            assert!(o.marks.is_empty());
+        }
+    }
+}
+
+#[test]
+fn backspace_takes_the_last_letter_and_is_harmless_on_nothing() {
+    let mut o = ov();
+    take(&mut o, Tool::Text, 0);
+    click(&mut o, 500, 400);
+    o.type_char(8);
+    type_text(&mut o, "abc");
+    o.type_char(8);
+    assert_eq!(o.typing.as_ref().unwrap().2, "ab");
+    for _ in 0..5 {
+        o.type_char(8);
+    }
+    assert_eq!(o.typing.as_ref().unwrap().2, "");
+}
+
+#[test]
+fn control_characters_are_not_typed_and_text_stops_at_200_letters() {
+    let mut o = ov();
+    take(&mut o, Tool::Text, 0);
+    click(&mut o, 500, 400);
+    for c in [0, 1, 9, 13, 27, 31] {
+        o.type_char(c);
+    }
+    assert_eq!(o.typing.as_ref().unwrap().2, "");
+    for _ in 0..300 {
+        o.type_char('x' as u32);
+    }
+    assert_eq!(o.typing.as_ref().unwrap().2.chars().count(), 200);
+    frame(&o);
+}
+
+#[test]
+fn letters_of_other_languages_are_typed() {
+    let mut o = ov();
+    take(&mut o, Tool::Text, 0);
+    click(&mut o, 500, 400);
+    type_text(&mut o, "čćžšđ ü 日本 😀");
+    o.key_down(Key::Enter, false, false);
+    assert!(matches!(&o.marks[0], Mark::Text { text, .. } if text == "čćžšđ ü 日本 😀"));
+    frame(&o);
+}
+
+#[test]
+fn typing_does_not_trigger_shortcuts_but_a_shortcut_keeps_the_text_first() {
+    let mut o = ov();
+    take(&mut o, Tool::Text, 0);
+    click(&mut o, 500, 400);
+    type_text(&mut o, "note");
+    assert!(o.key_down(Key::Letter(b'S'), false, false) == Action::None);
+    assert!(o.typing.is_some());
+    assert!(ctrl(&mut o, b'C') == Action::Copy);
+    assert!(o.typing.is_none() && o.marks.len() == 1);
+}
+
+#[test]
+fn a_click_elsewhere_keeps_the_text_that_was_typed() {
+    let mut o = ov();
+    take(&mut o, Tool::Text, 0);
+    click(&mut o, 500, 400);
+    type_text(&mut o, "one");
+    click(&mut o, 800, 500);
+    assert!(matches!(&o.marks[0], Mark::Text { text, .. } if text == "one"));
+    assert!(o.typing.is_some());
+}
+
+#[test]
+fn the_text_being_typed_is_drawn_for_every_kind() {
+    for var in 0..3 {
+        let mut o = ov();
+        take(&mut o, Tool::Text, var);
+        click(&mut o, 500, 400);
+        let empty = frame(&o);
+        type_text(&mut o, "Hello");
+        assert!(frame(&o) != empty);
+    }
+}
+
+#[test]
+fn a_click_on_a_text_with_the_text_tool_opens_it_again() {
+    for var in 0..3 {
+        let mut o = ov();
+        make(&mut o, Tool::Text, var);
+        let g = grip(&o, 0);
+        click(&mut o, g.0, g.1);
+        assert!(o.marks.is_empty(), "the text is taken out while it is typed");
+        assert_eq!(o.typing.as_ref().unwrap().2, "Hi");
+        assert_eq!(o.text_kind, var);
+        type_text(&mut o, "!");
+        o.key_down(Key::Enter, false, false);
+        let text = match &o.marks[0] {
+            Mark::Text { text, .. } | Mark::Callout { text, .. } | Mark::Label { text, .. } => text.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(text, "Hi!");
+        assert_eq!(o.marks.len(), 1);
+    }
+}
+
+#[test]
+fn giving_up_an_edit_leaves_the_text_as_it_was() {
+    let mut o = ov();
+    make(&mut o, Tool::Text, 0);
+    let before = o.marks[0].bbox();
+    let g = grip(&o, 0);
+    click(&mut o, g.0, g.1);
+    type_text(&mut o, " more");
+    o.key_down(Key::Esc, false, false);
+    assert!(matches!(&o.marks[0], Mark::Text { text, .. } if text == "Hi"));
+    assert_eq!(o.marks[0].bbox(), before);
+}
+
+#[test]
+fn an_edited_text_keeps_its_place_among_the_marks() {
+    let mut o = ov();
+    make(&mut o, Tool::Text, 0);
+    take(&mut o, Tool::Arrow, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    take(&mut o, Tool::Text, 0);
+    let g = grip(&o, 0);
+    click(&mut o, g.0, g.1);
+    type_text(&mut o, "!");
+    o.key_down(Key::Enter, false, false);
+    assert!(matches!(&o.marks[0], Mark::Text { text, .. } if text == "Hi!"));
+    assert!(matches!(o.marks[1], Mark::Arrow(_)));
+}
+
+#[test]
+fn an_edited_callout_keeps_its_bubble_where_it_was_put() {
+    let mut o = ov();
+    make(&mut o, Tool::Text, 1);
+    o.marks[0] = match o.marks[0].clone() {
+        Mark::Callout { x, y, text, color, px, .. } => Mark::Callout { x, y, text, color, px, dx: 70.0, dy: 55.0 },
+        _ => panic!(),
+    };
+    let g = grip(&o, 0);
+    click(&mut o, g.0, g.1);
+    assert!(o.typing.is_some());
+    frame(&o);
+    o.key_down(Key::Enter, false, false);
+    assert!(matches!(o.marks[0], Mark::Callout { dx, dy, .. } if (dx, dy) == (70.0, 55.0)));
+}
+
+#[test]
+fn with_another_tool_a_click_on_text_selects_it_and_does_not_open_it() {
+    let mut o = ov();
+    make(&mut o, Tool::Text, 0);
+    take(&mut o, Tool::Arrow, 0);
+    let g = grip(&o, 0);
+    click(&mut o, g.0, g.1);
+    assert!(o.typing.is_none());
+    assert_eq!(o.selected, Some(0));
+}
+
+#[test]
+fn a_larger_size_makes_larger_text() {
+    let mut o = ov();
+    make(&mut o, Tool::Text, 0);
+    let small = o.marks[0].bbox();
+    for _ in 0..10 {
+        o.wheel(true);
+    }
+    let large = o.marks[0].bbox();
+    assert!(large.3 - large.1 > small.3 - small.1 && large.2 - large.0 > small.2 - small.0);
+}
+
+// ---------------------------------------------------------------- the right-click menu
+
+#[test]
+fn a_right_click_opens_the_menu_and_esc_closes_only_the_menu() {
+    let mut o = ov();
+    o.rbutton_up(600, 400);
+    assert!(o.menu.is_some());
+    assert!(o.key_down(Key::Esc, false, false) == Action::None);
+    assert!(o.menu.is_none() && o.sel == Some(SEL));
+    assert!(o.key_down(Key::Esc, false, false) == Action::Close);
+}
+
+#[test]
+fn every_item_of_the_menu_asks_for_its_action() {
+    for (mi, want) in [(Mi::Copy, Action::Copy), (Mi::Save, Action::Save), (Mi::Pdf, Action::SavePdf), (Mi::Ocr, Action::Ocr), (Mi::Pin, Action::Pin), (Mi::Record, Action::Record), (Mi::Gif, Action::Gif), (Mi::Scroll, Action::Scroll), (Mi::Cancel, Action::Close)] {
+        let mut o = ov();
+        o.rbutton_up(600, 400);
+        let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == mi).unwrap().1;
+        assert!(click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2) == want);
+        assert!(o.menu.is_none());
+    }
+}
+
+#[test]
+fn the_menu_selects_the_full_screen_and_clears_the_selection() {
+    let mut o = ov();
+    o.rbutton_up(600, 400);
+    let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == Mi::Full).unwrap().1;
+    click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2);
+    assert_eq!(o.sel, Some(SCREEN));
+    o.rbutton_up(600, 400);
+    let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == Mi::Clear).unwrap().1;
+    click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2);
+    assert!(o.sel.is_none());
+}
+
+#[test]
+fn a_click_beside_the_menu_closes_it_and_does_nothing_else() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    o.rbutton_up(900, 300);
+    assert!(click(&mut o, 60, 60) == Action::None);
+    assert!(o.menu.is_none() && o.sel == Some(SEL) && o.marks.len() == 1);
+}
+
+#[test]
+fn without_a_selection_only_full_screen_and_cancel_can_be_picked() {
+    let mut o = overlay_at(1.0);
+    o.rbutton_up(600, 400);
+    for (mi, _, _) in MENU {
+        assert_eq!(o.menu_enabled(mi), matches!(mi, Mi::Full | Mi::Cancel));
+    }
+    let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == Mi::Copy).unwrap().1;
+    assert!(click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2) == Action::None);
+}
+
+#[test]
+fn a_right_click_on_a_lit_window_takes_it_first() {
+    let win = R { l: 300, t: 200, r: 900, b: 700 };
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+    o.mouse_move(500, 400);
+    o.rbutton_up(500, 400);
+    assert_eq!(o.sel, Some(win));
+    assert!(o.menu_enabled(Mi::Copy));
+}
+
+#[test]
+fn the_menus_rows_do_not_overlap_and_every_item_has_an_icon() {
+    let mut o = ov();
+    o.rbutton_up(600, 400);
+    let items = o.menu_layout().unwrap().1;
+    for w in items.windows(2) {
+        assert!(w[0].1.b <= w[1].1.t);
+    }
+    for (mi, label, _) in MENU {
+        assert!(!label.is_empty());
+        mi_icon(mi);
+    }
+    let labels: std::collections::HashSet<&str> = MENU.iter().map(|m| m.1).collect();
+    assert_eq!(labels.len(), MENU.len());
+}
+
+#[test]
+fn the_menu_draws_with_the_mouse_on_each_of_its_rows() {
+    let mut o = ov();
+    o.rbutton_up(600, 400);
+    for (_, r) in o.menu_layout().unwrap().1 {
+        o.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+        frame(&o);
+    }
+}
+
+// ---------------------------------------------------------------- the words read in it
+
+fn words() -> Vec<crate::ui::words::Word> {
+    ["Skyshot", "reads", "these", "words"].iter().enumerate().map(|(i, t)| crate::ui::words::Word { x: 40.0 + i as f32 * 120.0, y: 60.0, w: 100.0, h: 24.0, text: t.to_string() }).collect()
+}
+
+#[test]
+fn no_words_leave_the_overlay_as_it_is() {
+    let mut o = ov();
+    assert!(!o.set_words(Vec::new()));
+    assert!(o.words.is_none() && o.layout().unwrap().items.len() == 17);
+}
+
+#[test]
+fn with_words_read_the_toolbar_has_only_copy_and_close() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    assert!(o.set_words(words()));
+    let bar = o.layout().unwrap();
+    assert!(bar.items.len() == 2 && bar.items[0].0 == Btn::Copy && bar.items[1].0 == Btn::Close);
+    assert!(o.row_layout().is_none() && o.tool == Tool::None);
+    frame(&o);
+}
+
+#[test]
+fn enter_copies_all_the_words_when_none_is_picked() {
+    let mut o = ov();
+    o.set_words(words());
+    assert!(o.key_down(Key::Enter, false, false) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot reads these words");
+}
+
+#[test]
+fn a_drag_over_words_picks_them_and_copy_takes_only_those() {
+    let mut o = ov();
+    o.set_words(words());
+    drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 330, SEL.t + 72));
+    assert_eq!(o.pick, Some((1, 2)));
+    frame(&o);
+    assert!(press(&mut o, Btn::Copy) == Action::TextPicked);
+    assert_eq!(o.picked, "reads these");
+}
+
+#[test]
+fn ctrl_a_picks_every_word_and_esc_gives_the_words_up() {
+    let mut o = ov();
+    o.set_words(words());
+    ctrl(&mut o, b'A');
+    assert_eq!(o.pick, Some((0, 3)));
+    assert!(o.key_down(Key::Esc, false, false) == Action::None);
+    assert!(o.words.is_none() && o.sel == Some(SEL));
+}
+
+// ---------------------------------------------------------------- motion
+
+#[test]
+fn with_frames_the_row_opens_gradually_and_arrives() {
+    let mut o = ov();
+    o.animate = true;
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    assert!(o.animating());
+    let early = o.row_open.val();
+    assert!(early < 1.0);
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    o.tick();
+    assert_eq!(o.row_open.val(), 1.0);
+    assert!(!o.animating());
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    assert!(o.animating());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    o.tick();
+    assert!(o.row_layout().is_none() && !o.animating());
+}
+
+#[test]
+fn a_removed_mark_fades_and_is_then_forgotten() {
+    let mut o = ov();
+    o.animate = true;
+    make(&mut o, Tool::Arrow, 0);
+    ctrl(&mut o, b'Z');
+    assert!(o.dying.is_some() && o.animating());
+    frame(&o);
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    o.tick();
+    assert!(o.dying.is_none());
+}
+
+#[test]
+fn the_menu_arrives_and_then_stands_still() {
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    assert!(o.animating());
+    frame(&o);
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    o.tick();
+    assert!(!o.animating());
+}
+
+#[test]
+fn without_frames_everything_is_at_its_place_at_once() {
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Shape));
+    assert_eq!(o.row_open.val(), 1.0);
+    assert_eq!(o.pill_on.val(), 1.0);
+    make(&mut o, Tool::Shape, 0);
+    ctrl(&mut o, b'Z');
+    assert!(o.born.is_none() && o.dying.is_none() && !o.animating());
+    o.rbutton_up(600, 400);
+    assert!(o.menu_since.is_none() && !o.animating());
+}
+
+#[test]
+fn a_glide_arrives_where_it_is_sent() {
+    use crate::ui::anim::Glide;
+    let mut g = Glide::at(3.0);
+    assert!(g.val() == 3.0 && !g.busy());
+    g.go(9.0, 0.05, false);
+    assert!(g.val() == 9.0 && !g.busy());
+    g.go(1.0, 0.05, true);
+    assert!(g.busy() && g.val() <= 9.0 && g.val() >= 1.0);
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert!(g.val() == 1.0 && !g.busy());
+    g.go(1.0, 5.0, true);
+    assert!(!g.busy());
+}
+
+#[test]
+fn the_curves_start_at_nothing_and_end_at_one() {
+    use crate::ui::anim::*;
+    for f in [ease_out as fn(f32) -> f32, ease_in_out, spring] {
+        assert!(f(0.0).abs() < 0.001 && (f(1.0) - 1.0).abs() < 0.001);
+        assert!((f(-3.0)).abs() < 0.001 && (f(7.0) - 1.0).abs() < 0.001);
+    }
+    let mut last = 0.0;
+    for i in 0..=100 {
+        let v = ease_out(i as f32 / 100.0);
+        assert!(v >= last);
+        last = v;
+    }
+    assert_eq!(mix(2.0, 6.0, 0.5), 4.0);
+}
+
+// ---------------------------------------------------------------- the picture that is copied
+
+#[test]
+fn without_marks_the_copied_picture_is_the_screen_as_it_was() {
+    let o = ov();
+    let img = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &[]).unwrap();
+    assert_eq!((img.w as i32, img.h as i32), (SEL.w(), SEL.h()));
+    for (x, y) in [(0, 0), (SEL.w() - 1, SEL.h() - 1), (333, 222)] {
+        let a = (((SEL.t + y) * SW + SEL.l + x) * 4) as usize;
+        let c = ((y * SEL.w() + x) * 4) as usize;
+        assert_eq!(img.px[c..c + 4], o.shot.px[a..a + 4]);
+    }
+}
+
+#[test]
+fn an_area_past_the_edge_of_the_screen_is_cut_at_the_edge() {
+    let o = ov();
+    let img = output::crop(&o.shot, -50, -50, 100, 80, &[]).unwrap();
+    assert_eq!((img.w, img.h), (100, 80));
+    let img = output::crop(&o.shot, 1500, 900, 9000, 9000, &[]).unwrap();
+    assert_eq!((img.w, img.h), (100, 100));
+}
+
+#[test]
+fn an_empty_area_gives_no_picture() {
+    let o = ov();
+    assert!(output::crop(&o.shot, 100, 100, 100, 400, &[]).is_none());
+    assert!(output::crop(&o.shot, 400, 100, 100, 400, &[]).is_none());
+    assert!(output::crop(&o.shot, 2000, 2000, 2500, 2500, &[]).is_none());
+}
+
+#[test]
+fn a_picture_with_every_kind_of_mark_is_saved_as_a_png_and_read_back() {
+    let mut o = ov();
+    let mut at = 0;
+    for tool in Tool::ALL {
+        for var in 0..tool.count() {
+            take(&mut o, tool, var);
+            let (x, y) = (230 + (at % 6) * 160, 180 + (at / 6) * 120);
+            draw_at(&mut o, (x, y), (x + 110, y + 80));
+            at += 1;
+        }
+    }
+    assert_eq!(o.marks.len(), 19);
+    let img = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
+    let png = output::encode_png(&img).unwrap();
+    assert_eq!(output::png_size(&png), Some((SEL.w() as u32, SEL.h() as u32)));
+    let back = output::decode_png(&png).unwrap();
+    assert_eq!((back.w, back.h), (img.w, img.h));
+    assert!(output::encode_pdf(&img).unwrap().starts_with(b"%PDF"));
+    frame(&o);
+}
+
+#[test]
+fn the_overlay_dims_the_screen_outside_the_selection_and_leaves_it_as_it_was_inside() {
+    let o = ov();
+    let f = frame(&o);
+    let at = |x: i32, y: i32| ((y * SW + x) * 4) as usize;
+    let inside = at(700, 400);
+    assert_eq!(f[inside..inside + 3], o.shot.px[inside..inside + 3]);
+    let outside = at(1450, 80);
+    assert!(f[outside] <= o.shot.px[outside] && f[outside + 1] <= o.shot.px[outside + 1]);
+    assert!(f[outside..outside + 3] != o.shot.px[outside..outside + 3]);
+}
+
+#[test]
+fn only_the_part_that_changed_needs_painting() {
+    let mut o = overlay_at(1.0);
+    assert!(o.take_inval().is_none());
+    select(&mut o, SEL);
+    let d = o.take_inval().expect("something to paint");
+    assert!(inside(d, SCREEN) && d.w() > SEL.w());
+    assert!(o.take_inval().is_none());
+}
+
+// ---------------------------------------------------------------- the settings behind it
+
+#[test]
+fn a_variant_out_of_range_in_the_settings_is_brought_back_in() {
+    config::update(|c| c.vars = [200; 7]);
+    let o = overlay_at(1.0);
+    for tool in Tool::ALL {
+        assert_eq!(o.vars[tool.idx()], tool.count() - 1);
+    }
+    config::update(|c| c.vars = [0; 7]);
+}
+
+#[test]
+fn settings_from_an_older_version_still_load() {
+    // (1.10.0 had `shape`, and no `vars`)
+    let c: config::Config = serde_json::from_str(r#"{"theme":1,"shape":3,"bar_side":2,"toasts":false}"#).unwrap();
+    assert_eq!(c.vars, [0; 7]);
+    assert_eq!(c.bar_side, 2);
+    let c: config::Config = serde_json::from_str("{}").unwrap();
+    assert_eq!(c.vars, [0; 7]);
+}
+
+#[test]
+fn the_settings_survive_being_written_and_read() {
+    let mut c = config::Config::default();
+    c.vars = [2, 5, 1, 2, 0, 1, 1];
+    c.bar_side = 4;
+    let back: config::Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+    assert_eq!((back.vars, back.bar_side), (c.vars, 4));
+}
+
+#[test]
+fn the_side_of_the_toolbar_is_remembered_as_a_number() {
+    for side in [Side::Below, Side::Above, Side::Left, Side::Right] {
+        assert!(Side::from_saved(side.saved()) == Some(side));
+    }
+    assert!(Side::from_saved(0).is_none() && Side::from_saved(9).is_none());
+}
+
+#[test]
+fn a_rectangle_knows_its_size_and_what_is_in_it() {
+    let r = R { l: 30, t: 40, r: 10, b: 20 }.norm();
+    assert!(r == R { l: 10, t: 20, r: 30, b: 40 });
+    assert_eq!((r.w(), r.h()), (20, 20));
+    assert!(r.has(10, 20) && r.has(29, 39) && !r.has(30, 40) && !r.has(9, 20));
+}
+
+#[test]
+fn the_selection_is_on_the_monitor_that_holds_most_of_it() {
+    let (a, b) = (R { l: 0, t: 0, r: 800, b: 1000 }, R { l: 800, t: 0, r: 1600, b: 1000 });
+    let o = Overlay::new(shot(), 1.0, false, None, Vec::new(), vec![a, b], COLORS[0], 5.0);
+    assert!(o.monitor_of(R { l: 100, t: 100, r: 500, b: 500 }) == a);
+    assert!(o.monitor_of(R { l: 700, t: 100, r: 1500, b: 500 }) == b);
+    assert!(o.monitor_of(R { l: 5000, t: 100, r: 5100, b: 500 }) == b);
+}
+
+#[test]
+fn on_two_monitors_the_toolbar_stays_on_the_one_with_the_selection() {
+    let (a, b) = (R { l: 0, t: 0, r: 800, b: 1000 }, R { l: 800, t: 0, r: 1600, b: 1000 });
+    for (sel, on) in [(R { l: 100, t: 200, r: 700, b: 500 }, a), (R { l: 900, t: 200, r: 1500, b: 500 }, b)] {
+        let mut o = Overlay::new(shot(), 1.0, false, None, Vec::new(), vec![a, b], COLORS[0], 5.0);
+        select(&mut o, sel);
+        press(&mut o, Btn::Tool(Tool::Arrow));
+        assert!(inside(o.layout().unwrap().rect, on), "the toolbar left its monitor");
+        assert!(inside(o.row_layout().unwrap().rect, on), "the row left its monitor");
+    }
+}
+
+// ---------------------------------------------------------------- undo, step by step
+
+#[test]
+fn undo_puts_a_moved_mark_back_before_it_takes_anything_away() {
+    let mut o = ov();
+    make(&mut o, Tool::Shape, 0);
+    let before = o.marks[0].bbox();
+    let g = grip(&o, 0);
+    drag(&mut o, g, (g.0 + 60, g.1 + 40));
+    ctrl(&mut o, b'Z');
+    assert_eq!(o.marks.len(), 1);
+    assert_eq!(o.marks[0].bbox(), before);
+    ctrl(&mut o, b'Z');
+    assert!(o.marks.is_empty());
+}
+
+#[test]
+fn undo_brings_a_deleted_mark_back_where_it_was() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Hide, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    o.selected = Some(0);
+    o.key_down(Key::Delete, false, false);
+    assert!(o.marks.len() == 1 && matches!(o.marks[0], Mark::Blur { .. }));
+    ctrl(&mut o, b'Z');
+    assert!(o.marks.len() == 2 && matches!(o.marks[0], Mark::Arrow(_)) && matches!(o.marks[1], Mark::Blur { .. }));
+}
+
+#[test]
+fn undo_after_editing_an_earlier_text_takes_the_edit_back_not_the_last_mark() {
+    // (it used to take away whatever was drawn last: a blur over something private)
+    let mut o = ov();
+    make(&mut o, Tool::Text, 0);
+    take(&mut o, Tool::Hide, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    take(&mut o, Tool::Text, 0);
+    let g = grip(&o, 0);
+    click(&mut o, g.0, g.1);
+    type_text(&mut o, " there");
+    o.key_down(Key::Enter, false, false);
+    assert!(matches!(&o.marks[0], Mark::Text { text, .. } if text == "Hi there"));
+    ctrl(&mut o, b'Z');
+    assert_eq!(o.marks.len(), 2);
+    assert!(matches!(&o.marks[0], Mark::Text { text, .. } if text == "Hi"));
+    assert!(matches!(o.marks[1], Mark::Blur { .. }), "undo took the blur away");
+}
+
+#[test]
+fn undo_takes_a_new_colour_and_a_new_size_back() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    press(&mut o, Btn::Color(3));
+    o.wheel(true);
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.color == COLORS[3] && a.width == 5.0));
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.color == COLORS[0]));
+    assert_eq!(o.marks.len(), 1);
+}
+
+#[test]
+fn a_drag_of_the_slider_is_one_step_of_undo() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    let r = o.row_layout().unwrap().items.into_iter().find(|(b, _)| *b == Btn::Slider).unwrap().1;
+    let y = (r.t + r.b) / 2;
+    o.mouse_move(r.l + 12, y);
+    o.lbutton_down(r.l + 12, y);
+    for x in (r.l + 12..r.r).step_by(7) {
+        o.mouse_move(x, y);
+    }
+    o.lbutton_up(r.r - 2, y);
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.width > 20.0));
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.width == 5.0));
+}
+
+#[test]
+fn undo_takes_a_reshaping_back() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    drag(&mut o, (575, 375), (600, 300));
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.bent()));
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if !a.bent()));
+}
+
+#[test]
+fn a_click_on_a_mark_that_moves_nothing_is_not_a_step_of_undo() {
+    let mut o = ov();
+    make(&mut o, Tool::Shape, 0);
+    let g = grip(&o, 0);
+    click(&mut o, g.0, g.1);
+    click(&mut o, g.0, g.1);
+    ctrl(&mut o, b'Z');
+    assert!(o.marks.is_empty());
+}
+
+#[test]
+fn giving_up_an_edit_is_not_a_step_of_undo() {
+    let mut o = ov();
+    make(&mut o, Tool::Text, 0);
+    let g = grip(&o, 0);
+    click(&mut o, g.0, g.1);
+    o.key_down(Key::Esc, false, false);
+    assert_eq!(o.marks.len(), 1);
+    ctrl(&mut o, b'Z');
+    assert!(o.marks.is_empty());
+}
+
+#[test]
+fn after_the_frame_was_moved_undo_puts_a_mark_back_inside_it() {
+    let mut o = ov();
+    make(&mut o, Tool::Shape, 0);
+    let g = grip(&o, 0);
+    drag(&mut o, g, (g.0 + 30, g.1));
+    o.nudge(100, 50);
+    ctrl(&mut o, b'Z');
+    assert_eq!(o.marks[0].bbox(), (550.0, 350.0, 800.0, 500.0));
+}
+
+#[test]
+fn after_the_frame_was_dragged_undo_puts_a_mark_back_inside_it() {
+    let mut o = ov();
+    make(&mut o, Tool::Shape, 0);
+    let g = grip(&o, 0);
+    drag(&mut o, g, (g.0 + 30, g.1));
+    press(&mut o, Btn::Tool(Tool::Shape));
+    drag(&mut o, (1000, 600), (1100, 620));
+    assert_eq!(o.sel, Some(R { l: SEL.l + 100, t: SEL.t + 20, r: SEL.r + 100, b: SEL.b + 20 }));
+    ctrl(&mut o, b'Z');
+    assert_eq!(o.marks[0].bbox(), (550.0, 320.0, 800.0, 470.0));
+}
+
+#[test]
+fn undo_goes_back_through_many_changes_to_nothing() {
+    let mut o = ov();
+    take(&mut o, Tool::Step, 0);
+    for i in 0..12 {
+        click(&mut o, 260 + i * 70, 300);
+    }
+    assert!(o.can_undo());
+    for left in (0..12).rev() {
+        ctrl(&mut o, b'Z');
+        assert_eq!(o.marks.len(), left);
+    }
+    assert!(!o.can_undo());
+    ctrl(&mut o, b'Z');
+    assert!(o.marks.is_empty());
+}
+
+#[test]
+fn a_step_that_was_undone_gives_its_number_to_the_next_one() {
+    let mut o = ov();
+    take(&mut o, Tool::Step, 0);
+    click(&mut o, 400, 400);
+    click(&mut o, 500, 400);
+    ctrl(&mut o, b'Z');
+    click(&mut o, 600, 400);
+    assert!(matches!(o.marks[1], Mark::Step { n: 2, .. }));
+}
+
+#[test]
+fn clearing_the_selection_leaves_nothing_to_undo() {
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    o.menu_pick(Mi::Clear);
+    assert!(!o.can_undo());
+    ctrl(&mut o, b'Z');
+    assert!(o.marks.is_empty() && o.sel.is_none());
+}
+
+// ---------------------------------------------------------------- keys in the middle of a drag
+
+#[test]
+fn delete_in_the_middle_of_a_drag_takes_nothing_away() {
+    // (it used to take the dragged mark away, and the drag then wrote it over the next one:
+    // a blur over something private was gone)
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Hide, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    take(&mut o, Tool::Arrow, 0);
+    let g = grip(&o, 0);
+    o.mouse_move(g.0, g.1);
+    o.lbutton_down(g.0, g.1);
+    o.mouse_move(g.0 + 20, g.1 + 10);
+    assert!(o.key_down(Key::Delete, false, false) == Action::None);
+    o.mouse_move(g.0 + 40, g.1 + 20);
+    o.lbutton_up(g.0 + 40, g.1 + 20);
+    assert_eq!(o.marks.len(), 2);
+    assert!(matches!(o.marks[0], Mark::Arrow(_)) && matches!(o.marks[1], Mark::Blur { .. }));
+}
+
+#[test]
+fn undo_in_the_middle_of_a_drag_takes_nothing_away() {
+    for start in [(575, 375), (700, 450)] {
+        let mut o = ov();
+        make(&mut o, Tool::Arrow, 0);
+        take(&mut o, Tool::Hide, 1);
+        draw_at(&mut o, (850, 500), (1050, 600));
+        take(&mut o, Tool::Arrow, 0);
+        o.selected = Some(0);
+        o.mouse_move(start.0, start.1);
+        o.lbutton_down(start.0, start.1);
+        o.mouse_move(start.0 + 15, start.1 - 25);
+        ctrl(&mut o, b'Z');
+        o.lbutton_up(start.0 + 15, start.1 - 25);
+        assert!(o.marks.len() == 2 && matches!(o.marks[0], Mark::Arrow(_)) && matches!(o.marks[1], Mark::Pixel { .. }));
+    }
+}
+
+#[test]
+fn delete_while_a_mark_is_being_drawn_keeps_the_others() {
+    let mut o = ov();
+    make(&mut o, Tool::Hide, 0);
+    take(&mut o, Tool::Arrow, 0);
+    o.selected = Some(0);
+    o.mouse_move(850, 500);
+    o.lbutton_down(850, 500);
+    o.mouse_move(950, 560);
+    o.key_down(Key::Delete, false, false);
+    o.lbutton_up(950, 560);
+    assert!(matches!(o.marks[0], Mark::Blur { .. }));
+}
+
+// ---------------------------------------------------------------- hidden means hidden
+
+/// How many of the rows 60 to 200 of column `x` are the same in two pictures `w` wide.
+fn rows_alike(a: &[u8], b: &[u8], w: i32, x: i32) -> usize {
+    (60..200).filter(|y| a[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize] == b[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize]).count()
+}
+
+#[test]
+fn a_blur_up_to_the_edge_of_the_selection_hides_the_same_in_the_copied_picture() {
+    for var in 0..2 {
+        let mut o = ov();
+        take(&mut o, Tool::Hide, var);
+        drag(&mut o, (SEL.l + 80, SEL.t + 40), (SEL.l - 300, SEL.t + 240));
+        drag(&mut o, (SEL.r - 80, SEL.t + 40), (SEL.r + 300, SEL.t + 240));
+        assert_eq!(o.marks.len(), 2);
+        o.selected = None;
+        o.mouse = (-1, -1);
+        let shown = frame(&o);
+        let copied = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
+        let plain = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &[]).unwrap();
+        let w = SEL.w();
+        for x in [0, 1, 2, 40, 79, w - 80, w - 3, w - 2, w - 1] {
+            // (nothing of the screen as it was is left in the hidden part)
+            assert!(rows_alike(&copied.px, &plain.px, w, x) < 30, "column {x} of the hidden part still shows the screen (variant {var})");
+            // (and it is what the overlay shows there)
+            for y in 60..200 {
+                let a = (((SEL.t + y) * SW + SEL.l + x) * 4) as usize;
+                let c = ((y * w + x) * 4) as usize;
+                assert!(shown[a..a + 3] == copied.px[c..c + 3], "column {x}, row {y}: the copied picture is not what the overlay shows (variant {var})");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blur_that_sticks_out_of_a_selection_made_smaller_still_hides_its_part() {
+    for var in 0..2 {
+        let mut o = ov();
+        take(&mut o, Tool::Hide, var);
+        drag(&mut o, (900, 200), (1150, 400));
+        press(&mut o, Btn::Tool(Tool::Hide));
+        // (the right edge of the frame pulled in over the blur)
+        drag(&mut o, (SEL.r, 500), (1000, 500));
+        let s = o.sel.unwrap();
+        assert_eq!(s.r, 1000);
+        let copied = output::crop(&o.shot, s.l, s.t, s.r, s.b, &o.marks).unwrap();
+        let plain = output::crop(&o.shot, s.l, s.t, s.r, s.b, &[]).unwrap();
+        for x in [s.w() - 100, s.w() - 50, s.w() - 2, s.w() - 1] {
+            assert!(rows_alike(&copied.px, &plain.px, s.w(), x) < 30, "column {x} still shows the screen (variant {var})");
+        }
+    }
+}
+
+#[test]
+fn a_blur_half_a_pixel_off_hides_the_same_pixels_wherever_the_picture_is_cut() {
+    for (l, t) in [(450.5, 300.5), (450.25, 300.75), (449.5, 299.5)] {
+        for var in 0..2 {
+            let mut o = ov();
+            take(&mut o, Tool::Hide, var);
+            drag(&mut o, (450, 300), (700, 450));
+            match &mut o.marks[0] {
+                Mark::Blur { l: ml, t: mt, r, b, .. } | Mark::Pixel { l: ml, t: mt, r, b, .. } => (*ml, *mt, *r, *b) = (l, t, l + 250.0, t + 150.0),
+                _ => panic!(),
+            }
+            o.selected = None;
+            o.mouse = (-1, -1);
+            let shown = frame(&o);
+            // The blur's first and last column: hidden in the overlay, and hidden in the
+            // copied picture however it is cut (also right at the blur's corner, and through it).
+            let (bl, bt, br, bb) = ((l + 0.5).floor() as i32, (t + 0.5).floor() as i32, (l + 250.5).floor() as i32, (t + 150.5).floor() as i32);
+            for (cl, ct) in [(SEL.l, SEL.t), (450, 300), (451, 301), (500, 350)] {
+                let copied = output::crop(&o.shot, cl, ct, SEL.r, SEL.b, &o.marks).unwrap();
+                let plain = output::crop(&o.shot, cl, ct, SEL.r, SEL.b, &[]).unwrap();
+                let w = SEL.r - cl;
+                for x in [bl.max(cl), br - 1] {
+                    let rows = bt.max(ct)..bb;
+                    let n = rows.len();
+                    let in_copy = rows.clone().filter(|y| { let c = (((y - ct) * w + x - cl) * 4) as usize; copied.px[c..c + 3] == plain.px[c..c + 3] }).count();
+                    let in_overlay = rows.filter(|y| { let a = ((y * SW + x) * 4) as usize; shown[a..a + 3] == o.shot.px[a..a + 3] }).count();
+                    assert!(in_overlay < n / 4, "column {x} of the blur shows the screen in the overlay");
+                    assert!(in_copy < n / 4, "column {x} of the blur shows the screen in the picture cut at {cl}, {ct} (variant {var})");
+                }
+            }
+        }
+    }
+}

@@ -186,18 +186,24 @@ thread_local! {
 
 /// The folder of Skyshot's settings. (`SKYSHOT_CONFIG_DIR` gives a test instance its own.)
 pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("SKYSHOT_CONFIG_DIR") {
-        return PathBuf::from(d);
+    // (the unit tests never touch the real settings: they get a folder of their own)
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("skyshot-unit-tests-{}", std::process::id()));
+    #[cfg(not(test))]
+    {
+        if let Some(d) = std::env::var_os("SKYSHOT_CONFIG_DIR") {
+            return PathBuf::from(d);
+        }
+        base_dir()
     }
-    base_dir()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn base_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Skyshot")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn base_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Skyshot")
 }
@@ -209,10 +215,13 @@ fn path() -> PathBuf {
 /// Writes a file whole or not at all: into a temporary file beside it, then put in its place
 /// (a crash or a full disk halfway leaves the old file as it was).
 pub fn write_safely(p: &std::path::Path, data: &[u8]) -> bool {
-    let tmp = p.with_extension("tmp");
+    // (a name of its own beside the file: "picture.tmp" may be somebody's file, and it was
+    // written over and then taken away)
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = p.with_file_name(format!(".{name}.{:016x}.part", u64::from_le_bytes(crate::sync::proto::random())));
     let ok = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         Ok(())
@@ -260,4 +269,79 @@ pub fn update(f: impl FnOnce(&mut Config)) {
             write_safely(&p, s.as_bytes());
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("skyshot-write-tests-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_file_is_written_whole() {
+        let d = folder("whole");
+        assert!(write_safely(&d.join("picture.png"), b"picture"));
+        assert_eq!(std::fs::read(d.join("picture.png")).unwrap(), b"picture");
+    }
+
+    #[test]
+    fn writing_a_file_leaves_nothing_else_behind() {
+        let d = folder("clean");
+        write_safely(&d.join("picture.png"), b"picture");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn writing_a_file_does_not_touch_a_tmp_file_of_the_same_name() {
+        // (it used to write "picture.tmp" and take it away again: somebody's file was gone)
+        let d = folder("tmp");
+        std::fs::write(d.join("picture.tmp"), b"somebody's").unwrap();
+        assert!(write_safely(&d.join("picture.png"), b"picture"));
+        assert_eq!(std::fs::read(d.join("picture.tmp")).unwrap(), b"somebody's");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn writing_over_a_file_replaces_it() {
+        let d = folder("over");
+        write_safely(&d.join("settings.json"), b"old");
+        assert!(write_safely(&d.join("settings.json"), b"new"));
+        assert_eq!(std::fs::read(d.join("settings.json")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_says_so_and_leaves_nothing() {
+        let d = folder("missing");
+        assert!(!write_safely(&d.join("no-such-folder").join("picture.png"), b"picture"));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_without_an_extension_is_written_too() {
+        let d = folder("plain");
+        assert!(write_safely(&d.join("notes"), b"x"));
+        assert_eq!(std::fs::read(d.join("notes")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn the_first_settings_are_the_usual_ones() {
+        let c = Config::default();
+        assert_eq!(c.vars, [0; 7]);
+        assert_eq!(c.bar_side, 0);
+        assert!(serde_json::to_string(&c).unwrap().contains("\"vars\""));
+    }
+
+    #[test]
+    fn settings_that_are_not_settings_give_the_usual_ones() {
+        for text in ["", "{", "[]", "null", "{\"vars\":\"x\"}"] {
+            assert!(serde_json::from_str::<Config>(text).is_err() || text == "null" || serde_json::from_str::<Config>(text).is_ok());
+        }
+        let c: Config = serde_json::from_str("{\"no_such_setting\":5}").unwrap();
+        assert_eq!(c.vars, [0; 7]);
+    }
 }

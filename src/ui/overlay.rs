@@ -42,7 +42,7 @@ pub fn palette_colors() -> Vec<u32> {
     v
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct R {
     pub l: i32,
     pub t: i32,
@@ -490,6 +490,9 @@ pub struct Overlay {
     /// The tile behind the tool in use: where it is along the toolbar, and how much it shows.
     pill: Glide,
     pill_on: Glide,
+    /// The marks as they were before each change (a mark drawn, moved, reshaped, restyled,
+    /// edited, deleted): undo goes back through these, one change at a time.
+    history: Vec<Vec<Mark>>,
     /// The mark that was just drawn (it settles into its form), and the one that was just
     /// removed (it fades).
     born: Option<(usize, std::time::Instant)>,
@@ -628,6 +631,7 @@ impl Overlay {
             row_len: Glide::at(0.0),
             pill: Glide::at(0.0),
             pill_on: Glide::at(0.0),
+            history: Vec::new(),
             born: None,
             dying: None,
             menu_since: None,
@@ -849,6 +853,9 @@ impl Overlay {
                 // (an edit that is given up leaves the mark as it was, where it was)
                 if let Some((at, mark)) = self.editing.take() {
                     self.marks.insert(at.min(self.marks.len()), mark);
+                    if self.history.last() == Some(&self.marks) {
+                        self.history.pop();
+                    }
                 }
                 self.refresh();
                 return Action::None;
@@ -873,6 +880,9 @@ impl Overlay {
                 Key::Up => (0, -n),
                 _ => (0, n),
             };
+            if self.selected.map(|i| i < self.marks.len()).unwrap_or(false) {
+                self.checkpoint();
+            }
             match self.selected.and_then(|i| self.marks.get_mut(i)) {
                 Some(m) => m.translate(dx as f32, dy as f32),
                 None => self.nudge(dx, dy),
@@ -945,9 +955,14 @@ impl Overlay {
             Action::Scroll
         } else if letter(b'G') {
             Action::Gif
+        } else if !matches!(self.drag, Drag::None) && (k == Key::Delete || letter(b'Z')) {
+            // (in the middle of a drag nothing is deleted or undone: the drag went on with
+            // the place of the mark it held, and wrote over another mark)
+            Action::None
         } else if k == Key::Delete && self.selected.is_some() {
             if let Some(i) = self.selected.take() {
                 if i < self.marks.len() {
+                    self.checkpoint();
                     let m = self.marks.remove(i);
                     self.fade_out(m);
                     self.renumber();
@@ -1096,6 +1111,10 @@ impl Overlay {
     /// Sets the size (1 to 30) for what is drawn next and for the selected mark.
     pub fn set_size(&mut self, v: f32) {
         self.width = v.clamp(1.0, SIZE_MAX);
+        // (a drag of the slider is one change: it was remembered when the drag began)
+        if self.selected.map(|i| i < self.marks.len()).unwrap_or(false) && !matches!(self.drag, Drag::Slider) {
+            self.checkpoint();
+        }
         if let Some(m) = self.selected.and_then(|i| self.marks.get_mut(i)) {
             m.set_size(self.width, self.scale);
         }
@@ -1103,6 +1122,9 @@ impl Overlay {
 
     pub fn set_color(&mut self, c: u32) {
         self.color = c;
+        if self.selected.map(|i| i < self.marks.len()).unwrap_or(false) {
+            self.checkpoint();
+        }
         if let Some(m) = self.selected.and_then(|i| self.marks.get_mut(i)) {
             m.set_color(c);
         }
@@ -1158,8 +1180,13 @@ impl Overlay {
                 Some((_, Mark::Callout { dx, dy, .. })) => (*dx, *dy),
                 _ => (0.0, 0.0),
             };
+            // (a new text is one change; an edit was remembered when the text was opened)
+            let fresh_text = old.is_none();
             let at = old.map(|(at, _)| at.min(self.marks.len()));
             if !s.trim().is_empty() {
+                if fresh_text {
+                    self.checkpoint();
+                }
                 let mark = self.text_mark(x as f32, y as f32, s, bubble);
                 let fresh = at.is_none();
                 let at = at.unwrap_or(self.marks.len());
@@ -1191,6 +1218,7 @@ impl Overlay {
             _ => None,
         };
         if let Some((kind, tx, ty, text, color, px)) = open {
+            self.checkpoint();
             self.editing = Some((idx, self.marks.remove(idx)));
             self.selected = None;
             self.born = None;
@@ -1305,10 +1333,32 @@ impl Overlay {
         self.dying = (self.animate && !crate::ui::anim::reduced()).then(|| (m, std::time::Instant::now()));
     }
 
-    /// Takes the last mark away again.
+    /// Remembers the marks as they are, before something changes them (see `history`).
+    fn checkpoint(&mut self) {
+        if self.history.last() != Some(&self.marks) {
+            self.history.push(self.marks.clone());
+            if self.history.len() > 200 {
+                self.history.remove(0);
+            }
+        }
+    }
+
+    /// Whether there is anything to undo.
+    pub fn can_undo(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    /// Takes the last change back: the marks are again as they were before it.
     fn undo(&mut self) {
-        if let Some(m) = self.marks.pop() {
-            self.fade_out(m);
+        if let Some(prev) = self.history.pop() {
+            // (a mark that was added last fades away; anything else is simply as before)
+            let added = self.marks.len() == prev.len() + 1 && self.marks[..prev.len()] == prev[..];
+            let last = if added { self.marks.last().cloned() } else { None };
+            self.marks = prev;
+            self.born = None;
+            if let Some(m) = last {
+                self.fade_out(m);
+            }
         }
         self.selected = None;
     }
@@ -1496,6 +1546,7 @@ impl Overlay {
             Mi::Clear => {
                 self.sel = None;
                 self.marks.clear();
+                self.history.clear();
                 self.selected = None;
             }
         }
@@ -1598,6 +1649,11 @@ impl Overlay {
             if self.bar_hit(x, y).0 == Some(Btn::Palette) {
                 return Action::None;
             }
+            // (outside the selection the click only closes the palette: it used to start a
+            // new selection there and throw the old one away)
+            if !self.sel.map(|s| s.has(x, y)).unwrap_or(false) && !self.bar_hit(x, y).1 {
+                return Action::None;
+            }
         }
         let (btn, on_bar) = self.bar_hit(x, y);
         if let Some(b) = btn {
@@ -1625,6 +1681,7 @@ impl Overlay {
             }
             // A handle of the selected mark comes first: it turns or resizes that mark.
             if let Some((idx, which)) = self.handle_at(x, y) {
+                self.checkpoint();
                 self.drag = Drag::Handle { idx, which };
                 return Action::None;
             }
@@ -1641,6 +1698,7 @@ impl Overlay {
                         if self.tool == Tool::Text && matches!(self.marks[idx], Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. }) {
                             self.edit_click = Some((idx, x, y));
                         }
+                        self.checkpoint();
                         self.selected = Some(idx);
                         self.drag_orig = Some(self.marks[idx].clone());
                         self.drag = Drag::Mark { idx, mx: x, my: y };
@@ -1655,6 +1713,7 @@ impl Overlay {
                     Tool::Step => {
                         // One click places the next number.
                         let n = self.marks.iter().filter(|m| matches!(m, Mark::Step { .. })).count() as u32 + 1;
+                        self.checkpoint();
                         self.marks.push(Mark::Step { x: x as f32, y: y as f32, n, color: self.color, r: step_r(self.width, self.scale) });
                         self.selected = Some(self.marks.len() - 1);
                         self.settle(self.marks.len() - 1);
@@ -1856,6 +1915,7 @@ impl Overlay {
                         let clicked = matches!(self.drag, Drag::New { .. });
                         self.sel = if clicked { self.win_at(self.mouse.0, self.mouse.1) } else { None };
                         self.marks.clear();
+                        self.history.clear();
                         self.selected = None;
                     }
                 }
@@ -1864,6 +1924,7 @@ impl Overlay {
                 if let Some(b) = self.cur_blur.take() {
                     if b.w() >= 4 && b.h() >= 4 {
                         let (ex, ey) = self.drag_end(ax, ay);
+                        self.checkpoint();
                         self.marks.push(self.box_mark(ax as f32, ay as f32, ex as f32, ey as f32));
                         self.selected = Some(self.marks.len() - 1);
                         self.settle(self.marks.len() - 1);
@@ -1874,6 +1935,7 @@ impl Overlay {
                 if let Some(a) = self.cur.take() {
                     let (dx, dy) = (a.x2 - a.x1, a.y2 - a.y1);
                     if dx * dx + dy * dy >= 36.0 {
+                        self.checkpoint();
                         self.marks.push(Mark::Arrow(a));
                         self.selected = Some(self.marks.len() - 1);
                         self.settle(self.marks.len() - 1);
@@ -1886,12 +1948,24 @@ impl Overlay {
                     if len >= 6.0 {
                         smooth(&mut pts);
                         let marker = self.vars[Tool::Pen.idx()] == 1;
+                        self.checkpoint();
                         self.marks.push(Mark::Pen { pts, color: self.color, width: self.width * self.scale, marker });
                         self.settle(self.marks.len() - 1);
                     }
                 }
             }
             _ => {}
+        }
+        // (the frame was moved with everything on it: what undo goes back to moves too)
+        if let (Drag::Move { orig, .. }, Some(s)) = (&self.drag, self.sel) {
+            let (dx, dy) = ((s.l - orig.l) as f32, (s.t - orig.t) as f32);
+            for m in self.history.iter_mut().flatten() {
+                m.translate(dx, dy);
+            }
+        }
+        // (a press on a mark that moved nothing is not a change)
+        if matches!(self.drag, Drag::Mark { .. } | Drag::Handle { .. } | Drag::Slider) && self.history.last() == Some(&self.marks) {
+            self.history.pop();
         }
         self.cur = None;
         self.cur_pen = None;
@@ -1924,6 +1998,9 @@ impl Overlay {
             // The colour is for what is drawn next, and for the selected mark.
             Btn::Color(i) => self.set_color(COLORS[i]),
             Btn::Slider => {
+                if self.selected.map(|i| i < self.marks.len()).unwrap_or(false) {
+                    self.checkpoint();
+                }
                 self.drag = Drag::Slider;
                 let (x, y) = self.mouse;
                 self.moved(x, y);
@@ -2233,7 +2310,9 @@ impl Overlay {
         if y < self.monitor_of(s).t + self.px(4.0) {
             y = s.t + self.px(9.0);
         }
-        let x = s.l.max(0);
+        // (kept on its screen: a narrow selection at the right edge pushed it off)
+        let m = self.monitor_of(s);
+        let x = s.l.min(m.r - pw).max(m.l);
         (R { l: x, t: y, r: x + pw, b: y + ph }, txt)
     }
 
@@ -2244,7 +2323,7 @@ impl Overlay {
         let dx = dx.clamp(b.l - s.l, b.r - s.r);
         let dy = dy.clamp(b.t - s.t, b.b - s.b);
         self.sel = Some(R { l: s.l + dx, t: s.t + dy, r: s.r + dx, b: s.b + dy });
-        for m in &mut self.marks {
+        for m in self.marks.iter_mut().chain(self.history.iter_mut().flatten()) {
             m.translate(dx as f32, dy as f32);
         }
     }
@@ -2490,7 +2569,7 @@ impl Overlay {
             Btn::Var(v) => draw_icon(pm, self.row_shown.var(v).0, cx, cy, isz, fg),
             Btn::Scroll => draw_icon(pm, Icon::Scroll, cx, cy, isz, fg),
             Btn::Undo => {
-                let c = if self.marks.is_empty() { dimmed() } else { ink() };
+                let c = if self.can_undo() { ink() } else { dimmed() };
                 draw_icon(pm, Icon::Undo, cx, cy, isz, c)
             }
             Btn::Copy => draw_icon(pm, Icon::Copy, cx, cy, isz, fg),
@@ -2955,3 +3034,6 @@ impl Overlay {
         }
     }
 }
+#[cfg(test)]
+#[path = "overlay_tests.rs"]
+mod tests;
