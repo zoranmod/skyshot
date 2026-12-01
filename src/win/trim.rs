@@ -70,13 +70,25 @@ impl Trim {
     }
 }
 
-fn read_clip(path: &Path) -> Option<Clip> {
+/// The film's length, size and stops, and where each of its pictures begins (an MP4 can end
+/// after any of them; a GIF's pictures are its stops already).
+fn read_clip(path: &Path) -> Option<(Clip, Vec<u64>)> {
     if trim::is_gif(path) {
-        trim::gif_clip(path)
+        trim::gif_clip(path).map(|c| (c, Vec::new()))
     } else {
         // (Media Foundation is used on a thread of its own, not on the one with the windows)
         let p = path.to_path_buf();
-        std::thread::spawn(move || super::film::clip(&p)).join().ok().flatten()
+        std::thread::spawn(move || super::film::clip_frames(&p)).join().ok().flatten()
+    }
+}
+
+fn view_of(path: &Path, clip: Clip, frames: &[u64]) -> View {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let v = View::new(&name, clip);
+    if frames.is_empty() {
+        v
+    } else {
+        v.with_ends(frames)
     }
 }
 
@@ -103,13 +115,12 @@ pub fn is_open() -> bool {
 /// Opens the window for a recording. False when the file cannot be read as a film.
 pub fn open(path: &Path) -> bool {
     close();
-    let Some(clip) = read_clip(path) else { return false };
+    let Some((clip, frames)) = read_clip(path) else { return false };
     unsafe {
         let mut at: POINT = zeroed();
         GetCursorPos(&mut at);
         let s = crate::scale_at(at.x, at.y);
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let view = View::new(&name, clip);
+        let view = view_of(path, clip, &frames);
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((view.height() + 2.0 * M) * s).round() as i32);
         let (pw, ph, m) = ((W * s).round() as i32, (view.height() * s).round() as i32, (M * s).round() as i32);
         let mut mi: MONITORINFO = zeroed();
@@ -415,10 +426,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// out.png`): the handles a little in from both ends, the picture at the first of them.
 pub fn selftest(film: &str, out: &str) {
     let path = Path::new(film);
-    let Some(clip) = read_clip(path) else { return };
+    let Some((clip, frames)) = read_clip(path) else { return };
     let s = crate::selftest_scale();
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut view = View::new(&name, clip);
+    let mut view = view_of(path, clip, &frames);
     let len = view.clip.len_ms;
     view.set(Item::End, len * 3 / 4);
     view.set(Item::Start, len / 4);

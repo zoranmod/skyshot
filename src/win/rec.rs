@@ -546,7 +546,9 @@ mod mf {
         let mut enc: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut enc, 2)?;
         let enc = enc.unwrap();
-        enc.SetUINT32(&CODECAPI_AVEncMPVGOPSize, FPS)?;
+        // (`SKYSHOT_REC_GOP`, in tests: another spacing, to measure what it costs)
+        let gop = crate::test_env("SKYSHOT_REC_GOP").and_then(|v| v.parse().ok()).unwrap_or(FPS);
+        enc.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop)?;
         enc.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
         writer.SetInputMediaType(stream, &inp, &enc)?;
         writer.BeginWriting()?;

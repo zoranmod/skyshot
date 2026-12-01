@@ -50,8 +50,12 @@ pub struct View {
     /// The recording's file name, as the title shows it.
     pub name: String,
     pub clip: Clip,
-    /// Every moment a handle may stand on (`Clip::stops`).
+    /// Every moment the film may begin at (`Clip::stops`): the start handle stands on these.
     pub stops: Vec<u64>,
+    /// Every moment the film may end at: the end handle stands on these. A film can end
+    /// after any of its pictures, so for an MP4 these are many more than `stops`
+    /// (`with_ends`); without them, the same as `stops`.
+    pub ends: Vec<u64>,
     pub start_ms: u64,
     pub end_ms: u64,
     /// The handle moved last: the picture shows the film at it, and the arrow keys move it.
@@ -66,7 +70,20 @@ impl View {
     pub fn new(name: &str, clip: Clip) -> View {
         let stops = clip.stops();
         let end_ms = clip.len_ms;
-        View { name: name.to_string(), clip, stops, start_ms: 0, end_ms, active: Item::Start, hover: None, drag: None, state: State::Ready }
+        let ends = stops.clone();
+        View { name: name.to_string(), clip, stops, ends, start_ms: 0, end_ms, active: Item::Start, hover: None, drag: None, state: State::Ready }
+    }
+
+    /// Says where the film may end: the start of each of its pictures, in milliseconds (the
+    /// film's own end is always one more). An MP4 can be cut after any picture without being
+    /// encoded again; only its beginning needs a key frame.
+    pub fn with_ends(mut self, frames: &[u64]) -> View {
+        let mut v: Vec<u64> = frames.iter().copied().filter(|k| *k > 0 && *k < self.clip.len_ms).collect();
+        v.push(self.clip.len_ms);
+        v.sort_unstable();
+        v.dedup();
+        self.ends = v;
+        self
     }
 
     /// The moment the picture shows: where the active handle stands. (At the end handle, the
@@ -139,7 +156,7 @@ impl View {
     /// Puts a handle on the stop nearest to `ms`; the two never meet: the film keeps at least
     /// the span between two stops. True when it moved.
     pub fn set(&mut self, which: Item, ms: u64) -> bool {
-        let at = trim::snap(ms, &self.stops);
+        let at = trim::snap(ms, if which == Item::End { &self.ends } else { &self.stops });
         let before = (self.start_ms, self.end_ms);
         match which {
             Item::Start => {
@@ -147,7 +164,7 @@ impl View {
                 self.start_ms = at.min(last);
             }
             Item::End => {
-                let first = self.stops.iter().copied().filter(|k| *k > self.start_ms).min().unwrap_or(self.clip.len_ms);
+                let first = self.ends.iter().copied().filter(|k| *k > self.start_ms).min().unwrap_or(self.clip.len_ms);
                 self.end_ms = at.max(first);
             }
             _ => return false,
@@ -196,7 +213,8 @@ impl View {
             return false;
         }
         let at = if self.active == Item::End { self.end_ms } else { self.start_ms };
-        let to = if on { self.stops.iter().copied().find(|k| *k > at) } else { self.stops.iter().copied().rev().find(|k| *k < at) };
+        let list = if self.active == Item::End { &self.ends } else { &self.stops };
+        let to = if on { list.iter().copied().find(|k| *k > at) } else { list.iter().copied().rev().find(|k| *k < at) };
         match to {
             Some(to) => self.set(if self.active == Item::End { Item::End } else { Item::Start }, to),
             None => false,
@@ -411,6 +429,41 @@ mod tests {
         assert_eq!(v.end_ms, 10_500);
         // (nothing but a handle is set)
         assert!(!v.set(Item::Save, 0));
+    }
+
+    #[test]
+    fn the_end_may_stand_after_any_picture_and_the_start_only_on_a_key() {
+        // (thirty pictures a second, a key every second)
+        let frames: Vec<u64> = (0..315).map(|i| i * 100 / 3).collect();
+        let mut v = view().with_ends(&frames);
+        assert_eq!(v.ends.first(), Some(&33));
+        assert_eq!(v.ends.last(), Some(&10_500));
+        assert!(v.ends.windows(2).all(|w| w[0] < w[1]));
+        // (the end: the picture nearest to where it is put)
+        v.set(Item::End, 6_440);
+        assert_eq!(v.end_ms, 6_433);
+        // (the start: still the key)
+        v.set(Item::Start, 3_400);
+        assert_eq!(v.start_ms, 3_000);
+        // (the end cannot come down to the start: one picture stays)
+        v.set(Item::End, 0);
+        assert_eq!(v.end_ms, 3_033);
+        // (and the start cannot pass it: the key before the end)
+        v.set(Item::End, 3_500);
+        v.set(Item::Start, 9_000);
+        assert_eq!(v.start_ms, 3_000);
+        // (the arrow keys move the end one picture, the start one key)
+        v.set(Item::End, 6_433);
+        assert!(v.step(true));
+        assert_eq!(v.end_ms, 6_466);
+        assert!(v.step(false) && v.step(false));
+        assert_eq!(v.end_ms, 6_400);
+        v.active = Item::Start;
+        assert!(v.step(true));
+        assert_eq!(v.start_ms, 4_000);
+        // (without them the end stands on the same stops as the start)
+        let plain = view();
+        assert_eq!(plain.ends, plain.stops);
     }
 
     #[test]

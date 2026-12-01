@@ -74,12 +74,19 @@ unsafe fn seek(r: &IMFSourceReader, at: i64) -> Result<()> {
 
 /// The film's length and size, and where its key frames are. None when it cannot be read.
 pub fn clip(path: &Path) -> Option<Clip> {
+    clip_frames(path).map(|(c, _)| c)
+}
+
+/// The same, with where each of the film's pictures begins (in milliseconds): a film can be
+/// cut to end after any of them.
+pub fn clip_frames(path: &Path) -> Option<(Clip, Vec<u64>)> {
     with_mf(|| unsafe {
         let r = reader(path, false)?;
         let size = r.GetNativeMediaType(VIDEO, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
-        let (mut base, mut end, mut keys) = (None, 0i64, Vec::new());
+        let (mut base, mut end, mut keys, mut frames) = (None, 0i64, Vec::new(), Vec::new());
         while let Some((ts, s)) = next(&r)? {
             let base = *base.get_or_insert(ts);
+            frames.push(((ts - base) / MS).max(0) as u64);
             if s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 {
                 keys.push(((ts - base) / MS).max(0) as u64);
             }
@@ -89,7 +96,9 @@ pub fn clip(path: &Path) -> Option<Clip> {
             return Err(windows::core::Error::from_win32());
         }
         keys.dedup();
-        Ok(Clip { len_ms: (end / MS) as u64, w: (size >> 32) as u32, h: size as u32, keys })
+        frames.sort_unstable();
+        frames.dedup();
+        Ok((Clip { len_ms: (end / MS) as u64, w: (size >> 32) as u32, h: size as u32, keys }, frames))
     })
 }
 
