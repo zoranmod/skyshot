@@ -207,8 +207,8 @@ impl SkyView {
 
 pub struct WindowIvars {
     kind: Kind,
-    /// Whether the window takes the keyboard.
-    key: bool,
+    /// Whether the window takes the keyboard (it can change: see `Surface::set_kind`).
+    key: std::cell::Cell<bool>,
 }
 
 // (a panel, so that a window can be one that a click does not bring Skyshot forward with:
@@ -224,7 +224,7 @@ define_class!(
         // (a window without a title bar refuses the keyboard unless it says otherwise)
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool {
-            self.ivars().key
+            self.ivars().key.get()
         }
 
         #[unsafe(method(canBecomeMainWindow))]
@@ -278,7 +278,7 @@ impl Surface {
         let frame = NSRect::new(NSPoint::new(x, main_h - (y + h)), NSSize::new(w, h));
         let (pw, ph) = ((w * scale).round() as i32, (h * scale).round() as i32);
         unsafe {
-            let this = SkyWindow::alloc(mtm).set_ivars(WindowIvars { kind, key });
+            let this = SkyWindow::alloc(mtm).set_ivars(WindowIvars { kind, key: std::cell::Cell::new(key) });
             let win: Retained<SkyWindow> = msg_send![super(this), initWithContentRect: frame, styleMask: style, backing: 2usize, defer: false];
             // (a panel would hide while Skyshot is not the active app: Skyshot's windows stay)
             let _: () = msg_send![&*win, setHidesOnDeactivate: false];
@@ -298,6 +298,20 @@ impl Surface {
             let _: () = msg_send![&*win, setContentView: &*view];
             let _: () = msg_send![&*win, setFrame: frame, display: false];
             Some(Surface { win, view, buf: vec![0u8; (pw * ph * 4) as usize], w: pw, h: ph, scale, opaque })
+        }
+    }
+
+    /// Turns the window, in place, into one that takes the keyboard (`key`) or one that never
+    /// does and that a click does not bring Skyshot forward with (`NONACTIVATING`).
+    pub fn set_kind(&self, key: bool) {
+        self.win.ivars().key.set(key);
+        unsafe {
+            let _: () = msg_send![&*self.win, setStyleMask: if key { 0usize } else { NONACTIVATING }];
+            // (AppKit reads the style only when the panel is made: the window server is told
+            // the panel's new way too, where AppKit offers it)
+            if msg_send![&*self.win, respondsToSelector: objc2::sel!(_setPreventsActivation:)] {
+                let _: () = msg_send![&*self.win, _setPreventsActivation: !key];
+            }
         }
     }
 
