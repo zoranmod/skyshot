@@ -37,6 +37,24 @@ struct Rec {
     paused: Arc<AtomicBool>,
     paused_since: Option<Instant>,
     paused_total: std::time::Duration,
+    /// Held from the start of the recording until its file is written: an installer that is
+    /// about to replace the program sees it and waits (see `recording_somewhere`).
+    busy: HANDLE,
+}
+
+/// The name of the mark a recording copy of Skyshot holds, in this user's session.
+const BUSY: &str = "Local\\Skyshot_Recording";
+
+/// Whether any copy of Skyshot in this session is recording or still writing a recording.
+pub fn recording_somewhere() -> bool {
+    unsafe {
+        let h = windows_sys::Win32::System::Threading::OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, wide(BUSY).as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
 }
 
 thread_local! {
@@ -157,6 +175,7 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
         });
 
         let mut rec = Rec {
+            busy: windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide(BUSY).as_ptr()),
             stop,
             thread: Some(thread),
             path,
@@ -211,6 +230,10 @@ fn finish(ok: bool, quiet: bool) {
         let _ = t.join();
     }
     unsafe {
+        // (the file is written: an installer that waited for it may go on)
+        if !rec.busy.is_null() {
+            CloseHandle(rec.busy);
+        }
         if !rec.pill.is_null() {
             KillTimer(rec.pill, 1);
             DestroyWindow(rec.pill);

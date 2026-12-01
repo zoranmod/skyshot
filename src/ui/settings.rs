@@ -112,6 +112,12 @@ pub fn commit_history_max() {
     }
 }
 
+/// The settings window is closing: a drag of the slider that was under way ends as if the
+/// button was let go (the number it showed must not stay on show without being the setting).
+pub fn end_slide() {
+    commit_history_max();
+}
+
 /// The switch "Keep the clipboard history after a restart" is clicked.
 pub fn toggle_history_keep() {
     crate::config::update(|c| c.history_keep = !c.history_keep);

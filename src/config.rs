@@ -267,14 +267,12 @@ pub fn write_safely(p: &std::path::Path, data: &[u8]) -> bool {
     // written over and then taken away)
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let tmp = p.with_file_name(format!(".{name}.{:016x}.part", u64::from_le_bytes(crate::sync::proto::random())));
-    let ok = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })()
-    .is_ok();
+    use std::io::Write;
+    // (made new: a file that already has that name is somebody else's, and is left alone,
+    // also when this write is given up)
+    let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) else { return false };
+    let ok = f.write_all(data).and_then(|_| f.sync_all()).is_ok();
+    drop(f);
     if ok && std::fs::rename(&tmp, p).is_ok() {
         return true;
     }
@@ -297,8 +295,13 @@ fn load() -> Config {
     }
     std::fs::read_to_string(path())
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .map(|s| read(&s))
         .unwrap_or_default()
+}
+
+/// The settings a file's text holds; text that is not settings gives the usual ones.
+fn read(text: &str) -> Config {
+    serde_json::from_str(text).unwrap_or_default()
 }
 
 pub fn get() -> Config {
@@ -386,11 +389,25 @@ mod tests {
 
     #[test]
     fn settings_that_are_not_settings_give_the_usual_ones() {
-        for text in ["", "{", "[]", "null", "{\"vars\":\"x\"}"] {
-            assert!(serde_json::from_str::<Config>(text).is_err() || text == "null" || serde_json::from_str::<Config>(text).is_ok());
+        // (what `load` does with a file that is damaged: every setting is the usual one)
+        let usual = serde_json::to_string(&Config::default()).unwrap();
+        for text in ["", "{", "[]", "null", "42", "{\"vars\":\"x\"}", "{\"toasts\":\"yes\"}", "\u{0}\u{1}"] {
+            assert_eq!(serde_json::to_string(&read(text)).unwrap(), usual, "{text:?}");
         }
-        let c: Config = serde_json::from_str("{\"no_such_setting\":5}").unwrap();
+        // (a setting this version does not know is passed over, and the rest is read)
+        let c = read("{\"no_such_setting\":5,\"toasts\":false}");
+        assert!(!c.toasts);
         assert_eq!(c.vars, [0; 7]);
+    }
+
+    #[test]
+    fn a_write_that_meets_another_files_name_leaves_that_file_alone() {
+        // (every staging name taken is not something a test can force; what can be shown is
+        // that a write into a folder that is not there fails and leaves nothing behind)
+        let dir = dir().join("no such folder for a write");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!write_safely(&dir.join("file.txt"), b"data"));
+        assert!(!dir.exists());
     }
 }
 

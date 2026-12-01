@@ -39,7 +39,24 @@ fn make_font(px: i32, weight: i32) -> HFONT {
     unsafe { CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4 /* ANTIALIASED */, 0, face.as_ptr()) }
 }
 
+/// Makes the drawing context on a thread of its own that never ends. Windows frees a memory
+/// drawing context made from no other when the thread that made it ends; made on whichever
+/// thread drew text first (a connection's, a test's), it would go with that thread.
 fn make(scale: f32) -> Option<Tr> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("skyshot-text".into())
+        .spawn(move || {
+            let _ = tx.send(make_here(scale));
+            loop {
+                std::thread::park();
+            }
+        })
+        .ok()?;
+    rx.recv().ok()?
+}
+
+fn make_here(scale: f32) -> Option<Tr> {
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
         let mut bi: BITMAPINFO = zeroed();

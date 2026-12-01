@@ -186,6 +186,7 @@ pub fn open(tab: Option<usize>) {
 pub fn close() {
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         LAST_TAB.with(|t| t.set(w.view.tab));
+        crate::ui::settings::end_slide();
         if capturing().is_some() {
             flyout::end_capture();
         }
@@ -259,8 +260,12 @@ fn perform(act: Act) {
                         for (i, h) in old.iter().enumerate() {
                             config::set_hotkey(i, *h);
                         }
-                        crate::register_hotkeys();
-                        crate::notify("A default shortcut is taken", "Another app uses one of them. Your shortcuts stay as they were.");
+                        // (said as it is: the old ones are back only if Windows took them all)
+                        if crate::register_hotkeys() {
+                            crate::notify("A default shortcut is taken", "Another app uses one of them. Your shortcuts stay as they were.");
+                        } else {
+                            crate::notify("A shortcut is taken", "Another app uses one of your shortcuts. Check them in Settings > Shortcuts.");
+                        }
                     }
                 }
                 Item::ShareClip => {

@@ -317,7 +317,7 @@ fn put(e: &Entry) -> bool {
     if !e.is_image() {
         return super::clip::copy_again(&e.text);
     }
-    let png = crate::history::image_path(e).and_then(|p| std::fs::read(p).ok());
+    let png = crate::history::image_png(e);
     let img = png.as_deref().and_then(crate::output::decode_png);
     match (img, png) {
         (Some(img), Some(png)) if crate::output::copy_with_png(crate::tray_hwnd(), &img, Some(&png)) => {
@@ -424,17 +424,18 @@ fn perform(act: Act) {
 /// Puts the entry on the clipboard and, for a paste, sends Ctrl+V to where the user was. The
 /// pinned window stays open and its row says what was done; the other kind closes.
 fn put_and(e: Entry, paste: bool) {
-    if !put(&e) {
-        crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "The clipboard is in use by another program. Try again." });
-        return;
-    }
     // Where the keys go: the window that has the keyboard now (pinned, this one never takes
-    // it) or the one that had it before this window opened.
+    // it) or the one that had it before this window opened. Settled at the click, before the
+    // clipboard work: a large picture takes a moment, and the user may have gone elsewhere.
     let (pinned, target) = WIN.with(|c| match c.borrow().as_ref() {
         Some(w) if w.view.pinned => (true, unsafe { GetForegroundWindow() }),
         Some(w) => (false, w.before),
         None => (false, std::ptr::null_mut()),
     });
+    if !put(&e) {
+        crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "The clipboard is in use by another program. Try again." });
+        return;
+    }
     if !pinned {
         close(true);
     }

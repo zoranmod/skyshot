@@ -2625,3 +2625,64 @@ fn another_scaling_sizes_the_toolbar_and_leaves_the_marks() {
     o.set_scale(f32::NAN);
     assert_eq!(o.scale, 2.0);
 }
+
+#[test]
+fn undo_does_not_reach_into_the_selection_before() {
+    let mut o = ov();
+    make(&mut o, Tool::Hide, 0);
+    assert_eq!(o.marks.len(), 1);
+    // (the blur is deleted, then another area is selected)
+    o.selected = Some(0);
+    o.key_down(Key::Delete, false, false);
+    assert!(o.marks.is_empty());
+    assert!(o.can_undo());
+    o.tool = Tool::None;
+    // (begun outside the old one, and lying partly over it)
+    let other = R { l: SEL.l - 100, t: SEL.t - 100, r: SEL.l + 300, b: SEL.t + 200 };
+    select(&mut o, other);
+    assert_eq!(o.sel, Some(other));
+    // (nothing of the old selection comes back, into the picture or under the pointer)
+    assert!(!o.can_undo());
+    o.key_down(Key::Letter(b'Z'), true, false);
+    assert!(o.marks.is_empty());
+    let clean = output::crop(&o.shot, other.l, other.t, other.r, other.b, &[]).unwrap();
+    let copied = output::crop(&o.shot, other.l, other.t, other.r, other.b, &o.marks).unwrap();
+    assert!(clean.px == copied.px);
+}
+
+#[test]
+fn a_step_up_never_weakens_a_blur_after_the_scaling_changed() {
+    for (from, to) in [(2.0f32, 1.0f32), (1.0, 2.0), (1.5, 1.0), (1.0, 1.25), (2.0, 1.25)] {
+        let mut o = overlay_at(from);
+        select(&mut o, SEL);
+        make(&mut o, Tool::Hide, 0);
+        o.selected = Some(0);
+        let strength = |o: &Overlay| match &o.marks[0] {
+            Mark::Blur { k, .. } => *k,
+            _ => panic!("not a blur"),
+        };
+        let before = strength(&o);
+        o.set_scale(to);
+        assert!(strength(&o) == before, "the scaling alone changed the blur");
+        // (the wheel up, a few steps: stronger or the same, never weaker)
+        let mut last = before;
+        for _ in 0..4 {
+            o.set_size(o.width + 1.0);
+            let now = strength(&o);
+            assert!(now >= last - 0.0001, "{from} to {to}: {last} became {now}");
+            last = now;
+        }
+        // (and down makes it weaker, as asked)
+        o.set_size(1.0);
+        assert!(strength(&o) <= last);
+    }
+}
+
+#[test]
+fn the_size_label_of_a_thin_selection_at_the_bottom_stays_on_the_screen() {
+    let mut o = overlay_at(1.0);
+    select(&mut o, R { l: 100, t: SCREEN.b - 9, r: 700, b: SCREEN.b - 1 });
+    let s = o.sel.expect("a selection");
+    let (r, _) = o.label_rect(s);
+    assert!(r.t >= SCREEN.t && r.b <= SCREEN.b && r.l >= SCREEN.l && r.r <= SCREEN.r, "{r:?}");
+}

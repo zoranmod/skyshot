@@ -65,8 +65,14 @@ pub fn crop(shot: &Shot, l: i32, t: i32, r: i32, b: i32, arrows: &[Mark]) -> Opt
     Some(Image { w: w as u32, h: h as u32, px })
 }
 
-/// Lossless PNG (RGB, 8 bits per channel).
+/// Lossless PNG (RGB, 8 bits per channel), with the density of the last capture (`PNG_SCALE`).
 pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
+    encode_png_at(img, PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The same with the picture's own density, in percent (200 for a Retina picture; 100 or less
+/// leaves it out): for a picture that was taken earlier, on another screen.
+pub fn encode_png_at(img: &Image, scale: u32) -> Option<Vec<u8>> {
     let mut rgb = Vec::with_capacity(img.w as usize * img.h as usize * 3);
     for p in img.px.as_chunks::<4>().0 {
         rgb.extend_from_slice(&[p[2], p[1], p[0]]);
@@ -80,7 +86,6 @@ pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
         // slightly larger file)
         enc.set_compression(png::Compression::Fast);
         // (a Retina picture says so, as the Mac's own screenshots do, and shows at its real size)
-        let scale = PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed);
         if scale > 100 {
             let ppm = (72.0 * scale as f64 / 100.0 / 0.0254).round() as u32;
             enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
@@ -316,30 +321,52 @@ pub fn ask_where_recording(path: PathBuf) -> Option<PathBuf> {
     let held = dir.join(format!(".{name}.{:016x}.saving", u64::from_le_bytes(crate::sync::proto::random())));
     let parked = std::fs::rename(&path, &held).is_ok();
     let from = if parked { held } else { path.clone() };
+    // (its own name back, when it waited under another: never over a file that took the name
+    // meanwhile, such as the next recording)
+    let back = |from: PathBuf| if parked { put_back(&from, &path).unwrap_or(from) } else { from };
     let to = match save_dialog(&dir, &name, &ext, 0) {
         Saved::To(p) => p,
         Saved::Cancelled => {
             if std::fs::remove_file(&from).is_ok() || !from.exists() {
                 return None;
             }
-            // (it could not be deleted: it is still there, under its own name if that can be
-            // given back, and the note says where)
-            if parked && std::fs::rename(&from, &path).is_ok() {
-                return Some(path);
-            }
-            return Some(from);
+            // (it could not be deleted: it is still there, and the note says where)
+            return Some(back(from));
         }
-        Saved::Failed => path.clone(),
+        // (the dialog failed: the recording stays in its folder)
+        Saved::Failed => return Some(back(from)),
     };
+    if to == path && parked {
+        // (the folder and name it had: as putting it back)
+        return Some(back(from));
+    }
     if to != from && (std::fs::rename(&from, &to).is_ok() || copy_whole(&from, &to)) {
         return Some(to);
     }
-    if parked && std::fs::rename(&from, &path).is_err() {
-        // (it could not go where it was sent, nor back: it stays where it waited, and the
-        // note says where that is)
-        return Some(from);
+    // (it could not go where it was sent: back under its own name, or where it waited)
+    Some(back(from))
+}
+
+/// Gives a file that waited under another name its own name back. A file that has taken the
+/// name meanwhile is never replaced: then it gets the next free name beside it ("Recording 1
+/// (2).mp4"). None when it could not be moved at all (it is where it was).
+fn put_back(from: &std::path::Path, path: &std::path::Path) -> Option<PathBuf> {
+    let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut to = path.to_path_buf();
+    for n in 2..100 {
+        // (a second name for the same file fails when the name is taken, and never replaces)
+        match std::fs::hard_link(from, &to) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(from);
+                return Some(to);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => to = path.with_file_name(format!("{stem} ({n}){ext}")),
+            Err(_) => break,
+        }
     }
-    Some(path)
+    // (a disk without second names: only into a place that is free)
+    (!to.exists() && std::fs::rename(from, &to).is_ok()).then_some(to)
 }
 
 /// Copies a file to another disk: into a temporary file beside the place it goes, then put
@@ -379,4 +406,56 @@ pub fn pictures_dir() -> PathBuf {
 /// Where recordings go: the folder chosen in the panel, or Videos\Skyshot.
 pub fn videos_dir() -> PathBuf {
     chosen(&crate::config::get().videos_dir).unwrap_or_else(|| default_dir(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let d = crate::config::dir().join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_recording_put_back_takes_its_own_name_when_it_is_free() {
+        let d = folder("put back, free");
+        let (from, path) = (d.join(".Recording 1.mp4.0001.saving"), d.join("Recording 1.mp4"));
+        std::fs::write(&from, b"first").unwrap();
+        assert_eq!(put_back(&from, &path), Some(path.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn a_recording_put_back_never_replaces_the_one_that_took_its_name() {
+        let d = folder("put back, taken");
+        let (from, path) = (d.join(".Recording 1.mp4.0001.saving"), d.join("Recording 1.mp4"));
+        std::fs::write(&from, b"first").unwrap();
+        // (the next recording took the name while the first one's dialog was open)
+        std::fs::write(&path, b"second").unwrap();
+        let to = put_back(&from, &path).expect("a place");
+        assert_eq!(to, d.join("Recording 1 (2).mp4"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert_eq!(std::fs::read(&to).unwrap(), b"first");
+        assert!(!from.exists());
+        // (and a third finds the next name)
+        std::fs::write(&from, b"third").unwrap();
+        assert_eq!(put_back(&from, &path), Some(d.join("Recording 1 (3).mp4")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    }
+
+    #[test]
+    fn a_picture_says_its_own_density_whatever_the_last_capture_was() {
+        let img = Image { w: 4, h: 4, px: vec![128; 64] };
+        let plain = encode_png_at(&img, 100).unwrap();
+        let retina = encode_png_at(&img, 200).unwrap();
+        let has = |d: &[u8]| d.windows(4).any(|w| w == b"pHYs");
+        assert!(!has(&plain));
+        assert!(has(&retina));
+        // (both are the same picture)
+        assert_eq!(decode_png(&plain).unwrap().px, decode_png(&retina).unwrap().px);
+    }
 }

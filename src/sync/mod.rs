@@ -921,7 +921,7 @@ fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: b
             if !pictures || !TAKE_PICTURES.load(Ordering::SeqCst) {
                 continue;
             }
-            let Some(png) = crate::history::image_path(&e).and_then(|p| std::fs::read(p).ok()) else { continue };
+            let Some(png) = crate::history::image_png(&e) else { continue };
             if png.len() > PICTURE_MAX || bytes + png.len() > PAST_PICTURES_MAX {
                 continue;
             }
@@ -996,7 +996,7 @@ pub fn pin_changed(e: &crate::history::Entry) {
             let (picture, id) = e.id();
             Msg::Unpin { picture, id, at: e.pin_at }
         } else if e.is_image() {
-            let Some(png) = crate::history::image_path(&e).and_then(|p| std::fs::read(p).ok()).filter(|p| p.len() <= PICTURE_MAX) else { return };
+            let Some(png) = crate::history::image_png(&e).filter(|p| p.len() <= PICTURE_MAX) else { return };
             Msg::PinnedPicture { at: e.at, pin_at: e.pin_at, from, png }
         } else {
             Msg::PinnedText { at: e.at, pin_at: e.pin_at, from, text: lf(&e.text) }

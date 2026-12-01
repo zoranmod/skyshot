@@ -435,7 +435,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 // More than one computer: two chips, the chosen one coloured.
                 draw_icon(&mut pm, Icon::Monitor, u(P + dx + 24.0), u(92.0 + 25.0), 17.0 * s, muted());
                 labels.push(("Use Skyshot on more than one computer?".into(), P + dx + 44.0, 92.0 + 8.0, Font::Body, soft(), 255));
-                labels.push(("Copied text and screenshots go to your other computers".into(), P + dx + 44.0, 92.0 + 27.0, Font::Small, muted(), 255));
+                labels.push(("What you copy reaches your other computers".into(), P + dx + 44.0, 92.0 + 27.0, Font::Small, muted(), 255));
                 for (b, label) in [(true, "Set up now"), (false, "Not now")] {
                     let Some([x, y, w, h]) = rect_of(Item::Devices(b)) else { continue };
                     let hot = hot_of(Item::Devices(b));

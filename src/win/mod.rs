@@ -78,9 +78,13 @@ pub fn scale_at(x: i32, y: i32) -> f32 {
 pub fn register_hotkeys() -> bool {
     unsafe {
         let hwnd = tray_hwnd();
+        // (all let go first, then all taken: let go and taken one at a time, a shortcut that is
+        // moving to keys another of Skyshot's own still held could not be taken)
+        for id in 1..=config::HOTKEYS as i32 {
+            UnregisterHotKey(hwnd, id);
+        }
         let mut ok = true;
         for (i, h) in config::hotkeys().iter().enumerate() {
-            UnregisterHotKey(hwnd, i as i32 + 1);
             ok &= RegisterHotKey(hwnd, i as i32 + 1, h.mods | MOD_NOREPEAT, h.vk) != 0;
         }
         ok

@@ -76,37 +76,39 @@ unsafe fn dib(img: &Image) -> windows_sys::Win32::Foundation::HGLOBAL {
 /// from it (programs that understand PNG take that, and a very tall page that is too large for
 /// a bitmap is still there for them).
 pub fn copy_with_png(owner: HWND, img: &Image, png: Option<&[u8]>) -> bool {
-    copy_marked(owner, img, png, false)
+    copy_marked(owner, img, png, false).is_some()
 }
 
 /// The same; `keep_here` marks it as not to be taken on by Windows' cloud clipboard (what came
-/// from the group stays with the group). The mark goes on in the same opening of the
-/// clipboard as the picture, so the picture is never there without it; when the mark cannot
-/// be set, nothing is put on the clipboard.
-pub fn copy_marked(owner: HWND, img: &Image, png: Option<&[u8]>, keep_here: bool) -> bool {
+/// from the group stays with the group). Everything is made ready before the clipboard is
+/// touched: if the mark cannot be made, what is on the clipboard stays as it is. The mark goes
+/// on in the same opening as the picture, so the picture is never there without it.
+/// Returns the clipboard's sequence number as this write left it, read while the clipboard is
+/// still held (so that it is this write's own, and no other program's that follows it); None
+/// when nothing was put there.
+pub fn copy_marked(owner: HWND, img: &Image, png: Option<&[u8]>, keep_here: bool) -> Option<u32> {
     unsafe {
         let bitmap = dib(img);
         let packed = png.map(|p| global(p)).unwrap_or(null_mut());
-        if (bitmap.is_null() && packed.is_null()) || OpenClipboard(owner) == 0 {
-            for m in [bitmap, packed] {
+        let no = if keep_here { global(&0u32.to_le_bytes()) } else { null_mut() };
+        let free = |ms: &[*mut core::ffi::c_void]| {
+            for m in ms {
                 if !m.is_null() {
-                    GlobalFree(m);
+                    GlobalFree(*m);
                 }
             }
-            return false;
+        };
+        if (bitmap.is_null() && packed.is_null()) || (keep_here && no.is_null()) || OpenClipboard(owner) == 0 {
+            free(&[no, bitmap, packed]);
+            return None;
         }
         EmptyClipboard();
         if keep_here {
             let name: Vec<u16> = "CanUploadToCloudClipboard\0".encode_utf16().collect();
-            let no = global(&0u32.to_le_bytes());
-            if no.is_null() || SetClipboardData(RegisterClipboardFormatW(name.as_ptr()), no).is_null() {
-                for m in [no, bitmap, packed] {
-                    if !m.is_null() {
-                        GlobalFree(m);
-                    }
-                }
+            if SetClipboardData(RegisterClipboardFormatW(name.as_ptr()), no).is_null() {
+                free(&[no, bitmap, packed]);
                 CloseClipboard();
-                return false;
+                return None;
             }
         }
         let mut ok = false;
@@ -129,8 +131,9 @@ pub fn copy_marked(owner: HWND, img: &Image, png: Option<&[u8]>, keep_here: bool
             // (the mark alone is not left behind)
             EmptyClipboard();
         }
+        let seq = windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber();
         CloseClipboard();
-        ok
+        ok.then_some(seq)
     }
 }
 

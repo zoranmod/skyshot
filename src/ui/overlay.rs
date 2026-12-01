@@ -1111,7 +1111,14 @@ impl Overlay {
 
     /// Sets the size (1 to 30) for what is drawn next and for the selected mark.
     pub fn set_size(&mut self, v: f32) {
+        let before = self.width;
         self.width = v.clamp(1.0, SIZE_MAX);
+        // (a larger size never makes the selected mark smaller: one that is already beyond
+        // what the slider can say, drawn on a screen with other scaling, stays as it is)
+        let beyond = self.selected.and_then(|i| self.marks.get(i)).and_then(|m| m.size(self.scale)).map(|own| self.width > before && own >= self.width).unwrap_or(false);
+        if beyond {
+            return;
+        }
         // (a drag of the slider is one change: it was remembered when the drag began)
         if self.selected.map(|i| i < self.marks.len()).unwrap_or(false) && !matches!(self.drag, Drag::Slider) {
             self.checkpoint();
@@ -1792,6 +1799,9 @@ impl Overlay {
                 return Action::None;
             }
         }
+        // (a new selection: what was done in the one before is not undone into this one)
+        self.history.clear();
+        self.dying = None;
         self.sel = Some(R { l: x, t: y, r: x, b: y });
         self.drag = Drag::New { ax: x, ay: y };
         Action::None
@@ -2382,6 +2392,8 @@ impl Overlay {
                 y = s.t + self.px(9.0);
             }
         }
+        // (and on its screen from top to bottom: a thin selection at the bottom edge put it under)
+        let y = y.min(m.b - ph).max(m.t);
         (R { l: x, t: y, r: x + pw, b: y + ph }, txt)
     }
 
@@ -2494,6 +2506,11 @@ impl Overlay {
         }
         self.scale = scale;
         self.bar_from = None;
+        // (the selected mark's size is said anew in this scaling's steps: the next step of the
+        // wheel starts from the mark as it is, and a step up makes it larger)
+        if let Some(i) = self.selected.filter(|i| *i < self.marks.len()) {
+            self.adopt(i);
+        }
         self.inval = Some(self.bounds());
     }
 

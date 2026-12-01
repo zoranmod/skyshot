@@ -167,7 +167,7 @@ pub fn copy_again(text: &str) -> bool {
 /// Puts a screenshot from the clipboard history back on the pasteboard, as a PNG; it goes to
 /// the top of the history again. (Pictures are not sent to the other computers.)
 pub fn copy_image_again(e: &crate::history::Entry) -> bool {
-    let Some(png) = crate::history::image_path(e).and_then(|p| std::fs::read(p).ok()) else { return false };
+    let Some(png) = crate::history::image_png(e) else { return false };
     let Some(img) = crate::output::decode_png(&png) else { return false };
     let pb = pasteboard();
     let ok: bool = unsafe {
