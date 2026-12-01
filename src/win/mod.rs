@@ -363,16 +363,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TRAY => {
             let m = (lp as u32) & 0xffff;
             // A right click on the icon while its panel is open closes the panel (as a second
-            // left click closes the overlay). Noted when the button goes down, where Windows
-            // says so; and looked at again when it comes up: Windows 11 tells of the release
-            // only, and by then the panel is still open or has only just lost the keyboard
-            // and gone.
+            // left click closes the overlay). Mostly the click never comes here: the panel's
+            // window lies over the icon and takes it (flyout.rs). Where the icon is clear of
+            // the panel, the press takes the keyboard from the panel, which closes it, and
+            // the release would open it again: so the press notes that the panel was open.
             if m == WM_RBUTTONDOWN {
-                PANEL_WAS_OPEN.with(|p| p.set(flyout::open_or_just_closed()));
+                PANEL_WAS_OPEN.with(|p| p.set(flyout::open_or_just_lost()));
             }
             if m == WM_LBUTTONUP || m == WM_RBUTTONUP {
-                let noted = PANEL_WAS_OPEN.with(|p| p.replace(false));
-                let was_open = m == WM_RBUTTONUP && (noted || flyout::open_or_just_closed());
+                let was_open = PANEL_WAS_OPEN.with(|p| p.replace(false)) && m == WM_RBUTTONUP;
                 if rec::active() {
                     rec::stop();
                 } else if m == WM_LBUTTONUP {
