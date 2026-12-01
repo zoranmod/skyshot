@@ -92,7 +92,7 @@
           <span class="chip">macOS</span>
         </div>
         <h1>Screenshots, <span class="grad nobr">one key away.</span></h1>
-        <p class="lede">Press Print Screen, drag over what you want, mark it up, and copy or save. Skyshot is a small tray tool for screenshots and screen recording: under 2&nbsp;MB, no account, nothing uploaded.</p>
+        <p class="lede">Press Print Screen, drag over what you want, mark it up, and copy or save. Skyshot is a small tray tool for screenshots and screen recording: about 2&nbsp;MB, no account, nothing uploaded.</p>
         <div class="cta">
           <a class="btn btn-primary" href="https://github.com/zoranmod/skyshot/releases/latest/download/Skyshot-Setup.exe"><svg aria-hidden="true"><use href="#i-download"/></svg>Download for Windows</a>
           <a class="btn btn-ghost" href="https://github.com/zoranmod/skyshot/releases/latest/download/Skyshot-mac.zip"><svg aria-hidden="true"><use href="#i-download"/></svg>Download for Mac</a>
@@ -162,7 +162,7 @@
           <ul class="ticks">
             <li><b>Pin the window</b> and it stays open above everything, see-through until the pointer is on it: a click pastes straight into what you are working in.</li>
             <li><b>Pin an entry</b> you use often and it stays at the top, through <b>Clear all</b> too, on every computer of your group.</li>
-            <li>The last 50 besides, kept on your computer. Computers in a group bring each other's list up to date when they connect, and each entry says which computer it came from.</li>
+            <li>The last 50 besides (or any number from 1 to 100), kept on your computer, or forgotten at every restart if you prefer. Computers in a group bring each other's list up to date when they connect, and each entry says which computer it came from.</li>
           </ul>
         </div>
         <figure class="shot narrow">
@@ -225,14 +225,18 @@
     <div class="wrap">
       <p class="kicker">And also</p>
       <h2>More than a rectangle.</h2>
+      <p class="section-lede">The aim is plain: the fastest and most capable screenshot tool there is. Every release adds tools, and none of them may make the first key press slower.</p>
       <div class="extras">
         <div class="extra"><span class="ico amber"><svg aria-hidden="true"><use href="#i-text"/></svg></span><h3>Copy text from anything</h3><p>Ctrl+Shift+Print Screen (Option+Shift+T on a Mac), then drag over a picture, a scanned page or an error message: pick the words you want and copy them. Read on your computer.</p></div>
-        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-pin"/></svg></span><h3>Pin a screenshot</h3><p>Ctrl+F keeps the selection above your windows while you work: move it, zoom it with the wheel, copy or save it, double-click to close.</p></div>
+        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-pin"/></svg></span><h3>Pin a screenshot</h3><p>Ctrl+F keeps the selection above your windows while you work: move it, drag a corner or turn the wheel to resize it, copy or save it, double-click to close.</p></div>
+        <div class="extra"><span class="ico amber"><svg aria-hidden="true"><use href="#i-guides"/></svg></span><h3>Drag and it is copied</h3><p>Drag the area with the middle mouse button, or hold Ctrl (Cmd on a Mac) while you drag: it is in the clipboard the moment you let go, with nothing more to press.</p></div>
+        <div class="extra"><span class="ico violet"><svg aria-hidden="true"><use href="#i-update"/></svg></span><h3>The same area again</h3><p>Alt+Shift+Print Screen (Option+Shift+R on a Mac) takes the area of your last capture once more, as the screen is now. Made for the chart you check every hour.</p></div>
+        <div class="extra"><span class="ico pink"><svg aria-hidden="true"><use href="#i-screen"/></svg></span><h3>A thumbnail in the corner</h3><p>After a capture its small picture waits in the corner for a few seconds: copy it again, save it, or click it to pin it above your windows.</p></div>
         <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-page"/></svg></span><h3>Whole pages</h3><p>Scrolling capture: select the visible part and Skyshot scrolls to the end and joins it into one tall picture. Esc stops early.</p></div>
         <div class="extra"><span class="ico pink"><svg aria-hidden="true"><use href="#i-video"/></svg></span><h3>Video and GIF</h3><p>Drag an area and recording starts at once: MP4 (H.264, 30 fps) with pause and stop, or an animated GIF.</p></div>
         <div class="extra"><span class="ico amber"><svg aria-hidden="true"><use href="#i-pdf"/></svg></span><h3>Save as PDF</h3><p>A screenshot as a one-page PDF, for the places that want a document and not a picture.</p></div>
         <div class="extra"><span class="ico violet"><svg aria-hidden="true"><use href="#i-screen"/></svg></span><h3>Full screen in one key</h3><p>Shift+Print Screen (Option+Shift+3 on a Mac) saves the whole screen straight into your folder, with nothing to click.</p></div>
-        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-window"/></svg></span><h3>A window in one click</h3><p>Click without dragging and the window under the pointer is selected, exactly to its edges.</p></div>
+        <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-window"/></svg></span><h3>A window in one click</h3><p>Click without dragging and the window under the pointer is selected, exactly to its edges. Alt+Print Screen (Option+Shift+W on a Mac) copies the window in front with no click at all.</p></div>
         <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-guides"/></svg></span><h3>Guide lines and a magnifier</h3><p>Dashed lines through the pointer and a magnifier beside it, for selections that start on the pixel. C copies the colour under the pointer.</p></div>
         <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-update"/></svg></span><h3>Updates itself</h3><p>Shows what is new and updates with one click. The download is checked against its published checksum first.</p></div>
         <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-feather"/></svg></span><h3>Small and quick</h3><p>About 2 MB, written in Rust with no UI toolkit. It starts at once and waits in the tray.</p></div>
@@ -244,6 +248,9 @@
         <div role="row" class="keys-head"><span role="columnheader">What</span><span role="columnheader">Windows</span><span role="columnheader">Mac</span></div>
         <div role="row"><span role="cell">Capture an area</span><span role="cell"><kbd>PrtSc</kbd></span><span role="cell"><kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>4</kbd></span></div>
         <div role="row"><span role="cell">Full screen to a file</span><span role="cell"><kbd>Shift</kbd>+<kbd>PrtSc</kbd></span><span role="cell"><kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>3</kbd></span></div>
+        <div role="row"><span role="cell">The last area again</span><span role="cell"><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>PrtSc</kbd></span><span role="cell"><kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd></span></div>
+        <div role="row"><span role="cell">The window in front</span><span role="cell"><kbd>Alt</kbd>+<kbd>PrtSc</kbd></span><span role="cell"><kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>W</kbd></span></div>
+        <div role="row"><span role="cell">Drag and copy at once</span><span role="cell">Middle button, or <kbd>Ctrl</kbd>+drag</span><span role="cell">Middle button, or <kbd>Cmd</kbd>+drag</span></div>
         <div role="row"><span role="cell">Record video</span><span role="cell"><kbd>Ctrl</kbd>+<kbd>PrtSc</kbd></span><span role="cell"><kbd>Option</kbd>+<kbd>Shift</kbd>+<kbd>5</kbd></span></div>
         <div role="row"><span role="cell">Copy / save / save as PDF</span><span role="cell"><kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>S</kbd> / <kbd>P</kbd></span><span role="cell"><kbd>Cmd</kbd>+<kbd>C</kbd> / <kbd>S</kbd> / <kbd>P</kbd></span></div>
         <div role="row"><span role="cell">Scrolling capture</span><span role="cell"><kbd>Ctrl</kbd>+<kbd>L</kbd></span><span role="cell"><kbd>Cmd</kbd>+<kbd>L</kbd></span></div>
