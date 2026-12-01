@@ -24,6 +24,8 @@ struct Host {
     cross: Option<Retained<AnyObject>>,
     /// The frame timer runs (the toolbar glides).
     ticking: bool,
+    /// A button went down in the overlay and has not been let go: a drag may be going on.
+    held: bool,
 }
 
 thread_local! {
@@ -97,7 +99,7 @@ pub fn open(video: bool) {
         msg_send![&*ws, frontmostApplication]
     };
     let cross = cross_cursor(scale);
-    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, ticking: false }));
+    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, ticking: false, held: false }));
     OV.with(|o| {
         if let Some(h) = o.borrow().as_ref() {
             h.surface.show(true);
@@ -238,6 +240,11 @@ impl Host {
         if matches!(ev, Ev::MouseDown(..)) {
             self.ov.cmd = cmd_held();
         }
+        match ev {
+            Ev::MouseDown(..) | Ev::MiddleDown(..) => self.held = true,
+            Ev::MouseUp(..) | Ev::MiddleUp(..) => self.held = false,
+            _ => {}
+        }
         let a = match ev {
             Ev::Draw(dirty) => {
                 self.ov.update_frame(&mut self.surface.buf);
@@ -280,6 +287,13 @@ impl Host {
                 Action::None
             }
             Ev::MiddleUp(x, y) => self.ov.mbutton_up(x, y),
+            // (another program took the keyboard and the mouse while a button was down: the
+            // end of the drag will never come here, so it is given up)
+            Ev::ResignKey if self.held => {
+                self.held = false;
+                self.ov.drag_lost();
+                Action::None
+            }
             Ev::Exited | Ev::ResignKey => Action::None,
         };
         self.invalidate();

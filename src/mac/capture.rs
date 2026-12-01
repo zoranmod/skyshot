@@ -105,6 +105,11 @@ fn kept_out() -> Vec<u32> {
 
 /// What ScreenCaptureKit can capture now: the displays and the windows on screen.
 fn shareable() -> Option<Retained<AnyObject>> {
+    // (`SKYSHOT_NO_FILTER=1`, for the tests: as if ScreenCaptureKit could not say, so that the
+    // way without a filter is taken)
+    if super::test_env("SKYSHOT_NO_FILTER").is_some() {
+        return None;
+    }
     let (tx, rx) = mpsc::channel::<Option<SendObj>>();
     let done = RcBlock::new(move |content: *mut AnyObject, _err: *mut AnyObject| {
         let _ = tx.send(unsafe { Retained::retain(content) }.map(SendObj));
@@ -197,7 +202,15 @@ pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u
         if let Some(got) = capture_points_without(x, y, w, h, &out) {
             return Some(got);
         }
+        // (the filter could not be made: Skyshot's own windows are made invisible for the
+        // moment of the capture instead, never taken into it)
+        return hidden(&out, || capture_points_plain(x, y, w, h));
     }
+    capture_points_plain(x, y, w, h)
+}
+
+/// A rectangle of the screen as it is, with whatever lies on it.
+fn capture_points_plain(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u8>)> {
     let (tx, rx) = mpsc::channel::<Option<Owned>>();
     let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
         // (the picture is only lent for the length of this call: keep it; when nobody waits
@@ -216,6 +229,50 @@ pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u
 /// cursor in screenshots" switch). Taken through a filter for that display, whose settings
 /// say whether the pointer is drawn; None when that cannot be done.
 pub fn capture_screen(screen: &Screen, cursor: bool) -> Option<(i32, i32, Vec<u8>)> {
+    let out = kept_out();
+    if out.is_empty() {
+        return screen_through(screen, cursor, NSArray::new());
+    }
+    match shareable() {
+        Some(c) => screen_through(screen, cursor, windows_of(&c, &out)),
+        // (Skyshot's own windows could not be named to the filter: made invisible instead)
+        None => hidden(&out, || screen_through(screen, cursor, NSArray::new())),
+    }
+}
+
+/// Skyshot's own windows that are never in a capture (`out`), made invisible for the length
+/// of `f` and shown again after it. Only on the main thread, where windows can be touched:
+/// elsewhere nothing is taken (None), rather than a picture with them in it.
+fn hidden<T>(out: &[u32], f: impl FnOnce() -> Option<T>) -> Option<T> {
+    objc2::MainThreadMarker::new()?;
+    let mut was = Vec::new();
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        for &n in out {
+            let w: Option<Retained<AnyObject>> = msg_send![&*app, windowWithWindowNumber: n as isize];
+            if let Some(w) = w {
+                let a: f64 = msg_send![&*w, alphaValue];
+                let _: () = msg_send![&*w, setAlphaValue: 0.0f64];
+                was.push((w, a));
+            }
+        }
+        let _: () = msg_send![class!(CATransaction), flush];
+    }
+    // (a moment for the screen to be drawn without them)
+    if !was.is_empty() {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let got = f();
+    for (w, a) in was {
+        unsafe {
+            let _: () = msg_send![&*w, setAlphaValue: a];
+        }
+    }
+    got
+}
+
+/// A whole screen through a filter for its display that leaves `skip` out.
+fn screen_through(screen: &Screen, cursor: bool, skip: Retained<NSArray<AnyObject>>) -> Option<(i32, i32, Vec<u8>)> {
     let display = display_of(screen)?;
     let (pw, ph) = ((screen.w * screen.scale).round() as usize, (screen.h * screen.scale).round() as usize);
     let (tx, rx) = mpsc::channel::<Option<Owned>>();
@@ -223,16 +280,8 @@ pub fn capture_screen(screen: &Screen, cursor: bool) -> Option<(i32, i32, Vec<u8
         let _ = tx.send(Owned::retain(image as Ref));
     });
     unsafe {
-        let out = kept_out();
-        let none: Retained<NSArray<AnyObject>> = match out.is_empty() {
-            true => NSArray::new(),
-            false => match shareable() {
-                Some(c) => windows_of(&c, &out),
-                None => NSArray::new(),
-            },
-        };
         let filter: objc2::rc::Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
-        let filter: Retained<AnyObject> = msg_send![filter, initWithDisplay: &*display, excludingWindows: &*none];
+        let filter: Retained<AnyObject> = msg_send![filter, initWithDisplay: &*display, excludingWindows: &*skip];
         let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
         let _: () = msg_send![&*cfg, setWidth: pw];
         let _: () = msg_send![&*cfg, setHeight: ph];

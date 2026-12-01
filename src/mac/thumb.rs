@@ -239,6 +239,11 @@ pub fn test_save(path: &std::path::Path) {
     });
 }
 
+/// For the tests: where the card is on the screen (points, without the shadow's room).
+pub fn test_rect() -> Option<(f64, f64, f64, f64)> {
+    THUMB.with(|c| c.borrow().as_ref().map(|t| (t.x, t.y, W as f64, H as f64)))
+}
+
 /// For the tests: the picture the card shows.
 pub fn test_image() -> Option<Image> {
     THUMB.with(|c| c.borrow().as_ref().map(|t| t.img.clone()))

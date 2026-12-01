@@ -41,8 +41,9 @@ struct Pin {
     /// The wheel's fine movement not yet a whole step.
     wheel: f64,
     /// Being made larger or smaller by a corner: which one, and where the picture stood and how
-    /// large it was (points; pixels) when the button went down.
-    resize: Option<(pin::Corner, f64, f64, i32, i32)>,
+    /// large it was (points; pixels) when the button went down, and how far from that corner
+    /// the pointer took hold of it (points).
+    resize: Option<(pin::Corner, f64, f64, i32, i32, (f64, f64))>,
 }
 
 enum Act {
@@ -223,7 +224,7 @@ pub fn event(id: u32, ev: Ev) {
             Ev::MouseMove(cx, cy) => {
                 // Resizing: the box from the corner across to the pointer, the shape kept, that
                 // corner staying where it is.
-                if let Some((corner, x0, y0, pw0, ph0)) = p.resize {
+                if let Some((corner, x0, y0, pw0, ph0, hold)) = p.resize {
                     let k = p.k;
                     let (ax, ay) = match corner {
                         pin::Corner::BottomRight => (x0, y0),
@@ -231,7 +232,10 @@ pub fn event(id: u32, ev: Ev) {
                         pin::Corner::TopRight => (x0, y0 + ph0 as f64 / k),
                         pin::Corner::TopLeft => (x0 + pw0 as f64 / k, y0 + ph0 as f64 / k),
                     };
+                    // (the corner follows the pointer from where it was taken hold of: taken a
+                    // little inside, the picture does not jump smaller at the first move)
                     let (mx, my) = pointer();
+                    let (mx, my) = (mx - hold.0, my - hold.1);
                     let zoom = pin::zoom_for(((mx - ax).abs() * k) as f32, ((my - ay).abs() * k) as f32, p.img.w, p.img.h);
                     if zoom != p.zoom {
                         p.zoom = zoom;
@@ -275,7 +279,15 @@ pub fn event(id: u32, ev: Ev) {
                 p.press = p.item_at(cx, cy);
                 if let (None, Some(corner)) = (p.press, p.corner_at(cx, cy)) {
                     let (pw, ph) = p.size();
-                    p.resize = Some((corner, p.x, p.y, pw, ph));
+                    let (w, h) = (pw as f64 / p.k, ph as f64 / p.k);
+                    let (gx, gy) = match corner {
+                        pin::Corner::BottomRight => (p.x + w, p.y + h),
+                        pin::Corner::BottomLeft => (p.x, p.y + h),
+                        pin::Corner::TopRight => (p.x + w, p.y),
+                        pin::Corner::TopLeft => (p.x, p.y),
+                    };
+                    let (mx, my) = pointer();
+                    p.resize = Some((corner, p.x, p.y, pw, ph, (mx - gx, my - gy)));
                     return Act::None;
                 }
                 if p.press.is_none() {
@@ -386,15 +398,19 @@ pub fn test_drive() {
         let Some(id) = PINS.with(|p| p.borrow().last().map(|p| p.id)) else { return };
         let at = |id: u32| PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| (p.x, p.y, p.size(), p.m(), p.k)));
         let Some((x, y, (pw, ph), m, k)) = at(id) else { return };
+        // (the pointer is where the press is, 3 pixels inside the corner, and is then moved by
+        // that much: the corner follows it from where it was taken hold of)
+        TEST_POINTER.with(|t| t.set(Some((x + (pw - 3) as f64 / k, y + (ph - 3) as f64 / k))));
         event(id, Ev::MouseDown(m + pw - 3, m + ph - 3));
-        TEST_POINTER.with(|t| t.set(Some((x + pw as f64 / k + 120.0, y + ph as f64 / k + 120.0))));
+        TEST_POINTER.with(|t| t.set(Some((x + (pw - 3) as f64 / k + 120.0, y + (ph - 3) as f64 / k + 120.0))));
         event(id, Ev::MouseMove(0, 0));
         event(id, Ev::MouseUp(0, 0));
         let Some((x1, y1, (pw1, ph1), m1, _)) = at(id) else { return };
-        super::log(&format!("pin test: bottom right pulled: {pw} x {ph} -> {pw1} x {ph1} px; top left stayed {}; shape kept {}", (x1 - x).abs() < 0.6 && (y1 - y).abs() < 0.6, ((pw1 as f64 / ph1 as f64) - (pw as f64 / ph as f64)).abs() < 0.02));
+        super::log(&format!("pin test: bottom right pulled: {pw} x {ph} -> {pw1} x {ph1} px; top left stayed {}; shape kept {}; the corner under the pointer {}", (x1 - x).abs() < 0.6 && (y1 - y).abs() < 0.6, ((pw1 as f64 / ph1 as f64) - (pw as f64 / ph as f64)).abs() < 0.02, ((x1 + (pw1 - 3) as f64 / k) - (x + (pw - 3) as f64 / k + 120.0)).abs() < 2.0 || ((y1 + (ph1 - 3) as f64 / k) - (y + (ph - 3) as f64 / k + 120.0)).abs() < 2.0));
         let (right, bottom) = (x1 + pw1 as f64 / k, y1 + ph1 as f64 / k);
+        TEST_POINTER.with(|t| t.set(Some((x1 + 2.0 / k, y1 + 2.0 / k))));
         event(id, Ev::MouseDown(m1 + 2, m1 + 2));
-        TEST_POINTER.with(|t| t.set(Some((x1 + 150.0, y1 + 150.0))));
+        TEST_POINTER.with(|t| t.set(Some((x1 + 2.0 / k + 150.0, y1 + 2.0 / k + 150.0))));
         event(id, Ev::MouseMove(0, 0));
         event(id, Ev::MouseUp(0, 0));
         TEST_POINTER.with(|t| t.set(None));

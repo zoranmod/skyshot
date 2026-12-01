@@ -1158,6 +1158,32 @@ fn tests(args: &[String]) {
                 });
             });
         }
+        // `SKYSHOT_THUMB_HIDDEN=1`: the place of the thumbnail taken without it, then with it
+        // showing: the two pictures must be alike (also with `SKYSHOT_NO_FILTER=1`, the way
+        // without ScreenCaptureKit's filter).
+        if test_env("SKYSHOT_THUMB_HIDDEN").is_some() {
+            later(1.0, || {
+                let img = output::Image { w: 64, h: 64, px: vec![255; 64 * 64 * 4] };
+                thumb::show(img.clone(), 2.0, "Copied");
+                let Some((x, y, w, h)) = thumb::test_rect() else {
+                    log("thumb hidden test: no thumbnail");
+                    return;
+                };
+                thumb::close();
+                later(0.5, move || {
+                    let without = capture::capture_points(x, y, w, h);
+                    thumb::show(img, 2.0, "Copied");
+                    later(0.8, move || {
+                        let with = capture::capture_points(x, y, w, h);
+                        let differ = match (&without, &with) {
+                            (Some(a), Some(b)) if a.2.len() == b.2.len() => a.2.chunks(4).zip(b.2.chunks(4)).filter(|(p, q)| (0..3).any(|c| (p[c] as i32 - q[c] as i32).abs() > 40)).count(),
+                            _ => usize::MAX,
+                        };
+                        log(&format!("thumb hidden test: the thumbnail showing {}; pixels clearly different at its place: {differ} of {}", thumb::is_open(), without.map(|a| a.2.len() / 4).unwrap_or(0)));
+                    });
+                });
+            });
+        }
         // `SKYSHOT_QUICK_CURSOR=1`: the area around the pointer taken again by "Repeat last
         // area", without and then with "Capture the cursor in screenshots": the pictures must
         // differ there (the pointer is drawn only when asked for).
