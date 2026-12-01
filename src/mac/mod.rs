@@ -1078,6 +1078,10 @@ fn tests(args: &[String]) {
         if test_env("SKYSHOT_PIN_TEST").is_some() {
             later(1.0, pin::test_drive);
         }
+        // `SKYSHOT_HISTORY_SETTINGS_TEST=1`: the history's two settings used (settings.rs).
+        if test_env("SKYSHOT_HISTORY_SETTINGS_TEST").is_some() {
+            later(1.0, settings::test_history_settings);
+        }
         // `SKYSHOT_SETTINGS_TEST=1`: opens the panel, its Settings button, goes to Capture,
         // turns the guide lines over, and closes (pictures are taken from outside).
         if test_env("SKYSHOT_SETTINGS_TEST").is_some() {
