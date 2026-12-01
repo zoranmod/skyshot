@@ -159,7 +159,7 @@ thread_local! {
 /// Whether the panel is open, or was until a moment ago: a click on the tray icon takes the
 /// keyboard from the panel, which closes it before the icon's message comes.
 pub fn open_or_just_closed() -> bool {
-    is_open() || CLOSED.with(|c| c.get()).map(|t| t.elapsed().as_millis() < 250).unwrap_or(false)
+    is_open() || CLOSED.with(|c| c.get()).map(|t| t.elapsed().as_millis() < 500).unwrap_or(false)
 }
 
 /// Draws the panel again, when it is open (an update look has ended).
