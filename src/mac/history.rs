@@ -391,8 +391,20 @@ fn front_pid() -> i32 {
 
 /// `expect`: the app the keys are meant for. When another one is in front by then, nothing is
 /// sent (it would paste into the wrong place): the entry stays copied, and that is said.
+/// The number of the latest paste asked for: a paste waiting to send its keys goes only if it
+/// is still the latest, and the pasteboard still holds what it put there.
+static PASTE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn paste_keys(after: f64, expect: i32, id: (bool, String)) {
+    let seq = PASTE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let board = super::clip::pasteboard_changes();
     super::later(after, move || unsafe {
+        if PASTE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq || super::clip::pasteboard_changes() != board {
+            // (a newer paste, or something else copied meanwhile: this one is not sent)
+            super::log("history: a paste overtaken by a newer one, or by another copy: not sent");
+            said(&id, Did::Copied);
+            return;
+        }
         if front_pid() != expect {
             super::log("history: the app in front changed: nothing pasted, only copied");
             if !said(&id, Did::Copied) {
@@ -713,6 +725,16 @@ pub fn test_drive(dir: std::path::PathBuf) {
             return;
         }
         if super::test_env("SKYSHOT_HISTORY_STAY").is_some() {
+            return;
+        }
+        // (`SKYSHOT_HISTORY_TWICE=1`, with the window pinned: two entries pasted one right
+        // after the other; only the second may be sent)
+        if super::test_env("SKYSHOT_HISTORY_TWICE").is_some() {
+            let e = crate::history::entries();
+            if let (Some(a), Some(b)) = (e.first().cloned(), e.get(1).cloned()) {
+                perform(Act::Paste(a));
+                perform(Act::Paste(b));
+            }
             return;
         }
         // (`SKYSHOT_HISTORY_SCROLL=1`: a trackpad's stream of small movements, one every 4 ms

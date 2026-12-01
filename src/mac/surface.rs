@@ -387,6 +387,7 @@ impl Surface {
     }
 
     pub fn close(&self) {
+        super::capture::keep_out(self.number() as u32, false);
         unsafe {
             let _: () = msg_send![&*self.win, orderOut: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![&*self.win, close];
@@ -481,6 +482,9 @@ impl Surface {
         unsafe {
             let _: () = msg_send![&*self.win, setSharingType: 0usize];
         }
+        // (the sharing type is an old way Apple says not to rely on: Skyshot's own captures
+        // leave the window out by name too)
+        super::capture::keep_out(self.number() as u32, true);
     }
 
     /// The window's number, as the window server knows it.

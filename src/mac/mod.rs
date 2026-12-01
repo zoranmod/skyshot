@@ -1107,6 +1107,29 @@ fn tests(args: &[String]) {
         if test_env("SKYSHOT_PIN_TEST").is_some() {
             later(1.0, pin::test_drive);
         }
+        // `SKYSHOT_QUICK_CORNER=1`: the screen's bottom right corner taken twice by "Repeat
+        // last area", the second time while the first one's thumbnail shows there: the two
+        // pictures must be alike (the thumbnail is never in a capture).
+        if test_env("SKYSHOT_QUICK_CORNER").is_some() {
+            later(1.0, || {
+                if let Some(s) = capture::screens().first() {
+                    let (w, h) = ((s.w * s.scale) as i32, (s.h * s.scale) as i32);
+                    config::update(|c| c.last_rect = Some([w - 700, h - 600, w, h]));
+                }
+                hotkey(6);
+                let first = thumb::test_image();
+                later(0.6, move || {
+                    hotkey(6);
+                    let second = thumb::test_image();
+                    let differ = match (&first, &second) {
+                        (Some(a), Some(b)) if a.px.len() == b.px.len() => a.px.chunks(4).zip(b.px.chunks(4)).filter(|(x, y)| x[..3] != y[..3]).count(),
+                        _ => usize::MAX,
+                    };
+                    let n = first.as_ref().map(|a| a.px.len() / 4).unwrap_or(0);
+                    log(&format!("quick corner test: the thumbnail was showing {}; pixels that differ between the two pictures: {differ} of {n}", thumb::is_open()));
+                });
+            });
+        }
         // `SKYSHOT_QUICK_TEST=1`: the last area taken again (its thumbnail shows), the card's
         // Copy, Save and picture (it pins) clicked; then the window in front taken.
         if test_env("SKYSHOT_QUICK_TEST").is_some() {

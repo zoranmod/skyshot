@@ -40,7 +40,7 @@ pub fn active_window() {
     if !super::ensure_allowed() {
         return;
     }
-    let Some(rc) = front_window() else {
+    let Some((rc, number)) = front_window() else {
         super::log("quick: no window of the app in front to capture");
         crate::notify("No window to capture", "Click the window you want, then press the shortcut again.");
         return;
@@ -50,6 +50,15 @@ pub fn active_window() {
         crate::notify("No window to capture", "Click the window you want, then press the shortcut again.");
         return;
     };
+    // The whole window, through ScreenCaptureKit: also where it lies across two screens or
+    // under another window. (Should that fail: the part of it on the screen of its middle.)
+    if let Some((w, h, px)) = capture::capture_window(number, screen.scale) {
+        let img = output::Image { w: w as u32, h: h as u32, px };
+        let k = w as f64 / rc.size.width.max(1.0);
+        super::log(&format!("quick: the window in front, whole, {} x {} px", img.w, img.h));
+        deliver(img, k);
+        return;
+    }
     let x0 = rc.origin.x.max(screen.x);
     let y0 = rc.origin.y.max(screen.y);
     let x1 = (rc.origin.x + rc.size.width).min(screen.x + screen.w);
@@ -72,12 +81,15 @@ fn deliver(img: output::Image, k: f64) {
         return;
     }
     config::count(config::Counted::Shot);
-    super::thumb::show(keep, k, "Copied");
+    // (as after any copy: with "Show a note after copying and saving" on)
+    if config::get().toasts {
+        super::thumb::show(keep, k, "Copied");
+    }
 }
 
 /// The frontmost window of the app in front (points, from the top left of the main screen):
 /// the first ordinary window of that app in the system's front-to-back list.
-fn front_window() -> Option<NSRect> {
+fn front_window() -> Option<(NSRect, u32)> {
     let pid: i32 = unsafe {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
@@ -110,7 +122,7 @@ fn front_window() -> Option<NSRect> {
                 continue;
             }
             if rc.size.width >= 40.0 && rc.size.height >= 40.0 {
-                found = Some(rc);
+                found = Some((rc, num(d, kCGWindowNumber).unwrap_or(0.0) as u32));
                 break;
             }
         }

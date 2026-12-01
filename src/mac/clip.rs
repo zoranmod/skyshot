@@ -46,6 +46,11 @@ pub fn pasteboard() -> Retained<AnyObject> {
     }
 }
 
+/// The pasteboard's change count now (it moves on with every copy, here or elsewhere).
+pub fn pasteboard_changes() -> isize {
+    change_count(&pasteboard())
+}
+
 fn change_count(pb: &AnyObject) -> isize {
     unsafe { msg_send![pb, changeCount] }
 }

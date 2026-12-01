@@ -183,7 +183,9 @@ fn perform(item: Item) {
                     "Could not copy"
                 }
             } else {
-                let path = output::reserve(&output::pictures_dir(), "Screenshot", "png");
+                // (as any save: into the folder chosen in Settings, or where the save dialog
+                // says when "Ask where to save each file" is on; cancelled there, nothing)
+                let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
                 let ok = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
                 if ok {
                     crate::config::count(crate::config::Counted::Shot);
@@ -198,6 +200,8 @@ fn perform(item: Item) {
             THUMB.with(|c| {
                 if let Some(t) = c.borrow_mut().as_mut() {
                     t.view.label = said.into();
+                    // (what was done shows, until the pointer moves)
+                    t.view.hover = None;
                     t.hold();
                     t.render();
                 }
@@ -233,4 +237,9 @@ pub fn test_save(path: &std::path::Path) {
             let _ = std::fs::write(path, output::encode_png(&img).unwrap_or_default());
         }
     });
+}
+
+/// For the tests: the picture the card shows.
+pub fn test_image() -> Option<Image> {
+    THUMB.with(|c| c.borrow().as_ref().map(|t| t.img.clone()))
 }

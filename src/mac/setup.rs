@@ -215,9 +215,15 @@ fn start_work() {
 fn install() -> bool {
     let Some(from) = bundle() else { return false };
     // (the copy in Applications is recording: it is not stopped for this, nothing is touched)
-    if super::test_env("SKYSHOT_INSTALL_DIR").is_none() && super::rec::recording_elsewhere() {
-        BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
-        return false;
+    // (looked at before the copying too, to spare it: let go again at once)
+    if super::test_env("SKYSHOT_INSTALL_DIR").is_none() {
+        match super::rec::claim_busy() {
+            Ok(Some(_)) => {}
+            held => {
+                BUSY.store(if held.is_err() { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
+        }
     }
     let to = installed_copy();
     let fresh = super::update::unique(&apps_dir(), ".Skyshot.app.installing");
@@ -233,11 +239,12 @@ fn install() -> bool {
     // recording that began while this copy was being staged refuses this, and none can begin
     // from now until the new copy is in place)
     let _guard = if super::test_env("SKYSHOT_INSTALL_DIR").is_none() {
+        // (a guard that cannot be taken or looked at is no guard: the install waits then)
         match super::rec::claim_busy() {
-            Ok(g) => g,
-            Err(()) => {
+            Ok(Some(g)) => Some(g),
+            held => {
                 let _ = std::fs::remove_dir_all(&fresh);
-                BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
+                BUSY.store(if held.is_err() { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
                 return false;
             }
         }
@@ -271,7 +278,8 @@ fn install() -> bool {
 }
 
 /// The installing stopped because the copy in Applications is recording.
-static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (1: it is recording; 2: whether it is could not be found out)
+static BUSY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Asks the Skyshot running from Applications to quit and waits a moment for it; a copy
 /// running from anywhere else is left alone. (Not in a test that installs somewhere else: the
@@ -322,8 +330,10 @@ pub fn finished(ok: bool) {
         }
     });
     super::log(&format!("setup: installed: {ok}"));
-    if BUSY.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        crate::notify("Skyshot is recording", "Stop the recording, then install again.");
+    match BUSY.swap(0, std::sync::atomic::Ordering::SeqCst) {
+        1 => crate::notify("Skyshot is recording", "Stop the recording, then install again."),
+        2 => crate::notify("Skyshot could not check for a recording", "Quit Skyshot from its menu, then install again."),
+        _ => {}
     }
 }
 
