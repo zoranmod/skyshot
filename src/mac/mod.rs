@@ -1060,6 +1060,20 @@ fn tests(args: &[String]) {
                 icon_clicked(true);
                 log(&format!("icon panel test: and one more: open now {}", flyout::is_open()));
             });
+            // (a press on the panel's shadow room, over the menu bar, closes it; one on the
+            // panel's own edge does not)
+            later(3.4, || {
+                let open = flyout::is_open() || {
+                    open_panel();
+                    flyout::is_open()
+                };
+                let k = capture::screens().first().map(|s| s.scale).unwrap_or(2.0);
+                let m = (crate::ui::panel::M as f64 * k) as i32;
+                flyout::event(Ev::MouseDown(m + 4, m + 4));
+                let after_edge = flyout::is_open();
+                flyout::event(Ev::MouseDown(m + 40, m / 2));
+                log(&format!("icon panel test: open {open}; a press just inside the panel: open {after_edge}; on the shadow room above it: open {}", flyout::is_open()));
+            });
         }
         // `SKYSHOT_PANEL_TEST=folder`: the panel opened and its motion watched (flyout.rs).
         if let Some(dir) = test_env("SKYSHOT_PANEL_TEST") {
