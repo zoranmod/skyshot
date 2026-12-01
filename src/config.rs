@@ -51,6 +51,11 @@ pub struct Config {
     /// The newer version the last look found ("" when none): kept here so that it is still
     /// known after Skyshot was closed and opened again.
     pub update_available: String,
+    /// The clipboard history is still there after Skyshot was closed and opened again
+    /// (pinned entries always are).
+    pub history_keep: bool,
+    /// How many entries the clipboard history keeps, 1 to 100 (pinned ones apart).
+    pub history_max: usize,
     /// Shortcuts for: capture area, full screen to a file, record video.
     pub hotkeys: [Hotkey; 3],
     /// The shortcut that opens the clipboard history (apart from the three above, so that
@@ -171,6 +176,8 @@ impl Default for Config {
             update_checked_at: 0,
             update_check_ok: false,
             update_available: String::new(),
+            history_keep: true,
+            history_max: crate::history::MAX_ITEMS,
             hotkeys: DEFAULT_HOTKEYS,
             history_hotkey: DEFAULT_HISTORY_HOTKEY,
             text_hotkey: DEFAULT_TEXT_HOTKEY,

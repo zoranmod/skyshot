@@ -34,7 +34,9 @@ pub const GUIDES: usize = 6;
 pub const SHARE_CLIP: usize = 7;
 pub const SHARE_PICTURES: usize = 8;
 /// How many switches the window has (`View::knobs`, `switches()`).
-pub const SWITCHES: usize = 9;
+/// Which of the switches "Keep the clipboard history" is.
+pub const HISTORY_KEEP: usize = 9;
+pub const SWITCHES: usize = 10;
 pub const LINKS: [(&str, &str); 3] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
@@ -63,6 +65,57 @@ pub enum Item {
     ShareClip,
     /// "Share copied screenshots" on the Devices tab.
     SharePictures,
+    /// "Keep the clipboard history after a restart".
+    HistoryKeep,
+    /// The slider for how many entries the clipboard history keeps (its track).
+    HistoryMax,
+}
+
+/// The number the slider shows while it is being dragged (0: it is not): the settings are
+/// written once, when it is let go.
+static SLIDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How far the slider's knob stays from the ends of its track (design units).
+const SLIDER_PAD: f32 = 9.0;
+
+/// The number of entries the slider shows now.
+pub fn history_max_shown() -> usize {
+    match SLIDING.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => crate::history::max_items(),
+        n => n,
+    }
+}
+
+/// The number at `x` on the slider (design units, as the rectangles of `items`); `track` is
+/// the rectangle of `Item::HistoryMax`.
+pub fn history_max_at(track: [f32; 4], x: f32) -> usize {
+    let most = crate::history::MOST_ITEMS as f32;
+    let t = ((x - track[0] - SLIDER_PAD) / (track[2] - 2.0 * SLIDER_PAD).max(1.0)).clamp(0.0, 1.0);
+    (1.0 + t * (most - 1.0)).round() as usize
+}
+
+/// The slider is pressed or dragged at `x`: it shows that number (nothing is written yet).
+pub fn slide_history_max(v: &View, s: f32, x: f32) {
+    let mut still = v.clone();
+    still.slide = 0.0;
+    if let Some((_, track)) = items(&still, s).into_iter().find(|(i, _)| *i == Item::HistoryMax) {
+        SLIDING.store(history_max_at(track, x), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The slider is let go: the number it shows is the setting now, and the history is cut to it.
+pub fn commit_history_max() {
+    let n = SLIDING.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if n != 0 && n != crate::history::max_items() {
+        crate::config::update(|c| c.history_max = n);
+        crate::history::settings_changed();
+    }
+}
+
+/// The switch "Keep the clipboard history after a restart" is clicked.
+pub fn toggle_history_keep() {
+    crate::config::update(|c| c.history_keep = !c.history_keep);
+    crate::history::settings_changed();
 }
 
 /// What the window shows at this moment.
@@ -83,7 +136,7 @@ pub struct View {
 pub fn switches() -> [bool; SWITCHES] {
     let t = panel::toggles();
     let c = crate::config::get();
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep]
 }
 
 /// The content's left edge and width.
@@ -109,6 +162,11 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             let c = chip("Check now").max(chip("Checking") + 16.0);
             it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - 36.0 - 10.0 - c, TOP + 3.0 * ROW + 13.0, c, 22.0]));
             it.push((Item::P(PItem::Toggle(UPDATES)), [cx, TOP + 3.0 * ROW, cw, 48.0]));
+            // The clipboard history: kept or not, and how many entries.
+            let y = TOP + 3.0 * ROW + 48.0 + GAP;
+            cards.push([y, 2.0 * ROW]);
+            it.push((Item::HistoryKeep, [cx, y, cw, ROW]));
+            it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + ROW, 190.0, ROW]));
         }
         1 => {
             cards.push([TOP, 4.0 * ROW]);
@@ -391,6 +449,24 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                     switch(&mut pm, x, y, w, h, v.knobs[*i]);
                 }
+                Item::HistoryKeep => {
+                    row_light(&mut pm);
+                    labels.push(("Keep the clipboard history after a restart".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    switch(&mut pm, x, y, w, h, v.knobs[HISTORY_KEEP]);
+                }
+                Item::HistoryMax => {
+                    line(&mut pm, y);
+                    let n = history_max_shown();
+                    labels.push(("Entries kept".into(), cx + dx + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    // The number, then the track with its filled part and the knob.
+                    let num = n.to_string();
+                    labels.push((num.clone(), x - 10.0 - tw(&num, Font::Body), y + (h - th(Font::Body)) / 2.0, Font::Body, ink()));
+                    let (x0, x1, cy) = (x + SLIDER_PAD, x + w - SLIDER_PAD, y + h / 2.0);
+                    let at = x0 + (x1 - x0) * (n as f32 - 1.0) / (crate::history::MOST_ITEMS as f32 - 1.0);
+                    fill_rrect(&mut pm, u(x0), u(cy - 2.0), (x1 - x0) * s, 4.0 * s, 2.0 * s, layer(), la(40));
+                    fill_rrect(&mut pm, u(x0), u(cy - 2.0), (at - x0).max(0.0) * s, 4.0 * s, 2.0 * s, ACCENT, 255);
+                    fill_circle(&mut pm, u(at), u(cy), (7.0 + 1.5 * hot) * s, 0xffffff, 255);
+                }
                 Item::ShareClip | Item::SharePictures => {
                     line(&mut pm, y);
                     row_light(&mut pm);
@@ -486,5 +562,59 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     }
     for (t, x, y, px, rgb) in big {
         text::draw_px(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, &t, px * s, rgb);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TRACK: [f32; 4] = [400.0, 300.0, 190.0, 42.0];
+
+    #[test]
+    fn the_slider_runs_from_one_to_a_hundred() {
+        assert_eq!(history_max_at(TRACK, TRACK[0]), 1);
+        assert_eq!(history_max_at(TRACK, TRACK[0] - 500.0), 1);
+        assert_eq!(history_max_at(TRACK, TRACK[0] + SLIDER_PAD), 1);
+        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] - SLIDER_PAD), 100);
+        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] + 500.0), 100);
+    }
+
+    #[test]
+    fn every_number_can_be_reached_and_they_rise_with_the_pointer() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut last = 0;
+        let mut x = TRACK[0];
+        while x <= TRACK[0] + TRACK[2] {
+            let n = history_max_at(TRACK, x);
+            assert!(n >= last && (1..=100).contains(&n));
+            last = n;
+            seen.insert(n);
+            x += 0.25;
+        }
+        assert_eq!(seen.len(), 100);
+    }
+
+    #[test]
+    fn the_general_tab_has_the_history_rows() {
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0 };
+        let its = items(&v, 1.0);
+        let keep = its.iter().find(|(i, _)| *i == Item::HistoryKeep).expect("the switch").1;
+        let max = its.iter().find(|(i, _)| *i == Item::HistoryMax).expect("the slider").1;
+        // (the slider is under the switch, inside the window)
+        assert!(max[1] >= keep[1] + keep[3] - 0.5);
+        assert!(max[1] + max[3] <= H - 8.0, "{max:?}");
+        assert!(max[0] + max[2] <= W);
+        // (and they are on no other tab)
+        for tab in 1..TABS.len() {
+            let v = View { tab, ..v.clone() };
+            assert!(!items(&v, 1.0).iter().any(|(i, _)| matches!(i, Item::HistoryKeep | Item::HistoryMax)));
+        }
+    }
+
+    #[test]
+    fn there_is_a_knob_for_every_switch() {
+        assert_eq!(switches().len(), SWITCHES);
+        assert_eq!(HISTORY_KEEP, SWITCHES - 1);
     }
 }

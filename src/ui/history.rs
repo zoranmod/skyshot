@@ -366,9 +366,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let y_foot = H - FOOT_H;
         let pins = v.entries.iter().filter(|e| e.pinned).count();
         let t = if pins > 0 {
-            format!("{} of {} kept on this computer · {} pinned", v.entries.len() - pins, crate::history::MAX_ITEMS, pins)
+            format!("{} of {} kept on this computer · {} pinned", v.entries.len() - pins, crate::history::max_items(), pins)
         } else {
-            format!("{} of {} kept on this computer", v.entries.len(), crate::history::MAX_ITEMS)
+            format!("{} of {} kept on this computer", v.entries.len(), crate::history::max_items())
         };
         labels.push((t, P + 4.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
         for (item, [x, y, w, h]) in items(v) {

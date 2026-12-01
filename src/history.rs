@@ -16,6 +16,20 @@ use std::sync::{Mutex, OnceLock};
 
 /// How many entries are kept (pinned ones apart: they stay until they are unpinned).
 pub const MAX_ITEMS: usize = 50;
+/// The most the user can set it to (Settings).
+pub const MOST_ITEMS: usize = 100;
+
+/// How many entries are kept now: the user's choice, 1 to `MOST_ITEMS` (`MAX_ITEMS` unless
+/// changed).
+pub fn max_items() -> usize {
+    crate::config::get().history_max.clamp(1, MOST_ITEMS)
+}
+
+/// Whether the history is still there after Skyshot was closed and opened again (the user's
+/// choice; pinned entries always are).
+fn kept() -> bool {
+    crate::config::get().history_keep
+}
 /// How many entries can be pinned.
 pub const MAX_PINNED: usize = 30;
 /// Longer text is not kept (the same limit as for sharing).
@@ -83,7 +97,7 @@ fn order(l: &mut Vec<Entry>) {
     if pinned > MAX_PINNED {
         l.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(if a.pinned { b.pin_at.cmp(&a.pin_at) } else { b.at.cmp(&a.at) }));
     }
-    let keep = l.iter().filter(|e| e.pinned).count() + MAX_ITEMS;
+    let keep = l.iter().filter(|e| e.pinned).count() + max_items();
     l.truncate(keep);
 }
 
@@ -107,6 +121,22 @@ fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
         // (the file may have been restored or edited: a picture's name has to be one of this
         // folder's own, never a path to somewhere else; and no more entries than are kept)
         l.retain(|e| e.image.is_empty() || own_name(&e.image));
+        if !kept() {
+            // Not kept from one run to the next: whatever an earlier run left is given up
+            // now, but for the pinned entries. As after "Clear all", it is not taken back
+            // from another computer's history either.
+            if l.iter().any(|e| !e.pinned) {
+                let at = now();
+                cleared().store(at, std::sync::atomic::Ordering::SeqCst);
+                crate::config::write_safely(&cleared_file(), at.to_string().as_bytes());
+            }
+            l.retain(|e| e.pinned);
+            order(&mut l);
+            if save(&l) {
+                tidy(&l);
+            }
+            return Mutex::new(l);
+        }
         order(&mut l);
         Mutex::new(l)
     })
@@ -386,7 +416,7 @@ pub fn merge_pinned_image(img: &crate::output::Image, png: &[u8], at: u64, pin_a
 pub fn lacking(theirs: &[Held], since: u64) -> Vec<Entry> {
     let has: std::collections::HashSet<(bool, &str)> = theirs.iter().map(|(p, id, ..)| (*p, id.as_str())).collect();
     let plain: Vec<u64> = theirs.iter().filter(|h| !h.3).map(|h| h.2).collect();
-    let floor = if plain.len() >= MAX_ITEMS { plain.iter().copied().min().unwrap_or(0) } else { 0 };
+    let floor = if plain.len() >= max_items() { plain.iter().copied().min().unwrap_or(0) } else { 0 };
     let floor = floor.max(since);
     list()
         .iter()
@@ -400,7 +430,7 @@ pub fn lacking(theirs: &[Held], since: u64) -> Vec<Entry> {
 /// Whether an entry copied at `at` has a place among the unpinned ones (the list is not full
 /// of newer ones).
 fn has_place(l: &[Entry], at: u64) -> bool {
-    l.iter().filter(|e| !e.pinned && e.at >= at).count() < MAX_ITEMS
+    l.iter().filter(|e| !e.pinned && e.at >= at).count() < max_items()
 }
 
 /// Text from another computer's history (copied there at `at`, by `from`): it goes in at its
@@ -516,7 +546,9 @@ fn now() -> u64 {
 /// Writes the list; false when it could not be written (the file is then as it was).
 fn save(l: &[Entry]) -> bool {
     let _ = std::fs::create_dir_all(crate::config::dir());
-    let Ok(json) = serde_json::to_string(l) else { return false };
+    // (not kept from one run to the next: only the pinned entries are ever written)
+    let json = if kept() { serde_json::to_string(l) } else { serde_json::to_string(&l.iter().filter(|e| e.pinned).collect::<Vec<_>>()) };
+    let Ok(json) = json else { return false };
     // (written beside and put in place: a write that fails halfway leaves the list as it was)
     let ok = crate::config::write_safely(&file(), json.as_bytes());
     // (only this user may read it: what was copied can be private)
@@ -593,6 +625,17 @@ pub fn clear() -> bool {
     true
 }
 
+/// The settings of the history changed (how many entries, kept or not): the list is cut to
+/// its new length and written as it is now to be written.
+pub fn settings_changed() {
+    let mut l = list();
+    order(&mut l);
+    if save(&l) && kept() {
+        tidy(&l);
+    }
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// How long ago, in a few letters: "now", "5 min", "3 h", "2 d".
 pub fn age(at: u64) -> String {
     let s = now().saturating_sub(at);
@@ -608,12 +651,108 @@ pub fn age(at: u64) -> String {
 mod tests {
     use super::*;
 
+    /// (the tests here share one list and its settings: one at a time)
+    static ONE: Mutex<()> = Mutex::new(());
+
+    fn one() -> std::sync::MutexGuard<'static, ()> {
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn unpinned_count() -> usize {
+        entries().iter().filter(|e| !e.pinned).count()
+    }
+
+    fn on_disk() -> Vec<Entry> {
+        std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_usual_number_kept_is_fifty() {
+        let _one = one();
+        assert_eq!(MAX_ITEMS, 50);
+        assert_eq!(MOST_ITEMS, 100);
+        assert_eq!(crate::config::Config::default().history_max, 50);
+        assert!(crate::config::Config::default().history_keep);
+    }
+
+    #[test]
+    fn the_number_kept_stays_between_one_and_a_hundred() {
+        let _one = one();
+        for (set, want) in [(0, 1), (1, 1), (7, 7), (50, 50), (100, 100), (101, 100), (usize::MAX, 100)] {
+            crate::config::update(|c| c.history_max = set);
+            assert_eq!(max_items(), want);
+        }
+        crate::config::update(|c| c.history_max = 50);
+    }
+
+    #[test]
+    fn a_smaller_number_cuts_the_list_and_keeps_the_newest() {
+        let _one = one();
+        for i in 0..8 {
+            add(&format!("history test: number kept, entry {i}"), None);
+        }
+        crate::config::update(|c| c.history_max = 3);
+        settings_changed();
+        assert_eq!(unpinned_count(), 3);
+        // (the newest is still on top, and a new one pushes the oldest out)
+        add("history test: number kept, the newest", None);
+        let l: Vec<Entry> = entries().into_iter().filter(|e| !e.pinned).collect();
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0].text, "history test: number kept, the newest");
+        crate::config::update(|c| c.history_max = 1);
+        settings_changed();
+        assert_eq!(unpinned_count(), 1);
+        crate::config::update(|c| c.history_max = 50);
+        settings_changed();
+    }
+
+    #[test]
+    fn pinned_entries_are_apart_from_the_number_kept() {
+        let _one = one();
+        let text = "history test: pinned, apart from the number kept";
+        add(text, None);
+        set_pin(false, &text_id(text), true).expect("pinned");
+        crate::config::update(|c| c.history_max = 1);
+        add("history test: one more, a", None);
+        add("history test: one more, b", None);
+        settings_changed();
+        assert!(pinned(text));
+        assert_eq!(unpinned_count(), 1);
+        crate::config::update(|c| c.history_max = 50);
+        set_pin(false, &text_id(text), false);
+    }
+
+    #[test]
+    fn a_history_that_is_not_kept_writes_only_its_pinned_entries() {
+        let _one = one();
+        let (plain, kept_text) = ("history test: not kept, plain", "history test: not kept, pinned");
+        add(plain, None);
+        add(kept_text, None);
+        set_pin(false, &text_id(kept_text), true).expect("pinned");
+        crate::config::update(|c| c.history_keep = false);
+        settings_changed();
+        // (still there while Skyshot runs)
+        assert!(entries().iter().any(|e| e.text == plain));
+        let disk = on_disk();
+        assert!(disk.iter().all(|e| e.pinned), "an unpinned entry was written");
+        assert!(disk.iter().any(|e| e.text == kept_text));
+        // (a new copy does not get written either)
+        add("history test: not kept, copied later", None);
+        assert!(on_disk().iter().all(|e| e.pinned));
+        // (kept again: everything is written)
+        crate::config::update(|c| c.history_keep = true);
+        settings_changed();
+        assert!(on_disk().iter().any(|e| e.text == plain));
+        set_pin(false, &text_id(kept_text), false);
+    }
+
     fn pinned(text: &str) -> bool {
         entries().iter().any(|e| !e.is_image() && e.text == text && e.pinned)
     }
 
     #[test]
     fn an_unpin_right_after_the_pin_is_the_later_choice() {
+        let _one = one();
         add("history test: pinned and unpinned at once", None);
         let id = text_id("history test: pinned and unpinned at once");
         let a = set_pin(false, &id, true).expect("pinned");
@@ -626,6 +765,7 @@ mod tests {
 
     #[test]
     fn an_unpin_from_another_computer_in_the_same_second_counts() {
+        let _one = one();
         let text = "history test: unpinned elsewhere in the same second";
         add(text, None);
         let id = text_id(text);
@@ -641,6 +781,7 @@ mod tests {
 
     #[test]
     fn a_later_pin_from_another_computer_counts() {
+        let _one = one();
         let text = "history test: pinned again elsewhere, later";
         add(text, None);
         let id = text_id(text);
@@ -652,6 +793,7 @@ mod tests {
 
     #[test]
     fn an_older_unpin_from_another_computer_does_nothing() {
+        let _one = one();
         let text = "history test: an old unpin arrives late";
         add(text, None);
         let id = text_id(text);
