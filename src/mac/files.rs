@@ -16,7 +16,8 @@ pub fn copy_to_clipboard(img: &Image) -> bool {
 pub fn copy_png(png: &[u8]) -> bool {
     unsafe {
         let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
-        let pb: Retained<AnyObject> = msg_send![class!(NSPasteboard), generalPasteboard];
+        // (in a test, a pasteboard of its own: the owner's clipboard is not touched)
+        let pb = super::clip::pasteboard();
         let _: isize = msg_send![&*pb, clearContents];
         let kind = NSString::from_str("public.png");
         msg_send![&*pb, setData: &*data, forType: &*kind]

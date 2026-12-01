@@ -176,6 +176,7 @@ pub fn open() {
 
 /// `at`: the window's top left corner, shadow room included (points).
 fn open_at(at: Option<(f64, f64)>) {
+    crate::ui::anim::set_reduced(super::settings::reduce_motion());
     if is_open() {
         return;
     }

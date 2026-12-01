@@ -36,7 +36,7 @@ thread_local! {
 
 /// The general pasteboard; in a test (`SKYSHOT_PASTEBOARD=name`) a pasteboard of its own, so
 /// that the owner's clipboard is not touched.
-fn pasteboard() -> Retained<AnyObject> {
+pub fn pasteboard() -> Retained<AnyObject> {
     unsafe {
         match super::test_env("SKYSHOT_PASTEBOARD").ok_or(()) {
             Ok(name) => msg_send![class!(NSPasteboard), pasteboardWithName: &*NSString::from_str(&name)],

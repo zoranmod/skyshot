@@ -120,7 +120,7 @@ pub fn finished(ptr: usize) {
         }
         return;
     };
-    let written = std::fs::write(&path, &png).is_ok();
+    let written = crate::config::write_safely(&path, &png);
     super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
     if written {
         // (a page taller than the limit is cut there: say so, or it looks like a fault)

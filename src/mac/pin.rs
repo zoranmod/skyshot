@@ -23,6 +23,9 @@ struct Pin {
     y: f64,
     /// Pixels to the point of the screen it is on.
     k: f64,
+    /// Pixels to the point of the screen it was taken on: what a copy or a file of it says
+    /// (a later capture on another screen does not change it).
+    density: f64,
     over: bool,
     hover: Option<Item>,
     /// The button the mouse went down on.
@@ -114,7 +117,7 @@ pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
     let (w, h) = (img.w as f64 / k, img.h as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0 };
+    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0 };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
@@ -134,7 +137,15 @@ fn close(id: u32) {
 }
 
 fn perform(id: u32, act: Act) {
-    let copy = || PINS.with(|p| p.try_borrow().ok()?.iter().find(|x| x.id == id).map(|x| Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() }));
+    // (with the density it was taken at: the PNG says it, whatever the last capture was)
+    let copy = || {
+        PINS.with(|p| {
+            let p = p.try_borrow().ok()?;
+            let x = p.iter().find(|x| x.id == id)?;
+            output::PNG_SCALE.store((x.density * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+            Some(Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() })
+        })
+    };
     match act {
         Act::None => {}
         Act::Close => close(id),

@@ -63,6 +63,7 @@ pub fn open(video: bool) {
         return;
     }
     let cfg = config::get();
+    crate::ui::anim::set_reduced(super::settings::reduce_motion());
     let t0 = std::time::Instant::now();
     let Some((shot, screen)) = grab_screen() else {
         crate::notify("Skyshot", "The screen could not be captured.");
@@ -84,7 +85,7 @@ pub fn open(video: bool) {
     }
     let Some(mut surface) = Surface::new(Kind::Overlay, screen.x, screen.y, screen.w, screen.h, screen.scale, LEVEL_OVERLAY, true, true) else { return };
     let wins = windows_on_screen(&screen, surface.number(), bounds);
-    let mut ov = Overlay::new(shot, scale, video, sel, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
+    let mut ov = Overlay::new(shot, scale, video, sel, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
     // (this window gives frames while the toolbar glides: see `frame`)
     ov.animate = true;
     ov.compose(&mut surface.buf, bounds);
@@ -320,6 +321,8 @@ pub fn event(ev: Ev) {
 /// Takes the overlay off the screen and remembers its settings. Returns what it held.
 fn close() -> Option<Host> {
     let host = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.take()))?;
+    // (a text reading still under way belongs to this picture, not to the next)
+    OCR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     super::stop_timer(super::Timer::OverlayFrame);
     let (color, width, rect) = (host.ov.color, host.ov.width, host.ov.sel.map(|s| [s.l, s.t, s.r, s.b]));
     config::update(|c| {
@@ -397,15 +400,20 @@ fn perform(act: Action) {
                 super::log("ocr: nothing selected");
                 return;
             };
-            if READING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
+            // (each reading carries its number and the selection it was made of: one that comes
+            // back to another selection, or to an overlay opened since, is thrown away)
+            let sel = selection();
+            let gen = OCR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             super::log(&format!("ocr: reading {} x {} px", img.w, img.h));
             std::thread::spawn(move || {
                 let read = super::ocr::read(img);
-                *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+                if OCR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                    *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, sel, read));
+                }
             });
-            super::later(0.05, ocr_wait);
+            if !READING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                super::later(0.05, ocr_wait);
+            }
             // (the very first reading on a Mac loads the recognition first: say so if it takes
             // more than a moment)
             super::later(1.0, || {
@@ -420,7 +428,7 @@ fn perform(act: Action) {
                 return;
             };
             if super::pin::count() >= crate::ui::pin::MAX {
-                crate::notify("Skyshot", "That many pictures are pinned already. Close one first.");
+                crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
@@ -475,26 +483,48 @@ fn perform(act: Action) {
     }
 }
 
-/// The text reading under way (see `Action::Ocr`), and what it found.
+/// The text reading under way (see `Action::Ocr`), and what it found: the reading's number,
+/// the selection it was made of, and the words.
 static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static READ: std::sync::Mutex<Option<super::ocr::Read>> = std::sync::Mutex::new(None);
+static READ: std::sync::Mutex<Option<(u64, Option<[i32; 4]>, super::ocr::Read)>> = std::sync::Mutex::new(None);
+/// The number of the latest reading asked for; closing the overlay moves it on, so nothing read
+/// before lands on the next picture.
+static OCR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The selection now (left, top, right, bottom), if there is one.
+fn selection() -> Option<[i32; 4]> {
+    OV.with(|o| o.try_borrow().ok()?.as_ref()?.ov.sel.map(|s| [s.l, s.t, s.r, s.b]))
+}
 
 /// Waits on the main thread for the text reading; then copies the text and closes the overlay,
 /// or says that nothing was found (the overlay stays then).
 fn ocr_wait() {
-    let Some(read) = READ.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    if !is_open() {
+        // (the overlay went: whatever is still being read is thrown away when it comes)
+        READ.lock().unwrap_or_else(|e| e.into_inner()).take();
+        READING.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    let Some((gen, sel, read)) = READ.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         super::later(0.05, ocr_wait);
         return;
     };
+    if gen != OCR_GEN.load(std::sync::atomic::Ordering::SeqCst) {
+        // (a newer reading was asked for: wait for that one)
+        super::log("ocr: an older reading came back: thrown away");
+        super::later(0.05, ocr_wait);
+        return;
+    }
     READING.store(false, std::sync::atomic::Ordering::SeqCst);
+    if sel != selection() {
+        super::log("ocr: the selection changed while reading: thrown away");
+        return;
+    }
     super::log(&format!("ocr: read: {}", match &read {
         super::ocr::Read::Words(w) => format!("{} words", w.len()),
         super::ocr::Read::Nothing => "nothing".into(),
         super::ocr::Read::Unavailable => "unavailable".into(),
     }));
-    if !is_open() {
-        return;
-    }
     match read {
         // The words found are shown on the picture, to be picked with the mouse; Copy (or
         // Enter) copies them (`Action::TextPicked`).
@@ -692,9 +722,22 @@ pub fn test_text_drag() {
 
 /// For the tests: what an empty area gives (nothing read), while the overlay is open.
 pub fn test_nothing_read() {
-    *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::ocr::Read::Nothing);
+    let gen = OCR_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, selection(), super::ocr::Read::Nothing));
     READING.store(true, std::sync::atomic::Ordering::SeqCst);
     ocr_wait();
+}
+
+/// For the tests: words read from another selection than the one there now are thrown away
+/// (true when they were: none of them shows).
+pub fn test_stale_read() -> bool {
+    let gen = OCR_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    let other = selection().map(|[l, t, r, b]| [l + 1, t, r, b]);
+    let word = crate::ui::words::Word { x: 0.0, y: 0.0, w: 10.0, h: 10.0, text: "stale".into() };
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, other, super::ocr::Read::Words(vec![word])));
+    READING.store(true, std::sync::atomic::Ordering::SeqCst);
+    ocr_wait();
+    OV.with(|o| o.borrow().as_ref().map(|h| h.ov.words.is_none()).unwrap_or(false))
 }
 
 /// Opens the overlay from a click on the menu bar icon at `at` (points): a plain click on that

@@ -45,6 +45,7 @@ pub fn open(x: f64, y: f64) {
     if is_open() {
         return;
     }
+    crate::ui::anim::set_reduced(super::settings::reduce_motion());
     // (a screen above the main one has negative y: the point itself picks the screen)
     let Some(screen) = capture::screen_at(x, y).or_else(|| capture::screen_at(x, y.max(0.0))) else { return };
     let s = screen.scale as f32;

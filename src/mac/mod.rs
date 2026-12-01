@@ -503,7 +503,7 @@ pub fn full_save() {
         return;
     };
     log(&format!("full screen: saving to {}", path.display()));
-    let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+    let ok = output::encode_png(&img).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
@@ -725,6 +725,9 @@ pub fn run() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
+    // (Reduce motion is followed from the start, not only once Settings has been opened; each
+    // window looks again when it opens)
+    crate::ui::anim::set_reduced(settings::reduce_motion());
     unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
         // No Dock icon and no menu of its own: it lives in the menu bar.
@@ -770,7 +773,7 @@ pub fn start_in_place() {
     let keys_ok = register_hotkeys();
     log(&format!("started; hotkeys registered: {keys_ok}; screen access: {}", capture::allowed()));
     if !keys_ok {
-        later(0.5, || notify("A shortcut is taken", "Change it in the panel behind the menu bar icon"));
+        later(0.5, || notify("A shortcut is taken", "Open Settings → Shortcuts to choose a new shortcut."));
     }
     // Started by the installer: it says whether Skyshot is to start at login (only the
     // installed copy can sign itself up for that).
@@ -932,6 +935,7 @@ fn tests(args: &[String]) {
                 if what == "empty" {
                     overlay::test_nothing_read();
                     log(&format!("ocr test: nothing read; overlay open {}", overlay::is_open()));
+                    log(&format!("ocr test: words read from another selection thrown away {}", overlay::test_stale_read()));
                 } else if what == "text" || what == "pick" {
                     overlay::close_for_test();
                     overlay::test_text_drag();
