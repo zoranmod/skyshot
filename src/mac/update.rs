@@ -176,7 +176,7 @@ enum Act {
     None,
     /// Download the release and put it in place.
     Work,
-    /// "Later": this version is not offered again by itself.
+    /// "Skip this version": this version is not offered again by itself.
     Later,
     Close,
 }

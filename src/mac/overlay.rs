@@ -950,6 +950,29 @@ pub fn test_tools(dir: &std::path::Path) {
         snap(h, "bar.png");
         if let Some(img) = output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks) {
             let _ = std::fs::write(dir.join("tools.png"), output::encode_png(&img).unwrap_or_default());
+            // (the copy is what the overlay shows: compared 24 pixels in from the frame, past
+            // its corner and side handles, with no mark chosen)
+            h.ov.selected = None;
+            h.ov.mouse_move(0, 0);
+            let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+            let mut px = vec![0u8; (w * hh * 4) as usize];
+            h.ov.compose(&mut px, R { l: 0, t: 0, r: w, b: hh });
+            let (mut differ, mut seen) = (0usize, 0usize);
+            let inset = 24;
+            for y in inset..(s.b - s.t - inset) {
+                for x in inset..(s.r - s.l - inset) {
+                    let a = (((s.t + y) * w + s.l + x) * 4) as usize;
+                    let b = ((y * img.w as i32 + x) * 4) as usize;
+                    seen += 1;
+                    if px[a..a + 3] != img.px[b..b + 3] {
+                        differ += 1;
+                        if differ <= 3 || differ % 200 == 0 {
+                            super::log(&format!("tools test: differs at {x}, {y}: overlay {:?} copy {:?}", &px[a..a + 3], &img.px[b..b + 3]));
+                        }
+                    }
+                }
+            }
+            super::log(&format!("tools test: the copy against the overlay: {differ} of {seen} pixels differ"));
         }
         h.invalidate();
     });

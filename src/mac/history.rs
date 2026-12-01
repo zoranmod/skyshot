@@ -559,7 +559,7 @@ pub fn event(ev: Ev) {
 /// screen, goes one entry down (`SKYSHOT_HISTORY_PICK=n`: to entry n) and clicks it (a test
 /// sends no Cmd+V unless `SKYSHOT_HISTORY_KEYS=1`). `SKYSHOT_HISTORY_IMAGE=file.png` first adds
 /// that PNG as a copied screenshot; a picture copied back is written as `pasted.png` from the
-/// (test) pasteboard. `SKYSHOT_HISTORY_CLEAR=1` clicks Clear all instead; `SKYSHOT_HISTORY_STAY`
+/// (test) pasteboard. `SKYSHOT_HISTORY_CLEAR=1` clicks Clear all (Clear unpinned) instead; `SKYSHOT_HISTORY_STAY`
 /// only opens it; `SKYSHOT_HISTORY_PIN_ROW=n` pins entry n and `SKYSHOT_HISTORY_PIN_WINDOW=1`
 /// pins the window, before the rest.
 pub fn test_drive(dir: std::path::PathBuf) {
