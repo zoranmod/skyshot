@@ -106,6 +106,16 @@ unsafe fn draw_with(tr: &Tr, font: HFONT, buf: &mut [u8], bw: i32, bh: i32, x: i
     SelectObject(tr.dc, font);
     let mut sz: SIZE = zeroed();
     GetTextExtentPoint32W(tr.dc, w.as_ptr(), w.len() as i32, &mut sz);
+    // (wider than the picture it is drawn through: in two halves, one after the other. The
+    // end of a very long line was simply missing.)
+    if sz.cx > SW && s.chars().count() > 1 {
+        let half = s.char_indices().nth(s.chars().count() / 2).map(|(i, _)| i).unwrap_or(s.len());
+        let (a, b) = s.split_at(half);
+        let first = measure_with(tr, font, a).0;
+        draw_with(tr, font, buf, bw, bh, x, y, a, rgb, alpha);
+        draw_with(tr, font, buf, bw, bh, x + first, y, b, rgb, alpha);
+        return;
+    }
     let (tw, th) = (sz.cx.min(SW), sz.cy.min(SH));
     if tw <= 0 || th <= 0 {
         return;

@@ -63,3 +63,10 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# The pairing of computers runs once, when they are put in a group: built for size, not speed.
+[profile.release.package.curve25519-dalek]
+opt-level = "s"
+
+[profile.release.package.spake2]
+opt-level = "s"

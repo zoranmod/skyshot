@@ -335,6 +335,7 @@ pub fn open(video: bool) {
             ov.opened_at = Some((x - ov.shot.x, y - ov.shot.y));
         }
         let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, half: 0 };
+        super::fade::sample_motion();
         host.ov.animate = true;
         host.ov.compose(host.frame(), host.ov.bounds());
         let t_compose = t0.elapsed();
@@ -583,7 +584,7 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Pin => {
             let Some((img, x, y)) = cut(true) else { return };
             if crate::pin::count() >= crate::ui::pin::MAX {
-                crate::notify("Skyshot", "That many pictures are pinned already. Close one first.");
+                crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is

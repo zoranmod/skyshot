@@ -10,6 +10,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, SystemPar
 /// The timer that asks for frames while a window arrives. Its window draws itself on it.
 pub const T_FADE: usize = 0xFADE;
 
+/// Asks Windows whether less motion is wanted, and tells everything that moves. Before any
+/// window shows: the capture overlay too (its first opening used to move whatever was set,
+/// until Settings or the panel had been opened once).
+pub fn sample_motion() {
+    let mut on: i32 = 1;
+    unsafe {
+        SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &mut on as *mut i32 as *mut _, 0);
+    }
+    anim::set_reduced(on == 0);
+}
+
 pub struct Fade {
     start: Instant,
     done: bool,
@@ -18,12 +29,7 @@ pub struct Fade {
 impl Fade {
     /// A window that is about to show.
     pub fn new() -> Fade {
-        // (less motion, when Windows is set so)
-        let mut on: i32 = 1;
-        unsafe {
-            SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &mut on as *mut i32 as *mut _, 0);
-        }
-        anim::set_reduced(on == 0);
+        sample_motion();
         Fade { start: Instant::now(), done: false }
     }
 

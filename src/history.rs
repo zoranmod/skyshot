@@ -266,8 +266,11 @@ pub fn set_pin(pic: bool, id: &str, on: bool) -> Option<Entry> {
         note_unpinned(pic, id, e.pin_at);
     }
     order(&mut l);
-    save(&l);
-    tidy(&l);
+    // (pictures that left the list are deleted only once the new list is on the disk: if it
+    // could not be written, the old list still names them)
+    if save(&l) {
+        tidy(&l);
+    }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Some(e)
 }
@@ -324,8 +327,11 @@ pub fn merge_pinned_text(text: &str, at: u64, pin_at: u64, from: &str) -> bool {
         None => l.push(Entry { text: text.to_string(), at: at.min(now()), from: from.chars().take(64).collect(), pinned: true, pin_at, ..Default::default() }),
     }
     order(&mut l);
-    save(&l);
-    tidy(&l);
+    // (pictures that left the list are deleted only once the new list is on the disk: if it
+    // could not be written, the old list still names them)
+    if save(&l) {
+        tidy(&l);
+    }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     true
 }
@@ -356,8 +362,11 @@ pub fn merge_pinned_image(img: &crate::output::Image, png: &[u8], at: u64, pin_a
         }
     }
     order(&mut l);
-    save(&l);
-    tidy(&l);
+    // (pictures that left the list are deleted only once the new list is on the disk: if it
+    // could not be written, the old list still names them)
+    if save(&l) {
+        tidy(&l);
+    }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     true
 }
@@ -408,8 +417,11 @@ pub fn merge_text(text: &str, at: u64, from: &str) -> bool {
     }
     l.push(Entry { text: text.to_string(), at, from: from.chars().take(64).collect(), ..Default::default() });
     order(&mut l);
-    save(&l);
-    tidy(&l);
+    // (pictures that left the list are deleted only once the new list is on the disk: if it
+    // could not be written, the old list still names them)
+    if save(&l) {
+        tidy(&l);
+    }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     true
 }
@@ -435,8 +447,11 @@ pub fn merge_image(img: &crate::output::Image, png: &[u8], at: u64, from: &str) 
     }
     l.push(e);
     order(&mut l);
-    save(&l);
-    tidy(&l);
+    // (pictures that left the list are deleted only once the new list is on the disk: if it
+    // could not be written, the old list still names them)
+    if save(&l) {
+        tidy(&l);
+    }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     true
 }
@@ -482,8 +497,11 @@ pub fn add_image(img: &crate::output::Image, png: &[u8], from: Option<&str>) {
     }
     // (a pinned one stays among the pinned)
     order(&mut l);
-    save(&l);
-    tidy(&l);
+    // (pictures that left the list are deleted only once the new list is on the disk: if it
+    // could not be written, the old list still names them)
+    if save(&l) {
+        tidy(&l);
+    }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -491,17 +509,19 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn save(l: &[Entry]) {
+/// Writes the list; false when it could not be written (the file is then as it was).
+fn save(l: &[Entry]) -> bool {
     let _ = std::fs::create_dir_all(crate::config::dir());
-    let Ok(json) = serde_json::to_string(l) else { return };
+    let Ok(json) = serde_json::to_string(l) else { return false };
     // (written beside and put in place: a write that fails halfway leaves the list as it was)
-    crate::config::write_safely(&file(), json.as_bytes());
+    let ok = crate::config::write_safely(&file(), json.as_bytes());
     // (only this user may read it: what was copied can be private)
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(file(), std::fs::Permissions::from_mode(0o600));
     }
+    ok
 }
 
 /// The same text, whatever its line ends.
@@ -530,10 +550,14 @@ pub fn add(text: &str, from: Option<&str>) {
         }
         l.remove(i);
     }
-    l.push(Entry { text: text.to_string(), at: now(), from: from.unwrap_or_default().to_string(), ..Default::default() });
+    // (in front: copied in the same second as the one before it, it is still the newer)
+    l.insert(0, Entry { text: text.to_string(), at: now(), from: from.unwrap_or_default().to_string(), ..Default::default() });
     order(&mut l);
-    save(&l);
-    tidy(&l);
+    // (pictures that left the list are deleted only once the new list is on the disk: if it
+    // could not be written, the old list still names them)
+    if save(&l) {
+        tidy(&l);
+    }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -544,10 +568,15 @@ pub fn entries() -> Vec<Entry> {
 
 /// "Clear all": the list is emptied of everything but the pinned entries, which stay until
 /// they are unpinned.
-pub fn clear() {
+/// False when the emptied list could not be written: then nothing was cleared (it used to
+/// look empty, and was back at the next start).
+pub fn clear() -> bool {
     let mut l = list();
-    l.retain(|e| e.pinned);
-    save(&l);
+    let kept: Vec<Entry> = l.iter().filter(|e| e.pinned).cloned().collect();
+    if !save(&kept) {
+        return false;
+    }
+    *l = kept;
     // (remembered: what was in it, and anything as old, is not brought back from the other
     // computers when they connect)
     let at = now();
@@ -557,6 +586,7 @@ pub fn clear() {
     tidy(&l);
     let _ = std::fs::remove_dir(folder());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    true
 }
 
 /// How long ago, in a few letters: "now", "5 min", "3 h", "2 d".

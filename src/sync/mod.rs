@@ -670,7 +670,12 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     // holds, and gets what it lacks (an older Skyshot does not know this message and lets it be).
     let (takes_text, takes_pictures) = (TAKE_TEXT.load(Ordering::SeqCst), TAKE_PICTURES.load(Ordering::SeqCst));
     if takes_text || takes_pictures {
-        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), pins: true, items: crate::history::summary(), unpinned: crate::history::unpinned() });
+        // (only of the kinds that are shared: with text switched off, the other computers
+        // are not told which texts are here, when they were copied or which are pinned)
+        let shared = |picture: bool| if picture { takes_pictures } else { takes_text };
+        let items = crate::history::summary().into_iter().filter(|h| shared(h.0)).collect();
+        let unpinned = crate::history::unpinned().into_iter().filter(|u| shared(u.0)).collect();
+        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), pins: true, items, unpinned });
     }
     let mut caught_up = false;
 
