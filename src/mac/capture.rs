@@ -168,8 +168,8 @@ fn capture_points_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option
 }
 
 /// One window, whole, wherever it lies (across screens, or under others), at `scale` pixels
-/// to the point. `window` is its number.
-pub fn capture_window(window: u32, scale: f64) -> Option<(i32, i32, Vec<u8>)> {
+/// to the point, with the pointer in it when `cursor`. `window` is its number.
+pub fn capture_window(window: u32, scale: f64, cursor: bool) -> Option<(i32, i32, Vec<u8>)> {
     let content = shareable()?;
     let list = windows_of(&content, &[window]);
     let win = list.iter().next()?;
@@ -180,7 +180,7 @@ pub fn capture_window(window: u32, scale: f64) -> Option<(i32, i32, Vec<u8>)> {
         let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
         let _: () = msg_send![&*cfg, setWidth: (frame.size.width * scale).round() as usize];
         let _: () = msg_send![&*cfg, setHeight: (frame.size.height * scale).round() as usize];
-        let _: () = msg_send![&*cfg, setShowsCursor: false];
+        let _: () = msg_send![&*cfg, setShowsCursor: cursor];
         let _: () = msg_send![&*cfg, setIgnoreShadowsSingleWindow: true];
         shoot(&filter, &cfg)
     }

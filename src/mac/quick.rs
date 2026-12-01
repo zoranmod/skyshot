@@ -28,7 +28,8 @@ pub fn repeat_area() {
         crate::notify("That area is not on a screen now", "Capture an area again.");
         return;
     };
-    let Some((w, h, px)) = capture::capture_points(screen.x, screen.y, screen.w, screen.h) else {
+    let cursor = cfg.capture_cursor;
+    let Some((w, h, px)) = whole_screen(&screen, cursor) else {
         crate::notify("Skyshot", "The screen could not be captured.");
         return;
     };
@@ -62,7 +63,8 @@ pub fn active_window() {
     };
     // The whole window, through ScreenCaptureKit: also where it lies across two screens or
     // under another window. (Should that fail: the part of it on the screen of its middle.)
-    if let Some((w, h, px)) = capture::capture_window(number, screen.scale) {
+    let cursor = config::get().capture_cursor;
+    if let Some((w, h, px)) = capture::capture_window(number, screen.scale, cursor) {
         let img = output::Image { w: w as u32, h: h as u32, px };
         let k = w as f64 / rc.size.width.max(1.0);
         super::log(&format!("quick: the window in front, whole, {} x {} px", img.w, img.h));
@@ -73,14 +75,34 @@ pub fn active_window() {
     let y0 = rc.origin.y.max(screen.y);
     let x1 = (rc.origin.x + rc.size.width).min(screen.x + screen.w);
     let y1 = (rc.origin.y + rc.size.height).min(screen.y + screen.h);
-    let Some((w, h, px)) = capture::capture_points(x0, y0, x1 - x0, y1 - y0) else {
+    // (with the pointer, when it is asked for: the whole screen through its filter, then cut)
+    let img = if cursor {
+        whole_screen(&screen, true).and_then(|(w, h, px)| {
+            let k = w as f64 / screen.w;
+            let shot = output::Shot { x: 0, y: 0, w, h, px };
+            let px = |v: f64| (v * k).round() as i32;
+            output::crop(&shot, px(x0 - screen.x), px(y0 - screen.y), px(x1 - screen.x), px(y1 - screen.y), &[])
+        })
+    } else {
+        capture::capture_points(x0, y0, x1 - x0, y1 - y0).map(|(w, h, px)| output::Image { w: w as u32, h: h as u32, px })
+    };
+    let Some(img) = img else {
         crate::notify("Skyshot", "The screen could not be captured.");
         return;
     };
-    let img = output::Image { w: w as u32, h: h as u32, px };
-    let k = w as f64 / (x1 - x0).max(1.0);
+    let k = img.w as f64 / (x1 - x0).max(1.0);
     super::log(&format!("quick: the window in front, {} x {} px", img.w, img.h));
     deliver(img, k);
+}
+
+/// A whole screen, with the pointer in it when `cursor` ("Capture the cursor in screenshots"):
+/// then only through the filter that draws it, never a picture without it.
+fn whole_screen(screen: &capture::Screen, cursor: bool) -> Option<(i32, i32, Vec<u8>)> {
+    if cursor {
+        capture::capture_screen(screen, true)
+    } else {
+        capture::capture_points(screen.x, screen.y, screen.w, screen.h)
+    }
 }
 
 /// Copies the picture and shows its thumbnail (nothing else shows that it was taken).

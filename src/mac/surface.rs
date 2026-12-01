@@ -37,9 +37,9 @@ pub enum Ev {
     MouseMove(i32, i32),
     MouseUp(i32, i32),
     RightUp(i32, i32),
-    /// The middle button (or a third one) went down.
+    /// The middle button went down (AppKit's button 2; a side button is not it).
     MiddleDown(i32, i32),
-    /// The middle button (or a third one) was let go.
+    /// The middle button was let go.
     MiddleUp(i32, i32),
     /// The wheel or two fingers: positive is up. `precise` is a trackpad's fine movement.
     Wheel(f64, bool),
@@ -50,6 +50,13 @@ pub enum Ev {
     ResignKey,
     /// Shift (or another modifier) was pressed or let go; whether Shift is now held.
     Flags(bool),
+}
+
+/// Whether an "other" button's event is the middle button's (AppKit's button 2). The side
+/// buttons (3 and on: back, forward) do nothing in Skyshot's windows.
+fn middle(e: &NSEvent) -> bool {
+    let n: isize = unsafe { msg_send![e, buttonNumber] };
+    n == 2
 }
 
 pub struct KeyEv {
@@ -132,18 +139,27 @@ define_class!(
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, e: &NSEvent) {
+            if !middle(e) {
+                return;
+            }
             let (x, y) = self.at(e);
             self.send(Ev::MiddleDown(x, y));
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, e: &NSEvent) {
+            if !middle(e) {
+                return;
+            }
             let (x, y) = self.at(e);
             self.send(Ev::MouseMove(x, y));
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, e: &NSEvent) {
+            if !middle(e) {
+                return;
+            }
             let (x, y) = self.at(e);
             self.send(Ev::MiddleUp(x, y));
         }

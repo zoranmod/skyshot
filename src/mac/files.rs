@@ -27,6 +27,12 @@ pub fn copy_png(png: &[u8]) -> bool {
 /// Skyshot's own folder in Pictures, or in Movies for recordings.
 pub fn default_dir(videos: bool) -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    // (a test run with a settings folder of its own saves into that folder, never into the
+    // user's Pictures or Movies)
+    let home = match super::test_env("SKYSHOT_CONFIG_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => home,
+    };
     let dir = home.join(if videos { "Movies" } else { "Pictures" }).join("Skyshot");
     let _ = std::fs::create_dir_all(&dir);
     dir

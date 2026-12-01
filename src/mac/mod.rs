@@ -785,8 +785,6 @@ pub fn run() {
     if args.len() == 3 && selftest::run(&args[1], &args[2]) {
         return;
     }
-    // (a history that is not kept starts its run here, not at its first use)
-    crate::history::start();
     let Some(mtm) = MainThreadMarker::new() else { return };
     // (Reduce motion is followed from the start, not only once Settings has been opened; each
     // window looks again when it opens)
@@ -817,6 +815,9 @@ pub fn start_in_place() {
         quit();
         return;
     }
+    // (a history that is not kept starts its run here, not at its first use: only in the copy
+    // that runs, so a copy whose installer is still open never takes the list over from it)
+    crate::history::start();
     // Skyshot's own folder (settings, the clipboard history and its pictures, the group's key)
     // is for this user only: nothing inside it can be read by another, whatever a file's own
     // permissions say.
@@ -1155,6 +1156,44 @@ fn tests(args: &[String]) {
                     }
                     log(&format!("quick corner test: the thumbnail was showing {}; pixels that differ between the two pictures: {differ} of {n}, within {bounds:?}", thumb::is_open()));
                 });
+            });
+        }
+        // `SKYSHOT_QUICK_CURSOR=1`: the area around the pointer taken again by "Repeat last
+        // area", without and then with "Capture the cursor in screenshots": the pictures must
+        // differ there (the pointer is drawn only when asked for).
+        if test_env("SKYSHOT_QUICK_CURSOR").is_some() {
+            later(1.0, || {
+                let (mx, my) = capture::mouse();
+                let Some(s) = capture::screen_at(mx, my) else { return };
+                let (px, py) = (((mx - s.x) * s.scale) as i32, ((my - s.y) * s.scale) as i32);
+                let id = s.id;
+                config::update(|c| {
+                    c.last_shot = Some([px - 60, py - 60, px + 60, py + 60]);
+                    c.last_shot_display = Some(id);
+                    c.capture_cursor = false;
+                });
+                hotkey(6);
+                let without = thumb::test_image();
+                config::update(|c| c.capture_cursor = true);
+                hotkey(6);
+                let with = thumb::test_image();
+                // (the two ways of taking the screen may round colours a little differently:
+                // only a clear difference counts, and where it lies)
+                let mut differ = 0usize;
+                let mut bounds = (i32::MAX, i32::MAX, -1, -1);
+                match (&without, &with) {
+                    (Some(a), Some(b)) if a.px.len() == b.px.len() => {
+                        for (i, (x, y)) in a.px.chunks(4).zip(b.px.chunks(4)).enumerate() {
+                            if (0..3).any(|c| (x[c] as i32 - y[c] as i32).abs() > 40) {
+                                differ += 1;
+                                let (px, py) = ((i as u32 % a.w) as i32, (i as u32 / a.w) as i32);
+                                bounds = (bounds.0.min(px), bounds.1.min(py), bounds.2.max(px), bounds.3.max(py));
+                            }
+                        }
+                    }
+                    _ => differ = usize::MAX,
+                }
+                log(&format!("quick cursor test: pixels clearly different with the pointer asked for: {differ} of {}, within {bounds:?} (the pointer's tip at 60, 60)", without.map(|a| a.px.len() / 4).unwrap_or(0)));
             });
         }
         // `SKYSHOT_QUICK_TEST=1`: the last area taken again (its thumbnail shows), the card's
