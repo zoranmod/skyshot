@@ -63,6 +63,10 @@ pub struct Config {
     pub history_hotkey: Hotkey,
     /// The shortcut of "Copy text" (the text in an area of the screen, to the clipboard).
     pub text_hotkey: Hotkey,
+    /// "Repeat last area": the area chosen last time is taken again at once, and copied.
+    pub repeat_hotkey: Hotkey,
+    /// "Active window": the window in front is taken at once, and copied.
+    pub window_hotkey: Hotkey,
     /// The look: 0 dark, 1 light, 2 OLED.
     pub theme: u8,
     /// The side of the selection the toolbar was last put on by hand: 0 its own choice, 1 below,
@@ -140,11 +144,40 @@ pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 2 | 4, vk: 0x2C };
 #[cfg(target_os = "macos")]
 pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 17 };
 
-/// All five shortcuts, in the order of the panel's actions: capture area, full screen, record
-/// video, clipboard history, copy text.
-pub fn hotkeys() -> [Hotkey; 5] {
+/// "Repeat last area": Alt+Shift+Print Screen on Windows, Option+Shift+R on a Mac.
+#[cfg(windows)]
+pub const DEFAULT_REPEAT_HOTKEY: Hotkey = Hotkey { mods: 1 | 4, vk: 0x2C };
+#[cfg(target_os = "macos")]
+pub const DEFAULT_REPEAT_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 15 };
+
+/// "Active window": Alt+Print Screen on Windows (the system's own key for it, which copies the
+/// window without a word; Skyshot's shows what was taken), Option+Shift+W on a Mac.
+#[cfg(windows)]
+pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 1, vk: 0x2C };
+#[cfg(target_os = "macos")]
+pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 13 };
+
+/// How many shortcuts there are.
+pub const HOTKEYS: usize = 7;
+
+/// All the shortcuts: first those of the panel's actions, in their order (capture area, full
+/// screen, record video, clipboard history, copy text), then repeat last area and active
+/// window.
+pub fn hotkeys() -> [Hotkey; HOTKEYS] {
     let c = get();
-    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey, c.text_hotkey]
+    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey, c.text_hotkey, c.repeat_hotkey, c.window_hotkey]
+}
+
+/// The shortcuts a fresh Skyshot has, in the order of `hotkeys`.
+pub fn default_hotkeys() -> [Hotkey; HOTKEYS] {
+    [DEFAULT_HOTKEYS[0], DEFAULT_HOTKEYS[1], DEFAULT_HOTKEYS[2], DEFAULT_HISTORY_HOTKEY, DEFAULT_TEXT_HOTKEY, DEFAULT_REPEAT_HOTKEY, DEFAULT_WINDOW_HOTKEY]
+}
+
+/// Sets every shortcut to the one a fresh Skyshot has ("Reset to defaults").
+pub fn reset_hotkeys() {
+    for (i, h) in default_hotkeys().into_iter().enumerate() {
+        set_hotkey(i, h);
+    }
 }
 
 /// Sets the shortcut of the panel's action `i` (as `hotkeys` counts them).
@@ -152,7 +185,9 @@ pub fn set_hotkey(i: usize, h: Hotkey) {
     update(|c| match i {
         0..=2 => c.hotkeys[i] = h,
         3 => c.history_hotkey = h,
-        _ => c.text_hotkey = h,
+        4 => c.text_hotkey = h,
+        5 => c.repeat_hotkey = h,
+        _ => c.window_hotkey = h,
     });
 }
 
@@ -181,6 +216,8 @@ impl Default for Config {
             hotkeys: DEFAULT_HOTKEYS,
             history_hotkey: DEFAULT_HISTORY_HOTKEY,
             text_hotkey: DEFAULT_TEXT_HOTKEY,
+            repeat_hotkey: DEFAULT_REPEAT_HOTKEY,
+            window_hotkey: DEFAULT_WINDOW_HOTKEY,
             theme: 0,
             bar_side: 0,
             vars: [0; 7],
@@ -354,5 +391,39 @@ mod tests {
         }
         let c: Config = serde_json::from_str("{\"no_such_setting\":5}").unwrap();
         assert_eq!(c.vars, [0; 7]);
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn every_shortcut_has_a_default_and_no_two_are_the_same() {
+        let d = default_hotkeys();
+        assert_eq!(d.len(), HOTKEYS);
+        for (i, a) in d.iter().enumerate() {
+            assert!(a.vk != 0);
+            for b in d.iter().skip(i + 1) {
+                assert!(a != b, "two shortcuts are the same keys");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fresh_skyshot_has_the_default_shortcuts() {
+        let c = Config::default();
+        assert!(c.repeat_hotkey == DEFAULT_REPEAT_HOTKEY);
+        assert!(c.window_hotkey == DEFAULT_WINDOW_HOTKEY);
+        assert!(c.history_hotkey == DEFAULT_HISTORY_HOTKEY);
+        assert!(c.text_hotkey == DEFAULT_TEXT_HOTKEY);
+    }
+
+    #[test]
+    fn settings_written_before_the_new_shortcuts_get_their_defaults() {
+        let c: Config = serde_json::from_str("{\"toasts\":false}").expect("old settings");
+        assert!(!c.toasts);
+        assert!(c.repeat_hotkey == DEFAULT_REPEAT_HOTKEY);
+        assert!(c.window_hotkey == DEFAULT_WINDOW_HOTKEY);
     }
 }

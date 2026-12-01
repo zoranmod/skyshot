@@ -24,6 +24,19 @@ pub const ACTS: [(&str, &str, Icon, u32); 5] = [
     ("Copy text", "From an area you select", Icon::Ocr, 0xf2c078),
 ];
 
+/// The actions that have a shortcut and no row in the panel (it stays short): Settings >
+/// Shortcuts lists them after `ACTS`, and their shortcuts follow those of `ACTS` in
+/// `config::hotkeys`.
+pub const QUICK: [(&str, &str, Icon, u32); 2] = [
+    ("Repeat last area", "The same area again, copied at once", Icon::Undo, 0x7dacff),
+    ("Active window", "The window in front, copied at once", Icon::Rect, 0x8fd3e8),
+];
+
+/// Every action with a shortcut, in the order of `config::hotkeys`.
+pub fn shortcut_acts() -> impl Iterator<Item = &'static (&'static str, &'static str, Icon, u32)> {
+    ACTS.iter().chain(QUICK.iter())
+}
+
 thread_local! {
     /// Which action's shortcut is waiting for new keys.
     pub static CAPTURING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -182,7 +195,7 @@ fn rows_below() -> usize {
 pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
     let mut v = Vec::new();
     let mut y = P + HEAD;
-    for (i, k) in key_labels().iter().enumerate() {
+    for (i, k) in key_labels().iter().enumerate().take(ACTS.len()) {
         // (the chips first: they lie on their rows and must win the hit test)
         let kw = text::measure(k, Font::Small, s).0 as f32 / s + 14.0;
         v.push((Item::Key(i), [W - P - 10.0 - kw, y + i as f32 * ACT_H + (ACT_H - 20.0) / 2.0, kw, 20.0]));

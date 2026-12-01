@@ -606,13 +606,15 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Copy => {
             // (the picture stays open until it is on the clipboard: a copy that fails loses
             // nothing, and can be tried again)
+            // (kept for the thumbnail that says it was copied)
+            let shown = notify.then(|| img.clone());
             if !copy_out(img) {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
             } else {
                 close(hwnd);
                 config::count(config::Counted::Shot);
-                if notify {
-                    crate::notify("Copied to the clipboard", "");
+                if let Some(img) = shown {
+                    crate::shot_done("Copied", img);
                 }
             }
         }
@@ -635,7 +637,9 @@ fn perform(hwnd: HWND, act: Action) {
             }
             close(hwnd);
             config::count(config::Counted::Shot);
-            if notify {
+            if notify && ext == "png" {
+                crate::shot_done("Saved", img);
+            } else if notify {
                 crate::notify("Screenshot saved", &path.to_string_lossy());
             }
         }

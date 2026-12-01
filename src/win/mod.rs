@@ -11,6 +11,7 @@ pub mod layer;
 pub mod ocr;
 pub mod overlay;
 pub mod pin;
+pub mod quick;
 pub mod rec;
 pub mod scroll;
 pub mod secret;
@@ -18,6 +19,7 @@ pub mod settings;
 pub mod setup;
 pub mod setupwin;
 pub mod text;
+pub mod thumb;
 pub mod toast;
 pub mod update;
 pub mod welcome;
@@ -87,7 +89,7 @@ pub fn register_hotkeys() -> bool {
 
 pub fn unregister_hotkeys() {
     unsafe {
-        for id in 1..=5 {
+        for id in 1..=config::HOTKEYS as i32 {
             UnregisterHotKey(tray_hwnd(), id);
         }
     }
@@ -277,6 +279,12 @@ pub fn open_history() {
     history::toggle();
 }
 
+/// A capture was made and copied or saved: its thumbnail in the corner (see thumb.rs), when
+/// the notes are on.
+pub fn shot_done(label: &str, img: output::Image) {
+    quick::done(label, img);
+}
+
 /// A small note on screen, in Skyshot's own look (see toast.rs).
 pub fn notify(title: &str, text: &str) {
     toast::show(title, text);
@@ -329,10 +337,10 @@ pub fn full_save() {
     let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
     // (written whole or not at all: a picture that is replaced survives a full disk)
     let ok = output::encode_png(&img).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
-    // Always said, whatever the notification setting: nothing else shows that it happened.
+    // Always shown, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
-        notify("Full screen saved", &path.to_string_lossy());
+        thumb::show("Saved", img);
     } else {
         notify("Skyshot", "The screenshot could not be saved.");
     }
@@ -350,6 +358,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp as i32 {
                 4 => open_history(),
                 5 => overlay::open_text(),
+                6 => quick::repeat(),
+                7 => quick::window(),
                 HK_REGION => overlay::open(false),
                 HK_VIDEO => overlay::open(true),
                 HK_FULL
@@ -446,7 +456,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // One-shot mode: quit when the overlay, a recording, the last note and the pinned
         // pictures are all gone.
         WM_TIMER if wp == 99 => {
-            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() && !update::busy() && pin::count() == 0 {
+            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() && !thumb::is_open() && !update::busy() && pin::count() == 0 {
                 PostQuitMessage(0);
             }
             0
@@ -600,6 +610,10 @@ pub fn run() {
                 None => "(no picture)".into(),
             };
             let _ = std::fs::write(&args[3], out);
+            return;
+        }
+        if args.len() == 4 && args[1] == "--selftest-thumb" {
+            thumb::selftest(&args[2], &args[3]);
             return;
         }
         if args.len() == 4 && args[1] == "--selftest-pin" {

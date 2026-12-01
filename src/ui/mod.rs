@@ -14,6 +14,7 @@ pub mod welcome;
 pub mod words;
 pub mod setup;
 pub mod stitch;
+pub mod thumb;
 pub mod update;
 
 /// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac.

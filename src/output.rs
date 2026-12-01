@@ -23,6 +23,7 @@ pub struct Shot {
 /// written into the PNG. 0 leaves it out, as on Windows.
 pub static PNG_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[derive(Clone)]
 pub struct Image {
     pub w: u32,
     pub h: u32,

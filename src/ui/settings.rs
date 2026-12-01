@@ -8,7 +8,7 @@ use crate::draw::*;
 use crate::glass;
 use crate::text::{self, Font};
 use crate::ui::anim::mix;
-use crate::ui::panel::{self, fit, fit_end, Item as PItem, ACTS, THEMES, TOGGLES, UPDATES};
+use crate::ui::panel::{self, fit, fit_end, Item as PItem, THEMES, TOGGLES, UPDATES};
 use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
 
 // Design units (multiplied by the display scaling).
@@ -182,13 +182,13 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             }
         }
         2 => {
-            cards.push([TOP, ACTS.len() as f32 * 46.0]);
+            cards.push([TOP, panel::shortcut_acts().count() as f32 * 46.0]);
             for (i, k) in panel::key_labels().iter().enumerate() {
                 let c = chip(k) + 4.0;
                 it.push((Item::P(PItem::Key(i)), [cx + cw - 12.0 - c, TOP + i as f32 * 46.0 + 11.0, c, 24.0]));
             }
             let c = chip("Reset to defaults") + 8.0;
-            it.push((Item::ResetKeys, [cx + cw - c, TOP + ACTS.len() as f32 * 46.0 + GAP, c, 28.0]));
+            it.push((Item::ResetKeys, [cx + cw - c, TOP + panel::shortcut_acts().count() as f32 * 46.0 + GAP, c, 28.0]));
         }
         3 => {
             let n = crate::sync::view();
@@ -380,7 +380,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - THEMES.len() as f32 * 60.0 - 2.0), u(y + 6.0), (THEMES.len() as f32 * 60.0 + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
         }
         if v.tab == 2 {
-            for (i, (title, sub, icon, tint)) in ACTS.iter().enumerate() {
+            for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
                 let y = TOP + i as f32 * 46.0;
                 line(&mut pm, y);
                 fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + 9.0), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
@@ -388,7 +388,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push(((*title).into(), cx + dx + 50.0, y + 6.0, Font::Body, soft()));
                 labels.push(((*sub).into(), cx + dx + 50.0, y + 25.0, Font::Small, muted()));
             }
-            let y = TOP + ACTS.len() as f32 * 46.0 + GAP;
+            let y = TOP + panel::shortcut_acts().count() as f32 * 46.0 + GAP;
             labels.push(("Click a shortcut, then press the new keys".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
         }
         if v.tab == 3 {
@@ -610,6 +610,21 @@ mod tests {
             let v = View { tab, ..v.clone() };
             assert!(!items(&v, 1.0).iter().any(|(i, _)| matches!(i, Item::HistoryKeep | Item::HistoryMax)));
         }
+    }
+
+    #[test]
+    fn the_shortcuts_tab_lists_every_shortcut_inside_the_window() {
+        let v = View { tab: 2, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0 };
+        let its = items(&v, 1.0);
+        let keys: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::P(PItem::Key(_)))).map(|(_, r)| *r).collect();
+        assert_eq!(keys.len(), crate::config::HOTKEYS);
+        assert_eq!(panel::shortcut_acts().count(), crate::config::HOTKEYS);
+        let reset = its.iter().find(|(i, _)| *i == Item::ResetKeys).expect("the reset button").1;
+        for r in keys.iter().chain(std::iter::once(&reset)) {
+            assert!(r[1] >= TOP - 0.5 && r[1] + r[3] <= H - 8.0, "{r:?}");
+        }
+        // (the reset button is under the last row)
+        assert!(keys.iter().all(|r| r[1] + r[3] <= reset[1]));
     }
 
     #[test]
