@@ -9,6 +9,8 @@ pub mod history;
 pub mod flyout;
 pub mod overlay;
 pub mod rec;
+pub mod thumb;
+pub mod quick;
 pub mod scroll;
 pub mod ocr;
 pub mod pin;
@@ -98,6 +100,8 @@ pub enum Timer {
     OverlayFrame,
     /// The history window's frames (turning solid, the sign of a paste).
     HistoryFrame,
+    /// The thumbnail's fade.
+    Thumb,
 }
 
 define_class!(
@@ -116,6 +120,11 @@ define_class!(
         #[unsafe(method(noteTick:))]
         fn note_tick(&self, _t: Option<&AnyObject>) {
             toast::tick();
+        }
+
+        #[unsafe(method(thumbTick:))]
+        fn thumb_tick(&self, _t: Option<&AnyObject>) {
+            thumb::tick();
         }
 
         #[unsafe(method(recTick:))]
@@ -417,6 +426,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Settings => settings::event(ev),
         Kind::Welcome => welcome::event(ev),
         Kind::Pinned(id) => pin::event(id, ev),
+        Kind::Thumb => thumb::event(ev),
     }
 }
 
@@ -450,6 +460,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::WelcomeFrame => sel!(welcomeFrame:),
         Timer::OverlayFrame => sel!(overlayFrame:),
         Timer::HistoryFrame => sel!(historyFrame:),
+        Timer::Thumb => sel!(thumbTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -510,7 +521,7 @@ pub fn full_save() {
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
-        notify("Full screen saved", &path.to_string_lossy());
+        thumb::show(img, screen.scale, "Saved");
     } else {
         notify("Skyshot", "The screenshot could not be saved.");
     }
@@ -530,6 +541,8 @@ fn hotkey(id: u32) {
         1 => overlay::open(false),
         3 => overlay::open(true),
         2 if !overlay::is_open() => full_save(),
+        6 if !overlay::is_open() => quick::repeat_area(),
+        7 if !overlay::is_open() => quick::active_window(),
         _ => {}
     }
 }
@@ -1091,6 +1104,27 @@ fn tests(args: &[String]) {
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {
             later(1.0, pin::test_drive);
+        }
+        // `SKYSHOT_QUICK_TEST=1`: the last area taken again (its thumbnail shows), the card's
+        // Copy, Save and picture (it pins) clicked; then the window in front taken.
+        if test_env("SKYSHOT_QUICK_TEST").is_some() {
+            later(1.0, || {
+                hotkey(6);
+                log(&format!("quick test: last area: thumbnail {:?}", thumb::test_state()));
+                if let Some(d) = test_env("SKYSHOT_QUICK_SHOT") {
+                    thumb::test_save(std::path::Path::new(&d));
+                }
+                thumb::test_click(crate::ui::thumb::Item::Copy);
+                log(&format!("quick test: Copy: {:?}", thumb::test_state()));
+                thumb::test_click(crate::ui::thumb::Item::Save);
+                log(&format!("quick test: Save: {:?}; files in the folder {}", thumb::test_state(), std::fs::read_dir(output::pictures_dir()).map(|d| d.count()).unwrap_or(0)));
+            });
+            later(2.5, || {
+                thumb::test_click(crate::ui::thumb::Item::Picture);
+                log(&format!("quick test: the picture clicked: pinned {}; thumbnail {:?}", pin::count(), thumb::test_state()));
+                hotkey(7);
+                log(&format!("quick test: the window in front: thumbnail {:?}", thumb::test_state()));
+            });
         }
         // `SKYSHOT_HISTORY_SETTINGS_TEST=1`: the history's two settings used (settings.rs).
         if test_env("SKYSHOT_HISTORY_SETTINGS_TEST").is_some() {

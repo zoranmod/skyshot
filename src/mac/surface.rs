@@ -26,6 +26,8 @@ pub enum Kind {
     Welcome,
     /// A pinned screenshot (its number: there can be several).
     Pinned(u32),
+    /// The thumbnail of a capture, in a corner of the screen.
+    Thumb,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.

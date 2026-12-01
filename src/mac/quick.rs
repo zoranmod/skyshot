@@ -1,0 +1,119 @@
+//! The two quick captures on a Mac, each on a shortcut and without the overlay: the area that
+//! was captured last, and the window in front. The picture is copied as any copied screenshot
+//! (into the clipboard history, and to the other computers when sharing is on), and its
+//! thumbnail shows.
+
+use super::capture;
+use super::ffi::*;
+use crate::{config, output};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
+use objc2_foundation::NSRect;
+
+/// The last area chosen in the overlay, taken again on the screen the pointer is on.
+pub fn repeat_area() {
+    if !super::ensure_allowed() {
+        return;
+    }
+    let Some([l, t, r, b]) = config::get().last_rect else {
+        crate::notify("No area to repeat yet", "Capture an area once. This shortcut then takes the same area again.");
+        return;
+    };
+    let Some((shot, screen)) = super::overlay::grab_screen() else {
+        crate::notify("Skyshot", "The screen could not be captured.");
+        return;
+    };
+    // (an area from a larger screen is cut to this one)
+    let (l, t, r, b) = (l.clamp(0, shot.w), t.clamp(0, shot.h), r.clamp(0, shot.w), b.clamp(0, shot.h));
+    if r - l < 2 || b - t < 2 {
+        crate::notify("No area to repeat yet", "Capture an area once. This shortcut then takes the same area again.");
+        return;
+    }
+    let Some(img) = output::crop(&shot, l, t, r, b, &[]) else { return };
+    super::log(&format!("quick: the last area again, {} x {} px", img.w, img.h));
+    deliver(img, screen.scale);
+}
+
+/// The window in front (of the app in front, not Skyshot), as it is on the screen.
+pub fn active_window() {
+    if !super::ensure_allowed() {
+        return;
+    }
+    let Some(rc) = front_window() else {
+        crate::notify("No window to capture", "Click the window you want, then press the shortcut again.");
+        return;
+    };
+    // (the part of it on the screen that holds its middle)
+    let Some(screen) = capture::screen_at(rc.origin.x + rc.size.width / 2.0, rc.origin.y + rc.size.height / 2.0) else {
+        crate::notify("No window to capture", "Click the window you want, then press the shortcut again.");
+        return;
+    };
+    let x0 = rc.origin.x.max(screen.x);
+    let y0 = rc.origin.y.max(screen.y);
+    let x1 = (rc.origin.x + rc.size.width).min(screen.x + screen.w);
+    let y1 = (rc.origin.y + rc.size.height).min(screen.y + screen.h);
+    let Some((w, h, px)) = capture::capture_points(x0, y0, x1 - x0, y1 - y0) else {
+        crate::notify("Skyshot", "The screen could not be captured.");
+        return;
+    };
+    let img = output::Image { w: w as u32, h: h as u32, px };
+    let k = w as f64 / (x1 - x0).max(1.0);
+    super::log(&format!("quick: the window in front, {} x {} px", img.w, img.h));
+    deliver(img, k);
+}
+
+/// Copies the picture and shows its thumbnail (nothing else shows that it was taken).
+fn deliver(img: output::Image, k: f64) {
+    output::PNG_SCALE.store((k * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+    let keep = img.clone();
+    if !super::overlay::copy_out(img) {
+        crate::notify("Skyshot", "The screenshot could not be copied. Try again.");
+        return;
+    }
+    config::count(config::Counted::Shot);
+    super::thumb::show(keep, k, "Copied");
+}
+
+/// The frontmost window of the app in front (points, from the top left of the main screen):
+/// the first ordinary window of that app in the system's front-to-back list.
+fn front_window() -> Option<NSRect> {
+    let pid: i32 = unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+        msg_send![&*app?, processIdentifier]
+    };
+    if pid == std::process::id() as i32 {
+        return None;
+    }
+    unsafe {
+        // On screen only, without the desktop's own elements.
+        let list = CGWindowListCopyWindowInfo(1 | 16, 0);
+        if list.is_null() {
+            return None;
+        }
+        let num = |d: Ref, key: Ref| -> Option<f64> {
+            let n = CFDictionaryGetValue(d, key);
+            let mut v = 0f64;
+            (!n.is_null() && CFNumberGetValue(n, 13 /* double */, &mut v as *mut f64 as *mut _)).then_some(v)
+        };
+        let mut found = None;
+        for i in 0..CFArrayGetCount(list) {
+            let d = CFArrayGetValueAtIndex(list, i);
+            if num(d, kCGWindowOwnerPID) != Some(pid as f64) || num(d, kCGWindowLayer) != Some(0.0) || num(d, kCGWindowAlpha).unwrap_or(1.0) < 0.05 {
+                continue;
+            }
+            let mut rc = NSRect::ZERO;
+            let b = CFDictionaryGetValue(d, kCGWindowBounds);
+            if b.is_null() || !CGRectMakeWithDictionaryRepresentation(b, &mut rc) {
+                continue;
+            }
+            if rc.size.width >= 40.0 && rc.size.height >= 40.0 {
+                found = Some(rc);
+                break;
+            }
+        }
+        CFRelease(list);
+        found
+    }
+}

@@ -365,14 +365,17 @@ fn perform(act: Action) {
         Action::Copy => {
             // (the overlay stays, with the selection and its marks, until the copy is done)
             let Some(img) = selected() else { return };
+            let k = scale_now();
+            let keep = config::get().toasts.then(|| img.clone());
             if !copy_out(img) {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
             close();
             config::count(config::Counted::Shot);
-            if config::get().toasts {
-                crate::notify("Copied to the clipboard", "");
+            // (the thumbnail of what was copied, in place of a note)
+            if let Some(img) = keep {
+                super::thumb::show(img, k, "Copied");
             }
         }
         Action::TextPicked => copy_picked(),
@@ -473,9 +476,12 @@ fn perform(act: Action) {
                 });
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again or copy it.");
             } else {
+                let k = scale_now();
                 close();
                 config::count(config::Counted::Shot);
-                if config::get().toasts {
+                if config::get().toasts && ext == "png" {
+                    super::thumb::show(img, k, "Saved");
+                } else if config::get().toasts {
                     crate::notify("Screenshot saved", &path.to_string_lossy());
                 }
             }
@@ -608,6 +614,11 @@ pub fn copy_out(img: output::Image) -> bool {
 }
 
 /// What is selected, with its marks, as a picture (the overlay stays as it is).
+/// Pixels to the point of the screen the overlay is on.
+fn scale_now() -> f64 {
+    OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.screen.scale))).unwrap_or(2.0)
+}
+
 fn selected() -> Option<output::Image> {
     OV.with(|o| {
         let g = o.try_borrow().ok()?;

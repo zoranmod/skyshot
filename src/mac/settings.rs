@@ -241,11 +241,7 @@ fn perform(act: Act) {
                     // (all four together: if another app holds one of the defaults, the ones
                     // that worked come back, and the note says so)
                     let old = config::hotkeys();
-                    for (i, h) in config::DEFAULT_HOTKEYS.iter().enumerate() {
-                        config::set_hotkey(i, *h);
-                    }
-                    config::set_hotkey(3, config::DEFAULT_HISTORY_HOTKEY);
-                    config::set_hotkey(4, config::DEFAULT_TEXT_HOTKEY);
+                    config::reset_hotkeys();
                     if !crate::register_hotkeys() {
                         for (i, h) in old.iter().enumerate() {
                             config::set_hotkey(i, *h);
