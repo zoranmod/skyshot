@@ -1075,6 +1075,8 @@ pub enum Icon {
     Keys,
     /// A push pin: keeps a window open, or an entry in the list.
     Pin,
+    /// Scissors: trims a recording.
+    Trim,
     /// The other tools and their variants, as the toolbar shows them.
     Ellipse,
     Line,
@@ -1386,6 +1388,15 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
                 pm.fill_path(&p, &paint(rgb, 255), FillRule::Winding, t, None);
             }
             return;
+        }
+        Icon::Trim => {
+            // two blades crossing, a ring at the end of each
+            arc(&mut pb, 6.0, 14.8, 2.3, 0.0, std::f32::consts::TAU);
+            arc(&mut pb, 14.0, 14.8, 2.3, 0.0, std::f32::consts::TAU);
+            pb.move_to(7.4, 12.9);
+            pb.line_to(14.6, 3.6);
+            pb.move_to(12.6, 12.9);
+            pb.line_to(5.4, 3.6);
         }
         Icon::Trash => {
             pb.move_to(4.0, 6.0);

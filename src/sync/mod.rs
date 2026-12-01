@@ -72,6 +72,8 @@ pub struct View {
 struct Peer {
     /// It said in its Hello that it takes screenshots.
     pictures: bool,
+    /// It said in its Hello that it shows a picture it is asked to pin.
+    pin: bool,
     name: String,
     addr: Option<SocketAddr>,
     connected: bool,
@@ -115,6 +117,8 @@ static OUTBOX: OnceLock<std::sync::mpsc::SyncSender<(u64, Out)>> = OnceLock::new
 enum Out {
     Text(String),
     Picture(Vec<u8>),
+    /// A picture to be pinned on one computer's screen.
+    Pin(Id, Vec<u8>),
 }
 
 /// Counts every change of group (made, joined, left). What waits to be sent carries the count
@@ -139,6 +143,66 @@ static TAKE_PICTURES: AtomicBool = AtomicBool::new(true);
 /// The system tells whether "Share copied screenshots" is on (at the start and when it changes).
 pub fn take_pictures(on: bool) {
     TAKE_PICTURES.store(on, Ordering::SeqCst);
+}
+
+/// Shows a picture another computer asked this one to pin (given by the system: it hands the
+/// PNG and that computer's name over to its main thread). Such a picture is shown when
+/// "Share copied screenshots" is on here, as a copied screenshot is taken.
+static DELIVER_PIN: OnceLock<fn(Vec<u8>, String)> = OnceLock::new();
+/// Gives the function that pins a picture that came to be pinned.
+pub fn on_pin(f: fn(Vec<u8>, String)) {
+    let _ = DELIVER_PIN.set(f);
+}
+
+/// The computers of the group a picture can be pinned on now: connected, and showing such
+/// pictures; as (what `send_pin` takes, the computer's name), by name.
+pub fn pin_targets() -> Vec<(String, String)> {
+    if !active() {
+        return Vec::new();
+    }
+    let i = lock();
+    let mut v: Vec<(String, String)> = i.peers.iter().filter(|(id, p)| p.connected && p.pin && p.pictures && i.conns.contains_key(*id)).map(|(id, p)| (hex(id), p.name.clone())).collect();
+    v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
+    v
+}
+
+/// Asks one computer of the group (`to`, from `pin_targets`) to pin this picture (its PNG) on
+/// its screen. False when it did not go (not in a group, too large, or that computer is not
+/// one a picture can be pinned on now).
+pub fn send_pin(to: &str, png: Vec<u8>) -> bool {
+    if !active() || png.len() > PICTURE_MAX || !png.starts_with(b"\x89PNG") {
+        return false;
+    }
+    let Some(id) = unhex::<16>(to) else { return false };
+    if !pin_targets().iter().any(|(t, _)| t == to) {
+        return false;
+    }
+    match OUTBOX.get() {
+        Some(tx) => tx.try_send((GROUP_GEN.load(Ordering::SeqCst), Out::Pin(id, png))).is_ok(),
+        None => false,
+    }
+}
+
+/// (on a connection's thread) A picture came to be pinned on this screen.
+fn received_pin(png: Vec<u8>, from: &Id) {
+    // (pictures from the other computers are taken, or they are not: one switch for both)
+    if !TAKE_PICTURES.load(Ordering::SeqCst) {
+        log("a picture came to be pinned, and is not shown (Share copied screenshots is off)");
+        return;
+    }
+    // (its size is read first: a small file can describe a picture too large to unpack)
+    match crate::output::png_size(&png) {
+        Some((w, h)) if w as u64 * h as u64 <= MAX_PICTURE_PIXELS => {}
+        _ => {
+            log("a picture came to be pinned that is too large, or is not a picture");
+            return;
+        }
+    }
+    let name = lock().peers.get(from).map(|p| p.name.clone()).unwrap_or_default();
+    log(&format!("a picture came to be pinned from {} ({} bytes)", hex(from), png.len()));
+    if let Some(f) = DELIVER_PIN.get() {
+        f(png, name);
+    }
 }
 
 /// Whether copied text that comes is taken ("Share copied text"; the system says).
@@ -312,7 +376,7 @@ fn core() -> &'static Core {
         let peers = s
             .devices
             .iter()
-            .filter_map(|(id, n)| Some((unhex::<16>(id)?, Peer { name: n.clone(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false })))
+            .filter_map(|(id, n)| Some((unhex::<16>(id)?, Peer { name: n.clone(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false })))
             .collect();
         let inner = Inner { me, name, port: port(), group, pairing: None, peers, joinable: HashMap::new(), conns: HashMap::new(), note: String::new() };
         persist(&inner);
@@ -530,7 +594,7 @@ fn heard(b: &[u8], from: SocketAddr, gen: u64) -> Option<SocketAddr> {
         return None;
     }
     let me = i.me;
-    let p = i.peers.entry(a.id).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false });
+    let p = i.peers.entry(a.id).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
     p.addr = Some(addr);
     let first = *p.first_seen.get_or_insert_with(Instant::now);
     if !p.connected && !p.connecting && (me < a.id || first.elapsed() >= OTHER_WAY_AFTER) {
@@ -629,7 +693,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
 
     let conn = Arc::new(Mutex::new(Conn { stream: s.try_clone().map_err(e)?, sealer: Sealer::new(&send) }));
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true });
+    let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true, pin: DELIVER_PIN.get().is_some() });
 
     // The other side's Hello, sealed with this connection's own keys, has to come first, soon
     // and small. Only a computer that holds the group's key now can make it: a greeting heard
@@ -638,7 +702,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     let mut opener = Sealer::new(&recv);
     let first = read_frame_by(&mut s, SMALL_FRAME, deadline).map_err(e)?;
     let plain = opener.open(&first).ok_or("a frame that was not sealed with the group's key")?;
-    let Some(Msg::Hello { name: their_name, version, pictures }) = decode(&plain) else {
+    let Some(Msg::Hello { name: their_name, version, pictures, pin }) = decode(&plain) else {
         return Err("did not start with Hello".into());
     };
     {
@@ -654,10 +718,11 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
             return Err("too many computers".into());
         }
         i.conns.insert(them, conn.clone());
-        let p = i.peers.entry(them).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false });
+        let p = i.peers.entry(them).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
         p.addr = s.peer_addr().ok().map(|a| if initiator { a } else { SocketAddr::new(a.ip(), p.addr.map(|x| x.port()).unwrap_or(PORT)) });
         p.connected = true;
         p.pictures = pictures;
+        p.pin = pin;
         if !their_name.is_empty() {
             p.name = their_name.clone();
         }
@@ -737,6 +802,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
             Some(Msg::PastPicture { at, from, png }) => received_past_picture(png, at, &from),
             Some(Msg::Clip { text }) => received(text, &them),
             Some(Msg::Picture { png }) => received_picture(png, &them),
+            Some(Msg::Pin { png }) => received_pin(png, &them),
             Some(Msg::Ping) | None => {}
         }
     };
@@ -1028,6 +1094,27 @@ fn received_past_picture(png: Vec<u8>, at: u64, from: &str) {
 /// (the sending thread) What waits goes to every computer that is connected (screenshots only
 /// to those that take them).
 fn deliver_out(group: u64, o: Out) {
+    // (a picture to be pinned goes to the one computer chosen for it, whatever is shared)
+    if let Out::Pin(to, png) = o {
+        if group != GROUP_GEN.load(Ordering::SeqCst) {
+            return;
+        }
+        let conn = {
+            let i = lock();
+            i.peers.get(&to).filter(|p| p.connected && p.pin && p.pictures).and_then(|_| i.conns.get(&to).cloned())
+        };
+        let Some(c) = conn else {
+            log("a picture to be pinned did not go: that computer is not connected now");
+            return;
+        };
+        if send_to(&c, &Msg::Pin { png }).is_err() {
+            if let Ok(c) = c.try_lock() {
+                let _ = c.stream.shutdown(Shutdown::Both);
+            }
+        }
+        log("a picture went to be pinned on another computer");
+        return;
+    }
     let pictures = matches!(o, Out::Picture(_));
     // (it waited: the group may have changed since, or that kind of sharing been switched off)
     let wanted = if pictures { TAKE_PICTURES.load(Ordering::SeqCst) } else { TAKE_TEXT.load(Ordering::SeqCst) };
@@ -1042,6 +1129,7 @@ fn deliver_out(group: u64, o: Out) {
     let msg = match o {
         Out::Text(t) => Msg::Clip { text: t },
         Out::Picture(png) => Msg::Picture { png },
+        Out::Pin(..) => return,
     };
     for c in &conns {
         if send_to(c, &msg).is_err() {
@@ -1200,7 +1288,7 @@ fn pair_ask(addr: SocketAddr, code: &str, joining: u64, group: u64) -> Result<St
     i.group = Some(g);
     GROUP_GEN.fetch_add(1, Ordering::SeqCst);
     i.joinable.clear();
-    i.peers.insert(member, Peer { name: name.clone(), addr: Some(addr), connected: false, connecting: false, first_seen: None, pictures: false });
+    i.peers.insert(member, Peer { name: name.clone(), addr: Some(addr), connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
     persist(&i);
     drop(i);
     ANNOUNCE_NOW.store(true, Ordering::SeqCst);
@@ -1250,6 +1338,18 @@ pub fn test_main() {
             log(&format!("picture echo sent back: {}", send_picture(png)));
         });
     }
+    // (`SKYSHOT_SYNC_PIN=file.png`: once a computer is connected that shows pinned pictures,
+    // this one is sent to be pinned there; what comes to be pinned here is written beside
+    // the file that stands in for the clipboard, as "….pin.png")
+    let mut to_pin = crate::test_env("SKYSHOT_SYNC_PIN").and_then(|p| std::fs::read(p).ok());
+    if crate::test_env("SKYSHOT_SYNC_CLIP").is_some() {
+        on_pin(|png, from| {
+            if let Some(f) = crate::test_env("SKYSHOT_SYNC_CLIP") {
+                let _ = std::fs::write(format!("{f}.pin.png"), &png);
+            }
+            log(&format!("a picture to pin was handed over, from {from}"));
+        });
+    }
     if !start() {
         log("could not start");
         return;
@@ -1286,6 +1386,14 @@ pub fn test_main() {
         if picture.is_some() && lock().peers.values().any(|p| p.connected && p.pictures) {
             std::thread::sleep(Duration::from_millis(300));
             log(&format!("sending a screenshot: {}", send_picture(picture.take().unwrap())));
+        }
+        if to_pin.is_some() {
+            let targets = pin_targets();
+            log(&format!("computers a picture can be pinned on: {:?}", targets.iter().map(|t| &t.1).collect::<Vec<_>>()));
+            if let Some((id, _)) = targets.first() {
+                log(&format!("sending a picture to be pinned: {}", send_pin(id, to_pin.take().unwrap())));
+                log(&format!("to a computer that is none: {}", send_pin("00000000000000000000000000000000", b"\x89PNG".to_vec())));
+            }
         }
         if role == "host" && lock().pairing.is_none() {
             if let Some(c) = codes.pop() {

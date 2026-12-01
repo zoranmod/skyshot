@@ -22,7 +22,23 @@ struct Toast {
     start: Instant,
     hold: u128,
     file: Option<PathBuf>,
+    /// A note with a button ("Trim" on the note of a saved recording): what it needs to be
+    /// drawn again when the pointer comes onto the button, and whether it is on it.
+    action: Option<Action>,
 }
+
+struct Action {
+    title: String,
+    detail: String,
+    bd: Option<tiny_skia::Pixmap>,
+    s: f32,
+    /// The note's own size in pixels, and its width in design units.
+    size: (i32, i32),
+    w: f32,
+    hot: bool,
+}
+
+const TRIM: &str = "Trim";
 
 thread_local! {
     static TOAST: RefCell<Option<Toast>> = const { RefCell::new(None) };
@@ -31,6 +47,16 @@ thread_local! {
 /// Shows a note. When `detail` is the path of a file, a click on the note shows that file in
 /// its folder.
 pub fn show(title: &str, detail: &str) {
+    show_note(title, detail, false)
+}
+
+/// The note of a saved recording: as `show`, with a button that opens the recording to be
+/// trimmed. It stays longer, and for as long as the pointer is on it.
+pub fn show_trim(title: &str, recording: &std::path::Path) {
+    show_note(title, &recording.to_string_lossy(), true)
+}
+
+fn show_note(title: &str, detail: &str, trim: bool) {
     close();
     unsafe {
         let mut at: POINT = zeroed();
@@ -38,7 +64,8 @@ pub fn show(title: &str, detail: &str) {
         let s = crate::scale_at(at.x, at.y);
         let file = Some(PathBuf::from(detail)).filter(|p| p.is_absolute() && p.exists());
 
-        let (detail, w) = note::measure(title, detail, s);
+        let trim = trim && file.is_some();
+        let (detail, w) = note::measure_with(title, detail, trim.then_some(TRIM), s);
         let (ww, wh) = (((w + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
         let (pw, ph, m) = ((w * s).round() as i32, (H * s).round() as i32, (M * s).round() as i32);
 
@@ -93,10 +120,11 @@ pub fn show(title: &str, detail: &str) {
 
         let (lw, lh) = (layer.w, layer.h);
         let good = file.is_some() || title.starts_with("Copied");
-        note::render(layer.bytes(), lw, lh, s, title, &detail, bd.as_ref(), pw, ph, good);
-        let hold = note::hold_ms(&detail);
+        note::render_with(layer.bytes(), lw, lh, s, title, &detail, bd.as_ref(), pw, ph, good, trim.then_some((TRIM, false)));
+        let hold = if trim { note::ACTION_HOLD_MS } else { note::hold_ms(&detail) };
         layer.present(hwnd, x, y, 0);
-        TOAST.with(|t| *t.borrow_mut() = Some(Toast { hwnd, layer, pos: (x, y), start: Instant::now(), hold, file }));
+        let action = trim.then(|| Action { title: title.to_string(), detail: detail.clone(), bd, s, size: (pw, ph), w, hot: false });
+        TOAST.with(|t| *t.borrow_mut() = Some(Toast { hwnd, layer, pos: (x, y), start: Instant::now(), hold, file, action }));
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, 1, 16, None);
     }
@@ -133,9 +161,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return 0;
         }
+        WM_MOUSEMOVE => {
+            // A note with a button: the button lights under the pointer, and the note stays
+            // for as long as the pointer moves on it.
+            let (mx, my) = ((lp & 0xffff) as i16 as f32, ((lp >> 16) & 0xffff) as i16 as f32);
+            TOAST.with(|t| {
+                let Ok(mut g) = t.try_borrow_mut() else { return };
+                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
+                let Some(a) = t.action.as_mut() else { return };
+                let hot = note::on_action(a.w, TRIM, a.s, mx / a.s - M, my / a.s - M);
+                if t.start.elapsed().as_millis() > note::FADE_IN {
+                    t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
+                }
+                if hot != a.hot {
+                    a.hot = hot;
+                    let (lw, lh) = (t.layer.w, t.layer.h);
+                    note::render_with(t.layer.bytes(), lw, lh, a.s, &a.title, &a.detail, a.bd.as_ref(), a.size.0, a.size.1, true, Some((TRIM, hot)));
+                    t.layer.present(t.hwnd, t.pos.0, t.pos.1, 255);
+                }
+            });
+            return 0;
+        }
         WM_LBUTTONUP => {
-            let file = TOAST.with(|t| t.try_borrow().ok().and_then(|g| g.as_ref().and_then(|t| t.file.clone())));
+            let (mx, my) = ((lp & 0xffff) as i16 as f32, ((lp >> 16) & 0xffff) as i16 as f32);
+            let (file, trim) = TOAST.with(|t| {
+                t.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.action.as_ref().map(|a| note::on_action(a.w, TRIM, a.s, mx / a.s - M, my / a.s - M)).unwrap_or(false))))
+            }).unwrap_or((None, false));
             close();
+            if let (true, Some(f)) = (trim, &file) {
+                // (the button: the recording opens to be trimmed)
+                if !super::trim::open(f) {
+                    show("Skyshot", "That recording could not be opened to trim.");
+                }
+                return 0;
+            }
             if let Some(f) = file {
                 // Explorer opens the folder with the file selected.
                 use std::os::windows::process::CommandExt;

@@ -1,7 +1,9 @@
 //! The thumbnail of a capture, shown in a corner of the screen for a few seconds in place of
 //! a text note: the picture small, what was done with it ("Copied", "Saved"), and buttons to
-//! copy it, save it and close. A click on the picture pins it on the screen. Here is how it
-//! is measured and drawn; its window is each system's own.
+//! copy it, save it and close. A click on the picture pins it on the screen. The same card
+//! shows after a PDF was saved and after a recording (`Kind`): then its buttons show the file
+//! in its folder, and a recording can be trimmed. Here is how it is measured and drawn; its
+//! window is each system's own.
 
 use crate::draw::*;
 use crate::glass;
@@ -26,13 +28,41 @@ const INSET: f32 = 8.0;
 /// the pointer is over it).
 pub const HOLD_MS: u128 = 5000;
 
+/// How long the card of a recording stays: long enough to reach Trim.
+pub const FILM_HOLD_MS: u128 = 7000;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
-    /// The picture itself: a click pins it on the screen.
+    /// The picture itself: a click pins it on the screen (a recording: opens it to be trimmed).
     Picture,
     Copy,
     Save,
     Close,
+    /// Opens the recording to be trimmed.
+    Trim,
+    /// Shows the saved file in its folder.
+    Folder,
+}
+
+/// What the card is of.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Kind {
+    /// A screenshot that was copied or saved as a picture: Copy, Save, Close.
+    #[default]
+    Shot,
+    /// A screenshot saved as a PDF: its file in its folder, Close; the picture still pins.
+    Pdf,
+    /// A recording (the picture is its first frame): Trim, its file in its folder, Close.
+    Film,
+}
+
+/// How long the card stays once it is fully shown, in milliseconds.
+pub fn hold_ms(kind: Kind) -> u128 {
+    if kind == Kind::Film {
+        FILM_HOLD_MS
+    } else {
+        HOLD_MS
+    }
 }
 
 /// What the card shows at this moment.
@@ -44,19 +74,32 @@ pub struct View {
 }
 
 /// Every clickable part as (item, [x, y, w, h]) in design units.
+#[allow(dead_code)]
 pub fn items() -> Vec<(Item, [f32; 4])> {
+    items_of(Kind::Shot)
+}
+
+/// The same for a card of any kind: its buttons from the right, then the picture.
+pub fn items_of(kind: Kind) -> Vec<(Item, [f32; 4])> {
     let (b, y) = (28.0, PIC_H + (BAR_H - 28.0) / 2.0);
-    vec![
-        (Item::Close, [W - 8.0 - b, y, b, b]),
-        (Item::Save, [W - 8.0 - 2.0 * b - 2.0, y, b, b]),
-        (Item::Copy, [W - 8.0 - 3.0 * b - 4.0, y, b, b]),
-        (Item::Picture, [0.0, 0.0, W, PIC_H]),
-    ]
+    let buttons: &[Item] = match kind {
+        Kind::Shot => &[Item::Close, Item::Save, Item::Copy],
+        Kind::Pdf => &[Item::Close, Item::Folder],
+        Kind::Film => &[Item::Close, Item::Folder, Item::Trim],
+    };
+    let mut v: Vec<(Item, [f32; 4])> = buttons.iter().enumerate().map(|(i, item)| (*item, [W - 8.0 - (i as f32 + 1.0) * b - i as f32 * 2.0, y, b, b])).collect();
+    v.push((Item::Picture, [0.0, 0.0, W, PIC_H]));
+    v
 }
 
 /// What lies at (x, y), in design units from the card's top left corner.
+#[allow(dead_code)]
 pub fn item_at(x: f32, y: f32) -> Option<Item> {
-    items().into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    item_at_of(Kind::Shot, x, y)
+}
+
+pub fn item_at_of(kind: Kind, x: f32, y: f32) -> Option<Item> {
+    items_of(kind).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
 }
 
 /// How large a picture of w x h pixels is drawn on the card, in pixels at scale `s`: as large
@@ -83,19 +126,34 @@ pub fn failed(label: &str) -> bool {
 }
 
 /// What the strip says: what was done, or what a click would do.
+#[allow(dead_code)]
 pub fn says(v: &View) -> &str {
+    says_of(v, Kind::Shot)
+}
+
+pub fn says_of(v: &View, kind: Kind) -> &str {
     match v.hover {
+        Some(Item::Picture) if kind == Kind::Film => "Click to trim",
         Some(Item::Picture) => "Click to pin",
         Some(Item::Copy) => "Copy",
         Some(Item::Save) => "Save",
         Some(Item::Close) => "Close",
+        Some(Item::Trim) => "Trim",
+        Some(Item::Folder) => "Show in folder",
         None => &v.label,
     }
 }
 
 /// Draws the card into a premultiplied BGRA buffer of lw x lh pixels (the card and the room
 /// for its shadow). `bd` is the blurred screen behind it, `pic` the picture from `small`.
+#[allow(dead_code)]
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>, pic: &Pixmap) {
+    draw_of(buf, lw, lh, s, v, Kind::Shot, bd, pic)
+}
+
+/// The same for a card of any kind.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_of(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, bd: Option<&Pixmap>, pic: &Pixmap) {
     buf.fill(0);
     let o = (M * s).round();
     let u = |x: f32| o + x * s;
@@ -112,7 +170,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             // (under the pointer: a light veil and a pin in the middle say that a click pins it)
             fill_rrect(&mut pm, px, py, pw, ph, 1.0, 0x000000, 70);
             fill_circle(&mut pm, u(W / 2.0), u(PIC_H / 2.0), 17.0 * s, ACCENT, 255);
-            draw_icon(&mut pm, Icon::Pin, u(W / 2.0), u(PIC_H / 2.0), 16.0 * s, 0xffffff);
+            draw_icon(&mut pm, if kind == Kind::Film { Icon::Trim } else { Icon::Pin }, u(W / 2.0), u(PIC_H / 2.0), 16.0 * s, 0xffffff);
         }
         // The strip: a tick with what was done, and the buttons.
         fill_rrect(&mut pm, u(0.0) + 1.0, u(PIC_H).round(), W * s - 2.0, 1.0, 0.0, layer(), la(20));
@@ -121,11 +179,13 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let (icon, rgb) = if failed(&v.label) { (Icon::Info, 0xf2c078) } else { (Icon::Check, 0x7fd9a4) };
             draw_icon(&mut pm, icon, u(18.0), u(PIC_H + BAR_H / 2.0), 14.0 * s, rgb);
         }
-        for (item, [x, y, w, h]) in items() {
+        for (item, [x, y, w, h]) in items_of(kind) {
             let icon = match item {
                 Item::Copy => Icon::Copy,
                 Item::Save => Icon::Save,
                 Item::Close => Icon::Close,
+                Item::Trim => Icon::Trim,
+                Item::Folder => Icon::Folder,
                 Item::Picture => continue,
             };
             let hot = v.hover == Some(item);
@@ -135,7 +195,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + h / 2.0), 15.0 * s, if hot { ink() } else { soft() });
         }
     }
-    let words = says(v);
+    let words = says_of(v, kind);
+    // (cut to the room left of the buttons)
+    let room = items_of(kind).iter().filter(|(i, _)| *i != Item::Picture).map(|(_, r)| r[0]).fold(W, f32::min) - if v.hover.is_none() { 30.0 } else { 14.0 } - 6.0;
+    let words = &crate::ui::panel::fit_end(words, room, Font::Body, s);
     let th = text::measure("Ag", Font::Body, s).1 as f32 / s;
     let x = if v.hover.is_none() { 30.0 } else { 14.0 };
     text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + (PIC_H + (BAR_H - th) / 2.0) * s).round() as i32, words, Font::Body, soft(), 255, s);
@@ -206,6 +269,57 @@ mod tests {
         assert_eq!(says(&v), "Copy");
         v.hover = Some(Item::Close);
         assert_eq!(says(&v), "Close");
+    }
+
+    #[test]
+    fn a_card_of_every_kind_has_its_own_buttons_in_the_strip() {
+        let names = |k: Kind| items_of(k).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(names(Kind::Shot), vec![Item::Close, Item::Save, Item::Copy, Item::Picture]);
+        assert_eq!(names(Kind::Pdf), vec![Item::Close, Item::Folder, Item::Picture]);
+        assert_eq!(names(Kind::Film), vec![Item::Close, Item::Folder, Item::Trim, Item::Picture]);
+        // (the card of a screenshot is as it was)
+        assert_eq!(items(), items_of(Kind::Shot));
+        for kind in [Kind::Shot, Kind::Pdf, Kind::Film] {
+            let its = items_of(kind);
+            let buttons: Vec<[f32; 4]> = its.iter().filter(|(i, _)| *i != Item::Picture).map(|(_, r)| *r).collect();
+            for (a, ra) in buttons.iter().enumerate() {
+                assert!(ra[0] >= 0.0 && ra[0] + ra[2] <= W && ra[1] >= PIC_H && ra[1] + ra[3] <= H, "{ra:?}");
+                for rb in buttons.iter().skip(a + 1) {
+                    assert!(ra[0] + ra[2] <= rb[0] || rb[0] + rb[2] <= ra[0], "{ra:?} {rb:?}");
+                }
+            }
+            for (item, r) in its {
+                assert_eq!(item_at_of(kind, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0), Some(item));
+            }
+        }
+        assert_eq!(hold_ms(Kind::Shot), HOLD_MS);
+        assert!(hold_ms(Kind::Film) > HOLD_MS);
+    }
+
+    #[test]
+    fn a_recordings_card_says_trim_and_a_long_label_is_cut_before_the_buttons() {
+        let mut v = View { label: "Recording saved".into(), hover: Some(Item::Picture) };
+        assert_eq!(says_of(&v, Kind::Film), "Click to trim");
+        assert_eq!(says_of(&v, Kind::Pdf), "Click to pin");
+        v.hover = Some(Item::Trim);
+        assert_eq!(says_of(&v, Kind::Film), "Trim");
+        v.hover = Some(Item::Folder);
+        assert_eq!(says_of(&v, Kind::Film), "Show in folder");
+        // (drawn for every kind and every part under the pointer)
+        let img = Image { w: 300, h: 200, px: [40u8, 90, 200, 255].repeat(300 * 200) };
+        let s = 1.0;
+        let pic = small(&img, s).unwrap();
+        let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        for kind in [Kind::Shot, Kind::Pdf, Kind::Film] {
+            for hover in [None, Some(Item::Picture), Some(Item::Trim), Some(Item::Folder), Some(Item::Close)] {
+                let v = View { label: "The trimmed recording could not be saved at all".into(), hover };
+                draw_of(&mut buf, lw, lh, s, &v, kind, None, &pic);
+                let at = |x: f32, y: f32| ((((M + y) * s) as i32 * lw + ((M + x) * s) as i32) * 4 + 3) as usize;
+                assert!(buf[at(W / 2.0, PIC_H / 2.0)] > 200);
+                assert_eq!(buf[3], 0);
+            }
+        }
     }
 
     #[test]

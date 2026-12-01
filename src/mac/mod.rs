@@ -13,6 +13,7 @@ pub mod thumb;
 pub mod quick;
 pub mod scroll;
 pub mod ocr;
+pub mod pick;
 pub mod pin;
 pub mod secret;
 pub mod settings;
@@ -22,6 +23,7 @@ pub mod setup;
 pub mod surface;
 pub mod text;
 pub mod toast;
+pub mod trim;
 pub mod update;
 
 use crate::{config, draw, icon, output};
@@ -102,6 +104,8 @@ pub enum Timer {
     HistoryFrame,
     /// The thumbnail's fade.
     Thumb,
+    /// The trim window: a picture read, a film written.
+    Trim,
 }
 
 define_class!(
@@ -125,6 +129,11 @@ define_class!(
         #[unsafe(method(thumbTick:))]
         fn thumb_tick(&self, _t: Option<&AnyObject>) {
             thumb::tick();
+        }
+
+        #[unsafe(method(trimTick:))]
+        fn trim_tick(&self, _t: Option<&AnyObject>) {
+            trim::tick();
         }
 
         #[unsafe(method(recTick:))]
@@ -217,6 +226,12 @@ define_class!(
             clip::put_picture(ptr);
         }
 
+        #[unsafe(method(pinArrived:))]
+        fn pin_arrived(&self, ptr: &AnyObject) {
+            let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
+            pin::arrived(ptr);
+        }
+
         #[unsafe(method(devicesTick:))]
         fn devices_tick(&self, _t: Option<&AnyObject>) {
             devices::tick();
@@ -251,6 +266,8 @@ define_class!(
 );
 
 thread_local! {
+    /// For the trim test: the span the handles were put on.
+    static TRIM_SPAN: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static TARGET: RefCell<Option<Retained<Target>>> = const { RefCell::new(None) };
     static STATUS: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static TIMERS: RefCell<HashMap<Timer, Retained<AnyObject>>> = RefCell::new(HashMap::new());
@@ -336,6 +353,11 @@ pub fn clip_arrived(ptr: usize) {
 /// A screenshot arrived from another computer (said by the connection's thread).
 pub fn picture_arrived(ptr: usize) {
     on_main(sel!(pictureArrived:), ptr);
+}
+
+/// A picture came from another computer to be pinned here (said by a connection's thread).
+pub fn pin_arrived(ptr: usize) {
+    on_main(sel!(pinArrived:), ptr);
 }
 
 /// Joining a group is over (said by the thread that joined; `ptr` carries how it went).
@@ -427,6 +449,8 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Welcome => welcome::event(ev),
         Kind::Pinned(id) => pin::event(id, ev),
         Kind::Thumb => thumb::event(ev),
+        Kind::Trim => trim::event(ev),
+        Kind::Pick => pick::event(ev),
     }
 }
 
@@ -461,6 +485,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::OverlayFrame => sel!(overlayFrame:),
         Timer::HistoryFrame => sel!(historyFrame:),
         Timer::Thumb => sel!(thumbTick:),
+        Timer::Trim => sel!(trimTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -934,7 +959,10 @@ fn tests(args: &[String]) {
                         overlay::open(false);
                         overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
                         overlay::test_save_pdf();
-                        log(&format!("save test: pdf done; overlay still open: {}", overlay::is_open()));
+                        log(&format!("save test: pdf done; overlay still open: {}; the card {:?}, {:?}", overlay::is_open(), thumb::test_card(), thumb::test_state()));
+                        if let Some(d) = test_env("SKYSHOT_PDF_CARD") {
+                            thumb::test_save(std::path::Path::new(&d));
+                        }
                         overlay::test_close();
                     }
                 }
@@ -1115,6 +1143,34 @@ fn tests(args: &[String]) {
             });
             later(3.0, overlay::test_close);
         }
+        // `SKYSHOT_PIN_SEND_TEST=file.png` (with `SKYSHOT_PIN_SEND_AT=seconds`, once joined to a
+        // test group): that picture pinned and pinned on the other computer too (pin.rs).
+        if test_env("SKYSHOT_PIN_SEND_TEST").is_some() {
+            let at = test_env("SKYSHOT_PIN_SEND_AT").and_then(|v| v.parse().ok()).unwrap_or(10.0);
+            later(at, || {
+                pin::test_send();
+                log(&format!("pin send test: pinned here {}; the note {:?}", pin::count(), toast::test_state()));
+                // (the same picture comes again, as when the other computer sends it twice: it is
+                // not pinned a second time)
+                if let Some(png) = test_env("SKYSHOT_PIN_SEND_TEST").and_then(|p| std::fs::read(p).ok()) {
+                    let before = pin::count();
+                    pin::arrived_elsewhere(png, "TestHost".to_string());
+                    pin::arrived(0);
+                    log(&format!("pin send test: the same picture again: pinned {before} -> {}; the note {:?}", pin::count(), toast::test_state()));
+                }
+                // (the list for several computers: Down, Down, Enter picks the second row)
+                pick::open("Pin on", &["Office PC".to_string(), "MacBook".to_string(), "Laptop".to_string()], &[false, true, false], |i| log(&format!("pin send test: the list picked row {i}")));
+                log(&format!("pin send test: the list {:?}", pick::test_state()));
+                pick::test_key(125);
+                pick::test_key(125);
+                log(&format!("pin send test: after Down, Down {:?}", pick::test_state()));
+                pick::test_key(36);
+                log(&format!("pin send test: after Enter, open {}", pick::is_open()));
+                pick::open("Pin on", &["Office PC".to_string()], &[], |_| log("pin send test: picked after Esc (wrong)"));
+                pick::test_key(53);
+                log(&format!("pin send test: after Esc, open {}", pick::is_open()));
+            });
+        }
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {
             later(1.0, pin::test_drive);
@@ -1155,6 +1211,109 @@ fn tests(args: &[String]) {
                         }
                     }
                     log(&format!("quick corner test: the thumbnail was showing {}; pixels that differ between the two pictures: {differ} of {n}, within {bounds:?}", thumb::is_open()));
+                });
+            });
+        }
+        // `SKYSHOT_TRIM_TEST=mp4|gif` (with `SKYSHOT_TRIM_SHOT=file.png`): a few seconds of the
+        // middle of the screen recorded; the Trim button of "Recording saved" clicked; the
+        // handles put on the second stop and the one before the end; Enter; the trimmed film
+        // read again. The log says each step.
+        if let Some(kind) = test_env("SKYSHOT_TRIM_TEST") {
+            let gif = kind == "gif";
+            later(1.0, move || {
+                let Some(s) = capture::screens().first().cloned() else { return };
+                rec::start(s.x + s.w / 2.0 - 200.0, s.y + s.h / 2.0 - 150.0, 400.0, 300.0, s.scale, gif);
+                log(&format!("trim test: recording {}", rec::active()));
+            });
+            later(5.5, rec::stop);
+            later(8.0, || {
+                log(&format!("trim test: the card {:?}, {:?}", thumb::test_card(), thumb::test_state()));
+                if let Some(d) = test_env("SKYSHOT_TRIM_CARD") {
+                    thumb::test_save(std::path::Path::new(&d));
+                }
+                thumb::test_click(crate::ui::thumb::Item::Trim);
+                log(&format!("trim test: the window open {}; {:?}", trim::is_open(), trim::test_state().map(|(c, a, b, says, pic, st)| (c.len_ms, c.w, c.h, c.keys, a, b, says, pic, st))));
+            });
+            later(9.0, || {
+                let Some((clip, ..)) = trim::test_state() else { return };
+                let stops = clip.stops();
+                // (the end on a picture that is no key frame, where there is one: the middle
+                // of the ends between the start and the last key frame)
+                let ends = trim::test_ends();
+                log(&format!("trim test: {} places to begin, {} to end", stops.len(), ends.len()));
+                if stops.len() >= 4 {
+                    let last = stops[stops.len() - 2];
+                    let end = ends.iter().copied().filter(|e| *e > stops[1] && *e < last && !stops.contains(e)).nth(2).unwrap_or(last);
+                    trim::test_set(stops[1], end);
+                } else {
+                    log(&format!("trim test: only {} stops", stops.len()));
+                }
+            });
+            later(10.0, || {
+                let set = trim::test_state().map(|(_, a, b, says, pic, _)| (a, b, says, pic));
+                if let Some((a, b, ..)) = set {
+                    TRIM_SPAN.with(|t| t.set((a, b)));
+                }
+                log(&format!("trim test: set {set:?}"));
+                if let Some(p) = test_env("SKYSHOT_TRIM_SHOT") {
+                    trim::test_save(std::path::Path::new(&p));
+                }
+                // (Tab: the end handle is the active one, and the picture follows it)
+                trim::test_key(48);
+            });
+            later(11.0, || {
+                log(&format!("trim test: after Tab: the picture at {:?}", trim::test_shown()));
+                trim::test_key(36);
+            });
+            later(15.0, || {
+                let card = thumb::test_card();
+                log(&format!("trim test: after Enter: window open {}; the card {card:?}, {:?}", trim::is_open(), thumb::test_state()));
+                if let Some((_, Some(p))) = card {
+                    log(&format!("trim test: the trimmed film {:?}", trim::test_clip(&p).map(|c| (c.len_ms, c.w, c.h, c.keys.len()))));
+                    // (its first picture is the recording's at the start handle)
+                    let (a, _) = TRIM_SPAN.with(|t| t.get());
+                    let original = p.with_file_name(format!("Recording 1.{}", p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()));
+                    let (x, y) = (trim::test_frame(&p, 0), trim::test_frame(&original, a));
+                    let differ = match (&x, &y) {
+                        (Some(x), Some(y)) if x.px.len() == y.px.len() => x.px.chunks(4).zip(y.px.chunks(4)).filter(|(p, q)| (0..3).any(|c| (p[c] as i32 - q[c] as i32).abs() > 8)).count() as i64,
+                        _ => -1,
+                    };
+                    log(&format!("trim test: its first picture against the recording's at {a} ms: {differ} pixels differ"));
+                    // (and its last picture: the recording's just before the end handle)
+                    let (_, b) = TRIM_SPAN.with(|t| t.get());
+                    let len = trim::test_clip(&p).map(|c| c.len_ms).unwrap_or(0);
+                    let (x, y) = (trim::test_frame(&p, len.saturating_sub(1)), trim::test_frame(&original, b.saturating_sub(1)));
+                    let differ = match (&x, &y) {
+                        (Some(x), Some(y)) if x.px.len() == y.px.len() => x.px.chunks(4).zip(y.px.chunks(4)).filter(|(p, q)| (0..3).any(|c| (p[c] as i32 - q[c] as i32).abs() > 8)).count() as i64,
+                        _ => -1,
+                    };
+                    log(&format!("trim test: its last picture against the recording's before {b} ms: {differ} pixels differ"));
+                }
+            });
+        }
+        // `SKYSHOT_THUMB_HIDDEN=1`: the place of the thumbnail taken without it, then with it
+        // showing: the two pictures must be alike (also with `SKYSHOT_NO_FILTER=1`, the way
+        // without ScreenCaptureKit's filter).
+        if test_env("SKYSHOT_THUMB_HIDDEN").is_some() {
+            later(1.0, || {
+                let img = output::Image { w: 64, h: 64, px: vec![255; 64 * 64 * 4] };
+                thumb::show(img.clone(), 2.0, "Copied");
+                let Some((x, y, w, h)) = thumb::test_rect() else {
+                    log("thumb hidden test: no thumbnail");
+                    return;
+                };
+                thumb::close();
+                later(0.5, move || {
+                    let without = capture::capture_points(x, y, w, h);
+                    thumb::show(img, 2.0, "Copied");
+                    later(0.8, move || {
+                        let with = capture::capture_points(x, y, w, h);
+                        let differ = match (&without, &with) {
+                            (Some(a), Some(b)) if a.2.len() == b.2.len() => a.2.chunks(4).zip(b.2.chunks(4)).filter(|(p, q)| (0..3).any(|c| (p[c] as i32 - q[c] as i32).abs() > 40)).count(),
+                            _ => usize::MAX,
+                        };
+                        log(&format!("thumb hidden test: the thumbnail showing {}; pixels clearly different at its place: {differ} of {}", thumb::is_open(), without.map(|a| a.2.len() / 4).unwrap_or(0)));
+                    });
                 });
             });
         }

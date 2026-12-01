@@ -386,7 +386,12 @@ pub fn apply_pin(pic: bool, id: &str, on: bool, at: u64) {
             commit(&l);
             CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        Some(i) if l[i].pin_at < at => l[i].pin_at = at,
+        Some(i) if l[i].pin_at < at => {
+            // (the same choice, made later: written too, or an older choice the other way
+            // would count again after a restart)
+            l[i].pin_at = at;
+            commit(&l);
+        }
         Some(_) => {}
         None if !on && unpinned_at(pic, id) < at => note_unpinned(pic, id, at),
         None => {}
@@ -750,6 +755,13 @@ pub fn settings_changed() {
     set_policy(c.history_keep, c.history_max);
     order(&mut l);
     commit(&l);
+    // (keeping was switched off: the pictures are in memory only now, and what is over its
+    // limit goes at once, not at the next copy)
+    let before = l.len();
+    order(&mut l);
+    if l.len() != before {
+        commit(&l);
+    }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 

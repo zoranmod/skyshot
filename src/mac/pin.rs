@@ -41,8 +41,13 @@ struct Pin {
     /// The wheel's fine movement not yet a whole step.
     wheel: f64,
     /// Being made larger or smaller by a corner: which one, and where the picture stood and how
-    /// large it was (points; pixels) when the button went down.
-    resize: Option<(pin::Corner, f64, f64, i32, i32)>,
+    /// large it was (points; pixels) when the button went down, and how far from that corner
+    /// the pointer took hold of it (points).
+    resize: Option<(pin::Corner, f64, f64, i32, i32, (f64, f64))>,
+    /// Another computer of the group can show it: the button that pins it there shows.
+    send: bool,
+    /// The computers it was sent to be pinned on (as `sync::pin_targets` names them).
+    sent: Vec<String>,
 }
 
 enum Act {
@@ -50,6 +55,8 @@ enum Act {
     Copy,
     Save,
     Close,
+    /// Pinned on another computer of the group too.
+    Send,
 }
 
 /// Where the pointer is (points); a test puts it somewhere of its own instead.
@@ -81,7 +88,7 @@ impl Pin {
         let (lw, lh) = (pw + 2 * m, ph + 2 * m);
         let k = self.k;
         self.surface.resize(self.x - m as f64 / k, self.y - m as f64 / k, lw as f64 / k, lh as f64 / k);
-        let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover };
+        let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
         let (bw, bh) = (self.surface.w, self.surface.h);
         pin::draw(&mut self.surface.buf, bw, bh, k as f32, pw, ph, &v);
         self.surface.invalidate(None);
@@ -100,7 +107,7 @@ impl Pin {
     fn item_at(&self, cx: i32, cy: i32) -> Option<Item> {
         let (pw, ph) = self.size();
         let (x, y) = ((cx - self.m()) as f32, (cy - self.m()) as f32);
-        pin::items(pw, ph, self.k as f32).into_iter().find(|(_, [bx, by, bw, bh])| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|(it, _)| it)
+        pin::items_with(pw, ph, self.k as f32, self.send).into_iter().find(|(_, [bx, by, bw, bh])| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|(it, _)| it)
     }
 
     /// The corner under a point of the window, where no button is.
@@ -151,12 +158,84 @@ pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
     let (w, h) = (img.w as f64 / k, img.h as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None };
+    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new() };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
     super::log(&format!("pin: a picture pinned at {x:.0}, {y:.0} ({} now)", count()));
     true
+}
+
+/// Sends the picture to be pinned on that computer (with the density it was taken at), and
+/// says how it went. (Sent there a second time it is not pinned twice: that computer keeps
+/// the one it has, see `arrived`.)
+fn send_to(pin: u32, img: Image, k: f64, (id, name): (String, String)) {
+    let sent = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|png| crate::sync::send_pin(&id, png)).unwrap_or(false);
+    if sent {
+        // (remembered: the list shows a tick beside this computer from now on)
+        PINS.with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut() {
+                if let Some(x) = p.iter_mut().find(|x| x.id == pin) {
+                    if !x.sent.contains(&id) {
+                        x.sent.push(id.clone());
+                    }
+                }
+            }
+        });
+        crate::notify(&format!("Pinned on {name}"), "");
+    } else {
+        crate::notify("Skyshot", "The picture could not be sent. Is that computer still connected?");
+    }
+}
+
+/// The pictures other computers of the group asked this one to pin, on their way to the main
+/// thread.
+static ARRIVED: std::sync::Mutex<Vec<(Vec<u8>, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// (a connection's thread) A picture to pin came: it is handed to the main thread.
+pub fn arrived_elsewhere(png: Vec<u8>, from: String) {
+    let first = ARRIVED.lock().map(|mut a| {
+        a.push((png, from));
+        a.len() == 1
+    });
+    if first.unwrap_or(false) {
+        super::pin_arrived(0);
+    }
+}
+
+/// (main thread) The pictures that came to be pinned: each at its own size (a pixel of it to a
+/// pixel of the screen) in the middle of the screen the pointer is on, with a note that says
+/// where it is from. Never into the clipboard nor the history.
+pub fn arrived(_ptr: usize) {
+    let came: Vec<(Vec<u8>, String)> = ARRIVED.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+    for (png, from) in came {
+        // (the switch may have been turned off while it was on its way)
+        if !config::get().share_pictures || !crate::sync::active() {
+            continue;
+        }
+        let Some(img) = output::decode_png(&png) else { continue };
+        let (mx, my) = capture::mouse();
+        let Some(screen) = capture::screen_at(mx, my) else { continue };
+        let k = screen.scale;
+        let (vx, vy, vw, vh) = screen.visible;
+        let (w, h) = (img.w as f64 / k, img.h as f64 / k);
+        let x = (vx + (vw - w) / 2.0).max(vx + 20.0);
+        let y = (vy + (vh - h) / 2.0).max(vy + 20.0);
+        let name = if from.is_empty() { "another computer".to_string() } else { from };
+        // (the very picture is pinned here already: it is not pinned a second time)
+        let here = PINS.with(|p| p.try_borrow().map(|p| p.iter().any(|x| x.img.w == img.w && x.img.h == img.h && x.img.px == img.px)).unwrap_or(false));
+        if here {
+            super::log(&format!("pin: the picture from {name} is pinned here already"));
+            crate::notify(&format!("Already pinned here, from {name}"), "");
+            continue;
+        }
+        super::log(&format!("pin: a picture of {} x {} px came from {name} to be pinned", img.w, img.h));
+        if open(img, x, y, k) {
+            crate::notify(&format!("Pinned from {name}"), "");
+        } else {
+            crate::notify("Skyshot", &format!("A picture came from {name} to be pinned, but too many are pinned here already."));
+        }
+    }
 }
 
 fn close(id: u32) {
@@ -182,6 +261,26 @@ fn perform(id: u32, act: Act) {
     match act {
         Act::None => {}
         Act::Close => close(id),
+        Act::Send => {
+            let Some((img, k)) = copy() else { return };
+            let targets = crate::sync::pin_targets();
+            let sent = PINS.with(|p| p.try_borrow().ok().and_then(|p| p.iter().find(|x| x.id == id).map(|x| x.sent.clone()))).unwrap_or_default();
+            match targets.len() {
+                0 => crate::notify("No computer to pin on", "Another computer of your group has to be connected, with a Skyshot that knows this."),
+                1 => send_to(id, img, k, targets[0].clone()),
+                _ => {
+                    // (more than one: a short list at the pointer, to pick the computer from;
+                    // a tick stands beside each one the picture went to already)
+                    let names: Vec<String> = targets.iter().map(|t| t.1.clone()).collect();
+                    let marks: Vec<bool> = targets.iter().map(|t| sent.contains(&t.0)).collect();
+                    super::pick::open("Pin on", &names, &marks, move |i| {
+                        if let Some(t) = targets.get(i) {
+                            send_to(id, img, k, t.clone());
+                        }
+                    });
+                }
+            }
+        }
         Act::Copy => {
             let Some((img, k)) = copy() else { return };
             if super::overlay::copy_out(img, k) {
@@ -223,7 +322,7 @@ pub fn event(id: u32, ev: Ev) {
             Ev::MouseMove(cx, cy) => {
                 // Resizing: the box from the corner across to the pointer, the shape kept, that
                 // corner staying where it is.
-                if let Some((corner, x0, y0, pw0, ph0)) = p.resize {
+                if let Some((corner, x0, y0, pw0, ph0, hold)) = p.resize {
                     let k = p.k;
                     let (ax, ay) = match corner {
                         pin::Corner::BottomRight => (x0, y0),
@@ -231,7 +330,10 @@ pub fn event(id: u32, ev: Ev) {
                         pin::Corner::TopRight => (x0, y0 + ph0 as f64 / k),
                         pin::Corner::TopLeft => (x0 + pw0 as f64 / k, y0 + ph0 as f64 / k),
                     };
+                    // (the corner follows the pointer from where it was taken hold of: taken a
+                    // little inside, the picture does not jump smaller at the first move)
                     let (mx, my) = pointer();
+                    let (mx, my) = (mx - hold.0, my - hold.1);
                     let zoom = pin::zoom_for(((mx - ax).abs() * k) as f32, ((my - ay).abs() * k) as f32, p.img.w, p.img.h);
                     if zoom != p.zoom {
                         p.zoom = zoom;
@@ -250,6 +352,10 @@ pub fn event(id: u32, ev: Ev) {
                     return Act::None;
                 }
                 let over = p.on_picture(cx, cy);
+                // (the pointer came onto the picture: whether another computer can show it)
+                if over && !p.over {
+                    p.send = !crate::sync::pin_targets().is_empty();
+                }
                 let hover = if over { p.item_at(cx, cy) } else { None };
                 p.set_cursor(if over { p.corner_at(cx, cy) } else { None });
                 if over != p.over || hover != p.hover {
@@ -275,7 +381,15 @@ pub fn event(id: u32, ev: Ev) {
                 p.press = p.item_at(cx, cy);
                 if let (None, Some(corner)) = (p.press, p.corner_at(cx, cy)) {
                     let (pw, ph) = p.size();
-                    p.resize = Some((corner, p.x, p.y, pw, ph));
+                    let (w, h) = (pw as f64 / p.k, ph as f64 / p.k);
+                    let (gx, gy) = match corner {
+                        pin::Corner::BottomRight => (p.x + w, p.y + h),
+                        pin::Corner::BottomLeft => (p.x, p.y + h),
+                        pin::Corner::TopRight => (p.x + w, p.y),
+                        pin::Corner::TopLeft => (p.x, p.y),
+                    };
+                    let (mx, my) = pointer();
+                    p.resize = Some((corner, p.x, p.y, pw, ph, (mx - gx, my - gy)));
                     return Act::None;
                 }
                 if p.press.is_none() {
@@ -314,6 +428,7 @@ pub fn event(id: u32, ev: Ev) {
                     Some(Item::Copy) => Act::Copy,
                     Some(Item::Save) => Act::Save,
                     Some(Item::Close) => Act::Close,
+                    Some(Item::Send) => Act::Send,
                     None => Act::None,
                 }
             }
@@ -343,6 +458,26 @@ pub fn event(id: u32, ev: Ev) {
         }
     });
     perform(id, act);
+}
+
+/// For the tests (`SKYSHOT_PIN_SEND_TEST=file.png`): that picture pinned, the pointer as if on
+/// it (whether the button to pin it elsewhere shows), and its button pressed.
+pub fn test_send() {
+    let Some(img) = super::test_env("SKYSHOT_PIN_SEND_TEST").and_then(|p| std::fs::read(p).ok()).and_then(|d| output::decode_png(&d)) else { return };
+    let k = capture::screen_at(200.0, 200.0).map(|s| s.scale).unwrap_or(2.0);
+    open(img, 200.0, 200.0, k);
+    let Some(id) = PINS.with(|p| p.borrow().last().map(|p| p.id)) else { return };
+    let shows = PINS.with(|p| {
+        let mut p = p.borrow_mut();
+        let p = p.iter_mut().find(|p| p.id == id)?;
+        p.send = !crate::sync::pin_targets().is_empty();
+        p.over = true;
+        p.show();
+        let (pw, ph) = p.size();
+        Some((p.send, pin::items_with(pw, ph, p.k as f32, p.send).iter().any(|(it, _)| *it == Item::Send)))
+    });
+    super::log(&format!("pin send test: computers to pin on {:?}; the button shows {shows:?}", crate::sync::pin_targets().iter().map(|t| t.1.clone()).collect::<Vec<_>>()));
+    perform(id, Act::Send);
 }
 
 /// For the tests: `SKYSHOT_PIN_TEST=file.png` pins that picture at (200, 200) points, makes it
@@ -386,15 +521,19 @@ pub fn test_drive() {
         let Some(id) = PINS.with(|p| p.borrow().last().map(|p| p.id)) else { return };
         let at = |id: u32| PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| (p.x, p.y, p.size(), p.m(), p.k)));
         let Some((x, y, (pw, ph), m, k)) = at(id) else { return };
+        // (the pointer is where the press is, 3 pixels inside the corner, and is then moved by
+        // that much: the corner follows it from where it was taken hold of)
+        TEST_POINTER.with(|t| t.set(Some((x + (pw - 3) as f64 / k, y + (ph - 3) as f64 / k))));
         event(id, Ev::MouseDown(m + pw - 3, m + ph - 3));
-        TEST_POINTER.with(|t| t.set(Some((x + pw as f64 / k + 120.0, y + ph as f64 / k + 120.0))));
+        TEST_POINTER.with(|t| t.set(Some((x + (pw - 3) as f64 / k + 120.0, y + (ph - 3) as f64 / k + 120.0))));
         event(id, Ev::MouseMove(0, 0));
         event(id, Ev::MouseUp(0, 0));
         let Some((x1, y1, (pw1, ph1), m1, _)) = at(id) else { return };
-        super::log(&format!("pin test: bottom right pulled: {pw} x {ph} -> {pw1} x {ph1} px; top left stayed {}; shape kept {}", (x1 - x).abs() < 0.6 && (y1 - y).abs() < 0.6, ((pw1 as f64 / ph1 as f64) - (pw as f64 / ph as f64)).abs() < 0.02));
+        super::log(&format!("pin test: bottom right pulled: {pw} x {ph} -> {pw1} x {ph1} px; top left stayed {}; shape kept {}; the corner under the pointer {}", (x1 - x).abs() < 0.6 && (y1 - y).abs() < 0.6, ((pw1 as f64 / ph1 as f64) - (pw as f64 / ph as f64)).abs() < 0.02, ((x1 + (pw1 - 3) as f64 / k) - (x + (pw - 3) as f64 / k + 120.0)).abs() < 2.0 || ((y1 + (ph1 - 3) as f64 / k) - (y + (ph - 3) as f64 / k + 120.0)).abs() < 2.0));
         let (right, bottom) = (x1 + pw1 as f64 / k, y1 + ph1 as f64 / k);
+        TEST_POINTER.with(|t| t.set(Some((x1 + 2.0 / k, y1 + 2.0 / k))));
         event(id, Ev::MouseDown(m1 + 2, m1 + 2));
-        TEST_POINTER.with(|t| t.set(Some((x1 + 150.0, y1 + 150.0))));
+        TEST_POINTER.with(|t| t.set(Some((x1 + 2.0 / k + 150.0, y1 + 2.0 / k + 150.0))));
         event(id, Ev::MouseMove(0, 0));
         event(id, Ev::MouseUp(0, 0));
         TEST_POINTER.with(|t| t.set(None));

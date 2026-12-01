@@ -4,12 +4,14 @@ pub mod capture;
 pub mod clip;
 pub mod devices;
 pub mod fade;
+pub mod film;
 pub mod files;
 pub mod history;
 pub mod flyout;
 pub mod layer;
 pub mod ocr;
 pub mod overlay;
+pub mod pick;
 pub mod pin;
 pub mod quick;
 pub mod rec;
@@ -21,6 +23,7 @@ pub mod setupwin;
 pub mod text;
 pub mod thumb;
 pub mod toast;
+pub mod trim;
 pub mod update;
 pub mod welcome;
 
@@ -438,6 +441,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             clip::deliver_picture();
             0
         }
+        clip::WM_SYNC_PIN => {
+            clip::deliver_pins();
+            0
+        }
         update::WM_UPDATE_FOUND => {
             update::found();
             // (a test answers the window by itself)
@@ -616,12 +623,71 @@ pub fn run() {
             let _ = std::fs::write(&args[3], out);
             return;
         }
+        // For trying the trimming of a recording, on files of the test's own:
+        // `--selftest-film-make out.mp4|out.gif ms`: records the top left of the screen for
+        // that long. `--selftest-film-info film out.txt`: its length, size and stops.
+        // `--selftest-film-frame film ms out.png`: its picture at a moment.
+        // `--selftest-film-cut film out start_ms end_ms`: the part between, as a new file.
+        if args.len() == 4 && args[1] == "--selftest-film-make" {
+            rec::selftest_record(std::path::Path::new(&args[2]), args[3].parse().unwrap_or(3000));
+            return;
+        }
+        if args.len() == 4 && args[1] == "--selftest-film-info" {
+            let p = std::path::Path::new(&args[2]);
+            let c = if crate::trim::is_gif(p) { crate::trim::gif_clip(p) } else { film::clip(p) };
+            let _ = std::fs::write(&args[3], match c {
+                Some(c) => format!("{} ms, {} x {}, {} stops: {:?}", c.len_ms, c.w, c.h, c.stops().len(), c.stops()),
+                None => "(not read)".to_string(),
+            });
+            return;
+        }
+        if args.len() == 5 && args[1] == "--selftest-film-frame" {
+            let p = std::path::Path::new(&args[2]);
+            let ms = args[3].parse().unwrap_or(0);
+            let img = if crate::trim::is_gif(p) { crate::trim::gif_frame(p, ms) } else { film::frame(p, ms) };
+            if let Some(d) = img.and_then(|i| output::encode_png(&i)) {
+                let _ = std::fs::write(&args[4], d);
+            }
+            return;
+        }
+        if args.len() == 6 && args[1] == "--selftest-film-cut" {
+            let (p, to) = (std::path::Path::new(&args[2]), std::path::Path::new(&args[3]));
+            let (a, b) = (args[4].parse().unwrap_or(0), args[5].parse().unwrap_or(u64::MAX));
+            let ok = if crate::trim::is_gif(p) { crate::trim::gif_cut(p, to, a, b) } else { film::cut(p, to, a, b) };
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         if args.len() == 4 && args[1] == "--selftest-thumb" {
             thumb::selftest(&args[2], &args[3]);
             return;
         }
         if args.len() == 4 && args[1] == "--selftest-pin" {
             pin::selftest(&args[2], &args[3]);
+            return;
+        }
+        // `--selftest-trim film out.png`: the trim window for that film, as a picture
+        // (`SKYSHOT_TRIM_STATE`: saving, failed, whole). `--trim film` (test mode): the
+        // window itself, until it is closed; `--trim-note film`: the note with its button.
+        if args.len() == 3 && args[1] == "--selftest-pick" {
+            pick::selftest(&args[2]);
+            return;
+        }
+        if args.len() == 4 && args[1] == "--selftest-trim" {
+            trim::selftest(&args[2], &args[3]);
+            return;
+        }
+        if args.len() == 3 && (args[1] == "--trim" || args[1] == "--trim-note") && test_mode() {
+            if args[1] == "--trim" {
+                if !trim::open(std::path::Path::new(&args[2])) {
+                    return;
+                }
+            } else {
+                rec::selftest_saved(std::path::Path::new(&args[2]));
+            }
+            let mut msg: MSG = zeroed();
+            while (trim::is_open() || toast::is_open() || thumb::is_open()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
             return;
         }
         // `--pin picture.png` (test mode): the picture pinned on the screen, until it is closed.

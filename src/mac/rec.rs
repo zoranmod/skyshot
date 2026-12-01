@@ -27,6 +27,8 @@ extern "C" {
     static AVVideoHeightKey: &'static NSString;
     static AVVideoCompressionPropertiesKey: &'static NSString;
     static AVVideoAverageBitRateKey: &'static NSString;
+    static AVVideoMaxKeyFrameIntervalKey: &'static NSString;
+    static AVVideoMaxKeyFrameIntervalDurationKey: &'static NSString;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -264,6 +266,11 @@ unsafe fn mp4_writer(path: &std::path::Path, w: i32, h: i32) -> Option<(Obj, Obj
     let bitrate = ((w as f64 * h as f64 * FPS as f64 * 0.18) as i64).clamp(1_500_000, 40_000_000);
     let props: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
     let _: () = msg_send![&*props, setObject: &*num(bitrate), forKey: AVVideoAverageBitRateKey];
+    // (a key frame at least every second: a recording can then be trimmed, without being
+    // encoded again, to within a second; see mac/trim.rs)
+    let _: () = msg_send![&*props, setObject: &*num(FPS as i64), forKey: AVVideoMaxKeyFrameIntervalKey];
+    let one: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithDouble: 1.0f64];
+    let _: () = msg_send![&*props, setObject: &*one, forKey: AVVideoMaxKeyFrameIntervalDurationKey];
     let settings: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
     let _: () = msg_send![&*settings, setObject: &*NSString::from_str("avc1"), forKey: AVVideoCodecKey];
     let _: () = msg_send![&*settings, setObject: &*num(w as i64), forKey: AVVideoWidthKey];
@@ -485,7 +492,8 @@ pub fn finished(ok: bool) {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
-                crate::notify("Recording saved", &path.to_string_lossy())
+                // (its card in the corner: its first picture, Trim, its folder)
+                super::thumb::show_film("Recording saved", &path)
             }
             None => crate::notify("Recording discarded", ""),
         }

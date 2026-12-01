@@ -369,11 +369,13 @@ fn put_back(from: &std::path::Path, path: &std::path::Path) -> Option<PathBuf> {
     let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut to = path.to_path_buf();
-    for n in 2..100 {
+    for n in 2..=100 {
         // (the name is taken by making an empty file there, which fails when one exists:
         // then the recording is moved onto its own empty file, and onto nothing else)
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
-            Ok(_) => {
+            Ok(reserved) => {
+                // (closed first: not every disk lets a file be moved onto one that is open)
+                drop(reserved);
                 if std::fs::rename(from, &to).is_ok() {
                     return Some(to);
                 }

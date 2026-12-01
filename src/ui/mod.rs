@@ -7,6 +7,7 @@ pub mod history;
 pub mod note;
 pub mod overlay;
 pub mod panel;
+pub mod pick;
 pub mod pin;
 pub mod recpill;
 pub mod settings;
@@ -15,6 +16,7 @@ pub mod words;
 pub mod setup;
 pub mod stitch;
 pub mod thumb;
+pub mod trim;
 pub mod update;
 
 /// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac.

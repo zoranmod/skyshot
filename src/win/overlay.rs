@@ -651,7 +651,8 @@ fn perform(hwnd: HWND, act: Action) {
             if notify && ext == "png" {
                 crate::shot_done("Saved", img);
             } else if notify {
-                crate::notify("Screenshot saved", &path.to_string_lossy());
+                // (a PDF: the same card in the corner, its buttons for the file)
+                super::thumb::show_pdf(img, &path);
             }
         }
         _ => {}
@@ -732,6 +733,11 @@ impl Host {
                     // (MK_CONTROL: an area dragged with Ctrl held is copied at once)
                     self.ov.cmd = wp & 0x8 != 0;
                     self.ov.lbutton_down(x, y);
+                    (Some(0), Action::None)
+                }
+                // Another window took the mouse in the middle of a drag: its end never comes.
+                WM_CAPTURECHANGED if lp as HWND != self.hwnd => {
+                    self.ov.drag_lost();
                     (Some(0), Action::None)
                 }
                 // The middle button: the area dragged with it is copied at once.

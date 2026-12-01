@@ -171,6 +171,9 @@ mod tests {
     fn versions_compare_by_their_numbers() {
         assert!(newer("1.10.0", "1.9.9"));
         assert!(newer("2.0", "1.99.99"));
+        // (1.11.0 offers 2.0.0, and 2.0.0 is not offered 1.11.0)
+        assert!(newer("2.0.0", "1.11.0"));
+        assert!(!newer("1.11.0", "2.0.0"));
         assert!(!newer("1.10.0", "1.10.0"));
         assert!(!newer("latest", "1.0.0"));
         assert!(!newer("", "1.0.0"));

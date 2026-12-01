@@ -15,6 +15,7 @@ mod icon;
 mod output;
 mod sync;
 mod text;
+mod trim;
 mod ui;
 mod update;
 
