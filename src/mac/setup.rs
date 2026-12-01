@@ -229,6 +229,21 @@ fn install() -> bool {
         let _ = std::fs::remove_dir_all(&fresh);
         return false;
     }
+    // (looked at again just before the copy in Applications is asked to quit, and held: a
+    // recording that began while this copy was being staged refuses this, and none can begin
+    // from now until the new copy is in place)
+    let _guard = if super::test_env("SKYSHOT_INSTALL_DIR").is_none() {
+        match super::rec::claim_busy() {
+            Ok(g) => g,
+            Err(()) => {
+                let _ = std::fs::remove_dir_all(&fresh);
+                BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
+        }
+    } else {
+        None
+    };
     quit_others();
     // The copy already there steps aside under a name of its own and comes back if the new one
     // cannot take its place; it is thrown away once the new one has started (update.rs,

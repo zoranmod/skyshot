@@ -34,7 +34,8 @@ pub fn is_open() -> bool {
     FLY.with(|f| f.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }
 
-/// Whether the panel closed a moment ago (by the very click that is being handled).
+/// Whether the panel closed a moment ago because it lost the keyboard (by the very click that
+/// is being handled).
 pub fn just_closed() -> bool {
     CLOSED.with(|c| c.get()).map(|t| t.elapsed().as_millis() < 300).unwrap_or(false)
 }
@@ -92,7 +93,6 @@ pub fn close() {
         if !crate::update::checking() {
             super::stop_timer(super::Timer::Panel);
         }
-        CLOSED.with(|c| c.set(Some(Instant::now())));
         f.surface.close();
         unsafe {
             if let Some(app) = &f.before {
@@ -137,6 +137,8 @@ fn rerender() {
 enum Act {
     None,
     Close,
+    /// Closed because the keyboard went to another window.
+    Lost,
     Click(Item),
     /// New keys for the shortcut that was waiting.
     SetKey(config::Hotkey),
@@ -162,6 +164,12 @@ pub fn event(ev: Ev) {
     });
     match act {
         Some(Act::Close) => close(),
+        // (the keyboard went elsewhere, as it does when the menu bar icon is pressed: that
+        // press must not open it again; any other close leaves the icon free)
+        Some(Act::Lost) => {
+            close();
+            CLOSED.with(|c| c.set(Some(Instant::now())));
+        }
         Some(Act::Click(item)) => click(item),
         Some(Act::SetKey(h)) => set_key(h),
         Some(Act::CancelKey) => {
@@ -290,7 +298,7 @@ impl Flyout {
             Ev::Key(k) if k.code == 53 => Act::Close,
             // (Cmd+, opens Settings, as in any Mac app)
             Ev::Key(k) if k.cmd && k.plain == "," => Act::Click(Item::Settings),
-            Ev::ResignKey => Act::Close,
+            Ev::ResignKey => Act::Lost,
             _ => Act::None,
         }
     }

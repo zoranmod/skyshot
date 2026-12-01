@@ -993,7 +993,9 @@ fn tests(args: &[String]) {
             later(1.0, move || {
                 overlay::open(false);
                 overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
-                if what == "empty" {
+                if what == "reopen" {
+                    overlay::test_reading_after_close();
+                } else if what == "empty" {
                     overlay::test_nothing_read();
                     log(&format!("ocr test: nothing read; overlay open {}", overlay::is_open()));
                     log(&format!("ocr test: words read from another selection thrown away {}", overlay::test_stale_read()));

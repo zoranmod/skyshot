@@ -34,14 +34,15 @@ thread_local! {
     static ASKED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The general pasteboard; in a test (`SKYSHOT_PASTEBOARD=name`) a pasteboard of its own, so
-/// that the owner's clipboard is not touched.
+/// The general pasteboard; in a test a pasteboard of its own (`SKYSHOT_PASTEBOARD=name`, or
+/// "skyshot-test" when none is named), so that the owner's clipboard is never touched.
 pub fn pasteboard() -> Retained<AnyObject> {
     unsafe {
-        match super::test_env("SKYSHOT_PASTEBOARD").ok_or(()) {
-            Ok(name) => msg_send![class!(NSPasteboard), pasteboardWithName: &*NSString::from_str(&name)],
-            Err(_) => msg_send![class!(NSPasteboard), generalPasteboard],
+        if super::test_mode() {
+            let name = super::test_env("SKYSHOT_PASTEBOARD").unwrap_or_else(|| "skyshot-test".into());
+            return msg_send![class!(NSPasteboard), pasteboardWithName: &*NSString::from_str(&name)];
         }
+        msg_send![class!(NSPasteboard), generalPasteboard]
     }
 }
 

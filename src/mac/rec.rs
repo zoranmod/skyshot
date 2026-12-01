@@ -196,13 +196,19 @@ fn busy_path() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Skyshot/recording.lock")
 }
 
-/// The busy file, locked (None if it could not be).
-fn hold_busy() -> Option<std::fs::File> {
+/// The busy file, locked: by a recording before it starts, and by an installer before it asks
+/// the copy in Applications to quit, so that the two never meet. Err when another process
+/// holds it; Ok(None) when the file cannot be used at all (then nothing is guarded).
+pub fn claim_busy() -> Result<Option<std::fs::File>, ()> {
     let p = busy_path();
-    let _ = std::fs::create_dir_all(p.parent()?);
-    let f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(p).ok()?;
-    f.try_lock().ok()?;
-    Some(f)
+    let Some(dir) = p.parent() else { return Ok(None) };
+    let _ = std::fs::create_dir_all(dir);
+    let Ok(f) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(p) else { return Ok(None) };
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(()),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Whether some Skyshot (another copy) is recording right now.
@@ -295,6 +301,11 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         crate::notify("Skyshot", "That area is too small to record.");
         return;
     }
+    // (the lock first: an installer that holds it is about to replace this copy)
+    let Ok(busy) = claim_busy() else {
+        crate::notify("Skyshot is being updated", "Record again once the new version has started.");
+        return;
+    };
     let Some((display, own)) = shareable(&screen) else {
         crate::notify("Skyshot", "The recording could not be started.");
         return;
@@ -412,7 +423,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         return;
     };
     pill.hide_from_capture();
-    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, _busy: hold_busy() };
+    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, _busy: busy };
     rec.render();
     rec.pill.show(false);
     REC.with(|c| *c.borrow_mut() = Some(rec));

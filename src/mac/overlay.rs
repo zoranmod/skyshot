@@ -410,17 +410,20 @@ fn perform(act: Action) {
             super::log(&format!("ocr: reading {} x {} px", img.w, img.h));
             std::thread::spawn(move || {
                 let read = super::ocr::read(img);
+                // (looked at under the lock: a request made or a picture closed meanwhile wins)
+                let mut slot = READ.lock().unwrap_or_else(|e| e.into_inner());
                 if OCR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
-                    *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, sel, read));
+                    *slot = Some((gen, sel, read));
                 }
             });
-            if !READING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                super::later(0.05, ocr_wait);
-            }
+            READING.store(gen, std::sync::atomic::Ordering::SeqCst);
+            // (this request's own wait: it ends with its answer, or as soon as it is not the
+            // latest any more)
+            super::later(0.05, move || ocr_wait(gen));
             // (the very first reading on a Mac loads the recognition first: say so if it takes
             // more than a moment)
-            super::later(1.0, || {
-                if READING.load(std::sync::atomic::Ordering::SeqCst) {
+            super::later(1.0, move || {
+                if READING.load(std::sync::atomic::Ordering::SeqCst) == gen {
                     crate::notify("Reading the text…", "The first time takes a little longer.");
                 }
             });
@@ -491,7 +494,8 @@ fn perform(act: Action) {
 
 /// The text reading under way (see `Action::Ocr`), and what it found: the reading's number,
 /// the selection it was made of, and the words.
-static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (the number of the reading under way, 0 when none is)
+static READING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static READ: std::sync::Mutex<Option<(u64, Option<[i32; 4]>, super::ocr::Read)>> = std::sync::Mutex::new(None);
 /// The number of the latest reading asked for; closing the overlay moves it on, so nothing read
 /// before lands on the next picture.
@@ -504,24 +508,33 @@ fn selection() -> Option<[i32; 4]> {
 
 /// Waits on the main thread for the text reading; then copies the text and closes the overlay,
 /// or says that nothing was found (the overlay stays then).
-fn ocr_wait() {
-    if !is_open() {
-        // (the overlay went: whatever is still being read is thrown away when it comes)
-        READ.lock().unwrap_or_else(|e| e.into_inner()).take();
-        READING.store(false, std::sync::atomic::Ordering::SeqCst);
-        return;
-    }
-    let Some((gen, sel, read)) = READ.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        super::later(0.05, ocr_wait);
+fn ocr_wait(gen: u64) {
+    WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let taken = {
+        let mut slot = READ.lock().unwrap_or_else(|e| e.into_inner());
+        if OCR_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen || !is_open() {
+            // (the picture was closed, or a newer reading was asked for: this wait ends, and
+            // anything of this request is thrown away; a newer request has its own wait)
+            if slot.as_ref().map(|r| r.0 == gen).unwrap_or(false) {
+                slot.take();
+            }
+            None
+        } else if slot.as_ref().map(|r| r.0 == gen).unwrap_or(false) {
+            Some(slot.take())
+        } else {
+            Some(None)
+        }
+    };
+    let Some(answer) = taken else {
+        let _ = READING.compare_exchange(gen, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+        super::log("ocr: a reading no longer wanted: its wait ends");
         return;
     };
-    if gen != OCR_GEN.load(std::sync::atomic::Ordering::SeqCst) {
-        // (a newer reading was asked for: wait for that one)
-        super::log("ocr: an older reading came back: thrown away");
-        super::later(0.05, ocr_wait);
+    let Some((_, sel, read)) = answer else {
+        super::later(0.05, move || ocr_wait(gen));
         return;
-    }
-    READING.store(false, std::sync::atomic::Ordering::SeqCst);
+    };
+    let _ = READING.compare_exchange(gen, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     if sel != selection() {
         super::log("ocr: the selection changed while reading: thrown away");
         return;
@@ -731,12 +744,33 @@ pub fn test_text_drag() {
     perform(act);
 }
 
+/// How many times a reading's wait looked (for the tests: it must stop).
+static WAITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// For the tests: a reading asked for on one picture, that picture closed and another opened
+/// before its answer: its wait must end, not go on for ever.
+pub fn test_reading_after_close() {
+    let gen = OCR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    READING.store(gen, std::sync::atomic::Ordering::SeqCst);
+    super::later(0.05, move || ocr_wait(gen));
+    close();
+    open(false);
+    super::later(0.5, || {
+        let a = WAITS.load(std::sync::atomic::Ordering::SeqCst);
+        super::later(0.5, move || {
+            let b = WAITS.load(std::sync::atomic::Ordering::SeqCst);
+            super::log(&format!("ocr test: closed and opened again: waits {a} then {b}; still reading {}; open {}", READING.load(std::sync::atomic::Ordering::SeqCst) != 0, is_open()));
+            close();
+        });
+    });
+}
+
 /// For the tests: what an empty area gives (nothing read), while the overlay is open.
 pub fn test_nothing_read() {
     let gen = OCR_GEN.load(std::sync::atomic::Ordering::SeqCst);
     *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, selection(), super::ocr::Read::Nothing));
-    READING.store(true, std::sync::atomic::Ordering::SeqCst);
-    ocr_wait();
+    READING.store(gen, std::sync::atomic::Ordering::SeqCst);
+    ocr_wait(gen);
 }
 
 /// For the tests: words read from another selection than the one there now are thrown away
@@ -746,8 +780,8 @@ pub fn test_stale_read() -> bool {
     let other = selection().map(|[l, t, r, b]| [l + 1, t, r, b]);
     let word = crate::ui::words::Word { x: 0.0, y: 0.0, w: 10.0, h: 10.0, text: "stale".into() };
     *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, other, super::ocr::Read::Words(vec![word])));
-    READING.store(true, std::sync::atomic::Ordering::SeqCst);
-    ocr_wait();
+    READING.store(gen, std::sync::atomic::Ordering::SeqCst);
+    ocr_wait(gen);
     OV.with(|o| o.borrow().as_ref().map(|h| h.ov.words.is_none()).unwrap_or(false))
 }
 

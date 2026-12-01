@@ -305,16 +305,20 @@ impl Surface {
 
     /// Turns the window, in place, into one that takes the keyboard (`key`) or one that never
     /// does and that a click does not bring Skyshot forward with (`NONACTIVATING`).
-    pub fn set_kind(&self, key: bool) {
+    /// False when this macOS cannot be told (the window is left as it is): the caller makes
+    /// a new window of the other kind instead.
+    pub fn set_kind(&self, key: bool) -> bool {
+        if !unsafe { msg_send![&*self.win, respondsToSelector: objc2::sel!(_setPreventsActivation:)] } {
+            return false;
+        }
         self.win.ivars().key.set(key);
         unsafe {
             let _: () = msg_send![&*self.win, setStyleMask: if key { 0usize } else { NONACTIVATING }];
             // (AppKit reads the style only when the panel is made: the window server is told
             // the panel's new way too, where AppKit offers it)
-            if msg_send![&*self.win, respondsToSelector: objc2::sel!(_setPreventsActivation:)] {
-                let _: () = msg_send![&*self.win, _setPreventsActivation: !key];
-            }
+            let _: () = msg_send![&*self.win, _setPreventsActivation: !key];
         }
+        true
     }
 
     /// Puts the window on screen; with `key` it also takes the keyboard.

@@ -393,36 +393,57 @@ fn front_pid() -> i32 {
 /// sent (it would paste into the wrong place): the entry stays copied, and that is said.
 fn paste_keys(after: f64, expect: i32, id: (bool, String)) {
     super::later(after, move || unsafe {
-        if expect != 0 && front_pid() != expect {
+        if front_pid() != expect {
             super::log("history: the app in front changed: nothing pasted, only copied");
-            let shown = WIN.with(|c| {
-                let Ok(mut g) = c.try_borrow_mut() else { return false };
-                let Some(w) = g.as_mut() else { return false };
-                let Some(f) = w.flash.as_mut().filter(|f| f.0 == id) else { return false };
-                f.2 = Did::Copied;
-                w.render();
-                super::log("history: the row says Copied");
-                true
-            });
-            if !shown {
+            if !said(&id, Did::Copied) {
                 crate::notify("Copied: paste it with Cmd+V", "Another app came to the front, so nothing was pasted.");
             }
             return;
         }
         if super::test_mode() && super::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
             super::log("history: Cmd+V would be sent now (a test sends no keys)");
+            said(&id, Did::Pasted);
             return;
         }
-        // (V is key 9; the Command flag goes with both its press and its release)
-        for down in [true, false] {
-            let e = CGEventCreateKeyboardEvent(std::ptr::null(), 9, down);
-            if !e.is_null() {
-                CGEventSetFlags(e, 0x0010_0000);
-                CGEventPost(0, e);
-                CFRelease(e);
+        // (V is key 9; the Command flag goes with both its press and its release. Both are
+        // made before either is sent: never a press without its release.)
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), 9, true);
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), 9, false);
+        if down.is_null() || up.is_null() {
+            for e in [down, up] {
+                if !e.is_null() {
+                    CFRelease(e);
+                }
             }
+            if !said(&id, Did::Copied) {
+                crate::notify("Copied: paste it with Cmd+V", "The keys could not be sent, so nothing was pasted.");
+            }
+            return;
         }
+        for e in [down, up] {
+            CGEventSetFlags(e, 0x0010_0000);
+            CGEventPost(0, e);
+            CFRelease(e);
+        }
+        said(&id, Did::Pasted);
     });
+}
+
+/// The pinned window's row of that entry says what was done (false when there is no such
+/// window to say it).
+fn said(id: &(bool, String), did: Did) -> bool {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(w) = g.as_mut() else { return false };
+        if !w.view.pinned {
+            return false;
+        }
+        w.flash = Some((id.clone(), 0.0, did));
+        w.last = Instant::now();
+        w.render();
+        super::log(&format!("history: the row says {}", did.word()));
+        true
+    })
 }
 
 fn perform(act: Act) {
@@ -440,11 +461,17 @@ fn perform(act: Act) {
                     c.history_pos = Some([x.round() as i32, y.round() as i32]);
                 }
             });
+            let in_place = WIN.with(|c| c.borrow().as_ref().map(|w| w.surface.set_kind(!now)).unwrap_or(false));
+            if !in_place {
+                // (this macOS cannot turn a window into the other kind: a new one is made)
+                close(!now);
+                open_at(at);
+                return;
+            }
             WIN.with(|c| {
                 let Ok(mut g) = c.try_borrow_mut() else { return };
                 let Some(w) = g.as_mut() else { return };
                 w.view.pinned = now;
-                w.surface.set_kind(!now);
                 if now {
                     // (the keyboard goes back to the app that had it: pasting goes there)
                     w.inside = w.pointer_inside();
@@ -475,13 +502,9 @@ fn perform(act: Act) {
 /// Puts the entry on the pasteboard and, for a paste, sends Cmd+V to where the user was. The
 /// pinned window stays open and its row says what was done; the other kind closes.
 fn put_and(e: Entry, paste: bool) {
-    if !put(&e) {
-        crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "That could not be copied. Try again." });
-        return;
-    }
-    // (the keys go to the app that was in front: the one before this window took the
-    // keyboard, or, beside the pinned window that never takes it, the one in front now)
-    let keys = paste && can_send_keys();
+    // The keys go to the app that was in front at the click: the one before this window took
+    // the keyboard, or, beside the pinned window that never takes it, the one in front now.
+    // (taken before the clipboard work, which takes a while for a large picture)
     let expect = WIN.with(|c| {
         let g = c.borrow();
         let w = g.as_ref()?;
@@ -493,14 +516,23 @@ fn put_and(e: Entry, paste: bool) {
     });
     // (a test can ask for another app to seem in front by then: `SKYSHOT_HISTORY_OTHER_FRONT=1`)
     let expect = if super::test_env("SKYSHOT_HISTORY_OTHER_FRONT").is_some() { Some(-1) } else { expect };
+    let expect = expect.filter(|&p| p != 0 && p != std::process::id() as i32);
+    if !put(&e) {
+        crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "That could not be copied. Try again." });
+        return;
+    }
+    // (with no app known to paste into, nothing is sent: it is only copied, and that is said)
+    let keys = paste && expect.is_some() && can_send_keys();
     let pinned = WIN.with(|c| {
         let mut g = c.borrow_mut();
         let Some(w) = g.as_mut() else { return false };
         if w.view.pinned {
             w.reload();
-            // (the row says "Pasted" only when the keys will be sent)
-            w.flash = Some((e.id(), 0.0, if keys { Did::Pasted } else { Did::Copied }));
-            w.last = Instant::now();
+            // (the row says "Pasted" only once the keys were sent: see `paste_keys`)
+            if !keys {
+                w.flash = Some((e.id(), 0.0, Did::Copied));
+                w.last = Instant::now();
+            }
             w.render();
         }
         w.view.pinned
@@ -511,9 +543,12 @@ fn put_and(e: Entry, paste: bool) {
             crate::notify("Copied to the clipboard", "");
         }
     }
-    if keys {
+    if paste && !keys && expect.is_none() && !pinned {
+        crate::notify("Copied: paste it with Cmd+V", "Skyshot could not tell where to paste it.");
+    }
+    if let (true, Some(pid)) = (keys, expect) {
         // (unpinned, the app that had the keyboard needs a moment to have it back)
-        paste_keys(if pinned { 0.03 } else { 0.15 }, expect.unwrap_or(0), e.id());
+        paste_keys(if pinned { 0.03 } else { 0.15 }, pid, e.id());
     }
 }
 
@@ -636,7 +671,7 @@ pub fn test_drive(dir: std::path::PathBuf) {
             WIN.with(|c| {
                 if let Some(w) = c.borrow().as_ref() {
                     let chosen = w.view.entries.get(w.view.selected).map(|e| (e.text.clone(), e.pinned));
-                    super::log(&format!("history test: chosen now {chosen:?}; the row says {:?}", w.flash.as_ref().map(|f| f.2.word())));
+                    super::log(&format!("history test: chosen now {chosen:?}; the row says {:?}; under the still pointer now {:?}", w.flash.as_ref().map(|f| f.2.word()), w.view.hover));
                 }
             });
         }
