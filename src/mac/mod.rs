@@ -13,6 +13,7 @@ pub mod thumb;
 pub mod quick;
 pub mod scroll;
 pub mod ocr;
+pub mod pick;
 pub mod pin;
 pub mod secret;
 pub mod settings;
@@ -225,6 +226,12 @@ define_class!(
             clip::put_picture(ptr);
         }
 
+        #[unsafe(method(pinArrived:))]
+        fn pin_arrived(&self, ptr: &AnyObject) {
+            let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
+            pin::arrived(ptr);
+        }
+
         #[unsafe(method(devicesTick:))]
         fn devices_tick(&self, _t: Option<&AnyObject>) {
             devices::tick();
@@ -348,6 +355,11 @@ pub fn picture_arrived(ptr: usize) {
     on_main(sel!(pictureArrived:), ptr);
 }
 
+/// A picture came from another computer to be pinned here (said by a connection's thread).
+pub fn pin_arrived(ptr: usize) {
+    on_main(sel!(pinArrived:), ptr);
+}
+
 /// Joining a group is over (said by the thread that joined; `ptr` carries how it went).
 pub fn devices_joined(ptr: usize) {
     on_main(sel!(devicesJoined:), ptr);
@@ -438,6 +450,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Pinned(id) => pin::event(id, ev),
         Kind::Thumb => thumb::event(ev),
         Kind::Trim => trim::event(ev),
+        Kind::Pick => pick::event(ev),
     }
 }
 
@@ -1129,6 +1142,26 @@ fn tests(args: &[String]) {
                 overlay::test_drag_copy();
             });
             later(3.0, overlay::test_close);
+        }
+        // `SKYSHOT_PIN_SEND_TEST=file.png` (with `SKYSHOT_PIN_SEND_AT=seconds`, once joined to a
+        // test group): that picture pinned and pinned on the other computer too (pin.rs).
+        if test_env("SKYSHOT_PIN_SEND_TEST").is_some() {
+            let at = test_env("SKYSHOT_PIN_SEND_AT").and_then(|v| v.parse().ok()).unwrap_or(10.0);
+            later(at, || {
+                pin::test_send();
+                log(&format!("pin send test: pinned here {}; the note {:?}", pin::count(), toast::test_state()));
+                // (the list for several computers: Down, Down, Enter picks the second row)
+                pick::open("Pin on", &["Office PC".to_string(), "MacBook".to_string(), "Laptop".to_string()], |i| log(&format!("pin send test: the list picked row {i}")));
+                log(&format!("pin send test: the list {:?}", pick::test_state()));
+                pick::test_key(125);
+                pick::test_key(125);
+                log(&format!("pin send test: after Down, Down {:?}", pick::test_state()));
+                pick::test_key(36);
+                log(&format!("pin send test: after Enter, open {}", pick::is_open()));
+                pick::open("Pin on", &["Office PC".to_string()], |_| log("pin send test: picked after Esc (wrong)"));
+                pick::test_key(53);
+                log(&format!("pin send test: after Esc, open {}", pick::is_open()));
+            });
         }
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {

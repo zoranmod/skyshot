@@ -298,6 +298,8 @@ pub fn put(_ptr: usize) {
 pub fn start() {
     crate::sync::on_clip(arrived);
     crate::sync::on_picture(arrived_picture);
+    // (a picture another computer asks this one to pin: only while screenshots are shared)
+    crate::sync::on_pin(super::pin::arrived_elsewhere);
     crate::sync::take_pictures(config::get().share_pictures);
     crate::sync::take_text(config::get().share_clip);
     SEEN.with(|s| s.set(change_count(&pasteboard())));

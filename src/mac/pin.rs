@@ -44,6 +44,8 @@ struct Pin {
     /// large it was (points; pixels) when the button went down, and how far from that corner
     /// the pointer took hold of it (points).
     resize: Option<(pin::Corner, f64, f64, i32, i32, (f64, f64))>,
+    /// Another computer of the group can show it: the button that pins it there shows.
+    send: bool,
 }
 
 enum Act {
@@ -51,6 +53,8 @@ enum Act {
     Copy,
     Save,
     Close,
+    /// Pinned on another computer of the group too.
+    Send,
 }
 
 /// Where the pointer is (points); a test puts it somewhere of its own instead.
@@ -82,7 +86,7 @@ impl Pin {
         let (lw, lh) = (pw + 2 * m, ph + 2 * m);
         let k = self.k;
         self.surface.resize(self.x - m as f64 / k, self.y - m as f64 / k, lw as f64 / k, lh as f64 / k);
-        let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover };
+        let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
         let (bw, bh) = (self.surface.w, self.surface.h);
         pin::draw(&mut self.surface.buf, bw, bh, k as f32, pw, ph, &v);
         self.surface.invalidate(None);
@@ -101,7 +105,7 @@ impl Pin {
     fn item_at(&self, cx: i32, cy: i32) -> Option<Item> {
         let (pw, ph) = self.size();
         let (x, y) = ((cx - self.m()) as f32, (cy - self.m()) as f32);
-        pin::items(pw, ph, self.k as f32).into_iter().find(|(_, [bx, by, bw, bh])| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|(it, _)| it)
+        pin::items_with(pw, ph, self.k as f32, self.send).into_iter().find(|(_, [bx, by, bw, bh])| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|(it, _)| it)
     }
 
     /// The corner under a point of the window, where no button is.
@@ -152,12 +156,66 @@ pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
     let (w, h) = (img.w as f64 / k, img.h as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None };
+    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
     super::log(&format!("pin: a picture pinned at {x:.0}, {y:.0} ({} now)", count()));
     true
+}
+
+/// Sends the picture to be pinned on that computer (with the density it was taken at), and
+/// says how it went.
+fn send_to(img: Image, k: f64, (id, name): (String, String)) {
+    let sent = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|png| crate::sync::send_pin(&id, png)).unwrap_or(false);
+    if sent {
+        crate::notify(&format!("Pinned on {name}"), "");
+    } else {
+        crate::notify("Skyshot", "The picture could not be sent. Is that computer still connected?");
+    }
+}
+
+/// The pictures other computers of the group asked this one to pin, on their way to the main
+/// thread.
+static ARRIVED: std::sync::Mutex<Vec<(Vec<u8>, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// (a connection's thread) A picture to pin came: it is handed to the main thread.
+pub fn arrived_elsewhere(png: Vec<u8>, from: String) {
+    let first = ARRIVED.lock().map(|mut a| {
+        a.push((png, from));
+        a.len() == 1
+    });
+    if first.unwrap_or(false) {
+        super::pin_arrived(0);
+    }
+}
+
+/// (main thread) The pictures that came to be pinned: each at its own size (a pixel of it to a
+/// pixel of the screen) in the middle of the screen the pointer is on, with a note that says
+/// where it is from. Never into the clipboard nor the history.
+pub fn arrived(_ptr: usize) {
+    let came: Vec<(Vec<u8>, String)> = ARRIVED.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+    for (png, from) in came {
+        // (the switch may have been turned off while it was on its way)
+        if !config::get().share_pictures || !crate::sync::active() {
+            continue;
+        }
+        let Some(img) = output::decode_png(&png) else { continue };
+        let (mx, my) = capture::mouse();
+        let Some(screen) = capture::screen_at(mx, my) else { continue };
+        let k = screen.scale;
+        let (vx, vy, vw, vh) = screen.visible;
+        let (w, h) = (img.w as f64 / k, img.h as f64 / k);
+        let x = (vx + (vw - w) / 2.0).max(vx + 20.0);
+        let y = (vy + (vh - h) / 2.0).max(vy + 20.0);
+        let name = if from.is_empty() { "another computer".to_string() } else { from };
+        super::log(&format!("pin: a picture of {} x {} px came from {name} to be pinned", img.w, img.h));
+        if open(img, x, y, k) {
+            crate::notify(&format!("Pinned from {name}"), "");
+        } else {
+            crate::notify("Skyshot", &format!("A picture came from {name} to be pinned, but too many are pinned here already."));
+        }
+    }
 }
 
 fn close(id: u32) {
@@ -183,6 +241,23 @@ fn perform(id: u32, act: Act) {
     match act {
         Act::None => {}
         Act::Close => close(id),
+        Act::Send => {
+            let Some((img, k)) = copy() else { return };
+            let targets = crate::sync::pin_targets();
+            match targets.len() {
+                0 => crate::notify("No computer to pin on", "Another computer of your group has to be connected, with a Skyshot that knows this."),
+                1 => send_to(img, k, targets[0].clone()),
+                _ => {
+                    // (more than one: a short list at the pointer, to pick the computer from)
+                    let names: Vec<String> = targets.iter().map(|t| t.1.clone()).collect();
+                    super::pick::open("Pin on", &names, move |i| {
+                        if let Some(t) = targets.get(i) {
+                            send_to(img, k, t.clone());
+                        }
+                    });
+                }
+            }
+        }
         Act::Copy => {
             let Some((img, k)) = copy() else { return };
             if super::overlay::copy_out(img, k) {
@@ -254,6 +329,10 @@ pub fn event(id: u32, ev: Ev) {
                     return Act::None;
                 }
                 let over = p.on_picture(cx, cy);
+                // (the pointer came onto the picture: whether another computer can show it)
+                if over && !p.over {
+                    p.send = !crate::sync::pin_targets().is_empty();
+                }
                 let hover = if over { p.item_at(cx, cy) } else { None };
                 p.set_cursor(if over { p.corner_at(cx, cy) } else { None });
                 if over != p.over || hover != p.hover {
@@ -326,6 +405,7 @@ pub fn event(id: u32, ev: Ev) {
                     Some(Item::Copy) => Act::Copy,
                     Some(Item::Save) => Act::Save,
                     Some(Item::Close) => Act::Close,
+                    Some(Item::Send) => Act::Send,
                     None => Act::None,
                 }
             }
@@ -355,6 +435,26 @@ pub fn event(id: u32, ev: Ev) {
         }
     });
     perform(id, act);
+}
+
+/// For the tests (`SKYSHOT_PIN_SEND_TEST=file.png`): that picture pinned, the pointer as if on
+/// it (whether the button to pin it elsewhere shows), and its button pressed.
+pub fn test_send() {
+    let Some(img) = super::test_env("SKYSHOT_PIN_SEND_TEST").and_then(|p| std::fs::read(p).ok()).and_then(|d| output::decode_png(&d)) else { return };
+    let k = capture::screen_at(200.0, 200.0).map(|s| s.scale).unwrap_or(2.0);
+    open(img, 200.0, 200.0, k);
+    let Some(id) = PINS.with(|p| p.borrow().last().map(|p| p.id)) else { return };
+    let shows = PINS.with(|p| {
+        let mut p = p.borrow_mut();
+        let p = p.iter_mut().find(|p| p.id == id)?;
+        p.send = !crate::sync::pin_targets().is_empty();
+        p.over = true;
+        p.show();
+        let (pw, ph) = p.size();
+        Some((p.send, pin::items_with(pw, ph, p.k as f32, p.send).iter().any(|(it, _)| *it == Item::Send)))
+    });
+    super::log(&format!("pin send test: computers to pin on {:?}; the button shows {shows:?}", crate::sync::pin_targets().iter().map(|t| t.1.clone()).collect::<Vec<_>>()));
+    perform(id, Act::Send);
 }
 
 /// For the tests: `SKYSHOT_PIN_TEST=file.png` pins that picture at (200, 200) points, makes it
