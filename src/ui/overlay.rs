@@ -477,8 +477,10 @@ pub struct Overlay {
     /// before it passes a press of the left button on.
     pub cmd: bool,
     /// An area is being dragged to be copied at once (with the middle button, or with `cmd`
-    /// held): the selection as it was before, which a press that drags nothing puts back.
-    quick: Option<Option<R>>,
+    /// held): the selection as it was before, which a press that drags nothing puts back,
+    /// and whether the middle button began it. Until that button is let go, the other one
+    /// is not heard.
+    quick: Option<(Option<R>, bool)>,
     /// What the text being typed becomes: 0 plain text, 1 a callout (the point is its tail's
     /// tip), 2 text on a plate.
     pub text_kind: u8,
@@ -659,35 +661,52 @@ impl Overlay {
     /// nothing drawn on it and nothing open (a menu, the palette, words read, text being
     /// typed), and not on the toolbar: there the press does what it always does. False when
     /// it did not begin.
-    fn quick_begin(&mut self, x: i32, y: i32) -> bool {
+    fn quick_begin(&mut self, x: i32, y: i32, middle: bool) -> bool {
         let free = !self.text && !self.video && self.menu.is_none() && !self.palette && self.words.is_none() && self.typing.is_none();
         if !free || !self.marks.is_empty() || !matches!(self.drag, Drag::None) || self.bar_hit(x, y).1 {
             return false;
         }
-        self.quick = Some(self.sel);
+        // (what undo goes back to stays until an area is taken: a press that drags nothing
+        // changes nothing)
+        self.quick = Some((self.sel, middle));
         self.warned = None;
-        self.history.clear();
-        self.dying = None;
         self.selected = None;
         self.sel = Some(R { l: x, t: y, r: x, b: y });
         self.drag = Drag::New { ax: x, ay: y };
         true
     }
 
-    /// The button that began such an area was let go: an area that was dragged is copied
-    /// (`Action::Copy`). A press that dragged nothing takes the window under the pointer and
-    /// copies that, when nothing was selected before; with a selection, that stays as it was.
+    /// The button that began such an area was let go. An area that was dragged is copied
+    /// (`Action::Copy`), however thin: what was outlined is what is taken. Only a press that
+    /// stayed on its spot is a click: it takes the window under the pointer and copies that,
+    /// when nothing was selected before; with a selection, that stays as it was.
     fn quick_end(&mut self, before: Option<R>, x: i32, y: i32) -> Action {
         self.moved(x, y);
+        let near = self.px(3.0);
+        let click = match self.drag {
+            Drag::New { ax, ay } => (self.mouse.0 - ax).abs() <= near && (self.mouse.1 - ay).abs() <= near,
+            _ => true,
+        };
         self.drag = Drag::None;
-        let dragged = self.sel.map(|s| s.w() >= 3 && s.h() >= 3).unwrap_or(false);
-        let a = if dragged {
-            Action::Copy
-        } else {
-            self.sel = before.or_else(|| self.win_at(x, y));
-            if before.is_none() && self.sel.is_some() {
+        let area = self.sel.filter(|s| s.w() >= 1 && s.h() >= 1);
+        let a = match (click, area) {
+            (false, Some(_)) => {
+                // (a new area: what was done in the one before is not undone into this one)
+                self.history.clear();
+                self.dying = None;
                 Action::Copy
-            } else {
+            }
+            (true, _) if before.is_none() => {
+                self.sel = self.win_at(x, y);
+                if self.sel.is_some() {
+                    Action::Copy
+                } else {
+                    Action::None
+                }
+            }
+            // (a click on a capture with a selection, or a drag along one line: as it was)
+            _ => {
+                self.sel = before;
                 Action::None
             }
         };
@@ -697,25 +716,35 @@ impl Overlay {
 
     /// The middle button went down: an area dragged with it is copied at once.
     pub fn mbutton_down(&mut self, x: i32, y: i32) {
+        if self.quick.is_some() {
+            return;
+        }
         self.mouse = (x, y);
-        if self.quick_begin(x, y) {
+        if self.quick_begin(x, y, true) {
             self.refresh();
         }
     }
 
     /// The middle button was let go.
     pub fn mbutton_up(&mut self, x: i32, y: i32) -> Action {
-        self.mouse = (x, y);
-        match self.quick.take() {
-            Some(before) if matches!(self.drag, Drag::New { .. }) => self.quick_end(before, x, y),
+        match self.quick {
+            Some((before, true)) => {
+                self.quick = None;
+                self.mouse = (x, y);
+                self.quick_end(before, x, y)
+            }
             _ => Action::None,
         }
     }
 
     pub fn lbutton_down(&mut self, x: i32, y: i32) {
+        // (an area is being dragged with the middle button: this button is not heard)
+        if self.quick.is_some() {
+            return;
+        }
         self.mouse = (x, y);
         // (with Ctrl held, or Cmd on a Mac: the area dragged is copied at once)
-        if self.cmd && self.quick_begin(x, y) {
+        if self.cmd && self.quick_begin(x, y, false) {
             self.refresh();
             return;
         }
@@ -852,12 +881,17 @@ impl Overlay {
     }
 
     pub fn lbutton_up(&mut self, x: i32, y: i32) -> Action {
-        self.mouse = (x, y);
-        if let Some(before) = self.quick.take() {
-            if matches!(self.drag, Drag::New { .. }) {
+        match self.quick {
+            // (begun with the middle button: this one ends nothing)
+            Some((_, true)) => return Action::None,
+            Some((before, false)) => {
+                self.quick = None;
+                self.mouse = (x, y);
                 return self.quick_end(before, x, y);
             }
+            None => {}
         }
+        self.mouse = (x, y);
         self.moved(x, y);
         if let Some((px, py, moved, held)) = self.pick_from.take() {
             // The words between the two ends stay picked. A plain click picks the word under
@@ -1195,7 +1229,7 @@ impl Overlay {
         // (A drag of the slider says a size outright.)
         let own = self.selected.and_then(|i| self.marks.get(i)).and_then(|m| m.size(self.scale));
         let size = match own {
-            Some(own) if own > SIZE_MAX + 0.5 && !matches!(self.drag, Drag::Slider) && (v - before).abs() <= 1.5 => (own + (v - before)).max(1.0),
+            Some(own) if own > SIZE_MAX && !matches!(self.drag, Drag::Slider) && (v - before).abs() <= 1.5 => (own + (v - before)).max(1.0),
             _ => self.width,
         };
         self.width = size.clamp(1.0, SIZE_MAX);

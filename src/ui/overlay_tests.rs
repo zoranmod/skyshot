@@ -2856,3 +2856,79 @@ fn a_middle_button_let_go_with_nothing_begun_does_nothing() {
     assert!(o.lbutton_up(700, 500) == Action::None);
     assert!(o.sel == Some(R { l: 300, t: 200, r: 700, b: 500 }));
 }
+
+#[test]
+fn a_thin_area_dragged_to_be_copied_is_that_area_and_not_the_window() {
+    let win = R { l: 100, t: 100, r: 900, b: 700 };
+    for (a, b) in [((300, 300), (650, 302)), ((300, 300), (302, 650))] {
+        let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+        assert!(mdrag(&mut o, a, b) == Action::Copy);
+        assert!(o.sel == Some(R { l: a.0, t: a.1, r: b.0, b: b.1 }), "the window was taken for a drag to {b:?}");
+    }
+    // (a drag along one line outlines nothing: nothing is copied, and no window is taken)
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+    assert!(mdrag(&mut o, (300, 300), (650, 300)) == Action::None);
+    assert!(o.sel.is_none());
+}
+
+#[test]
+fn a_middle_click_leaves_undo_as_it_was() {
+    let mut o = ov();
+    o.tool = Tool::Hide;
+    drag(&mut o, (300, 250), (500, 400));
+    assert!(o.marks.len() == 1);
+    o.key_down(Key::Delete, false, false);
+    assert!(o.marks.is_empty() && o.can_undo());
+    o.mouse_move(600, 300);
+    o.mbutton_down(600, 300);
+    assert!(o.mbutton_up(600, 300) == Action::None);
+    assert!(o.sel == Some(SEL) && o.can_undo());
+    o.key_down(Key::Letter(b'Z'), true, false);
+    assert!(o.marks.len() == 1, "the deleted mark did not come back");
+}
+
+#[test]
+fn the_other_button_is_not_heard_while_an_area_is_dragged_to_be_copied() {
+    // (begun with Ctrl and the left button: a tap of the middle one ends nothing)
+    let mut o = overlay_at(1.0);
+    o.cmd = true;
+    o.lbutton_down(300, 200);
+    o.mouse_move(500, 350);
+    o.mbutton_down(500, 350);
+    assert!(o.mbutton_up(500, 350) == Action::None);
+    assert!(matches!(o.drag, Drag::New { .. }));
+    o.mouse_move(700, 500);
+    assert!(o.lbutton_up(700, 500) == Action::Copy);
+    assert!(o.sel == Some(R { l: 300, t: 200, r: 700, b: 500 }));
+    // (begun with the middle button: a tap of the left one ends nothing)
+    let mut o = overlay_at(1.0);
+    o.mbutton_down(300, 200);
+    o.mouse_move(500, 350);
+    o.lbutton_down(500, 350);
+    assert!(o.lbutton_up(500, 350) == Action::None);
+    assert!(matches!(o.drag, Drag::New { .. }));
+    o.mouse_move(700, 500);
+    assert!(o.mbutton_up(700, 500) == Action::Copy);
+    assert!(o.sel == Some(R { l: 300, t: 200, r: 700, b: 500 }));
+}
+
+#[test]
+fn a_step_up_never_makes_a_mark_just_beyond_the_slider_smaller() {
+    // (drawn at 200 %, now on a screen at 125 %: its size is a fraction above the largest)
+    let mut o = overlay_at(2.0);
+    select(&mut o, SEL);
+    o.tool = Tool::Hide;
+    o.vars[Tool::Hide.idx()] = 1;
+    o.set_size(19.0);
+    drag(&mut o, (300, 250), (700, 500));
+    let i = o.selected.expect("the mark drawn is selected");
+    o.set_scale(1.25);
+    let own = o.marks[i].size(o.scale).expect("a size");
+    assert!(own > SIZE_MAX && own < SIZE_MAX + 0.5, "the case is not the one meant: {own}");
+    o.wheel(true);
+    let after = o.marks[i].size(o.scale).unwrap();
+    assert!(after > own, "a step up took it from {own} to {after}");
+    o.wheel(false);
+    o.wheel(false);
+    assert!(o.marks[i].size(o.scale).unwrap() < own);
+}

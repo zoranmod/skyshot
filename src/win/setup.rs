@@ -103,6 +103,12 @@ fn stop_others(keep: u32) -> bool {
         // here on (see rec.rs), so that none can begin between the last look and the
         // replacing of the program. (Never closed: it goes when this process ends.)
         CreateMutexW(std::ptr::null(), 0, wide(super::rec::INSTALLING).as_ptr());
+        // A copy that is recording is asked nothing: being asked to close stops its recording
+        // (what was recorded would be kept, what comes next would not be). The page says that
+        // a recording is going on; the user stops it and installs again.
+        if super::rec::recording_somewhere() {
+            return false;
+        }
         let class = wide("SkyshotTray");
         let mut asked: Vec<HANDLE> = Vec::new();
         let mut w: HWND = std::ptr::null_mut();

@@ -353,7 +353,8 @@ pub fn set_pin(pic: bool, id: &str, on: bool) -> Option<Entry> {
     l[i].pinned = on;
     // (always later than the choice before it: a pin and an unpin within one second are
     // still told apart by the other computers)
-    l[i].pin_at = now().max(l[i].pin_at + 1);
+    // (later also than an unpinning heard from another computer whose clock runs ahead)
+    l[i].pin_at = now().max(l[i].pin_at.saturating_add(1)).max(unpinned_at(pic, id).saturating_add(1));
     let e = l[i].clone();
     if !on {
         note_unpinned(pic, id, e.pin_at);
@@ -368,8 +369,9 @@ pub fn set_pin(pic: bool, id: &str, on: bool) -> Option<Entry> {
 /// (An entry this history does not hold: an unpinning is remembered all the same, so that it
 /// is not taken as pinned from a third computer that has not heard yet.)
 pub fn apply_pin(pic: bool, id: &str, on: bool, at: u64) {
-    // (a moment ahead is let through: a pin and an unpin within one second are a second apart)
-    let at = at.min(now() + 2);
+    // (`at` is taken as it was said, also when the other computer's clock runs ahead of this
+    // one: cut down to this clock, a choice made here straight after it was given the same
+    // moment as the one it followed, and lost to it on the other computer)
     let mut l = list();
     match l.iter().position(|e| e.id() == (pic, id.to_string())) {
         // (the later choice; made in the same second, the unpin counts, on every computer)
@@ -404,7 +406,6 @@ pub fn merge_pinned_text(text: &str, at: u64, pin_at: u64, from: &str) -> bool {
         return false;
     }
     let id = text_id(text);
-    let pin_at = pin_at.min(now() + 2);
     if unpinned_at(false, &id) >= pin_at {
         return false;
     }
@@ -429,7 +430,6 @@ pub fn merge_pinned_image(img: &crate::output::Image, png: &[u8], at: u64, pin_a
         return false;
     }
     let name = id_of(png);
-    let pin_at = pin_at.min(now() + 2);
     if unpinned_at(true, &name) >= pin_at {
         return false;
     }
@@ -1136,6 +1136,34 @@ mod tests {
         assert!(b.pin_at > a.pin_at, "{} then {}", a.pin_at, b.pin_at);
         // (what the other computers are told is later than the pin, too)
         assert!(unpinned_at(false, &id) > a.pin_at);
+    }
+
+    #[test]
+    fn a_pin_after_an_unpin_from_a_computer_whose_clock_is_ahead_is_the_later_choice() {
+        let _one = one();
+        let text = "history test: pinned again after an unpin from a faster clock";
+        add(text, None);
+        let id = text_id(text);
+        set_pin(false, &id, true).expect("pinned");
+        // (the other computer's clock is three seconds ahead; it unpins)
+        let theirs = now() + 3;
+        apply_pin(false, &id, false, theirs);
+        assert!(!pinned(text));
+        assert_eq!(entries().iter().find(|e| e.text == text).unwrap().pin_at, theirs, "the moment it said was cut down");
+        // (pinned here again at once: later than what was heard, so that the other one takes it)
+        let again = set_pin(false, &id, true).expect("pinned again");
+        assert!(again.pin_at > theirs, "{} is not later than {theirs}", again.pin_at);
+        // (and the other computer's old unpin, told once more, does not undo it)
+        apply_pin(false, &id, false, theirs);
+        assert!(pinned(text));
+        // (the same when the entry had gone from this list before it was pinned again)
+        let text = "history test: unpinned elsewhere while not here";
+        let id = text_id(text);
+        apply_pin(false, &id, false, theirs + 5);
+        add(text, None);
+        let e = set_pin(false, &id, true).expect("pinned");
+        assert!(e.pin_at > theirs + 5);
+        set_pin(false, &id, false);
     }
 
     #[test]

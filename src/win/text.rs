@@ -51,8 +51,10 @@ fn make(scale: f32) -> Option<Tr> {
             let lives = made.is_some();
             let _ = tx.send(made);
             // (it stays for as long as its context is in use; with nothing made it ends)
-            while lives {
-                std::thread::park();
+            if lives {
+                loop {
+                    std::thread::park();
+                }
             }
         })
         .ok()?;

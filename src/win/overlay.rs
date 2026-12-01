@@ -761,7 +761,10 @@ impl Host {
                     let (x, y) = xy(lp);
                     self.ov.shift = wp & 0x4 != 0;
                     let a = self.ov.lbutton_up(x, y);
-                    ReleaseCapture();
+                    // (MK_MBUTTON: the middle button is still dragging an area of its own)
+                    if wp & 0x10 == 0 {
+                        ReleaseCapture();
+                    }
                     // The selection may now lie on a monitor with another scaling: the toolbar
                     // and the handles are sized for the monitor it is on. (A test renders at
                     // the system's scaling throughout.)
