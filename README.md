@@ -31,7 +31,7 @@
 ---
 
 Fast screenshots and screen recording for Windows 10 and 11 and for macOS, in one small program
-(under 2 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
+(about 2 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
 want, mark it up, and copy or save.
 
 Free and open source (GPL-3.0). No account, no upload: your pictures and recordings stay on your
@@ -87,7 +87,7 @@ Applications to the Bin.
 
 | | |
 |---|---|
-| **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. A magnifier beside the pointer shows the pixels around it, where it is and its colour (C copies the colour). Clicked the tray icon by mistake? Click the same spot again and the capture closes. |
+| **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. Drag with the middle mouse button, or with Ctrl held (Cmd on a Mac), and the area is copied the moment you let go. A magnifier beside the pointer shows the pixels around it, where it is and its colour (C copies the colour). Clicked the tray icon by mistake? Click the same spot again and the capture closes. |
 | **Mark it up** | Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur. A slider (or the mouse wheel) sets the size, a palette the colour. Anything already placed can be selected, moved, reshaped, recoloured or deleted, and it all travels with the frame when you move it. |
 | **Copy or save** | Ctrl+C copies, Ctrl+S saves a lossless PNG as `Screenshot 1.png`, `Screenshot 2.png`, ... in your folder. |
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |

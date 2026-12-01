@@ -2739,3 +2739,120 @@ fn below_the_sliders_largest_a_step_changes_the_size_strictly() {
         last = strength(&o);
     }
 }
+
+/// An area dragged with the middle button.
+fn mdrag(o: &mut Overlay, a: (i32, i32), b: (i32, i32)) -> Action {
+    o.mouse_move(a.0, a.1);
+    o.mbutton_down(a.0, a.1);
+    o.mouse_move((a.0 + b.0) / 2, (a.1 + b.1) / 2);
+    o.mouse_move(b.0, b.1);
+    o.mbutton_up(b.0, b.1)
+}
+
+#[test]
+fn an_area_dragged_with_the_middle_button_is_copied_at_once() {
+    let mut o = overlay_at(1.0);
+    assert!(mdrag(&mut o, (300, 200), (700, 500)) == Action::Copy);
+    assert!(o.sel == Some(R { l: 300, t: 200, r: 700, b: 500 }));
+    assert!(matches!(o.drag, Drag::None));
+    // (dragged backwards: the same area)
+    let mut o = overlay_at(1.0);
+    assert!(mdrag(&mut o, (700, 500), (300, 200)) == Action::Copy);
+    assert!(o.sel == Some(R { l: 300, t: 200, r: 700, b: 500 }));
+}
+
+#[test]
+fn an_area_dragged_with_ctrl_held_is_copied_at_once() {
+    let mut o = overlay_at(1.0);
+    o.cmd = true;
+    assert!(drag(&mut o, (300, 200), (700, 500)) == Action::Copy);
+    assert!(o.sel == Some(R { l: 300, t: 200, r: 700, b: 500 }));
+    // (without it the area is only selected)
+    let mut o = overlay_at(1.0);
+    assert!(drag(&mut o, (300, 200), (700, 500)) == Action::None);
+}
+
+#[test]
+fn a_quick_area_replaces_a_selection_with_nothing_drawn_on_it() {
+    // (also begun inside the selection, where the left button would move it)
+    let mut o = ov();
+    assert!(mdrag(&mut o, (400, 300), (600, 450)) == Action::Copy);
+    assert!(o.sel == Some(R { l: 400, t: 300, r: 600, b: 450 }));
+}
+
+#[test]
+fn a_quick_area_never_throws_marks_away() {
+    let mut o = ov();
+    o.tool = Tool::Arrow;
+    drag(&mut o, (300, 250), (500, 400));
+    assert!(o.marks.len() == 1);
+    assert!(mdrag(&mut o, (20, 20), (150, 120)) == Action::None);
+    assert!(o.sel == Some(SEL) && o.marks.len() == 1);
+    // (with Ctrl held the left button does what it always does: here it draws)
+    o.cmd = true;
+    assert!(drag(&mut o, (600, 250), (800, 400)) == Action::None);
+    assert!(o.sel == Some(SEL) && o.marks.len() == 2);
+}
+
+#[test]
+fn a_middle_press_that_drags_nothing_keeps_the_selection() {
+    let mut o = ov();
+    o.mouse_move(50, 50);
+    o.mbutton_down(50, 50);
+    assert!(o.mbutton_up(50, 50) == Action::None);
+    assert!(o.sel == Some(SEL));
+    assert!(matches!(o.drag, Drag::None));
+}
+
+#[test]
+fn a_middle_press_on_a_window_copies_that_window() {
+    let win = R { l: 100, t: 100, r: 900, b: 700 };
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+    o.mouse_move(400, 300);
+    o.mbutton_down(400, 300);
+    assert!(o.mbutton_up(400, 300) == Action::Copy);
+    assert!(o.sel == Some(win));
+    // (beside every window: nothing is selected and nothing copied)
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+    o.mouse_move(1200, 900);
+    o.mbutton_down(1200, 900);
+    assert!(o.mbutton_up(1200, 900) == Action::None);
+    assert!(o.sel.is_none());
+}
+
+#[test]
+fn a_quick_area_is_not_begun_on_the_toolbar_a_menu_or_text() {
+    // (on the toolbar)
+    let mut o = ov();
+    let bar = o.layout().unwrap().rect;
+    let (bx, by) = ((bar.l + bar.r) / 2, (bar.t + bar.b) / 2);
+    o.mbutton_down(bx, by);
+    assert!(o.mbutton_up(bx, by) == Action::None);
+    assert!(o.sel == Some(SEL));
+    // (with the menu open)
+    let mut o = ov();
+    o.rbutton_up(400, 300);
+    assert!(mdrag(&mut o, (20, 20), (150, 120)) == Action::None);
+    assert!(o.sel == Some(SEL));
+    // (an overlay opened to copy text, and one opened to record)
+    let mut o = overlay_at(1.0);
+    o.text = true;
+    assert!(mdrag(&mut o, (300, 200), (700, 500)) == Action::None);
+    assert!(o.sel.is_none());
+    let mut o = Overlay::new(shot(), 1.0, true, None, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+    assert!(mdrag(&mut o, (300, 200), (700, 500)) == Action::None);
+    assert!(o.sel.is_none());
+}
+
+#[test]
+fn a_middle_button_let_go_with_nothing_begun_does_nothing() {
+    // (the left button is dragging a new area: the middle one neither begins nor ends it)
+    let mut o = overlay_at(1.0);
+    o.lbutton_down(300, 200);
+    o.mouse_move(500, 400);
+    o.mbutton_down(500, 400);
+    assert!(o.mbutton_up(500, 400) == Action::None);
+    assert!(matches!(o.drag, Drag::New { .. }));
+    assert!(o.lbutton_up(700, 500) == Action::None);
+    assert!(o.sel == Some(R { l: 300, t: 200, r: 700, b: 500 }));
+}

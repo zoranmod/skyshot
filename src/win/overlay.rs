@@ -729,8 +729,27 @@ impl Host {
                     let (x, y) = xy(lp);
                     SetCapture(self.hwnd);
                     self.ov.shift = wp & 0x4 != 0;
+                    // (MK_CONTROL: an area dragged with Ctrl held is copied at once)
+                    self.ov.cmd = wp & 0x8 != 0;
                     self.ov.lbutton_down(x, y);
                     (Some(0), Action::None)
+                }
+                // The middle button: the area dragged with it is copied at once.
+                WM_MBUTTONDOWN => {
+                    let (x, y) = xy(lp);
+                    SetCapture(self.hwnd);
+                    self.ov.shift = wp & 0x4 != 0;
+                    self.ov.mbutton_down(x, y);
+                    (Some(0), Action::None)
+                }
+                WM_MBUTTONUP => {
+                    let (x, y) = xy(lp);
+                    let a = self.ov.mbutton_up(x, y);
+                    // (MK_LBUTTON: the left button is still dragging something of its own)
+                    if wp & 0x1 == 0 {
+                        ReleaseCapture();
+                    }
+                    (Some(0), a)
                 }
                 WM_MOUSEMOVE => {
                     let (x, y) = xy(lp);

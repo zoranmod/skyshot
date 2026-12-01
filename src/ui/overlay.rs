@@ -472,6 +472,13 @@ pub struct Overlay {
     /// Shift is held: a drag keeps straight (an arrow to every 45 degrees, a box square).
     /// Each system's window sets this before it passes the mouse on.
     pub shift: bool,
+    /// Ctrl is held (Cmd on a Mac): an area dragged with it is copied as soon as the button is
+    /// let go, as one dragged with the middle button is. Each system's window sets this
+    /// before it passes a press of the left button on.
+    pub cmd: bool,
+    /// An area is being dragged to be copied at once (with the middle button, or with `cmd`
+    /// held): the selection as it was before, which a press that drags nothing puts back.
+    quick: Option<Option<R>>,
     /// What the text being typed becomes: 0 plain text, 1 a callout (the point is its tail's
     /// tip), 2 text on a plate.
     pub text_kind: u8,
@@ -643,11 +650,75 @@ impl Overlay {
             bar_from: None,
             animate: false,
             inval: None,
+            cmd: false,
+            quick: None,
+        }
+    }
+
+    /// Begins an area that is copied as soon as the button is let go. Only on a capture with
+    /// nothing drawn on it and nothing open (a menu, the palette, words read, text being
+    /// typed), and not on the toolbar: there the press does what it always does. False when
+    /// it did not begin.
+    fn quick_begin(&mut self, x: i32, y: i32) -> bool {
+        let free = !self.text && !self.video && self.menu.is_none() && !self.palette && self.words.is_none() && self.typing.is_none();
+        if !free || !self.marks.is_empty() || !matches!(self.drag, Drag::None) || self.bar_hit(x, y).1 {
+            return false;
+        }
+        self.quick = Some(self.sel);
+        self.warned = None;
+        self.history.clear();
+        self.dying = None;
+        self.selected = None;
+        self.sel = Some(R { l: x, t: y, r: x, b: y });
+        self.drag = Drag::New { ax: x, ay: y };
+        true
+    }
+
+    /// The button that began such an area was let go: an area that was dragged is copied
+    /// (`Action::Copy`). A press that dragged nothing takes the window under the pointer and
+    /// copies that, when nothing was selected before; with a selection, that stays as it was.
+    fn quick_end(&mut self, before: Option<R>, x: i32, y: i32) -> Action {
+        self.moved(x, y);
+        self.drag = Drag::None;
+        let dragged = self.sel.map(|s| s.w() >= 3 && s.h() >= 3).unwrap_or(false);
+        let a = if dragged {
+            Action::Copy
+        } else {
+            self.sel = before.or_else(|| self.win_at(x, y));
+            if before.is_none() && self.sel.is_some() {
+                Action::Copy
+            } else {
+                Action::None
+            }
+        };
+        self.refresh();
+        a
+    }
+
+    /// The middle button went down: an area dragged with it is copied at once.
+    pub fn mbutton_down(&mut self, x: i32, y: i32) {
+        self.mouse = (x, y);
+        if self.quick_begin(x, y) {
+            self.refresh();
+        }
+    }
+
+    /// The middle button was let go.
+    pub fn mbutton_up(&mut self, x: i32, y: i32) -> Action {
+        self.mouse = (x, y);
+        match self.quick.take() {
+            Some(before) if matches!(self.drag, Drag::New { .. }) => self.quick_end(before, x, y),
+            _ => Action::None,
         }
     }
 
     pub fn lbutton_down(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        // (with Ctrl held, or Cmd on a Mac: the area dragged is copied at once)
+        if self.cmd && self.quick_begin(x, y) {
+            self.refresh();
+            return;
+        }
         // What the click asks for happens when the button is let go. Closing on the
         // press let the release fall through to whatever lay underneath: over the
         // tray icon that opened the overlay again.
@@ -782,6 +853,11 @@ impl Overlay {
 
     pub fn lbutton_up(&mut self, x: i32, y: i32) -> Action {
         self.mouse = (x, y);
+        if let Some(before) = self.quick.take() {
+            if matches!(self.drag, Drag::New { .. }) {
+                return self.quick_end(before, x, y);
+            }
+        }
         self.moved(x, y);
         if let Some((px, py, moved, held)) = self.pick_from.take() {
             // The words between the two ends stay picked. A plain click picks the word under
