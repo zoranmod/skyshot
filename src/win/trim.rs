@@ -1,0 +1,431 @@
+//! The window that trims a recording (how it is drawn and driven: ui/trim.rs). One at a time,
+//! in the middle of the screen the mouse is on. The film's pictures are read on a thread of
+//! their own (the latest one asked for is the one that counts), and so is the writing of the
+//! trimmed film; the window stays live meanwhile.
+
+use crate::glass::{self, Layer};
+use crate::output::Image;
+use crate::trim::{self, Clip};
+use crate::ui::trim::{self as ui, Item, State, View, M, W};
+use crate::{capture, wide};
+use std::cell::RefCell;
+use std::mem::{size_of, zeroed};
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Once;
+use tiny_skia::Pixmap;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// A picture of the film has been read: lparam is a boxed (moment, picture).
+const WM_FRAME: u32 = WM_APP + 41;
+/// The trimmed film has been written (wparam 1) or could not be (0): lparam is its boxed path.
+const WM_SAVED: u32 = WM_APP + 42;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+struct Trim {
+    hwnd: HWND,
+    layer: Layer,
+    bd: Option<Pixmap>,
+    s: f32,
+    pos: (i32, i32),
+    view: View,
+    path: PathBuf,
+    /// The film's picture at the moment `shown`, as the window shows it.
+    pic: Option<Pixmap>,
+    shown: Option<u64>,
+    /// To the thread that reads the pictures: the moment wanted.
+    want: Sender<u64>,
+    /// The window is being moved by its title: where the pointer holds it.
+    moving: Option<(i32, i32)>,
+    tracking: bool,
+}
+
+thread_local! {
+    static TRIM: RefCell<Option<Trim>> = const { RefCell::new(None) };
+}
+
+impl Trim {
+    fn render(&mut self) {
+        let (lw, lh) = (self.layer.w, self.layer.h);
+        ui::draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), self.pic.as_ref());
+        self.layer.present(self.hwnd, self.pos.0, self.pos.1, 255);
+    }
+
+    /// A point of the window in the design units of ui/trim.rs.
+    fn units(&self, mx: i32, my: i32) -> (f32, f32) {
+        (mx as f32 / self.s - M, my as f32 / self.s - M)
+    }
+
+    /// Asks for the picture at the moment the window now shows.
+    fn ask(&mut self) {
+        let ms = self.view.shown_ms();
+        if self.shown != Some(ms) {
+            let _ = self.want.send(ms);
+        }
+    }
+}
+
+fn read_clip(path: &Path) -> Option<Clip> {
+    if trim::is_gif(path) {
+        trim::gif_clip(path)
+    } else {
+        // (Media Foundation is used on a thread of its own, not on the one with the windows)
+        let p = path.to_path_buf();
+        std::thread::spawn(move || super::film::clip(&p)).join().ok().flatten()
+    }
+}
+
+fn read_frame(path: &Path, ms: u64) -> Option<Image> {
+    if trim::is_gif(path) {
+        trim::gif_frame(path, ms)
+    } else {
+        super::film::frame(path, ms)
+    }
+}
+
+fn write_cut(from: &Path, to: &Path, start: u64, end: u64) -> bool {
+    if trim::is_gif(from) {
+        trim::gif_cut(from, to, start, end)
+    } else {
+        super::film::cut(from, to, start, end)
+    }
+}
+
+pub fn is_open() -> bool {
+    TRIM.with(|t| t.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Opens the window for a recording. False when the file cannot be read as a film.
+pub fn open(path: &Path) -> bool {
+    close();
+    let Some(clip) = read_clip(path) else { return false };
+    unsafe {
+        let mut at: POINT = zeroed();
+        GetCursorPos(&mut at);
+        let s = crate::scale_at(at.x, at.y);
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let view = View::new(&name, clip);
+        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((view.height() + 2.0 * M) * s).round() as i32);
+        let (pw, ph, m) = ((W * s).round() as i32, (view.height() * s).round() as i32, (M * s).round() as i32);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let wa = mi.rcWork;
+        let (px, py) = ((wa.left + wa.right - pw) / 2, ((wa.top + wa.bottom - ph) / 2).max(wa.top));
+        let (x, y) = (px - m, py - m);
+        let bd = capture::capture_rect(px, py, pw, ph, false).and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
+
+        let hinst = GetModuleHandleW(null_mut());
+        let class = wide("SkyshotTrim");
+        static REG: Once = Once::new();
+        REG.call_once(|| {
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+            RegisterClassW(&wc);
+        });
+        let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Trim recording").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
+        if hwnd.is_null() {
+            return false;
+        }
+        let Some(layer) = Layer::new(ww, wh) else {
+            DestroyWindow(hwnd);
+            return false;
+        };
+        // The thread that reads pictures: of the moments asked for while it was reading, only
+        // the latest is read next. It ends when the window (the sender) is gone.
+        let (want, wanted) = channel::<u64>();
+        let (film, to) = (path.to_path_buf(), hwnd as isize);
+        std::thread::spawn(move || {
+            while let Ok(mut ms) = wanted.recv() {
+                while let Ok(later) = wanted.try_recv() {
+                    ms = later;
+                }
+                if let Some(img) = read_frame(&film, ms) {
+                    let b = Box::into_raw(Box::new((ms, img)));
+                    if PostMessageW(to as HWND, WM_FRAME, 0, b as LPARAM) == 0 {
+                        drop(Box::from_raw(b));
+                    }
+                }
+            }
+        });
+        let mut t = Trim { hwnd, layer, bd, s, pos: (x, y), view, path: path.to_path_buf(), pic: None, shown: None, want, moving: None, tracking: false };
+        t.render();
+        t.ask();
+        TRIM.with(|c| *c.borrow_mut() = Some(t));
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        true
+    }
+}
+
+pub fn close() {
+    if let Some(t) = TRIM.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        unsafe {
+            DestroyWindow(t.hwnd);
+        }
+    }
+}
+
+/// What a click or a key asks for; done after the window's state is let go.
+enum Act {
+    Close,
+    Save,
+}
+
+fn perform(act: Act) {
+    match act {
+        Act::Close => close(),
+        Act::Save => {
+            let job = TRIM.with(|c| {
+                let mut g = c.borrow_mut();
+                let t = g.as_mut()?;
+                if t.view.state == State::Saving {
+                    return None;
+                }
+                // (nothing is cut away: there is nothing to write)
+                if !t.view.changed() {
+                    return Some(None);
+                }
+                t.view.state = State::Saving;
+                t.view.hover = None;
+                t.render();
+                Some(Some((t.path.clone(), t.view.start_ms, t.view.end_ms, t.hwnd as isize)))
+            });
+            match job {
+                Some(None) => close(),
+                Some(Some((from, start, end, to))) => {
+                    std::thread::spawn(move || unsafe {
+                        let out = trim::out_path(&from);
+                        let ok = write_cut(&from, &out, start, end);
+                        let b = Box::into_raw(Box::new(out));
+                        if PostMessageW(to as HWND, WM_SAVED, ok as usize, b as LPARAM) == 0 {
+                            drop(Box::from_raw(b));
+                        }
+                    });
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+fn point(lp: LPARAM) -> (i32, i32) {
+    ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_FRAME => {
+            let (ms, img) = *Box::from_raw(lp as *mut (u64, Image));
+            TRIM.with(|c| {
+                if let Some(t) = c.borrow_mut().as_mut().filter(|t| t.hwnd == hwnd) {
+                    // (a picture of a moment the handle has left since is still nearer than
+                    // the one shown; the one asked for last follows it)
+                    t.pic = ui::small(&t.view, &img, t.s);
+                    t.shown = Some(ms);
+                    t.render();
+                }
+            });
+            return 0;
+        }
+        WM_SAVED => {
+            let out = *Box::from_raw(lp as *mut PathBuf);
+            let ours = TRIM.with(|c| c.borrow().as_ref().map(|t| t.hwnd == hwnd).unwrap_or(false));
+            if wp == 1 {
+                if ours {
+                    close();
+                }
+                super::toast::show("Trimmed recording saved", &out.to_string_lossy());
+            } else if ours {
+                TRIM.with(|c| {
+                    if let Some(t) = c.borrow_mut().as_mut() {
+                        t.view.state = State::Failed;
+                        t.render();
+                    }
+                });
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            let (mx, my) = point(lp);
+            TRIM.with(|c| {
+                let mut g = c.borrow_mut();
+                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
+                if !t.tracking {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    TrackMouseEvent(&mut tme);
+                    t.tracking = true;
+                }
+                if let Some((dx, dy)) = t.moving {
+                    let mut at: POINT = zeroed();
+                    GetCursorPos(&mut at);
+                    t.pos = (at.x - dx, at.y - dy);
+                    t.layer.present(hwnd, t.pos.0, t.pos.1, 255);
+                    return;
+                }
+                let (x, y) = t.units(mx, my);
+                if t.view.drag.is_some() {
+                    if t.view.dragged(x) {
+                        t.render();
+                        t.ask();
+                    }
+                    return;
+                }
+                let h = t.view.item_at(x, y);
+                if h != t.view.hover {
+                    t.view.hover = h;
+                    t.render();
+                }
+            });
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            TRIM.with(|c| {
+                if let Some(t) = c.borrow_mut().as_mut().filter(|t| t.hwnd == hwnd) {
+                    t.tracking = false;
+                    if t.view.hover.take().is_some() {
+                        t.render();
+                    }
+                }
+            });
+            return 0;
+        }
+        WM_LBUTTONDOWN => {
+            let (mx, my) = point(lp);
+            TRIM.with(|c| {
+                let mut g = c.borrow_mut();
+                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
+                let (x, y) = t.units(mx, my);
+                match t.view.item_at(x, y) {
+                    Some(item @ (Item::Start | Item::End | Item::Track)) => {
+                        if t.view.press(item, x) {
+                            SetCapture(hwnd);
+                            t.render();
+                            t.ask();
+                        }
+                    }
+                    Some(_) => {}
+                    None if t.view.on_title(x, y) => {
+                        let mut at: POINT = zeroed();
+                        GetCursorPos(&mut at);
+                        t.moving = Some((at.x - t.pos.0, at.y - t.pos.1));
+                        SetCapture(hwnd);
+                    }
+                    None => {}
+                }
+            });
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let (mx, my) = point(lp);
+            let act = TRIM.with(|c| {
+                let mut g = c.borrow_mut();
+                let t = g.as_mut().filter(|t| t.hwnd == hwnd)?;
+                if t.moving.take().is_some() || t.view.drag.take().is_some() {
+                    ReleaseCapture();
+                    t.render();
+                    return None;
+                }
+                let (x, y) = t.units(mx, my);
+                match t.view.item_at(x, y) {
+                    Some(Item::Save) => Some(Act::Save),
+                    Some(Item::Cancel | Item::Close) if t.view.state != State::Saving => Some(Act::Close),
+                    _ => None,
+                }
+            });
+            if let Some(a) = act {
+                perform(a);
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            TRIM.with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    if let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) {
+                        t.moving = None;
+                        if t.view.drag.take().is_some() {
+                            t.render();
+                        }
+                    }
+                }
+            });
+            return 0;
+        }
+        WM_KEYDOWN => {
+            let act = TRIM.with(|c| {
+                let mut g = c.borrow_mut();
+                let t = g.as_mut().filter(|t| t.hwnd == hwnd)?;
+                match wp as u16 {
+                    VK_ESCAPE if t.view.state != State::Saving => Some(Act::Close),
+                    VK_RETURN => Some(Act::Save),
+                    VK_LEFT | VK_RIGHT => {
+                        if t.view.step(wp as u16 == VK_RIGHT) {
+                            t.render();
+                            t.ask();
+                        }
+                        None
+                    }
+                    // (Tab: the other handle is the one the arrow keys move)
+                    VK_TAB => {
+                        t.view.active = if t.view.active == Item::End { Item::Start } else { Item::End };
+                        t.render();
+                        t.ask();
+                        None
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(a) = act {
+                perform(a);
+            }
+            return 0;
+        }
+        WM_CLOSE => {
+            let saving = TRIM.with(|c| c.borrow().as_ref().map(|t| t.view.state == State::Saving).unwrap_or(false));
+            if !saving {
+                close();
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// Renders the window for a film to a PNG without showing it (`skyshot --selftest-trim film
+/// out.png`): the handles a little in from both ends, the picture at the first of them.
+pub fn selftest(film: &str, out: &str) {
+    let path = Path::new(film);
+    let Some(clip) = read_clip(path) else { return };
+    let s = crate::selftest_scale();
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut view = View::new(&name, clip);
+    let len = view.clip.len_ms;
+    view.set(Item::End, len * 3 / 4);
+    view.set(Item::Start, len / 4);
+    match std::env::var("SKYSHOT_TRIM_STATE").ok().as_deref() {
+        Some("saving") => view.state = State::Saving,
+        Some("failed") => view.state = State::Failed,
+        Some("whole") => {
+            view.set(Item::Start, 0);
+            view.set(Item::End, len);
+            view.active = Item::Start;
+        }
+        _ => {}
+    }
+    let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((view.height() + 2.0 * M) * s).round() as i32);
+    let Some(mut layer) = Layer::new(lw, lh) else { return };
+    let pic = read_frame(path, view.shown_ms()).and_then(|img| ui::small(&view, &img, s));
+    ui::draw(layer.bytes(), lw, lh, s, &view, None, pic.as_ref());
+    let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
+    crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
+}

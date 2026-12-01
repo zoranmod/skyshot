@@ -96,6 +96,7 @@ Applications to the Bin.
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |
 | **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
 | **Record video** | Ctrl+Print Screen, then drag: recording starts at once. MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. |
+| **Trim a recording** | The note "Recording saved" has a **Trim** button: drag two handles over the part to keep and save it as a new file beside the recording. Nothing is encoded again, so the picture stays exactly as it was recorded; the recording itself stays too. MP4 (to the second) and GIF (to the frame). |
 | **Save as PDF** | Ctrl+P saves the screenshot as a one-page PDF. |
 | **Copy text** | Ctrl+Shift+Print Screen (Option+Shift+T on a Mac), or Ctrl+T on a selection: drag over an area and the text in it is read; a thin line marks each word read. Drag over the words you want (or take them all), then Copy or Enter. It is read on your computer; nothing is sent. |
 | **Pin a screenshot** | Ctrl+F on a selection: it stays above the other windows where it was taken, with its marks. Drag it to move it, drag a corner or turn the wheel to make it larger or smaller, double-click or middle-click to close it; its buttons copy and save it. |

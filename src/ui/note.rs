@@ -28,6 +28,7 @@ pub fn fit(t: &str, max: i32, s: f32) -> String {
 
 /// The detail line cut to fit, and the note's width in design units: as wide as its text,
 /// within reason.
+#[allow(dead_code)]
 pub fn measure(title: &str, detail: &str, s: f32) -> (String, f32) {
     measure_with(title, detail, None, s)
 }
@@ -83,6 +84,7 @@ pub fn alpha_at(e: u128, hold: u128) -> Option<u8> {
 /// Draws the note into a premultiplied BGRA buffer of lw x lh pixels; the note itself is
 /// pw x ph pixels with room for its shadow around it. `good` gives it the green tick (a file
 /// was saved, something was copied); otherwise it is a blue "i".
+#[allow(dead_code)]
 pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, title: &str, detail: &str, bd: Option<&Pixmap>, pw: i32, ph: i32, good: bool) {
     render_with(buf, lw, lh, s, title, detail, bd, pw, ph, good, None)
 }

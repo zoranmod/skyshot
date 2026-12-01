@@ -1,0 +1,208 @@
+//! Reading and cutting an MP4 with Media Foundation, for trimming a recording (trim.rs): how
+//! long it is and where its key frames are, its picture at a moment, and a part of it written
+//! into a new file with its frames as they are (nothing is decoded and encoded again). Every
+//! function here is called on a thread of its own, never on the one that owns the windows.
+
+use crate::output::Image;
+use crate::trim::Clip;
+use std::path::Path;
+use windows::core::{Result, GUID, HSTRING, PROPVARIANT};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const END: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
+/// Media Foundation counts time in units of 100 nanoseconds.
+const MS: i64 = 10_000;
+
+/// Runs `f` with Media Foundation started on this thread.
+fn with_mf<T>(f: impl FnOnce() -> Result<T>) -> Option<T> {
+    unsafe {
+        // (a thread that already has COM in another mode keeps it; then it is not let go here)
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+            Ok(()) => {
+                let r = f();
+                let _ = MFShutdown();
+                r.ok()
+            }
+            Err(_) => None,
+        };
+        if com {
+            CoUninitialize();
+        }
+        r
+    }
+}
+
+/// A reader of the film's picture track: its samples as they are in the file, or (`decode`)
+/// as pictures.
+unsafe fn reader(path: &Path, decode: bool) -> Result<IMFSourceReader> {
+    let url = HSTRING::from(path.as_os_str());
+    let r = if decode {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or_else(windows::core::Error::from_win32)?;
+        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+        MFCreateSourceReaderFromURL(&url, &attrs)?
+    } else {
+        MFCreateSourceReaderFromURL(&url, None::<&IMFAttributes>)?
+    };
+    r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+    r.SetStreamSelection(VIDEO, true)?;
+    Ok(r)
+}
+
+/// The next sample of the picture track and its time; None at the end.
+unsafe fn next(r: &IMFSourceReader) -> Result<Option<(i64, IMFSample)>> {
+    loop {
+        let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+        r.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+        if let Some(s) = sample {
+            return Ok(Some((ts, s)));
+        }
+        if flags & END != 0 {
+            return Ok(None);
+        }
+        // (a sample that is none without the end: a gap in the stream; the next is asked for)
+    }
+}
+
+unsafe fn seek(r: &IMFSourceReader, at: i64) -> Result<()> {
+    r.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(at.max(0)))
+}
+
+/// The film's length and size, and where its key frames are. None when it cannot be read.
+pub fn clip(path: &Path) -> Option<Clip> {
+    with_mf(|| unsafe {
+        let r = reader(path, false)?;
+        let size = r.GetNativeMediaType(VIDEO, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (mut base, mut end, mut keys) = (None, 0i64, Vec::new());
+        while let Some((ts, s)) = next(&r)? {
+            let base = *base.get_or_insert(ts);
+            if s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0 {
+                keys.push(((ts - base) / MS).max(0) as u64);
+            }
+            end = end.max(ts - base + s.GetSampleDuration().unwrap_or(0).max(0));
+        }
+        if keys.is_empty() || end <= 0 {
+            return Err(windows::core::Error::from_win32());
+        }
+        keys.dedup();
+        Ok(Clip { len_ms: (end / MS) as u64, w: (size >> 32) as u32, h: size as u32, keys })
+    })
+}
+
+/// The film's picture at `ms` from its beginning.
+pub fn frame(path: &Path, ms: u64) -> Option<Image> {
+    with_mf(|| unsafe {
+        // (where the film's first sample stands in its own time)
+        let base = match next(&reader(path, false)?)? {
+            Some((ts, _)) => ts,
+            None => return Err(windows::core::Error::from_win32()),
+        };
+        let r = reader(path, true)?;
+        let want = MFCreateMediaType()?;
+        want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        r.SetCurrentMediaType(VIDEO, None, &want)?;
+        let got = r.GetCurrentMediaType(VIDEO)?;
+        let size = got.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (w, h) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
+        // (the rows' order and length: a stride below nothing means the bottom row first)
+        let stride = got.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or((w * 4) as i32);
+        let target = base + ms as i64 * MS;
+        seek(&r, target)?;
+        // The last picture that begins at or before the moment (the reader starts at the key
+        // frame before it and the pictures up to it are read through).
+        let mut shown: Option<IMFSample> = None;
+        while let Some((ts, s)) = next(&r)? {
+            if ts > target && shown.is_some() {
+                break;
+            }
+            shown = Some(s);
+            if ts >= target {
+                break;
+            }
+        }
+        let sample = shown.ok_or_else(windows::core::Error::from_win32)?;
+        let buf = sample.ConvertToContiguousBuffer()?;
+        let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+        buf.Lock(&mut p, None, Some(&mut len))?;
+        let row = stride.unsigned_abs() as usize;
+        let ok = !p.is_null() && w > 0 && h > 0 && row >= w * 4 && len as usize >= row * h;
+        let mut px = vec![0u8; w * h * 4];
+        if ok {
+            let src = std::slice::from_raw_parts(p, len as usize);
+            for y in 0..h {
+                let from = if stride < 0 { h - 1 - y } else { y } * row;
+                px[y * w * 4..(y + 1) * w * 4].copy_from_slice(&src[from..from + w * 4]);
+            }
+            for a in px.iter_mut().skip(3).step_by(4) {
+                *a = 255;
+            }
+        }
+        let _ = buf.Unlock();
+        if !ok {
+            return Err(windows::core::Error::from_win32());
+        }
+        Ok(Image { w: w as u32, h: h as u32, px })
+    })
+}
+
+/// Writes the part of the film from `start_ms` to `end_ms` (both where `clip` said a cut may
+/// fall) into a new file, its frames as they are. False when it could not be done; then no
+/// file is left. A file that already has the name is somebody's and is left alone.
+pub fn cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
+    // (the name is taken first, by making the file: only then is it written over)
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(to).is_err() {
+        return false;
+    }
+    let done = with_mf(|| unsafe {
+        let r = reader(from, false)?;
+        let native = r.GetNativeMediaType(VIDEO, 0)?;
+        let base = match next(&r)? {
+            Some((ts, _)) => ts,
+            None => return Err(windows::core::Error::from_win32()),
+        };
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or_else(windows::core::Error::from_win32)?;
+        attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        let writer = MFCreateSinkWriterFromURL(&HSTRING::from(to.as_os_str()), None, &attrs)?;
+        let stream = writer.AddStream(&native)?;
+        // (the same kind going in as coming out: the writer passes the frames on untouched)
+        writer.SetInputMediaType(stream, &native, None)?;
+        writer.BeginWriting()?;
+        seek(&r, base + start_ms as i64 * MS)?;
+        let (mut first, mut kept) = (None, 0u32);
+        while let Some((ts, s)) = next(&r)? {
+            let at = ((ts - base) / MS).max(0) as u64;
+            if at < start_ms {
+                continue;
+            }
+            if at >= end_ms {
+                break;
+            }
+            // (the film begins with a key frame, or it cannot be shown)
+            if kept == 0 && s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 0 {
+                continue;
+            }
+            let first = *first.get_or_insert(ts);
+            s.SetSampleTime(ts - first)?;
+            writer.WriteSample(stream, &s)?;
+            kept += 1;
+        }
+        if kept == 0 {
+            return Err(windows::core::Error::from_win32());
+        }
+        writer.Finalize()
+    })
+    .is_some();
+    // (and it must read back as a film: a file that does not is not handed over)
+    let good = done && clip(to).map(|c| c.len_ms > 0).unwrap_or(false);
+    if !good {
+        let _ = std::fs::remove_file(to);
+    }
+    good
+}

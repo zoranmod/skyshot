@@ -227,6 +227,22 @@ pub fn stop() {
     });
 }
 
+/// For the tests: records the top left 480 x 320 of the screen for `ms` milliseconds into
+/// `path` (a GIF when it ends in .gif), with no window and no note.
+pub fn selftest_record(path: &std::path::Path, ms: u64) {
+    let (stop, paused) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+    let s2 = stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        s2.store(true, Ordering::SeqCst);
+    });
+    if crate::trim::is_gif(path) {
+        let _ = gif_rec::record(0, 0, 480, 320, path, &stop, &paused);
+    } else {
+        let _ = mf::record(0, 0, 480, 320, path, &stop, &paused);
+    }
+}
+
 /// The recording thread is done: tidy up and say where the file is.
 pub fn finished(ok: bool) {
     finish(ok, false)
@@ -268,7 +284,7 @@ fn finish(ok: bool, quiet: bool) {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
-                crate::notify("Recording saved", &path.to_string_lossy())
+                super::toast::show_trim("Recording saved", &path)
             }
             None => crate::notify("Recording discarded", ""),
         }
@@ -504,9 +520,18 @@ mod mf {
         let out = video_type(&MFVideoFormat_H264, w, h)?;
         let bitrate = ((w as f64 * h as f64 * FPS as f64 * 0.18) as u32).clamp(1_500_000, 40_000_000);
         out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+        // (a key frame every second: a recording can be trimmed there without being encoded
+        // again, see trim.rs)
+        out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, FPS)?;
         let stream = writer.AddStream(&out)?;
         let inp = video_type(&MFVideoFormat_RGB32, w, h)?;
-        writer.SetInputMediaType(stream, &inp, None)?;
+        // (told to the encoder itself too: not every encoder reads it from the kind of film)
+        let mut enc: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut enc, 2)?;
+        let enc = enc.unwrap();
+        enc.SetUINT32(&CODECAPI_AVEncMPVGOPSize, FPS)?;
+        enc.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
+        writer.SetInputMediaType(stream, &inp, &enc)?;
         writer.BeginWriting()?;
 
         // A bottom-up bitmap: the row order Media Foundation expects for RGB32.
