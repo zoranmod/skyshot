@@ -318,7 +318,7 @@ struct SendObj(Retained<AnyObject>);
 unsafe impl Send for SendObj {}
 
 /// A captured picture as BGRA pixels in sRGB.
-fn to_bgra(held: Owned) -> Option<(i32, i32, Vec<u8>)> {
+pub fn to_bgra(held: Owned) -> Option<(i32, i32, Vec<u8>)> {
     let image = held.0;
     unsafe {
         let (pw, ph) = (CGImageGetWidth(image), CGImageGetHeight(image));

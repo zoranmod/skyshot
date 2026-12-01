@@ -28,6 +28,8 @@ pub enum Kind {
     Pinned(u32),
     /// The thumbnail of a capture, in a corner of the screen.
     Thumb,
+    /// The window that trims a recording.
+    Trim,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.

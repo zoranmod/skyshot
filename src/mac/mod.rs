@@ -22,6 +22,7 @@ pub mod setup;
 pub mod surface;
 pub mod text;
 pub mod toast;
+pub mod trim;
 pub mod update;
 
 use crate::{config, draw, icon, output};
@@ -102,6 +103,8 @@ pub enum Timer {
     HistoryFrame,
     /// The thumbnail's fade.
     Thumb,
+    /// The trim window: a picture read, a film written.
+    Trim,
 }
 
 define_class!(
@@ -125,6 +128,11 @@ define_class!(
         #[unsafe(method(thumbTick:))]
         fn thumb_tick(&self, _t: Option<&AnyObject>) {
             thumb::tick();
+        }
+
+        #[unsafe(method(trimTick:))]
+        fn trim_tick(&self, _t: Option<&AnyObject>) {
+            trim::tick();
         }
 
         #[unsafe(method(recTick:))]
@@ -427,6 +435,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Welcome => welcome::event(ev),
         Kind::Pinned(id) => pin::event(id, ev),
         Kind::Thumb => thumb::event(ev),
+        Kind::Trim => trim::event(ev),
     }
 }
 
@@ -461,6 +470,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::OverlayFrame => sel!(overlayFrame:),
         Timer::HistoryFrame => sel!(historyFrame:),
         Timer::Thumb => sel!(thumbTick:),
+        Timer::Trim => sel!(trimTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -1156,6 +1166,48 @@ fn tests(args: &[String]) {
                     }
                     log(&format!("quick corner test: the thumbnail was showing {}; pixels that differ between the two pictures: {differ} of {n}, within {bounds:?}", thumb::is_open()));
                 });
+            });
+        }
+        // `SKYSHOT_TRIM_TEST=mp4|gif` (with `SKYSHOT_TRIM_SHOT=file.png`): a few seconds of the
+        // middle of the screen recorded; the Trim button of "Recording saved" clicked; the
+        // handles put on the second stop and the one before the end; Enter; the trimmed film
+        // read again. The log says each step.
+        if let Some(kind) = test_env("SKYSHOT_TRIM_TEST") {
+            let gif = kind == "gif";
+            later(1.0, move || {
+                let Some(s) = capture::screens().first().cloned() else { return };
+                rec::start(s.x + s.w / 2.0 - 200.0, s.y + s.h / 2.0 - 150.0, 400.0, 300.0, s.scale, gif);
+                log(&format!("trim test: recording {}", rec::active()));
+            });
+            later(5.5, rec::stop);
+            later(8.0, || {
+                log(&format!("trim test: the note {:?}", toast::test_state()));
+                toast::test_click(true);
+                log(&format!("trim test: the window open {}; {:?}", trim::is_open(), trim::test_state().map(|(c, a, b, says, pic, st)| (c.len_ms, c.w, c.h, c.keys, a, b, says, pic, st))));
+            });
+            later(9.0, || {
+                let Some((clip, ..)) = trim::test_state() else { return };
+                let stops = clip.stops();
+                if stops.len() >= 4 {
+                    trim::test_set(stops[1], stops[stops.len() - 2]);
+                } else {
+                    log(&format!("trim test: only {} stops", stops.len()));
+                }
+            });
+            later(10.0, || {
+                log(&format!("trim test: set {:?}", trim::test_state().map(|(_, a, b, says, pic, _)| (a, b, says, pic))));
+                if let Some(p) = test_env("SKYSHOT_TRIM_SHOT") {
+                    trim::test_save(std::path::Path::new(&p));
+                }
+                trim::test_key(36);
+            });
+            later(14.0, || {
+                let note = toast::test_state();
+                log(&format!("trim test: after Enter: window open {}; the note {note:?}", trim::is_open()));
+                if let Some((_, path, _)) = note {
+                    let p = std::path::PathBuf::from(&path);
+                    log(&format!("trim test: the trimmed film {:?}", trim::test_clip(&p).map(|c| (c.len_ms, c.w, c.h, c.keys.len()))));
+                }
             });
         }
         // `SKYSHOT_THUMB_HIDDEN=1`: the place of the thumbnail taken without it, then with it
