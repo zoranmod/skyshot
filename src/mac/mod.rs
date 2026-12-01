@@ -251,6 +251,9 @@ thread_local! {
     /// Whether the system's question about seeing the screen was already put in this run.
     static ASKED: Cell<bool> = const { Cell::new(false) };
     static LOCK: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
+    /// Whether the panel was open when a button went down on the menu bar icon (the panel may
+    /// be gone by the time the click is let go: that click is to close it, not to open it again).
+    static OPEN_AT_PRESS: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// The target's address, for the threads that report back to the main one.
@@ -624,6 +627,18 @@ fn status_clicked() {
         })
         .unwrap_or(false)
     };
+    icon_clicked(right);
+}
+
+/// A button went down on the menu bar icon: whether the panel is open then is kept, for the
+/// click's end (`icon_clicked`).
+fn icon_pressed() {
+    OPEN_AT_PRESS.with(|o| o.set(Some(flyout::is_open())));
+}
+
+/// The click on the icon, once it is let go (the right button opens or closes the panel).
+fn icon_clicked(right: bool) {
+    let open_at_press = OPEN_AT_PRESS.with(|o| o.take()).unwrap_or(false);
     if !right {
         flyout::close();
         // (a moment for the icon's highlight to leave the screen before it is captured; the
@@ -632,7 +647,8 @@ fn status_clicked() {
         later(0.08, move || overlay::open_from_icon(at));
         return;
     }
-    if flyout::is_open() {
+    // (open when the button went down: this click closes it, however long it was held)
+    if flyout::is_open() || open_at_press {
         flyout::close();
         return;
     }
@@ -640,6 +656,37 @@ fn status_clicked() {
         return;
     }
     open_panel();
+}
+
+/// Watches the buttons going down in Skyshot's own windows: one on the menu bar icon notes
+/// whether the panel was open (`icon_pressed`). The event goes on unchanged.
+fn watch_icon_presses() {
+    // (left and right button down)
+    let mask: u64 = (1 << 1) | (1 << 3);
+    let block = block2::RcBlock::new(|e: *mut AnyObject| -> *mut AnyObject {
+        if let Some(ev) = unsafe { e.as_ref() } {
+            let win: Option<Retained<AnyObject>> = unsafe { msg_send![ev, window] };
+            let icon_win = STATUS.with(|s| {
+                let s = s.borrow();
+                let item = s.as_ref()?;
+                unsafe {
+                    let button: Option<Retained<AnyObject>> = msg_send![&**item, button];
+                    msg_send![&*button?, window]
+                }
+            });
+            if let (Some(a), Some(b)) = (win, icon_win) {
+                if Retained::as_ptr(&a) == Retained::as_ptr(&b) {
+                    icon_pressed();
+                }
+            }
+        }
+        e
+    });
+    unsafe {
+        let m: Option<Retained<AnyObject>> = msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: mask, handler: &*block];
+        // (kept for the life of the program)
+        std::mem::forget(m);
+    }
 }
 
 /// Opens the panel under the menu bar icon.
@@ -687,6 +734,7 @@ fn add_status_item() {
         }
         STATUS.with(|s| *s.borrow_mut() = Some(item));
     }
+    watch_icon_presses();
 }
 
 pub fn quit() {
@@ -986,6 +1034,32 @@ fn tests(args: &[String]) {
                 });
                 later(4.0, || log(&format!("loupe test: C asked to copy the colour: {}; overlay open {}", overlay::test_copy_colour(), overlay::is_open())));
             }
+        }
+        // `SKYSHOT_ICON_PANEL_TEST=1`: right clicks on the menu bar icon, as its handlers get
+        // them: one while the panel is open closes it, even when the panel went before the
+        // button was let go and the click was held long; the next opens it again.
+        if test_env("SKYSHOT_ICON_PANEL_TEST").is_some() {
+            later(1.0, || {
+                open_panel();
+                log(&format!("icon panel test: opened {}", flyout::is_open()));
+                icon_pressed();
+                // (the panel loses the keyboard as the button goes down, and goes)
+                flyout::close();
+            });
+            later(1.6, || {
+                icon_clicked(true);
+                log(&format!("icon panel test: a long right click while it was open: open now {}", flyout::is_open()));
+            });
+            later(2.2, || {
+                icon_pressed();
+                icon_clicked(true);
+                log(&format!("icon panel test: the next right click: open now {}", flyout::is_open()));
+            });
+            later(2.8, || {
+                icon_pressed();
+                icon_clicked(true);
+                log(&format!("icon panel test: and one more: open now {}", flyout::is_open()));
+            });
         }
         // `SKYSHOT_PANEL_TEST=folder`: the panel opened and its motion watched (flyout.rs).
         if let Some(dir) = test_env("SKYSHOT_PANEL_TEST") {
