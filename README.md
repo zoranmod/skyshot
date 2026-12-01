@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="https://zoranmod.github.io/skyshot/"><b>Website and a 48-second video</b></a>
+  <a href="https://zoranmod.github.io/skyshot/"><b>Website and a 52-second video</b></a>
 </p>
 
 ---

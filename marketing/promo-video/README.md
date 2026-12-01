@@ -1,114 +1,69 @@
-# Skyshot promo video
+# Skyshot 1.11.0 promo
 
-Two silent picture masters for the Skyshot website. The same fictional chart of Lowwater Sound appears on the desktop, in the marked capture, in clipboard history, and on the receiving Mac. The map, text, thumbnails, desktop, windows and pointer are all painted on canvas. `draw(t)` takes seconds and snaps to the nearest output frame.
+The feather, the Lowwater Sound atlas and all the windows are painted by `draw(t)` on a local HTML canvas. Frame zero is the first displayed frame. The selected feature edit runs 52 seconds in landscape and 36 seconds in portrait.
 
-| File | Purpose |
-| --- | --- |
-| `timeline.mjs` | Scene and cue timing for both edits, easing functions and a frame lookup |
-| `draw.mjs` | All artwork, native UI redraws, camera positions and pointer choreography |
-| `index.html` | Local player with play, pause, seek and an aspect-ratio selector |
-| `render.mjs` | Loopback HTTP server, headless Chromium over a DevTools pipe, frame export and FFmpeg encoding |
-| `check.mjs` | Verifies both required masters, their silent streams, MP4 box order, codec, frame count, frame rate, dimensions, duration, file size and full decode |
-| `timeline.test.mjs` | Checks the musical grid, every cut, each picture/sound cue and seeking at the endpoints |
-| `out/` | Ignored folder for the masters, scene control PNGs and contact sheets |
+## Watching the edit
 
-## Scenes
+Open `out/skyshot-16x9.mp4` or `out/skyshot-9x16.mp4` for the picture with music. The matching `-silent.mp4` files are the picture masters. The JPG contact sheets give one frame per scene, with the frame number printed under it. The PNGs in `out/frames-wide` and `out/frames-tall` include the scene openings, holds, exits and the action on each cue.
 
-| Scene | 16:9 | 9:16 | Picture |
-| --- | --- | --- | --- |
-| hook | 0–6 s | 0–4 s | Print Screen dims the illustrated survey desk. Dashed guides track the pointer until the drag sets the capture area. |
-| markup | 6–13 s | 4–9 s | The glass toolbar arrives under the selection. An arrow, rectangle, numbered step and blur precede Copy and the confirmation note. |
-| scroll | 13–19 s | 9–13 s | A chart, tide levels and a depth profile scroll through the foreground window. The matching sections join into a single tall image alongside it. |
-| record | 19–25 s | 13–17 s | An area is selected. A sounding moves while the recording clock runs. Stop produces `Recording 1.mp4`. |
-| pdf-history | 25–31 s | 17–21 s | The PDF toolbar action saves the marked image as a single page. Clipboard history opens with text and image entries. A click copies an earlier image. |
-| devices | 31–38 s | 21–26 s | A PC displays a six-digit code and a Mac enters it. Copied text travels first. On Windows, Skyshot selects the chart and copies the marked screenshot with Ctrl+C. The same screenshot lands in Field notes on the Mac. |
-| polish | 38–43 s | 26–29 s | The slim tray panel opens Settings. Capture changes to General, then Dark gives way to Light and OLED. |
-| end | 43–48 s | 29–32 s | The original feather, product name, supported platforms, open-source line and repository address. |
+| Scene | Landscape | Portrait | Picture |
+|---|---|---|---|
+| Drag and copy | 0–5 s | 0–4 s | PrtSc brings up the guides. A Ctrl-drag copies the chart on release, and the corner thumbnail appears. The first copy lands at 2.0 s wide and 1.5 s tall. |
+| Quick captures | 5–11 s | 4–8 s | A new tide reading appears. Alt+Shift+PrtSc copies that same region with its updated pixels. Alt+PrtSc copies the front window, including its title and frame. |
+| Pin and resize | 11–17 s | 8–12 s | Hover the corner thumbnail, click to pin, then drag the top-left corner while the bottom-right corner stays anchored. A different document comes forward beneath it. |
+| Markup | 17–29 s | 12–20 s | Trace the route with a bent arrow, circle the bank, highlight a line, place a callout and step, pixelate text, spotlight the route and magnify a sounding. A context menu glides into view. |
+| Clipboard history | 29–35 s | 20–24 s | The tray opens on Clipboard history. The first row’s own pin turns blue and the row says “Pinned”. |
+| Scrolling capture | 35–40 s | 24–27 s | The chart, tide levels and depth profile join into one continuous field guide. |
+| Devices | 40–47 s | 27–32 s | Pair a Windows PC and a Mac using a six-digit code. Paste text, then copy a marked screenshot in Skyshot on Windows and paste the same image on the Mac. |
+| End | 47–52 s | 32–36 s | Feather, project name, supported platforms and repository. |
 
-The overlay follows the tool groups, five swatches, slider, outline and eight handles in `src/ui/overlay.rs`. The panels use the design units and labels in `panel.rs`, `settings.rs`, `history.rs`, `devices.rs`, `note.rs` and `recpill.rs`. The two feather paths and the three gradient stops come from `src/icon.rs`. The fictional chart and all other artwork live in this folder. It can be copied into `marketing/promo-video/` as a unit.
+## Rebuild on Windows 11
 
-## Make it
-
-Render on Windows 11 with the system Segoe UI Variable and Cascadia Mono fonts, Node 22+, a Chromium browser, FFmpeg with libx264 and FFprobe. The scripts use Node built-ins. Run the following commands from this folder.
+Use Node 22 or newer, local Segoe UI Variable and Cascadia Mono fonts, Chromium or Edge, FFmpeg with libx264 and FFprobe. The player and renderer use Node built-ins and their own files. Set `PROMO_CHROMIUM`, `PROMO_FFMPEG` or `PROMO_FFPROBE` to absolute executable paths to override discovery. Run in this folder.
 
 ```powershell
 node --test timeline.test.mjs
-node render.mjs --preview
-# Stop the player server with Ctrl+C before running the commands below.
 node render.mjs --frames
 node render.mjs
 node check.mjs
+node music.mjs --mix
+node proof/delivery.mjs
 ```
 
-`--frames` writes lossless PNGs from the opening, middle and close of all eight scenes and from shortly after each cue. It also seeks away and back and compares PNG bytes. For a specific shot, run `node render.mjs --frames --wide --at=305,545`. Either render mode accepts `--wide` or `--tall`. The two masters are `out/skyshot-16x9-silent.mp4` and `out/skyshot-9x16-silent.mp4`.
+`node render.mjs --preview` prints the local player URL. The aspect-ratio selector and seek bar work in the player. To redraw individual controls use, for example, `node render.mjs --frames --wide --at=60,825,1350,1380`. The master render uses a headless DevTools pipe, rejects unexpected requests, and encodes progressive H.264, 30 fps, 4:2:0, BT.709 with faststart. The check fully decodes each silent file, checks the single video stream, resolution, duration and frame count, and enforces the 15,000,000-byte ceiling.
 
-The renderer looks for a locally cached Chromium headless shell or installed Edge, and for the WinGet Gyan FFmpeg build. Set `PROMO_CHROMIUM`, `PROMO_FFMPEG` and, if necessary, `PROMO_FFPROBE` to override the executable paths. The checker also accepts FFmpeg and FFprobe on PATH. Use the same Chromium, Windows fonts and FFmpeg versions for byte-identical re-encodes.
+## Score and frame numbers
 
-The local server serves only `index.html`, `draw.mjs` and `timeline.mjs`. The renderer fails on unexpected page requests, blocked resources or script errors. On a host that isolates loopback connections, `--offline` feeds the same three responses to Chromium over DevTools. The managed Windows host selects this transport automatically.
+At 120 BPM, a beat is 15 frames and a four-beat bar is 60 frames. The selected edits are 26 and 18 bars. `timeline.mjs` exports `BPM`, `FPS`, `BEAT`, `BAR`, `EVENTS`, `cuts` and `eventFrames(cut)`. `cuts.wide.starts` and `cuts.tall.starts` give absolute scene-cut frames. `CUES.csv` lists all 34 picture and sound events in order, with both absolute frame numbers. The Devices screenshot copy/paste land at **1350/1380 wide** and **915/945 tall** in this edit.
 
-## Verified picture masters
+The original `music.mjs` is included byte for byte from v1.11.0. Its instruments already cover the new shutter, click, press, brush, switch, pair and confirmation events. It derives the score sections and effects from the revised timeline. `--mix` copies the H.264 picture and adds stereo AAC. `proof/delivery.mjs` fully decodes each mix and compares the encoded video payload with its silent master.
 
-| File | Frames | Bytes | SHA-256 |
-| --- | ---: | ---: | --- |
-| `skyshot-16x9-silent.mp4` | 1,440 | 6,042,054 | `1effccb7ed1cd8e7c7cd49fd667a4274db4ad787f728b7c54e1564f78efc1b76` |
-| `skyshot-9x16-silent.mp4` | 960 | 4,884,178 | `c24bc5cc064b29b893ef61886c35d81c2e2abfb8a06257cbf39648550617bff2` |
+To produce the 48 s / 32 s alternative from `PLAN.md`, set `SELECTED_EDIT` in `timeline.mjs` to `compact` and rerun the rebuild commands. The tests validate both presets. Use fresh output folders for new control sets if you want the exact file count for another edit.
 
-Both silent masters passed the full FFmpeg decode and file checks on Windows. The 110 control PNGs cover every scene and passed the seek test. The contact sheets in `out/` show decoded frames from these masters. The Devices copy and paste cues remain at frames 1080 and 1110 in landscape, and 735 and 765 in portrait.
+## Poster proposals
 
-## Sound handoff
+| Site destination | Master frame | Time | What is visible |
+|---|---:|---:|---|
+| site/assets/video-wide.webp | 825 | 27.50 s | The magnifier has settled over the annotated chart. The tool families, callout and feather are visible. |
+| site/assets/video-tall.webp | 60 | 2.00 s | The first drag has finished. The corner thumbnail shows the copy, below the large “Drag. Copied.” headline. |
 
-Both cuts use **120 BPM**, **30 fps**, **15 frames per beat** and **60 frames per 4/4 bar**. The landscape edit is 24 bars and the portrait edit is 16 bars. Some scene boundaries fall on half bars. Frame zero is the first displayed image. The second number in each timing column is elapsed seconds from the start of that master.
+The proposals are in `posters/` at native resolution. Both come from their encoded masters.
 
-Import `cuts`, `FPS`, `BPM`, `BEAT`, `BAR` and `eventFrames` from `timeline.mjs`. Section starts are in `cuts.wide.starts` and `cuts.tall.starts`, in frames. Each event has a scene, unique action ID, sound kind and absolute frame. The drawing reads the same cue data. The sound mix can be added to either silent master without re-encoding the picture.
+## UI references and reproducibility
 
-```js
-import { cuts, eventFrames, FPS } from './timeline.mjs';
-const cues = eventFrames(cuts.tall).map(e => ({ ...e, seconds: e.frame / FPS }));
-```
+`compare/` contains 17 side-by-side PNGs. The left image in each pair is the Windows v1.11.0 selftest. The right is the independent Canvas paint of the same state. The eight family sheets repeat the two toolbar rows below the full capture for closer inspection. Windows rasterizes its own glyphs and glass. The Canvas version uses its font engine and a simulated glass backdrop.
 
-| Scene | Action | Sound kind | 16:9 frame / seconds | 9:16 frame / seconds |
-| --- | --- | --- | ---: | ---: |
-| hook | `print-screen` | `key` | 45 / 1.50 | 30 / 1.00 |
-| hook | `drag-start` | `press` | 90 / 3.00 | 60 / 2.00 |
-| hook | `area-set` | `shutter` | 150 / 5.00 | 105 / 3.50 |
-| markup | `arrow` | `stroke` | 210 / 7.00 | 135 / 4.50 |
-| markup | `rectangle` | `stroke` | 240 / 8.00 | 165 / 5.50 |
-| markup | `step` | `tap` | 270 / 9.00 | 180 / 6.00 |
-| markup | `blur` | `brush` | 300 / 10.00 | 210 / 7.00 |
-| markup | `copy` | `click` | 345 / 11.50 | 240 / 8.00 |
-| markup | `copied` | `confirm` | 360 / 12.00 | 255 / 8.50 |
-| scroll | `scroll-start` | `click` | 405 / 13.50 | 285 / 9.50 |
-| scroll | `seam-one` | `stitch` | 450 / 15.00 | 315 / 10.50 |
-| scroll | `seam-two` | `stitch` | 495 / 16.50 | 345 / 11.50 |
-| scroll | `page-saved` | `confirm` | 540 / 18.00 | 375 / 12.50 |
-| record | `record-start` | `record` | 615 / 20.50 | 420 / 14.00 |
-| record | `record-stop` | `stop` | 705 / 23.50 | 480 / 16.00 |
-| record | `mp4-saved` | `confirm` | 720 / 24.00 | 495 / 16.50 |
-| pdf-history | `pdf` | `click` | 780 / 26.00 | 525 / 17.50 |
-| pdf-history | `pdf-saved` | `confirm` | 795 / 26.50 | 540 / 18.00 |
-| pdf-history | `history-open` | `open` | 840 / 28.00 | 570 / 19.00 |
-| pdf-history | `history-pick` | `click` | 900 / 30.00 | 615 / 20.50 |
-| devices | `code` | `key` | 960 / 32.00 | 645 / 21.50 |
-| devices | `paired` | `pair` | 1005 / 33.50 | 675 / 22.50 |
-| devices | `copy-text` | `copy` | 1020 / 34.00 | 690 / 23.00 |
-| devices | `paste-text` | `paste` | 1050 / 35.00 | 705 / 23.50 |
-| devices | `copy-image` | `shutter` | 1080 / 36.00 | 735 / 24.50 |
-| devices | `paste-image` | `paste` | 1110 / 37.00 | 765 / 25.50 |
-| polish | `settings` | `open` | 1170 / 39.00 | 795 / 26.50 |
-| polish | `general` | `tab` | 1200 / 40.00 | 810 / 27.00 |
-| polish | `light` | `switch` | 1230 / 41.00 | 825 / 27.50 |
-| polish | `oled` | `switch` | 1260 / 42.00 | 855 / 28.50 |
-| end | `feather` | `resolve` | 1305 / 43.50 | 885 / 29.50 |
+The source tag is `v1.11.0`, commit `d376bb8c36cfdd6b798773500c70e31d98fd3637`. `surfaces.mjs` contains vector drawing commands, UI strings and icon paths obtained from the tagged drawing code. It is required by the page. It contains no screenshot pixels. The same drawing functions build the proofs and the footage. `draw.mjs` generates the map, windows, text, cursor, pinned image and magnification. All phone and desktop stages are separately composed in design pixels.
 
-## Music and sound
-
-`music.mjs` makes the music and the sound on every cue in code (120 BPM, Am F C G, resolving on C;
-no samples). The scene starts and the cues come from `timeline.mjs`.
+For the optional proof rebuild, also install Python with Pillow and the Windows Rust toolchain used for Skyshot. Run the following in this folder with access to a read-only checkout containing the tag.
 
 ```powershell
-node music.mjs          # out/skyshot-16x9.wav and out/skyshot-9x16.wav
-node music.mjs --mix    # also out/skyshot-16x9.mp4 and out/skyshot-9x16.mp4: the silent masters with the sound
+node render.mjs --fixtures --wide
+python proof/prepare.py 'C:\path\to\Skyshot'
+cargo build --release --offline --manifest-path out/.work/native/Cargo.toml
+python proof/native.py
+node render.mjs --proofs --wide
+python proof/sheets.py --compare --contact
 ```
 
-The mix copies the picture as it is and brings the sound to -16 LUFS. The website's copies are
-`site/video/skyshot-16x9.mp4` and `site/video/skyshot-9x16.mp4`.
+`prepare.py` reads the tagged sources into a disposable directory under `out`. In that copy, the screen input supplies the fictional chart or a flat backdrop, the overlay selftest composes into memory, and the selftest inputs provide the sample clipboard entries and pairing code. The geometry, native icons and UI renderers still execute. Each native run uses `SKYSHOT_TESTS=1`, a separate initially empty `SKYSHOT_CONFIG_DIR`, the dark theme and scale 1. The build and proof capture are optional for playing or rendering the delivered video.
