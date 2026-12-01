@@ -785,6 +785,8 @@ pub fn run() {
     if args.len() == 3 && selftest::run(&args[1], &args[2]) {
         return;
     }
+    // (a history that is not kept starts its run here, not at its first use)
+    crate::history::start();
     let Some(mtm) = MainThreadMarker::new() else { return };
     // (Reduce motion is followed from the start, not only once Settings has been opened; each
     // window looks again when it opens)
@@ -1114,7 +1116,11 @@ fn tests(args: &[String]) {
             later(1.0, || {
                 if let Some(s) = capture::screens().first() {
                     let (w, h) = ((s.w * s.scale) as i32, (s.h * s.scale) as i32);
-                    config::update(|c| c.last_rect = Some([w - 700, h - 600, w, h]));
+                    let id = s.id;
+                    config::update(|c| {
+                        c.last_shot = Some([w - 700, h - 600, w, h]);
+                        c.last_shot_display = Some(id);
+                    });
                 }
                 hotkey(6);
                 let first = thumb::test_image();
@@ -1134,6 +1140,17 @@ fn tests(args: &[String]) {
         // Copy, Save and picture (it pins) clicked; then the window in front taken.
         if test_env("SKYSHOT_QUICK_TEST").is_some() {
             later(1.0, || {
+                // (no area yet; then one on a screen that is not there; then one on the main one)
+                config::update(|c| c.last_shot = None);
+                hotkey(6);
+                config::update(|c| {
+                    c.last_shot = Some([200, 200, 900, 700]);
+                    c.last_shot_display = Some(u32::MAX);
+                });
+                hotkey(6);
+                log(&format!("quick test: no area, then a screen that is gone: thumbnails {:?}", thumb::test_state()));
+                let id = capture::screens().first().map(|s| s.id);
+                config::update(|c| c.last_shot_display = id);
                 hotkey(6);
                 log(&format!("quick test: last area: thumbnail {:?}", thumb::test_state()));
                 if let Some(d) = test_env("SKYSHOT_QUICK_SHOT") {

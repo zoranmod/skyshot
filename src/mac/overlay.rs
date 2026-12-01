@@ -371,6 +371,7 @@ fn perform(act: Action) {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
+            remember_shot();
             close();
             config::count(config::Counted::Shot);
             // (the thumbnail of what was copied, in place of a note)
@@ -443,6 +444,7 @@ fn perform(act: Action) {
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
+            remember_shot();
             close();
         }
         Action::Save | Action::SavePdf => {
@@ -464,7 +466,8 @@ fn perform(act: Action) {
             };
             // (the overlay stays, with the selection and its marks, until the file is written)
             let Some(img) = selected() else { return };
-            let ok = output::encode_as(&img, ext).map(|d| write_beside(&path, &d)).unwrap_or(false);
+            // (with this picture's own density, whatever was captured since it was opened)
+            let ok = output::encode_as_at(&img, ext, (scale_now() * 100.0).round() as u32).map(|d| write_beside(&path, &d)).unwrap_or(false);
             if !ok {
                 // (a numbered name reserved for it stays empty: it goes)
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -480,6 +483,7 @@ fn perform(act: Action) {
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again or copy it.");
             } else {
                 let k = scale_now();
+                remember_shot();
                 close();
                 config::count(config::Counted::Shot);
                 if config::get().toasts && ext == "png" {
@@ -579,6 +583,7 @@ fn copy_picked() {
         crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
         return;
     }
+    remember_shot();
     close();
     let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
     let more = t.chars().count() > first.chars().count();
@@ -628,6 +633,23 @@ pub fn copy_out(img: output::Image, k: f64) -> bool {
 }
 
 /// What is selected, with its marks, as a picture (the overlay stays as it is).
+/// A capture was completed (copied, saved, pinned, its text copied): its area and screen are
+/// what "Repeat last area" takes again. (A selection closed unused changes nothing.)
+fn remember_shot() {
+    let Some((rect, display)) = OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let s = h.ov.sel?;
+        Some(([s.l, s.t, s.r, s.b], h.screen.id))
+    }) else {
+        return;
+    };
+    config::update(|c| {
+        c.last_shot = Some(rect);
+        c.last_shot_display = Some(display);
+    });
+}
+
 /// Pixels to the point of the screen the overlay is on.
 fn scale_now() -> f64 {
     OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.screen.scale))).unwrap_or(2.0)

@@ -320,6 +320,9 @@ fn quit_others() {
 
 /// The copying is over (said on the main thread).
 pub fn finished(ok: bool) {
+    // (given up for a recording: the page says so)
+    let busy = BUSY.swap(0, std::sync::atomic::Ordering::SeqCst);
+    crate::ui::setup::BUSY.store(busy == 1, std::sync::atomic::Ordering::SeqCst);
     super::stop_timer(super::Timer::Setup);
     WIN.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
@@ -330,7 +333,7 @@ pub fn finished(ok: bool) {
         }
     });
     super::log(&format!("setup: installed: {ok}"));
-    match BUSY.swap(0, std::sync::atomic::Ordering::SeqCst) {
+    match busy {
         1 => crate::notify("Skyshot is recording", "Stop the recording, then install again."),
         2 => crate::notify("Skyshot could not check for a recording", "Quit Skyshot from its menu, then install again."),
         _ => {}

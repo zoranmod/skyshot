@@ -16,14 +16,24 @@ pub fn repeat_area() {
     if !super::ensure_allowed() {
         return;
     }
-    let Some([l, t, r, b]) = config::get().last_rect else {
+    let cfg = config::get();
+    let Some([l, t, r, b]) = cfg.last_shot else {
+        super::log("quick: no area to repeat yet");
         crate::notify("No area to repeat yet", "Capture an area once. This shortcut then takes the same area again.");
         return;
     };
-    let Some((shot, screen)) = super::overlay::grab_screen() else {
+    // (on the screen it was taken on, wherever the pointer is now)
+    let Some(screen) = capture::screens().into_iter().find(|s| Some(s.id) == cfg.last_shot_display) else {
+        super::log("quick: the last area's screen is not there");
+        crate::notify("That area is not on a screen now", "Capture an area again.");
+        return;
+    };
+    let Some((w, h, px)) = capture::capture_points(screen.x, screen.y, screen.w, screen.h) else {
         crate::notify("Skyshot", "The screen could not be captured.");
         return;
     };
+    let shot = output::Shot { x: 0, y: 0, w, h, px };
+    let screen = capture::Screen { scale: w as f64 / screen.w, ..screen };
     // (an area from a larger screen is cut to this one)
     let (l, t, r, b) = (l.clamp(0, shot.w), t.clamp(0, shot.h), r.clamp(0, shot.w), b.clamp(0, shot.h));
     if r - l < 2 || b - t < 2 {
