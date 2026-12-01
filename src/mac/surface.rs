@@ -37,8 +37,10 @@ pub enum Ev {
     MouseMove(i32, i32),
     MouseUp(i32, i32),
     RightUp(i32, i32),
+    /// The middle button (or a third one) went down.
+    MiddleDown(i32, i32),
     /// The middle button (or a third one) was let go.
-    MiddleUp,
+    MiddleUp(i32, i32),
     /// The wheel or two fingers: positive is up. `precise` is a trackpad's fine movement.
     Wheel(f64, bool),
     Key(KeyEv),
@@ -128,9 +130,22 @@ define_class!(
             self.send(Ev::RightUp(x, y));
         }
 
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, e: &NSEvent) {
+            let (x, y) = self.at(e);
+            self.send(Ev::MiddleDown(x, y));
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, e: &NSEvent) {
+            let (x, y) = self.at(e);
+            self.send(Ev::MouseMove(x, y));
+        }
+
         #[unsafe(method(otherMouseUp:))]
-        fn other_mouse_up(&self, _e: &NSEvent) {
-            self.send(Ev::MiddleUp);
+        fn other_mouse_up(&self, e: &NSEvent) {
+            let (x, y) = self.at(e);
+            self.send(Ev::MiddleUp(x, y));
         }
 
         // (taken here so the system does not show its own menu on a right click)

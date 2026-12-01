@@ -317,7 +317,7 @@ pub fn event(id: u32, ev: Ev) {
                     None => Act::None,
                 }
             }
-            Ev::MiddleUp => Act::Close,
+            Ev::MiddleUp(..) => Act::Close,
             Ev::Wheel(dy, precise) => {
                 // Larger or smaller, about the point under the pointer.
                 p.wheel += if precise { dy / 10.0 } else { dy.signum() };
@@ -405,7 +405,7 @@ pub fn test_drive() {
     super::later(4.0, || {
         let id = PINS.with(|p| p.borrow().last().map(|p| p.id));
         if let Some(id) = id {
-            event(id, Ev::MiddleUp);
+            event(id, Ev::MiddleUp(0, 0));
         }
         super::log(&format!("pin test: after the middle button, pinned {}", count()));
     });

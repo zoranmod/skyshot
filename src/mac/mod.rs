@@ -1105,6 +1105,15 @@ fn tests(args: &[String]) {
             });
             later(4.0, overlay::test_close);
         }
+        // `SKYSHOT_DRAG_COPY_TEST=1`: an area dragged with the middle button is copied at once
+        // (see overlay::test_drag_copy).
+        if test_env("SKYSHOT_DRAG_COPY_TEST").is_some() {
+            later(1.0, || {
+                overlay::open(false);
+                overlay::test_drag_copy();
+            });
+            later(3.0, overlay::test_close);
+        }
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {
             later(1.0, pin::test_drive);

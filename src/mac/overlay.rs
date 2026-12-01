@@ -234,6 +234,10 @@ impl Host {
         if matches!(ev, Ev::MouseDown(..) | Ev::MouseMove(..) | Ev::MouseUp(..)) {
             self.ov.shift = shift_held();
         }
+        // (Cmd held as the left button goes down: the area dragged is copied at once)
+        if matches!(ev, Ev::MouseDown(..)) {
+            self.ov.cmd = cmd_held();
+        }
         let a = match ev {
             Ev::Draw(dirty) => {
                 self.ov.update_frame(&mut self.surface.buf);
@@ -271,7 +275,12 @@ impl Host {
                 }
                 Action::None
             }
-            Ev::Exited | Ev::ResignKey | Ev::MiddleUp => Action::None,
+            Ev::MiddleDown(x, y) => {
+                self.ov.mbutton_down(x, y);
+                Action::None
+            }
+            Ev::MiddleUp(x, y) => self.ov.mbutton_up(x, y),
+            Ev::Exited | Ev::ResignKey => Action::None,
         };
         self.invalidate();
         self.set_cursor();
@@ -287,6 +296,12 @@ impl Host {
 fn shift_held() -> bool {
     let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
     flags & (1 << 17) != 0
+}
+
+/// Whether Cmd is held now.
+fn cmd_held() -> bool {
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    flags & (1 << 20) != 0
 }
 
 /// One frame while the toolbar glides; the last one puts it in its place and stops the timer.
@@ -902,6 +917,34 @@ pub fn test_pick_and_copy(pick: bool) {
     });
     super::log(&format!("ocr test: Enter asked for TextPicked: {}", act == Action::TextPicked));
     perform(act);
+}
+
+/// For the tests (`SKYSHOT_DRAG_COPY_TEST=1`): an area dragged with the middle button, through
+/// the window's own events (down, moves, up), is copied at once; the log says the action and
+/// the size of the picture on the test pasteboard against the area dragged.
+pub fn test_drag_copy() {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return None };
+        let h = g.as_mut()?;
+        h.ov.animate = false;
+        let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+        let (a, b) = ((w / 4, hh / 4), (w / 2, hh / 2));
+        h.handle(Ev::MouseMove(a.0, a.1));
+        h.handle(Ev::MiddleDown(a.0, a.1));
+        for i in 1..=5 {
+            h.handle(Ev::MouseMove(a.0 + (b.0 - a.0) * i / 5, a.1 + (b.1 - a.1) * i / 5));
+        }
+        let act = h.handle(Ev::MiddleUp(b.0, b.1));
+        super::log(&format!("drag copy test: dragged {} x {} px, the middle button let go asked for Copy: {}", b.0 - a.0, b.1 - a.1, act == Action::Copy));
+        Some(act)
+    });
+    let Some(act) = act else {
+        super::log("drag copy test: no overlay");
+        return;
+    };
+    perform(act);
+    let size = super::clip::test_png().and_then(|d| crate::output::decode_png(&d)).map(|i| (i.w, i.h));
+    super::log(&format!("drag copy test: on the pasteboard {size:?}; overlay open {}", is_open()));
 }
 
 /// For the tests (`SKYSHOT_TOOLS_TEST=folder`): the middle of the screen selected, then every
