@@ -631,9 +631,10 @@ fn save(l: &[Entry]) -> bool {
     let Ok(json) = json else { return false };
     // (written beside and put in place: a write that fails halfway leaves the list as it was)
     let ok = crate::config::write_safely(&file(), json.as_bytes());
-    // (only this user may read it: what was copied can be private)
+    // (only this user may read it: what was copied can be private; and only when it was
+    // written, or whatever stands in its place would be changed)
     #[cfg(unix)]
-    {
+    if ok {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(file(), std::fs::Permissions::from_mode(0o600));
     }
