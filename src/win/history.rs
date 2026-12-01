@@ -357,7 +357,14 @@ fn paste_keys(target: HWND) -> bool {
             i
         };
         let keys = [key(VK_CONTROL, false), key(0x56 /* V */, false), key(0x56, true), key(VK_CONTROL, true)];
-        SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) == keys.len() as u32
+        let sent = SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) as usize;
+        if sent > 0 && sent < keys.len() {
+            // (Windows took only some of them: whatever went down is let up, so that no key
+            // stays held in the program the user is in)
+            let up = [key(0x56, true), key(VK_CONTROL, true)];
+            SendInput(up.len() as u32, up.as_ptr(), size_of::<INPUT>() as i32);
+        }
+        sent == keys.len()
     }
 }
 

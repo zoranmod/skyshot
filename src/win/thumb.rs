@@ -35,6 +35,8 @@ struct Thumb {
     view: View,
     start: Instant,
     tracking: bool,
+    /// The pointer is on the card (anywhere on it, also between its parts): it stays.
+    inside: bool,
 }
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -101,7 +103,7 @@ pub fn show(label: &str, img: Image) {
             DestroyWindow(hwnd);
             return;
         };
-        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false };
+        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false };
         t.render();
         t.layer.present(hwnd, x, y, 0);
         THUMB.with(|c| *c.borrow_mut() = Some(t));
@@ -190,7 +192,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let Ok(mut g) = c.try_borrow_mut() else { return false };
                 let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return false };
                 // (under the pointer it stays: its time starts again when the pointer leaves)
-                if t.view.hover.is_some() && t.start.elapsed().as_millis() > note::FADE_IN {
+                if t.inside && t.start.elapsed().as_millis() > note::FADE_IN {
                     t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
                 }
                 match note::alpha_at(t.start.elapsed().as_millis(), HOLD_MS) {
@@ -218,6 +220,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TrackMouseEvent(&mut e);
                     t.tracking = true;
                 }
+                t.inside = true;
                 let h = t.item_at(mx, my);
                 if h != t.view.hover {
                     t.view.hover = h;
@@ -231,6 +234,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let Ok(mut g) = c.try_borrow_mut() else { return };
                 let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
                 t.tracking = false;
+                t.inside = false;
                 if t.view.hover.take().is_some() {
                     t.render();
                 }

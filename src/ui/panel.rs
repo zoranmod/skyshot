@@ -417,7 +417,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
         let y_act = P + HEAD;
         if SLIM {
             // (the shortcuts show as quiet chips: they are changed in Settings)
-            for (i, k) in keys.iter().enumerate() {
+            for (i, k) in keys.iter().enumerate().take(ACTS.len()) {
                 let kw = tw(k, Font::Small) + 14.0;
                 let (x, y) = (W - P - 10.0 - kw, y_act + i as f32 * ACT_H + (ACT_H - 20.0) / 2.0);
                 fill_rrect(&mut pm, u(x), u(y), kw * s, 20.0 * s, 5.0 * s, layer(), la(16));

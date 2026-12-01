@@ -132,6 +132,14 @@ fn order(l: &mut Vec<Entry>) {
     }
     let keep = l.iter().filter(|e| e.pinned).count() + max_items();
     l.truncate(keep);
+    // (the pictures held in memory together: the oldest go while they take too much)
+    let sizes: std::collections::HashMap<String, usize> = mem().as_ref().map(|m| m.iter().map(|(k, (a, b))| (k.clone(), a.len() + b.len())).collect()).unwrap_or_default();
+    let mut total: usize = l.iter().filter_map(|e| sizes.get(&e.image)).sum();
+    while total > MEM_BUDGET {
+        let Some(i) = l.iter().rposition(|e| !e.pinned && sizes.contains_key(&e.image)) else { break };
+        total -= sizes[&l[i].image];
+        l.remove(i);
+    }
 }
 
 static LIST: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
@@ -251,10 +259,11 @@ fn own_name(name: &str) -> bool {
 /// Deletes the files of picture entries that are no longer in the list: only files with a
 /// picture entry's kind of name; whatever else someone put in the folder stays.
 fn tidy(l: &[Entry]) {
-    if let Some(m) = mem().as_mut() {
-        m.retain(|name, _| l.iter().any(|e| e.image == *name));
-    }
-    let keep: std::collections::HashSet<&str> = l.iter().filter(|e| e.is_image() && on_disk(e)).map(|e| e.image.as_str()).collect();
+    forget(l);
+    // (a picture that is not to be on the disk loses its files only once it is held in
+    // memory: one that could not be taken there, a thumbnail that would not read, stays)
+    let held: std::collections::HashSet<String> = mem().as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let keep: std::collections::HashSet<&str> = l.iter().filter(|e| e.is_image() && (on_disk(e) || !held.contains(&e.image))).map(|e| e.image.as_str()).collect();
     if let Ok(dir) = std::fs::read_dir(folder()) {
         for f in dir.flatten() {
             let name = f.file_name().to_string_lossy().to_string();
@@ -482,6 +491,10 @@ pub fn merge_text(text: &str, at: u64, from: &str) -> bool {
         return false;
     }
     let mut l = list();
+    // (looked at again now that the list is held: "Clear all" may have come in between)
+    if at <= cleared_at() {
+        return false;
+    }
     if l.iter().any(|e| !e.is_image() && same(&e.text, text)) {
         return false;
     }
@@ -504,6 +517,10 @@ pub fn merge_image(img: &crate::output::Image, png: &[u8], at: u64, from: &str) 
     }
     let name = id_of(png);
     let mut l = list();
+    // (looked at again now that the list is held: "Clear all" may have come in between)
+    if at <= cleared_at() {
+        return false;
+    }
     if l.iter().any(|e| e.image == name) {
         return false;
     }
@@ -580,12 +597,25 @@ fn settle(l: &[Entry]) {
     }
 }
 
+/// Lets go of the pictures held in memory whose entries have left the list.
+fn forget(l: &[Entry]) {
+    if let Some(m) = mem().as_mut() {
+        m.retain(|name, _| l.iter().any(|e| e.image == *name));
+    }
+}
+
+/// How much the pictures held in memory may take together. Past it the oldest of them leave
+/// the list (see `order`): a hundred large screenshots would otherwise take gigabytes.
+const MEM_BUDGET: usize = 256 * 1024 * 1024;
+
 /// Makes a change to the list last: the pictures go where they belong, the list is written,
 /// and only then is anything that left it deleted. False when the list could not be written:
 /// then the disk is as it was, the old list still names its pictures, and nothing is deleted.
 fn commit(l: &[Entry]) -> bool {
     settle(l);
     if !save(l) {
+        // (what left the list is of no use in memory, written or not)
+        forget(l);
         return false;
     }
     tidy(l);
@@ -689,14 +719,18 @@ pub fn clear() -> bool {
     // The moment is remembered first, on the disk: what was in the list, and anything as old,
     // is not brought back from the other computers when they connect. If it cannot be
     // written, nothing is cleared (a list emptied without it came back at the next start).
+    let before = cleared_at();
     let at = now();
     if !crate::config::write_safely(&cleared_file(), at.to_string().as_bytes()) {
         return false;
     }
-    cleared().store(at, std::sync::atomic::Ordering::SeqCst);
     if !save(&kept) {
+        // (the list stays as it was, so the moment goes back to what it was too: the two
+        // are changed together or not at all)
+        crate::config::write_safely(&cleared_file(), before.to_string().as_bytes());
         return false;
     }
+    cleared().store(at, std::sync::atomic::Ordering::SeqCst);
     *l = kept;
     // (its own pictures go; the folder itself only when nothing else is in it)
     tidy(&l);
@@ -709,11 +743,21 @@ pub fn clear() -> bool {
 /// its new length and written as it is now to be written.
 pub fn settings_changed() {
     let c = crate::config::get();
-    set_policy(c.history_keep, c.history_max);
     let mut l = list();
+    // (set while the list is held: every change of the list holds it from its first look at
+    // the choices to its last, so none of them places a picture by one choice and tidies by
+    // the other)
+    set_policy(c.history_keep, c.history_max);
     order(&mut l);
     commit(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Called once when Skyshot starts: the history is read now, so that a history that is not
+/// kept forgets the earlier run at the start of this one, and not at the first copy (what
+/// another computer copied in between would be taken for the earlier run's).
+pub fn start() {
+    drop(list());
 }
 
 /// How long ago, in a few letters: "now", "5 min", "3 h", "2 d".
@@ -740,16 +784,16 @@ mod tests {
 
     /// Sets how many entries are kept, as Settings does, without the settings file.
     fn limit(n: usize) {
-        set_policy(kept(), n);
         let mut l = list();
+        set_policy(kept(), n);
         order(&mut l);
         commit(&l);
     }
 
     /// Sets whether the history is kept, as Settings does, without the settings file.
     fn keep(on: bool) {
-        set_policy(on, max_items());
         let mut l = list();
+        set_policy(on, max_items());
         order(&mut l);
         commit(&l);
     }
@@ -810,6 +854,7 @@ mod tests {
     #[test]
     fn a_picture_from_another_computer_stays_off_the_disk_too() {
         let _one = one();
+        start();
         // (nothing was cleared a moment ago: what comes from another computer is taken)
         cleared().store(0, std::sync::atomic::Ordering::SeqCst);
         keep(false);
@@ -824,6 +869,7 @@ mod tests {
     #[test]
     fn a_thread_that_was_already_running_follows_the_new_choices() {
         let _one = one();
+        start();
         // (nothing was cleared a moment ago: what comes from another computer is taken)
         cleared().store(0, std::sync::atomic::Ordering::SeqCst);
         keep(true);
@@ -911,6 +957,82 @@ mod tests {
         std::fs::write(&list_file, saved).unwrap();
         limit(MAX_ITEMS);
         let _ = clear();
+    }
+
+    #[test]
+    fn a_text_that_was_on_its_way_when_the_history_was_cleared_stays_gone() {
+        let _one = one();
+        start();
+        keep(true);
+        let text = "history test: on its way while the history was cleared";
+        // (copied on another computer before the clear, and arriving after it)
+        let at = now().saturating_sub(100);
+        assert!(clear());
+        assert!(!merge_text(text, at, "Other"));
+        assert!(entries().iter().all(|e| e.text != text));
+        assert!(on_disk_list().iter().all(|e| e.text != text));
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_clear_whose_list_cannot_be_written_leaves_its_moment_as_it_was() {
+        let _one = one();
+        start();
+        keep(true);
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+        crate::config::write_safely(&cleared_file(), b"0");
+        add("history test: clear with the list's file in the way", None);
+        let list_file = file();
+        let saved = std::fs::read(&list_file).unwrap();
+        std::fs::remove_file(&list_file).unwrap();
+        std::fs::create_dir_all(list_file.join("in the way")).unwrap();
+        assert!(!clear());
+        // (neither the list nor the moment moved: an older text from another computer is
+        // still taken, now and after a restart)
+        assert_eq!(cleared_at(), 0);
+        assert_eq!(std::fs::read_to_string(cleared_file()).unwrap().trim(), "0");
+        assert!(entries().iter().any(|e| e.text == "history test: clear with the list's file in the way"));
+        std::fs::remove_dir_all(&list_file).unwrap();
+        std::fs::write(&list_file, saved).unwrap();
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_picture_whose_thumbnail_cannot_be_read_keeps_its_file_when_keeping_goes_off() {
+        let _one = one();
+        start();
+        keep(true);
+        let (img, png) = picture(15);
+        let name = id_of(&png);
+        add_image(&img, &png, None);
+        // (the thumbnail is lost: the picture cannot be taken into memory whole)
+        std::fs::remove_file(folder().join(format!("{name}-t.png"))).unwrap();
+        keep(false);
+        assert!(folder().join(format!("{name}.png")).exists(), "the only copy of the picture was deleted");
+        keep(true);
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn pictures_held_in_memory_leave_it_when_they_leave_the_list() {
+        let _one = one();
+        start();
+        keep(false);
+        limit(1);
+        let mut names = Vec::new();
+        for seed in 20..26 {
+            let (img, png) = picture(seed);
+            names.push(id_of(&png));
+            add_image(&img, &png, None);
+        }
+        let held = mem().as_ref().map(|m| names.iter().filter(|n| m.contains_key(*n)).count()).unwrap_or(0);
+        assert_eq!(held, 1, "pictures that left the list are still held");
+        keep(true);
+        limit(MAX_ITEMS);
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn on_disk_list() -> Vec<Entry> {

@@ -77,6 +77,11 @@ pub fn small(img: &Image, s: f32) -> Option<Pixmap> {
     Some(out)
 }
 
+/// Whether a label says that something could not be done ("Could not copy").
+pub fn failed(label: &str) -> bool {
+    label.starts_with("Could not")
+}
+
 /// What the strip says: what was done, or what a click would do.
 pub fn says(v: &View) -> &str {
     match v.hover {
@@ -112,7 +117,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         // The strip: a tick with what was done, and the buttons.
         fill_rrect(&mut pm, u(0.0) + 1.0, u(PIC_H).round(), W * s - 2.0, 1.0, 0.0, layer(), la(20));
         if v.hover.is_none() {
-            draw_icon(&mut pm, Icon::Check, u(18.0), u(PIC_H + BAR_H / 2.0), 14.0 * s, 0x7fd9a4);
+            // (a tick for what was done; what could not be done has no tick)
+            let (icon, rgb) = if failed(&v.label) { (Icon::Info, 0xf2c078) } else { (Icon::Check, 0x7fd9a4) };
+            draw_icon(&mut pm, icon, u(18.0), u(PIC_H + BAR_H / 2.0), 14.0 * s, rgb);
         }
         for (item, [x, y, w, h]) in items() {
             let icon = match item {
@@ -199,6 +206,27 @@ mod tests {
         assert_eq!(says(&v), "Copy");
         v.hover = Some(Item::Close);
         assert_eq!(says(&v), "Close");
+    }
+
+    #[test]
+    fn a_failure_is_told_from_what_was_done() {
+        assert!(failed("Could not copy"));
+        assert!(failed("Could not save"));
+        assert!(!failed("Copied"));
+        assert!(!failed("Saved"));
+    }
+
+    #[test]
+    fn the_picture_itself_is_on_the_card() {
+        // (a picture of one loud colour: that colour is in the middle of the card)
+        let img = Image { w: 300, h: 200, px: [10u8, 220, 30, 255].repeat(300 * 200) };
+        let s = 1.0;
+        let pic = small(&img, s).unwrap();
+        let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        draw(&mut buf, lw, lh, s, &View { label: "Copied".into(), hover: None }, None, &pic);
+        let i = ((((M + PIC_H / 2.0) * s) as i32 * lw + ((M + W / 2.0) * s) as i32) * 4) as usize;
+        assert!(buf[i] < 40 && buf[i + 1] > 180 && buf[i + 2] < 60, "{:?}", &buf[i..i + 4]);
     }
 
     #[test]

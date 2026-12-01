@@ -98,7 +98,11 @@ fn elevated(args: &str, wait: bool) -> Option<u32> {
 /// file has to be free); a copy run from somewhere else is never ended.
 fn stop_others(keep: u32) -> bool {
     unsafe {
-        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess};
+        use windows_sys::Win32::System::Threading::{CreateMutexW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess};
+        // Said first, and for as long as this process lives: no copy starts a recording from
+        // here on (see rec.rs), so that none can begin between the last look and the
+        // replacing of the program. (Never closed: it goes when this process ends.)
+        CreateMutexW(std::ptr::null(), 0, wide(super::rec::INSTALLING).as_ptr());
         let class = wide("SkyshotTray");
         let mut asked: Vec<HANDLE> = Vec::new();
         let mut w: HWND = std::ptr::null_mut();

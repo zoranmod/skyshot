@@ -47,8 +47,11 @@ fn make(scale: f32) -> Option<Tr> {
     std::thread::Builder::new()
         .name("skyshot-text".into())
         .spawn(move || {
-            let _ = tx.send(make_here(scale));
-            loop {
+            let made = make_here(scale);
+            let lives = made.is_some();
+            let _ = tx.send(made);
+            // (it stays for as long as its context is in use; with nothing made it ends)
+            while lives {
                 std::thread::park();
             }
         })
@@ -59,6 +62,9 @@ fn make(scale: f32) -> Option<Tr> {
 fn make_here(scale: f32) -> Option<Tr> {
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
         let mut bi: BITMAPINFO = zeroed();
         bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         bi.bmiHeader.biWidth = SW;

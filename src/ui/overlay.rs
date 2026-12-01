@@ -1113,18 +1113,22 @@ impl Overlay {
     pub fn set_size(&mut self, v: f32) {
         let before = self.width;
         self.width = v.clamp(1.0, SIZE_MAX);
-        // (a larger size never makes the selected mark smaller: one that is already beyond
-        // what the slider can say, drawn on a screen with other scaling, stays as it is)
-        let beyond = self.selected.and_then(|i| self.marks.get(i)).and_then(|m| m.size(self.scale)).map(|own| self.width > before && own >= self.width).unwrap_or(false);
-        if beyond {
-            return;
-        }
+        // A selected mark larger than the slider can say (drawn on a screen with other
+        // scaling): a step of the wheel or a key moves it from its own size, one up or one
+        // down, and never to the slider's largest, which would make a step up a step down.
+        // (A drag of the slider says a size outright.)
+        let own = self.selected.and_then(|i| self.marks.get(i)).and_then(|m| m.size(self.scale));
+        let size = match own {
+            Some(own) if own > SIZE_MAX + 0.5 && !matches!(self.drag, Drag::Slider) && (v - before).abs() <= 1.5 => (own + (v - before)).max(1.0),
+            _ => self.width,
+        };
+        self.width = size.clamp(1.0, SIZE_MAX);
         // (a drag of the slider is one change: it was remembered when the drag began)
         if self.selected.map(|i| i < self.marks.len()).unwrap_or(false) && !matches!(self.drag, Drag::Slider) {
             self.checkpoint();
         }
         if let Some(m) = self.selected.and_then(|i| self.marks.get_mut(i)) {
-            m.set_size(self.width, self.scale);
+            m.set_size(size, self.scale);
         }
     }
 

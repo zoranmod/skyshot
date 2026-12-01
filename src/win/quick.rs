@@ -12,7 +12,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// "Repeat last area": the area of the last capture, as the screen is now.
 pub fn repeat() {
-    match config::get().last_rect {
+    // (the last capture that was completed, not whatever was selected when an overlay closed)
+    match config::get().last_shot {
         Some([l, t, r, b]) if r > l && b > t => take(l, t, r, b),
         _ => crate::notify("No area to repeat yet", "Capture an area once. This shortcut then takes the same area again."),
     }

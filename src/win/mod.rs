@@ -690,6 +690,8 @@ pub fn run() {
 
             update::start();
             // Sharing between computers runs whenever this one is in a group.
+            // (read now: a history that is not kept forgets the earlier run from this moment)
+            crate::history::start();
             clip::start(hwnd);
             if crate::sync::view().in_group {
                 crate::sync::start();

@@ -45,16 +45,25 @@ struct Rec {
 /// The name of the mark a recording copy of Skyshot holds, in this user's session.
 const BUSY: &str = "Local\\Skyshot_Recording";
 
-/// Whether any copy of Skyshot in this session is recording or still writing a recording.
-pub fn recording_somewhere() -> bool {
+/// The name of the mark an installer holds while it replaces the program.
+pub const INSTALLING: &str = "Local\\Skyshot_Installing";
+
+/// Whether a mark of this name is held by some program in this session. (One that may not be
+/// opened is there all the same: an installer runs with more rights than this program.)
+fn held(name: &str) -> bool {
     unsafe {
-        let h = windows_sys::Win32::System::Threading::OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, wide(BUSY).as_ptr());
+        let h = windows_sys::Win32::System::Threading::OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, wide(name).as_ptr());
         if h.is_null() {
-            return false;
+            return GetLastError() == 5; // ERROR_ACCESS_DENIED
         }
         CloseHandle(h);
         true
     }
+}
+
+/// Whether any copy of Skyshot in this session is recording or still writing a recording.
+pub fn recording_somewhere() -> bool {
+    held(BUSY)
 }
 
 thread_local! {
@@ -68,6 +77,11 @@ pub fn active() -> bool {
 /// Starts recording the rectangle (screen coordinates), as an MP4 or as an animated GIF.
 pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
     if active() {
+        return;
+    }
+    // (the program is being replaced: a recording begun now would be cut short)
+    if held(INSTALLING) {
+        crate::notify("Skyshot is being updated", "Record again once the new version has started.");
         return;
     }
     let (w, h) = ((r - l) & !1, (b - t) & !1);

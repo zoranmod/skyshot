@@ -174,6 +174,11 @@ pub fn shrink(img: &Image, max_w: u32, max_h: u32) -> Image {
 /// Windows, as at 96 dpi; on a Mac a point is a point), and the picture is stored without loss
 /// (8-bit RGB, deflated), so it looks exactly as the PNG would.
 pub fn encode_pdf(img: &Image) -> Option<Vec<u8>> {
+    encode_pdf_at(img, PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The same with the picture's own density, in percent (see `encode_png_at`).
+pub fn encode_pdf_at(img: &Image, scale: u32) -> Option<Vec<u8>> {
     let (w, h) = (img.w as usize, img.h as usize);
     if w == 0 || h == 0 {
         return None;
@@ -184,7 +189,6 @@ pub fn encode_pdf(img: &Image) -> Option<Vec<u8>> {
     }
     let data = miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 6);
     drop(rgb);
-    let scale = PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed);
     let per = if scale > 0 { 100.0 / scale as f64 } else { 0.75 };
     let (pw, ph) = (w as f64 * per, h as f64 * per);
     let content = format!("q {pw:.3} 0 0 {ph:.3} 0 0 cm /Im0 Do Q");
@@ -217,6 +221,17 @@ pub fn encode_pdf(img: &Image) -> Option<Vec<u8>> {
 }
 
 /// The picture packed as the file kind asked for: "pdf", or else PNG.
+/// A picture packed for a file of this kind ("pdf", else PNG), with its own density in
+/// percent (see `encode_png_at`).
+#[cfg_attr(windows, allow(dead_code))]
+pub fn encode_as_at(img: &Image, ext: &str, scale: u32) -> Option<Vec<u8>> {
+    if ext == "pdf" {
+        encode_pdf_at(img, scale)
+    } else {
+        encode_png_at(img, scale)
+    }
+}
+
 pub fn encode_as(img: &Image, ext: &str) -> Option<Vec<u8>> {
     if ext == "pdf" {
         encode_pdf(img)
@@ -355,18 +370,21 @@ fn put_back(from: &std::path::Path, path: &std::path::Path) -> Option<PathBuf> {
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut to = path.to_path_buf();
     for n in 2..100 {
-        // (a second name for the same file fails when the name is taken, and never replaces)
-        match std::fs::hard_link(from, &to) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(from);
-                return Some(to);
+        // (the name is taken by making an empty file there, which fails when one exists:
+        // then the recording is moved onto its own empty file, and onto nothing else)
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
+            Ok(_) => {
+                if std::fs::rename(from, &to).is_ok() {
+                    return Some(to);
+                }
+                let _ = std::fs::remove_file(&to);
+                return None;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => to = path.with_file_name(format!("{stem} ({n}){ext}")),
-            Err(_) => break,
+            Err(_) => return None,
         }
     }
-    // (a disk without second names: only into a place that is free)
-    (!to.exists() && std::fs::rename(from, &to).is_ok()).then_some(to)
+    None
 }
 
 /// Copies a file to another disk: into a temporary file beside the place it goes, then put

@@ -2686,3 +2686,56 @@ fn the_size_label_of_a_thin_selection_at_the_bottom_stays_on_the_screen() {
     let (r, _) = o.label_rect(s);
     assert!(r.t >= SCREEN.t && r.b <= SCREEN.b && r.l >= SCREEN.l && r.r <= SCREEN.r, "{r:?}");
 }
+
+#[test]
+fn a_blur_stronger_than_the_slider_can_say_still_goes_up_and_down_by_steps() {
+    for hide in [0u8, 1] {
+        let mut o = overlay_at(2.0);
+        select(&mut o, SEL);
+        take(&mut o, Tool::Hide, hide);
+        o.set_size(SIZE_MAX);
+        make(&mut o, Tool::Hide, hide);
+        o.selected = Some(0);
+        let strength = |o: &Overlay| match &o.marks[0] {
+            Mark::Blur { k, .. } | Mark::Pixel { k, .. } => *k,
+            _ => panic!("not a hiding mark"),
+        };
+        let strong = strength(&o);
+        assert!((strong - 12.0).abs() < 0.01, "{strong}");
+        // (on a screen at 100 % the slider's largest is half of that)
+        o.set_scale(1.0);
+        assert!(strength(&o) == strong);
+        o.set_size(o.width + 1.0);
+        let up = strength(&o);
+        assert!(up > strong, "a step up made {strong} into {up}");
+        o.set_size(o.width - 1.0);
+        o.set_size(o.width - 1.0);
+        let down = strength(&o);
+        assert!(down < strong && down > strong - 1.0, "two steps down made {up} into {down}");
+        // (and the copied picture hides at least as much as before the step up)
+        o.set_size(o.width + 1.0);
+        assert!((strength(&o) - strong).abs() < 0.01);
+    }
+}
+
+#[test]
+fn below_the_sliders_largest_a_step_changes_the_size_strictly() {
+    let mut o = ov();
+    make(&mut o, Tool::Hide, 0);
+    o.selected = Some(0);
+    let strength = |o: &Overlay| match &o.marks[0] {
+        Mark::Blur { k, .. } => *k,
+        _ => panic!("not a blur"),
+    };
+    let mut last = strength(&o);
+    for _ in 0..5 {
+        o.set_size(o.width + 1.0);
+        assert!(strength(&o) > last);
+        last = strength(&o);
+    }
+    for _ in 0..5 {
+        o.set_size(o.width - 1.0);
+        assert!(strength(&o) < last);
+        last = strength(&o);
+    }
+}

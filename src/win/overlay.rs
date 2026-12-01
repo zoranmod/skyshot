@@ -519,6 +519,14 @@ fn perform(hwnd: HWND, act: Action) {
             })
         })
     };
+    // The area of a capture that was completed (copied, saved, pinned): what "Repeat last
+    // area" takes again. An area that was only selected and then closed is not one.
+    let completed = || {
+        let rect = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.map(|s| [s.l + h.ov.shot.x, s.t + h.ov.shot.y, s.r + h.ov.shot.x, s.b + h.ov.shot.y])));
+        if let Some(rect) = rect {
+            config::update(|c| c.last_shot = Some(rect));
+        }
+    };
     let notify = config::get().toasts;
     match act {
         Action::Ocr => {
@@ -596,6 +604,7 @@ fn perform(hwnd: HWND, act: Action) {
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
+            completed();
             close(hwnd);
             return;
         }
@@ -611,6 +620,7 @@ fn perform(hwnd: HWND, act: Action) {
             if !copy_out(img) {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
             } else {
+                completed();
                 close(hwnd);
                 config::count(config::Counted::Shot);
                 if let Some(img) = shown {
@@ -635,6 +645,7 @@ fn perform(hwnd: HWND, act: Action) {
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again, or copy it.");
                 return;
             }
+            completed();
             close(hwnd);
             config::count(config::Counted::Shot);
             if notify && ext == "png" {

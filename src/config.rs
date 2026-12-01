@@ -44,6 +44,13 @@ pub struct Config {
     pub videos_dir: String,
     /// The last selection in screen coordinates [left, top, right, bottom].
     pub last_rect: Option<[i32; 4]>,
+    /// The area of the last capture that was completed (copied, saved, pinned): what "Repeat
+    /// last area" takes again. Apart from `last_rect`, which is whatever was selected when
+    /// the overlay closed, also when nothing was done with it.
+    pub last_shot: Option<[i32; 4]>,
+    /// The screen `last_shot` was taken on, as each system names it (a Mac's display id);
+    /// None where the coordinates alone say it.
+    pub last_shot_display: Option<u32>,
     /// When Skyshot last asked GitHub for a newer version (seconds since 1970; 0: never), and
     /// whether it got an answer.
     pub update_checked_at: u64,
@@ -208,6 +215,8 @@ impl Default for Config {
             shots_dir: String::new(),
             videos_dir: String::new(),
             last_rect: None,
+            last_shot: None,
+            last_shot_display: None,
             update_checked_at: 0,
             update_check_ok: false,
             update_available: String::new(),
