@@ -31,6 +31,10 @@ premještaju i mijenjaju; animacije "brzo i meko" svuda; sve u JEDNOJ probnoj ko
   2.021.376 bajta (1.10.0: 1.915.392).
 - Svih 38 Codexovih nalaza je ispravljeno (red u FEATURES.md); slika A je na stranici
   (`site/assets/markup.webp`, `share.png`), stranica se objavljuje tek sa 1.11.0.
+- Poslije Zoranove ručne probe (1. 12. 2026.): desni klik na ikonu, kačenje u istoriji, dvije
+  nove postavke istorije (red "From the owner's hand test" u FEATURES.md). Prije objave
+  1.11.0: drugi, manji Codexov pregled samo izmjena od 13ffef9 (prompt:
+  `dist/codex/PROMPT2.txt`), pa Zoranova ručna proba.
 - Sve ostalo s liste (prečice "ponovi zadnje područje" i "aktivni prozor", sličica u uglu,
   skraćivanje videa, automatsko zamućenje, tiha instalacija i winget, potpisivanje, Zoranove
   odluke) ostaje za drugi dan, po Zoranovoj želji.
@@ -168,8 +172,10 @@ Nije popravljeno, s razlogom:
   pristupa sadržaju (veza i dalje traži ključ grupe). Ostavljeno.
 - 15 Ime `.saving` dok je dijalog otvoren je predvidivo: ostavljeno (privremeni fajl kopije sada
   ima vlastito ime).
-- 21 Instalater gasi svaki `skyshot.exe`, i prenosivu kopiju koja možda snima. Promjena je u
-  najosjetljivijem dijelu ažuriranja i traži probu s pravim instalacijama: čeka Zoranovu odluku.
+- 21 Instalater gasi svaki `skyshot.exe`, i prenosivu kopiju koja možda snima: urađeno
+  1. 12. 2026. (kopije se prvo zamole da se ugase, snimanje se završi i fajl ostane; vidi
+  FEATURES.md, "The rest of Codex's review", nalaz 8). Nije isprobano s pravom instalacijom
+  dok druga kopija snima.
 - 40 Neuspjelo pisanje postavki se ne prijavljuje: traži da svaka izmjena postavki vraća uspjeh;
   ostavljeno za kasnije.
 
