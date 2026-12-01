@@ -35,12 +35,13 @@ struct Host {
 const T_GLIDE: usize = 0x611D;
 
 impl Host {
-    /// The bitmap the window is painted from: BGRA, the size of the shot.
-    fn frame(&self) -> &'static mut [u8] {
+    /// The overlay and the bitmap the window is painted from (BGRA, the size of the shot),
+    /// both lent for as long as the host is held: the bitmap is freed when the host goes.
+    fn parts(&mut self) -> (&mut Overlay, &mut [u8]) {
         let n = self.ov.shot.w as usize * self.ov.shot.h as usize * 4;
         unsafe {
             GdiFlush();
-            std::slice::from_raw_parts_mut(self.bits, n)
+            (&mut self.ov, std::slice::from_raw_parts_mut(self.bits, n))
         }
     }
 
@@ -123,8 +124,7 @@ pub fn selftest(path: &str) {
     let img = OV.with(|o| {
         let mut g = o.borrow_mut();
         let host = g.as_mut()?;
-        let frame = host.frame();
-        let ov = &mut host.ov;
+        let (ov, frame) = host.parts();
         if let Ok(spec) = std::env::var("SKYSHOT_SELFTEST_MARKS") {
             for part in spec.split(';') {
                 let w: Vec<&str> = part.split_whitespace().collect();
@@ -337,7 +337,10 @@ pub fn open(video: bool) {
         let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, half: 0 };
         super::fade::sample_motion();
         host.ov.animate = true;
-        host.ov.compose(host.frame(), host.ov.bounds());
+        {
+            let (ov, frame) = host.parts();
+            ov.compose(frame, ov.bounds());
+        }
         let t_compose = t0.elapsed();
         host.ov.prev_ext = host.ov.extent();
         let size = (host.ov.shot.w, host.ov.shot.h);
@@ -680,7 +683,10 @@ impl Host {
                 WM_ERASEBKGND => (Some(1), Action::None),
                 WM_PAINT => {
                     let t0 = std::time::Instant::now();
-                    self.ov.update_frame(self.frame());
+                    {
+                        let (ov, frame) = self.parts();
+                        ov.update_frame(frame);
+                    }
                     // (`SKYSHOT_BENCH=file`: how long each frame took to draw)
                     if let Some(f) = crate::test_env("SKYSHOT_BENCH") {
                         use std::io::Write;
@@ -722,6 +728,13 @@ impl Host {
                     self.ov.shift = wp & 0x4 != 0;
                     let a = self.ov.lbutton_up(x, y);
                     ReleaseCapture();
+                    // The selection may now lie on a monitor with another scaling: the toolbar
+                    // and the handles are sized for the monitor it is on. (A test renders at
+                    // the system's scaling throughout.)
+                    if let (false, Some(s)) = (crate::oneshot(), self.ov.sel) {
+                        let scale = crate::scale_at(self.ov.shot.x + (s.l + s.r) / 2, self.ov.shot.y + (s.t + s.b) / 2);
+                        self.ov.set_scale(scale);
+                    }
                     // (a test reads where the toolbar's buttons and the shapes menu are:
                     // `SKYSHOT_BAR_OUT=file`, one "name x y" a line, the middle of each)
                     if let Some(f) = crate::test_env("SKYSHOT_BAR_OUT") {

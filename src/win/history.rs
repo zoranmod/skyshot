@@ -304,26 +304,36 @@ fn put(e: &Entry) -> bool {
     }
 }
 
-/// Sends Ctrl+V to whatever has the keyboard, a moment from now (once it has the keyboard
-/// back, when this window had taken it). A test run sends keys only when it asks to
+/// Sends Ctrl+V to `target`, the window the user was typing in, once it has the keyboard
+/// (a moment, when this window had taken it). False when it does not have it (another window
+/// came in front meanwhile) or Windows did not take the keys: the entry is on the clipboard
+/// and nothing was typed anywhere. A test run sends keys only when it asks to
 /// (`SKYSHOT_HISTORY_KEYS=1`): it must not type into the user's programs.
-fn paste_keys(after_ms: u64) {
+fn paste_keys(target: HWND) -> bool {
     if crate::test_mode() && crate::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
-        return;
+        return true;
     }
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(after_ms));
+    unsafe {
+        let mut there = false;
+        for _ in 0..30 {
+            if !target.is_null() && GetForegroundWindow() == target {
+                there = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !there {
+            return false;
+        }
         let key = |vk: u16, up: bool| {
-            let mut i: INPUT = unsafe { zeroed() };
+            let mut i: INPUT = zeroed();
             i.r#type = INPUT_KEYBOARD;
             i.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 };
             i
         };
         let keys = [key(VK_CONTROL, false), key(0x56 /* V */, false), key(0x56, true), key(VK_CONTROL, true)];
-        unsafe {
-            SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32);
-        }
-    });
+        SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) == keys.len() as u32
+    }
 }
 
 fn perform(act: Act) {
@@ -358,26 +368,31 @@ fn put_and(e: Entry, paste: bool) {
         crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "The clipboard is in use by another program. Try again." });
         return;
     }
-    let pinned = WIN.with(|c| {
-        let mut g = c.borrow_mut();
-        let Some(w) = g.as_mut() else { return false };
-        if w.view.pinned {
-            w.reload();
-            w.flash = Some((e.id(), 0.0, paste));
-            w.last = Instant::now();
-            w.render();
-        }
-        w.view.pinned
+    // Where the keys go: the window that has the keyboard now (pinned, this one never takes
+    // it) or the one that had it before this window opened.
+    let (pinned, target) = WIN.with(|c| match c.borrow().as_ref() {
+        Some(w) if w.view.pinned => (true, unsafe { GetForegroundWindow() }),
+        Some(w) => (false, w.before),
+        None => (false, std::ptr::null_mut()),
     });
     if !pinned {
         close(true);
-        if !paste && config::get().toasts {
-            crate::notify("Copied to the clipboard", "");
-        }
     }
-    if paste {
-        // (unpinned, the window that had the keyboard needs a moment to have it back)
-        paste_keys(if pinned { 30 } else { 120 });
+    // (said only once it is known: "Pasted" when the keys went to that window, else "Copied")
+    let pasted = paste && paste_keys(target);
+    if pinned {
+        WIN.with(|c| {
+            if let Some(w) = c.borrow_mut().as_mut() {
+                w.reload();
+                w.flash = Some((e.id(), 0.0, pasted));
+                w.last = Instant::now();
+                w.render();
+            }
+        });
+    } else if paste && !pasted {
+        crate::notify("Copied to the clipboard", "Press Ctrl+V to paste it.");
+    } else if !paste && config::get().toasts {
+        crate::notify("Copied to the clipboard", "");
     }
 }
 

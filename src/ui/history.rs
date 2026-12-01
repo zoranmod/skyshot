@@ -134,7 +134,7 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
         out.push((Item::Pin, [W - P - 26.0 - 32.0, P - 4.0, 28.0, 28.0]));
     }
     if v.entries.iter().any(|e| !e.pinned) {
-        out.push((Item::Clear, [W - P - 104.0, H - FOOT_H + 12.0, 104.0, 32.0]));
+        out.push((Item::Clear, [W - P - 124.0, H - FOOT_H + 12.0, 124.0, 32.0]));
     }
     for (k, i) in (v.scroll..v.entries.len().min(v.scroll + ROWS)).enumerate() {
         let (x, y, w) = (P + 4.0, CARD_Y + 4.0 + k as f32 * ROW_H, W - 2.0 * P - 8.0);
@@ -353,7 +353,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let hot = v.hover == Some(item);
             fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
             stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
-            let t = "Clear all";
+            // (the pinned entries stay: the button says so when there are some)
+            let t = if pins > 0 { "Clear unpinned" } else { "Clear all" };
             labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
         }
     }

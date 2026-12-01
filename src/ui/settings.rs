@@ -362,8 +362,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let y = TOP + 92.0;
             draw_icon(&mut pm, Icon::Info, u(cx + dx + 24.0), u(y + 22.0), 16.0 * s, muted());
             labels.push(("On the network".into(), cx + dx + 44.0, y + 10.0, Font::Body, soft()));
-            labels.push(("Skyshot asks GitHub for a newer version, and talks to your own".into(), cx + dx + 44.0, y + 32.0, Font::Small, muted()));
-            labels.push(("computers only when you put them in a group. No account, no server.".into(), cx + dx + 44.0, y + 50.0, Font::Small, muted()));
+            labels.push(("Skyshot asks GitHub for a newer version, and uses your local network".into(), cx + dx + 44.0, y + 32.0, Font::Small, muted()));
+            labels.push(("to find and pair your own computers. No account, no server.".into(), cx + dx + 44.0, y + 50.0, Font::Small, muted()));
             // What was done with Skyshot on this computer, once there is something to say.
             if let Some(line) = stats_line(&crate::config::get().stats) {
                 labels.push((fit_end(&line, cw - 4.0, Font::Small, s), cx + dx + 2.0, TOP + 92.0 + 82.0 + GAP + 30.0 + 16.0, Font::Small, faint()));

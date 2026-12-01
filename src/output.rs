@@ -1,7 +1,7 @@
 //! Output: the cropped picture with its arrows, PNG, and where files go. The clipboard and the
 //! folder picker are each system's own (win/files.rs, mac/files.rs).
 
-use crate::draw::{draw_mark, Mark};
+use crate::draw::Mark;
 use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
@@ -42,18 +42,24 @@ pub fn crop(shot: &Shot, l: i32, t: i32, r: i32, b: i32, arrows: &[Mark]) -> Opt
     let (w, h) = ((r - l) as usize, (b - t) as usize);
     let mut px = vec![0u8; w * h * 4];
     let sw = shot.w as usize;
-    for row in 0..h {
-        let s = ((t as usize + row) * sw + l as usize) * 4;
-        px[row * w * 4..(row + 1) * w * 4].copy_from_slice(&shot.px[s..s + w * 4]);
-    }
+    // The marks are drawn where the overlay draws them: on the whole picture, at the screen's
+    // own coordinates, kept to the selection; the rectangle is cut out of that. Drawn on the
+    // cut-out piece instead, a smooth edge came out a shade different in a pixel or two.
+    let mut marked: Vec<u8> = Vec::new();
     if !arrows.is_empty() {
-        if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut px, w as u32, h as u32) {
+        marked = shot.px.clone();
+        if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut marked, shot.w as u32, shot.h as u32) {
             // (the spotlights dim the rest of the picture, under everything else drawn on it)
-            crate::draw::draw_spots(&mut pm, arrows, (0.0, 0.0, w as f32, h as f32), l as f32, t as f32, 1.0);
+            crate::draw::draw_spots(&mut pm, arrows, (l as f32, t as f32, r as f32, b as f32), 0.0, 0.0, 1.0);
             for a in arrows {
-                draw_mark(&mut pm, a, l as f32, t as f32);
+                crate::draw::draw_mark_in(&mut pm, a, 0.0, 0.0, 1.0, Some((l, t, r, b)));
             }
         }
+    }
+    let from: &[u8] = if marked.is_empty() { &shot.px } else { &marked };
+    for row in 0..h {
+        let s = ((t as usize + row) * sw + l as usize) * 4;
+        px[row * w * 4..(row + 1) * w * 4].copy_from_slice(&from[s..s + w * 4]);
     }
     Some(Image { w: w as u32, h: h as u32, px })
 }

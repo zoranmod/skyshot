@@ -248,13 +248,20 @@ fn perform(act: Act) {
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::ResetKeys => {
                     flyout::end_capture();
+                    // (all together: if another app holds one of the defaults, the shortcuts
+                    // that worked come back, and the note says so)
+                    let old = config::hotkeys();
                     for (i, h) in config::DEFAULT_HOTKEYS.iter().enumerate() {
                         config::set_hotkey(i, *h);
                     }
                     config::set_hotkey(3, config::DEFAULT_HISTORY_HOTKEY);
                     config::set_hotkey(4, config::DEFAULT_TEXT_HOTKEY);
                     if !crate::register_hotkeys() {
-                        crate::notify("A shortcut is taken", "Another app already uses one of the usual shortcuts. Close it, or choose other keys here.");
+                        for (i, h) in old.iter().enumerate() {
+                            config::set_hotkey(i, *h);
+                        }
+                        crate::register_hotkeys();
+                        crate::notify("A default shortcut is taken", "Another app uses one of them. Your shortcuts stay as they were.");
                     }
                 }
                 Item::ShareClip => {

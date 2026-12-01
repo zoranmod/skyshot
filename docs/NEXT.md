@@ -26,8 +26,11 @@ premještaju i mijenjaju; animacije "brzo i meko" svuda; sve u JEDNOJ probnoj ko
 - Prije objave 1.11.0: Codex pregleda cijeli kod, traži greške, pravi tri slike za stranicu s
   novom trakom i daje ocjenu (prompt: `dist/codex/PROMPT.txt`, rezultat u `dist/codex/out/`).
   Zatim ispravke nalaza, nove slike na stranici, pa 1.11.0 kad Zoran kaže.
-- Optimizacija veličine i brzine: poslije Codexovog pregleda i mjerenja, ne naslijepo.
-  Program je 2.016.768 bajta (1.10.0: 1.915.392).
+- Veličina: granica je 3 MB (Zoranova riječ, 1. 12. 2026.), ne 2 MB; ništa se ne žrtvuje
+  zbog veličine (originalna ikona i puna brzina uparivanja su vraćeni). Program je
+  2.021.376 bajta (1.10.0: 1.915.392).
+- Svih 38 Codexovih nalaza je ispravljeno (red u FEATURES.md); slika A je na stranici
+  (`site/assets/markup.webp`, `share.png`), stranica se objavljuje tek sa 1.11.0.
 - Sve ostalo s liste (prečice "ponovi zadnje područje" i "aktivni prozor", sličica u uglu,
   skraćivanje videa, automatsko zamućenje, tiha instalacija i winget, potpisivanje, Zoranove
   odluke) ostaje za drugi dan, po Zoranovoj želji.

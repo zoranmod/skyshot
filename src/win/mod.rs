@@ -36,6 +36,11 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
+
+thread_local! {
+    /// Asked to leave while a recording was under way: quit as soon as its file is written.
+    static LEAVING: Cell<bool> = const { Cell::new(false) };
+}
 const HK_REGION: i32 = 1;
 const HK_FULL: i32 = 2;
 const HK_VIDEO: i32 = 3;
@@ -368,7 +373,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         rec::WM_REC_DONE => {
-            rec::finished(wp != 0);
+            if LEAVING.with(|l| l.get()) {
+                // (asked to leave while recording: the file is whole now and stays in its
+                // folder; nothing is asked or said on the way out)
+                rec::finished_quietly(wp != 0);
+                DestroyWindow(hwnd);
+            } else {
+                rec::finished(wp != 0);
+            }
+            0
+        }
+        // Asked to leave (an installer is about to replace this program): a recording is
+        // finished first, so that its file can be played.
+        WM_CLOSE => {
+            if rec::active() {
+                LEAVING.with(|l| l.set(true));
+                rec::stop();
+            } else {
+                DestroyWindow(hwnd);
+            }
             0
         }
         scroll::WM_SCROLL_DONE => {

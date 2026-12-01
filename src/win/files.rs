@@ -76,6 +76,14 @@ unsafe fn dib(img: &Image) -> windows_sys::Win32::Foundation::HGLOBAL {
 /// from it (programs that understand PNG take that, and a very tall page that is too large for
 /// a bitmap is still there for them).
 pub fn copy_with_png(owner: HWND, img: &Image, png: Option<&[u8]>) -> bool {
+    copy_marked(owner, img, png, false)
+}
+
+/// The same; `keep_here` marks it as not to be taken on by Windows' cloud clipboard (what came
+/// from the group stays with the group). The mark goes on in the same opening of the
+/// clipboard as the picture, so the picture is never there without it; when the mark cannot
+/// be set, nothing is put on the clipboard.
+pub fn copy_marked(owner: HWND, img: &Image, png: Option<&[u8]>, keep_here: bool) -> bool {
     unsafe {
         let bitmap = dib(img);
         let packed = png.map(|p| global(p)).unwrap_or(null_mut());
@@ -88,6 +96,19 @@ pub fn copy_with_png(owner: HWND, img: &Image, png: Option<&[u8]>) -> bool {
             return false;
         }
         EmptyClipboard();
+        if keep_here {
+            let name: Vec<u16> = "CanUploadToCloudClipboard\0".encode_utf16().collect();
+            let no = global(&0u32.to_le_bytes());
+            if no.is_null() || SetClipboardData(RegisterClipboardFormatW(name.as_ptr()), no).is_null() {
+                for m in [no, bitmap, packed] {
+                    if !m.is_null() {
+                        GlobalFree(m);
+                    }
+                }
+                CloseClipboard();
+                return false;
+            }
+        }
         let mut ok = false;
         if !bitmap.is_null() {
             if SetClipboardData(8 /* CF_DIB */, bitmap).is_null() {
@@ -103,6 +124,10 @@ pub fn copy_with_png(owner: HWND, img: &Image, png: Option<&[u8]>) -> bool {
             } else {
                 ok = true;
             }
+        }
+        if keep_here && !ok {
+            // (the mark alone is not left behind)
+            EmptyClipboard();
         }
         CloseClipboard();
         ok

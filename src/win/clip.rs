@@ -58,20 +58,11 @@ pub fn deliver_picture() {
     }
     if let Some(img) = crate::output::decode_png(&png) {
         let tray = TRAY.load(Ordering::SeqCst) as HWND;
-        if crate::output::copy_with_png(tray, &img, Some(&png)) {
-            unsafe {
-                // (what came from the group stays with the group, as with text: Windows' cloud
-                // clipboard is told not to take it further. This window still owns the
-                // clipboard, so the mark can be added to what was just put there.)
-                if open(tray) {
-                    let no = global_dword(0);
-                    if !no.is_null() && SetClipboardData(format("CanUploadToCloudClipboard"), no).is_null() {
-                        GlobalFree(no);
-                    }
-                    CloseClipboard();
-                }
-                OURS.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
-            }
+        // (what came from the group stays with the group, as with text: Windows' cloud
+        // clipboard is told not to take it further, in the same opening of the clipboard
+        // that puts the picture there)
+        if super::files::copy_marked(tray, &img, Some(&png), true) {
+            OURS.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
         }
     }
 }

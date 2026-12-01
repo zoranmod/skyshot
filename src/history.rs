@@ -260,7 +260,9 @@ pub fn set_pin(pic: bool, id: &str, on: bool) -> Option<Entry> {
     }
     let i = l.iter().position(|e| e.id() == (pic, id.to_string()))?;
     l[i].pinned = on;
-    l[i].pin_at = now();
+    // (always later than the choice before it: a pin and an unpin within one second are
+    // still told apart by the other computers)
+    l[i].pin_at = now().max(l[i].pin_at + 1);
     let e = l[i].clone();
     if !on {
         note_unpinned(pic, id, e.pin_at);
@@ -279,10 +281,12 @@ pub fn set_pin(pic: bool, id: &str, on: bool) -> Option<Entry> {
 /// (An entry this history does not hold: an unpinning is remembered all the same, so that it
 /// is not taken as pinned from a third computer that has not heard yet.)
 pub fn apply_pin(pic: bool, id: &str, on: bool, at: u64) {
-    let at = at.min(now());
+    // (a moment ahead is let through: a pin and an unpin within one second are a second apart)
+    let at = at.min(now() + 2);
     let mut l = list();
     match l.iter().position(|e| e.id() == (pic, id.to_string())) {
-        Some(i) if l[i].pin_at < at && l[i].pinned != on => {
+        // (the later choice; made in the same second, the unpin counts, on every computer)
+        Some(i) if l[i].pinned != on && (l[i].pin_at < at || (l[i].pin_at == at && !on)) => {
             l[i].pinned = on;
             l[i].pin_at = at;
             if !on {
@@ -313,7 +317,7 @@ pub fn merge_pinned_text(text: &str, at: u64, pin_at: u64, from: &str) -> bool {
         return false;
     }
     let id = text_id(text);
-    let pin_at = pin_at.min(now());
+    let pin_at = pin_at.min(now() + 2);
     if unpinned_at(false, &id) >= pin_at {
         return false;
     }
@@ -342,7 +346,7 @@ pub fn merge_pinned_image(img: &crate::output::Image, png: &[u8], at: u64, pin_a
         return false;
     }
     let name = id_of(png);
-    let pin_at = pin_at.min(now());
+    let pin_at = pin_at.min(now() + 2);
     if unpinned_at(true, &name) >= pin_at {
         return false;
     }
@@ -597,5 +601,62 @@ pub fn age(at: u64) -> String {
         60..=3599 => format!("{} min", s / 60),
         3600..=86_399 => format!("{} h", s / 3600),
         _ => format!("{} d", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pinned(text: &str) -> bool {
+        entries().iter().any(|e| !e.is_image() && e.text == text && e.pinned)
+    }
+
+    #[test]
+    fn an_unpin_right_after_the_pin_is_the_later_choice() {
+        add("history test: pinned and unpinned at once", None);
+        let id = text_id("history test: pinned and unpinned at once");
+        let a = set_pin(false, &id, true).expect("pinned");
+        let b = set_pin(false, &id, false).expect("unpinned");
+        assert!(a.pinned && !b.pinned);
+        assert!(b.pin_at > a.pin_at, "{} then {}", a.pin_at, b.pin_at);
+        // (what the other computers are told is later than the pin, too)
+        assert!(unpinned_at(false, &id) > a.pin_at);
+    }
+
+    #[test]
+    fn an_unpin_from_another_computer_in_the_same_second_counts() {
+        let text = "history test: unpinned elsewhere in the same second";
+        add(text, None);
+        let id = text_id(text);
+        let a = set_pin(false, &id, true).expect("pinned");
+        apply_pin(false, &id, false, a.pin_at);
+        assert!(!pinned(text));
+        // (and a pin of that same second does not bring it back, here or there)
+        apply_pin(false, &id, true, a.pin_at);
+        assert!(!pinned(text));
+        assert!(!merge_pinned_text(text, a.at, a.pin_at, "Other"));
+        assert!(!pinned(text));
+    }
+
+    #[test]
+    fn a_later_pin_from_another_computer_counts() {
+        let text = "history test: pinned again elsewhere, later";
+        add(text, None);
+        let id = text_id(text);
+        let a = set_pin(false, &id, true).expect("pinned");
+        let b = set_pin(false, &id, false).expect("unpinned");
+        assert!(merge_pinned_text(text, a.at, b.pin_at + 1, "Other"));
+        assert!(pinned(text));
+    }
+
+    #[test]
+    fn an_older_unpin_from_another_computer_does_nothing() {
+        let text = "history test: an old unpin arrives late";
+        add(text, None);
+        let id = text_id(text);
+        let a = set_pin(false, &id, true).expect("pinned");
+        apply_pin(false, &id, false, a.pin_at - 1);
+        assert!(pinned(text));
     }
 }

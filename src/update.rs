@@ -41,15 +41,21 @@ pub fn checking() -> bool {
     CHECKING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// The newer version the last look found, if it found one (put off or skipped, it is still
-/// there: the line under "Check for updates" says so instead of "Up to date").
-static AVAILABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
 /// Each system tells what its look found: the release's version, or None when GitHub gave
-/// no answer or no release.
+/// no answer or no release. A newer one is remembered in the settings (put off or skipped, it
+/// is still there, also after Skyshot was closed and opened again: the line under "Check for
+/// updates" says so instead of "Up to date").
 pub fn note_found(version: Option<&str>) {
-    let v = version.filter(|v| newer(v, current())).map(|v| v.to_string());
-    *AVAILABLE.lock().unwrap_or_else(|e| e.into_inner()) = v;
+    let v = version.filter(|v| newer(v, current())).unwrap_or("").to_string();
+    if crate::config::get().update_available != v {
+        crate::config::update(|c| c.update_available = v);
+    }
+}
+
+/// The newer version the last look found, if there is one (a version this program has
+/// reached since is none).
+pub fn available() -> Option<String> {
+    Some(crate::config::get().update_available).filter(|v| newer(v, current()))
 }
 
 /// What the panel says under "Check for updates".
@@ -58,7 +64,7 @@ pub fn status() -> String {
         return "Asking GitHub…".into();
     }
     let c = crate::config::get();
-    let available = AVAILABLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let available = available();
     match (c.update_checked_at, c.update_check_ok) {
         (0, _) => "Not checked yet".into(),
         (at, true) => match available {
@@ -127,4 +133,46 @@ pub fn newer(found: &str, have: &str) -> bool {
 /// itself, it is not the one the user put off with "Later" (asked by hand, it is offered again).
 pub fn worth_offering(found: &str, manual: bool) -> bool {
     newer(found, current()) && (manual || crate::config::get().skipped_version != found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (the tests here change the same settings: one at a time)
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_found_version_is_still_known_after_a_restart() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        note_found(Some("999.0.0"));
+        done(true);
+        // (a restart keeps nothing but the settings: the answer is read from them)
+        assert_eq!(crate::config::get().update_available, "999.0.0");
+        assert!(status().starts_with("Version 999.0.0 is available"), "{}", status());
+        note_found(None);
+        assert!(status().starts_with("Up to date"), "{}", status());
+    }
+
+    #[test]
+    fn a_version_this_program_has_reached_is_not_offered() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        note_found(Some(current()));
+        assert_eq!(available(), None);
+        note_found(Some("0.0.1"));
+        assert_eq!(available(), None);
+        crate::config::update(|c| c.update_available = current().to_string());
+        done(true);
+        assert!(status().starts_with("Up to date"), "{}", status());
+        crate::config::update(|c| c.update_available = String::new());
+    }
+
+    #[test]
+    fn versions_compare_by_their_numbers() {
+        assert!(newer("1.10.0", "1.9.9"));
+        assert!(newer("2.0", "1.99.99"));
+        assert!(!newer("1.10.0", "1.10.0"));
+        assert!(!newer("latest", "1.0.0"));
+        assert!(!newer("", "1.0.0"));
+    }
 }

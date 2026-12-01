@@ -281,7 +281,7 @@ pub const MENU: [(Mi, &str, &str); 11] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),
     (Mi::Pdf, "Save as PDF", "Ctrl+P"),
-    (Mi::Ocr, "Copy the text", "Ctrl+T"),
+    (Mi::Ocr, "Select text to copy", "Ctrl+T"),
     (Mi::Pin, "Pin above the windows", "Ctrl+F"),
     (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
     (Mi::Record, "Record video", "Ctrl+R"),
@@ -2483,6 +2483,18 @@ impl Overlay {
                 None => d,
             });
         }
+    }
+
+    /// The selection went to a monitor with another scaling: the toolbar, the handles and
+    /// the marks drawn from now on are sized for it. Marks already drawn stay as they are
+    /// (they are pixels of the picture). The whole window is painted again.
+    pub fn set_scale(&mut self, scale: f32) {
+        if !(0.5..=8.0).contains(&scale) || (self.scale - scale).abs() < 0.01 {
+            return;
+        }
+        self.scale = scale;
+        self.bar_from = None;
+        self.inval = Some(self.bounds());
     }
 
     /// The part of the window that needs painting since the last call, if any.

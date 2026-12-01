@@ -196,6 +196,16 @@ pub fn stop() {
 
 /// The recording thread is done: tidy up and say where the file is.
 pub fn finished(ok: bool) {
+    finish(ok, false)
+}
+
+/// The same when the program is leaving: the file stays in the recordings folder under its
+/// own name, and no dialog or note holds the program up.
+pub fn finished_quietly(ok: bool) {
+    finish(ok, true)
+}
+
+fn finish(ok: bool, quiet: bool) {
     let Some(mut rec) = REC.with(|c| c.borrow_mut().take()) else { return };
     if let Some(t) = rec.thread.take() {
         let _ = t.join();
@@ -208,6 +218,14 @@ pub fn finished(ok: bool) {
         if !rec.frame.is_null() {
             DestroyWindow(rec.frame);
         }
+    }
+    if quiet {
+        if ok {
+            crate::config::count(crate::config::Counted::Recording);
+        } else {
+            let _ = std::fs::remove_file(&rec.path);
+        }
+        return;
     }
     if ok {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {

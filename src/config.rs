@@ -48,6 +48,9 @@ pub struct Config {
     /// whether it got an answer.
     pub update_checked_at: u64,
     pub update_check_ok: bool,
+    /// The newer version the last look found ("" when none): kept here so that it is still
+    /// known after Skyshot was closed and opened again.
+    pub update_available: String,
     /// Shortcuts for: capture area, full screen to a file, record video.
     pub hotkeys: [Hotkey; 3],
     /// The shortcut that opens the clipboard history (apart from the three above, so that
@@ -167,6 +170,7 @@ impl Default for Config {
             last_rect: None,
             update_checked_at: 0,
             update_check_ok: false,
+            update_available: String::new(),
             hotkeys: DEFAULT_HOTKEYS,
             history_hotkey: DEFAULT_HISTORY_HOTKEY,
             text_hotkey: DEFAULT_TEXT_HOTKEY,

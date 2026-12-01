@@ -89,8 +89,39 @@ fn elevated(args: &str, wait: bool) -> Option<u32> {
     }
 }
 
-/// Stops every running Skyshot except the two processes of this install or uninstall.
+/// Stops every running Skyshot except the two processes of this install or uninstall. Each
+/// is asked to leave first (its tray window is told to close): one that is recording finishes
+/// the recording and keeps the file, then quits. Only what is still there after that is ended.
 fn stop_others(keep: u32) {
+    unsafe {
+        use windows_sys::Win32::System::Threading::OpenProcess;
+        let class = wide("SkyshotTray");
+        let mut asked: Vec<HANDLE> = Vec::new();
+        let mut w: HWND = std::ptr::null_mut();
+        loop {
+            w = FindWindowExW(std::ptr::null_mut(), w, class.as_ptr(), std::ptr::null());
+            if w.is_null() {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, &mut pid);
+            if pid == 0 || pid == keep || pid == std::process::id() {
+                continue;
+            }
+            let h = OpenProcess(0x0010_0000 /* SYNCHRONIZE */, 0, pid);
+            PostMessageW(w, WM_CLOSE, 0, 0);
+            if !h.is_null() {
+                asked.push(h);
+            }
+        }
+        // (a recording needs a moment to write the end of its file)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        for h in asked {
+            let left = until.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+            WaitForSingleObject(h, left);
+            CloseHandle(h);
+        }
+    }
     let _ = std::process::Command::new(crate::output::system_tool("taskkill.exe"))
         .args(["/F", "/IM", "skyshot.exe", "/FI", &format!("PID ne {keep}"), "/FI", &format!("PID ne {}", std::process::id())])
         .creation_flags(NO_WINDOW)

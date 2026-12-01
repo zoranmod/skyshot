@@ -238,17 +238,14 @@ macro_rules! tool_tests {
                     for x in 45..w - 45 {
                         let a = (((SEL.t + y) * SW + SEL.l + x) * 4) as usize;
                         let c = ((y * w + x) * 4) as usize;
-                        // (a smooth edge may differ by a shade: the same curve is worked out
-                        // from other numbers. A whole pixel that differs is a real fault.)
-                        if (0..3).any(|k| (shown[a + k] as i32 - copied.px[c + k] as i32).abs() > 3) {
+                        // (the very same pixels: both are drawn at the screen's coordinates)
+                        if (0..3).any(|k| shown[a + k] != copied.px[c + k]) {
                             off += 1;
                             bad = (bad.0.min(x), bad.1.min(y), bad.2.max(x), bad.3.max(y));
                         }
                     }
                 }
-                // (a handful of pixels on a curve's edge may fall the other way: a row of them
-                // would be a fault)
-                assert!(off <= 16, "{off} pixels of the copied picture differ from what the overlay shows, within {:?} of the selection; the mark is at {:?}", bad, o.marks[0].bbox());
+                assert!(off == 0, "{off} pixels of the copied picture differ from what the overlay shows, within {:?} of the selection; the mark is at {:?}", bad, o.marks[0].bbox());
                 let _ = (w, h);
             }
 
@@ -2605,4 +2602,26 @@ fn a_large_blur_is_drawn_fast_enough_to_drag_over_it() {
     let each = started.elapsed().as_millis() / 5;
     // (generous, for a busy computer; at full size, as it used to be, it is many times this)
     assert!(each < 1500, "a frame with a large blur took {each} ms");
+}
+
+#[test]
+fn another_scaling_sizes_the_toolbar_and_leaves_the_marks() {
+    let mut o = ov();
+    make(&mut o, Tool::Shape, 0);
+    let marks = o.marks.clone();
+    assert!(!marks.is_empty());
+    let before = o.layout().expect("a toolbar").rect;
+    o.take_inval();
+    o.set_scale(2.0);
+    let after = o.layout().expect("a toolbar").rect;
+    assert!(after.w() > before.w() * 3 / 2 || after.h() > before.h() * 3 / 2, "{before:?} then {after:?}");
+    assert!(o.marks == marks);
+    // (everything is painted again)
+    assert_eq!(o.take_inval(), Some(o.bounds()));
+    // (the same scaling again asks for nothing, and a senseless one is not taken)
+    o.set_scale(2.0);
+    assert_eq!(o.take_inval(), None);
+    o.set_scale(0.0);
+    o.set_scale(f32::NAN);
+    assert_eq!(o.scale, 2.0);
 }

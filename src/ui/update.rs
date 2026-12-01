@@ -48,7 +48,7 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     let fy = H - FOOT_H + 12.0;
     match v.page {
         Page::Working => vec![],
-        _ => vec![(Item::Primary, [W - P - 92.0, fy, 92.0, 32.0]), (Item::Secondary, [W - P - 92.0 - 8.0 - 76.0, fy, 76.0, 32.0])],
+        _ => vec![(Item::Primary, [W - P - 92.0, fy, 92.0, 32.0]), (Item::Secondary, [W - P - 92.0 - 8.0 - 132.0, fy, 132.0, 32.0])],
     }
 }
 
@@ -133,11 +133,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             }
         }
 
-        // The footer: what "Later" means, and the buttons.
-        if v.page == Page::Offer {
-            draw_icon(&mut pm, Icon::Info, u(P + 12.0), u(y_foot + FOOT_H / 2.0), 15.0 * s, faint());
-            labels.push(("Later skips this version", P + 26.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
-        }
+        // The footer: the buttons. ("Skip this version": it is not offered again by itself;
+        // "Check for updates" in the panel still offers it.)
         for (item, [x, y, w, h]) in items(v) {
             let hot = v.hover == Some(item);
             match item {
@@ -150,7 +147,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push((t, x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }
                 Item::Secondary => {
-                    let t = if v.page == Page::Failed { "Close" } else { "Later" };
+                    let t = if v.page == Page::Failed { "Close" } else { "Skip this version" };
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
                     labels.push((t, x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
