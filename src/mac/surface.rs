@@ -26,6 +26,8 @@ pub enum Kind {
     Welcome,
     /// A pinned screenshot (its number: there can be several).
     Pinned(u32),
+    /// The thumbnail of a capture, in a corner of the screen.
+    Thumb,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.
@@ -35,8 +37,10 @@ pub enum Ev {
     MouseMove(i32, i32),
     MouseUp(i32, i32),
     RightUp(i32, i32),
-    /// The middle button (or a third one) was let go.
-    MiddleUp,
+    /// The middle button went down (AppKit's button 2; a side button is not it).
+    MiddleDown(i32, i32),
+    /// The middle button was let go.
+    MiddleUp(i32, i32),
     /// The wheel or two fingers: positive is up. `precise` is a trackpad's fine movement.
     Wheel(f64, bool),
     Key(KeyEv),
@@ -44,6 +48,15 @@ pub enum Ev {
     Exited,
     /// The window is no longer the one that gets the keys.
     ResignKey,
+    /// Shift (or another modifier) was pressed or let go; whether Shift is now held.
+    Flags(bool),
+}
+
+/// Whether an "other" button's event is the middle button's (AppKit's button 2). The side
+/// buttons (3 and on: back, forward) do nothing in Skyshot's windows.
+fn middle(e: &NSEvent) -> bool {
+    let n: isize = unsafe { msg_send![e, buttonNumber] };
+    n == 2
 }
 
 pub struct KeyEv {
@@ -124,9 +137,31 @@ define_class!(
             self.send(Ev::RightUp(x, y));
         }
 
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, e: &NSEvent) {
+            if !middle(e) {
+                return;
+            }
+            let (x, y) = self.at(e);
+            self.send(Ev::MiddleDown(x, y));
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, e: &NSEvent) {
+            if !middle(e) {
+                return;
+            }
+            let (x, y) = self.at(e);
+            self.send(Ev::MouseMove(x, y));
+        }
+
         #[unsafe(method(otherMouseUp:))]
-        fn other_mouse_up(&self, _e: &NSEvent) {
-            self.send(Ev::MiddleUp);
+        fn other_mouse_up(&self, e: &NSEvent) {
+            if !middle(e) {
+                return;
+            }
+            let (x, y) = self.at(e);
+            self.send(Ev::MiddleUp(x, y));
         }
 
         // (taken here so the system does not show its own menu on a right click)
@@ -145,6 +180,12 @@ define_class!(
             if dy != 0.0 {
                 self.send(Ev::Wheel(dy, precise));
             }
+        }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, e: &NSEvent) {
+            let flags: usize = unsafe { msg_send![e, modifierFlags] };
+            self.send(Ev::Flags(flags & (1 << 17) != 0));
         }
 
         #[unsafe(method(keyDown:))]
@@ -199,8 +240,8 @@ impl SkyView {
 
 pub struct WindowIvars {
     kind: Kind,
-    /// Whether the window takes the keyboard.
-    key: bool,
+    /// Whether the window takes the keyboard (it can change: see `Surface::set_kind`).
+    key: std::cell::Cell<bool>,
 }
 
 // (a panel, so that a window can be one that a click does not bring Skyshot forward with:
@@ -216,7 +257,7 @@ define_class!(
         // (a window without a title bar refuses the keyboard unless it says otherwise)
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool {
-            self.ivars().key
+            self.ivars().key.get()
         }
 
         #[unsafe(method(canBecomeMainWindow))]
@@ -270,7 +311,7 @@ impl Surface {
         let frame = NSRect::new(NSPoint::new(x, main_h - (y + h)), NSSize::new(w, h));
         let (pw, ph) = ((w * scale).round() as i32, (h * scale).round() as i32);
         unsafe {
-            let this = SkyWindow::alloc(mtm).set_ivars(WindowIvars { kind, key });
+            let this = SkyWindow::alloc(mtm).set_ivars(WindowIvars { kind, key: std::cell::Cell::new(key) });
             let win: Retained<SkyWindow> = msg_send![super(this), initWithContentRect: frame, styleMask: style, backing: 2usize, defer: false];
             // (a panel would hide while Skyshot is not the active app: Skyshot's windows stay)
             let _: () = msg_send![&*win, setHidesOnDeactivate: false];
@@ -291,6 +332,24 @@ impl Surface {
             let _: () = msg_send![&*win, setFrame: frame, display: false];
             Some(Surface { win, view, buf: vec![0u8; (pw * ph * 4) as usize], w: pw, h: ph, scale, opaque })
         }
+    }
+
+    /// Turns the window, in place, into one that takes the keyboard (`key`) or one that never
+    /// does and that a click does not bring Skyshot forward with (`NONACTIVATING`).
+    /// False when this macOS cannot be told (the window is left as it is): the caller makes
+    /// a new window of the other kind instead.
+    pub fn set_kind(&self, key: bool) -> bool {
+        if !unsafe { msg_send![&*self.win, respondsToSelector: objc2::sel!(_setPreventsActivation:)] } {
+            return false;
+        }
+        self.win.ivars().key.set(key);
+        unsafe {
+            let _: () = msg_send![&*self.win, setStyleMask: if key { 0usize } else { NONACTIVATING }];
+            // (AppKit reads the style only when the panel is made: the window server is told
+            // the panel's new way too, where AppKit offers it)
+            let _: () = msg_send![&*self.win, _setPreventsActivation: !key];
+        }
+        true
     }
 
     /// Puts the window on screen; with `key` it also takes the keyboard.
@@ -359,6 +418,7 @@ impl Surface {
     }
 
     pub fn close(&self) {
+        super::capture::keep_out(self.number() as u32, false);
         unsafe {
             let _: () = msg_send![&*self.win, orderOut: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![&*self.win, close];
@@ -453,6 +513,9 @@ impl Surface {
         unsafe {
             let _: () = msg_send![&*self.win, setSharingType: 0usize];
         }
+        // (the sharing type is an old way Apple says not to rely on: Skyshot's own captures
+        // leave the window out by name too)
+        super::capture::keep_out(self.number() as u32, true);
     }
 
     /// The window's number, as the window server knows it.

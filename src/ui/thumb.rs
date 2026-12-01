@@ -1,0 +1,253 @@
+//! The thumbnail of a capture, shown in a corner of the screen for a few seconds in place of
+//! a text note: the picture small, what was done with it ("Copied", "Saved"), and buttons to
+//! copy it, save it and close. A click on the picture pins it on the screen. Here is how it
+//! is measured and drawn; its window is each system's own.
+
+use crate::draw::*;
+use crate::glass;
+use crate::output::Image;
+use crate::text::{self, Font};
+use tiny_skia::{Pixmap, PixmapMut, PixmapPaint, Transform};
+
+/// The card, in design units.
+pub const W: f32 = 236.0;
+/// The part of it that holds the picture.
+pub const PIC_H: f32 = 148.0;
+/// The strip under the picture: what was done, and the buttons.
+pub const BAR_H: f32 = 40.0;
+pub const H: f32 = PIC_H + BAR_H;
+/// Room around the card for its shadow.
+pub const M: f32 = 30.0;
+/// How far the card stands from the corner of the screen.
+pub const EDGE: f32 = 18.0;
+/// The picture's inset in its part of the card.
+const INSET: f32 = 8.0;
+/// How long the card stays, in milliseconds, once it is fully shown (it stays for as long as
+/// the pointer is over it).
+pub const HOLD_MS: u128 = 5000;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Item {
+    /// The picture itself: a click pins it on the screen.
+    Picture,
+    Copy,
+    Save,
+    Close,
+}
+
+/// What the card shows at this moment.
+#[derive(Clone)]
+pub struct View {
+    /// What was done with the picture: "Copied", "Saved".
+    pub label: String,
+    pub hover: Option<Item>,
+}
+
+/// Every clickable part as (item, [x, y, w, h]) in design units.
+pub fn items() -> Vec<(Item, [f32; 4])> {
+    let (b, y) = (28.0, PIC_H + (BAR_H - 28.0) / 2.0);
+    vec![
+        (Item::Close, [W - 8.0 - b, y, b, b]),
+        (Item::Save, [W - 8.0 - 2.0 * b - 2.0, y, b, b]),
+        (Item::Copy, [W - 8.0 - 3.0 * b - 4.0, y, b, b]),
+        (Item::Picture, [0.0, 0.0, W, PIC_H]),
+    ]
+}
+
+/// What lies at (x, y), in design units from the card's top left corner.
+pub fn item_at(x: f32, y: f32) -> Option<Item> {
+    items().into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+}
+
+/// How large a picture of w x h pixels is drawn on the card, in pixels at scale `s`: as large
+/// as fits its part of the card, never larger than it is.
+pub fn fit(w: u32, h: u32, s: f32) -> (u32, u32) {
+    let (room_w, room_h) = ((W - 2.0 * INSET) * s, (PIC_H - 2.0 * INSET) * s);
+    let k = (room_w / w.max(1) as f32).min(room_h / h.max(1) as f32).min(1.0);
+    (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
+}
+
+/// The picture made small for the card (see `fit`), once, when the card is shown.
+pub fn small(img: &Image, s: f32) -> Option<Pixmap> {
+    let full = crate::ui::pin::prepare(img)?;
+    let (w, h) = fit(img.w, img.h, s);
+    let mut out = Pixmap::new(w, h)?;
+    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..PixmapPaint::default() };
+    out.draw_pixmap(0, 0, full.as_ref(), &paint, Transform::from_scale(w as f32 / img.w.max(1) as f32, h as f32 / img.h.max(1) as f32), None);
+    Some(out)
+}
+
+/// Whether a label says that something could not be done ("Could not copy").
+pub fn failed(label: &str) -> bool {
+    label.starts_with("Could not")
+}
+
+/// What the strip says: what was done, or what a click would do.
+pub fn says(v: &View) -> &str {
+    match v.hover {
+        Some(Item::Picture) => "Click to pin",
+        Some(Item::Copy) => "Copy",
+        Some(Item::Save) => "Save",
+        Some(Item::Close) => "Close",
+        None => &v.label,
+    }
+}
+
+/// Draws the card into a premultiplied BGRA buffer of lw x lh pixels (the card and the room
+/// for its shadow). `bd` is the blurred screen behind it, `pic` the picture from `small`.
+pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>, pic: &Pixmap) {
+    buf.fill(0);
+    let o = (M * s).round();
+    let u = |x: f32| o + x * s;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+        glass::panel(&mut pm, bd, o, o, W * s, H * s, 14.0 * s, s * 0.8, 150);
+        // The picture, in the middle of its part, on a darker ground with a thin line around.
+        let (pw, ph) = (pic.width() as f32, pic.height() as f32);
+        let (px, py) = ((u(W / 2.0) - pw / 2.0).round(), (u(PIC_H / 2.0) - ph / 2.0).round());
+        fill_rrect(&mut pm, u(INSET) - 2.0, u(INSET) - 2.0, (W - 2.0 * INSET) * s + 4.0, (PIC_H - 2.0 * INSET) * s + 4.0, 8.0 * s, 0x000000, 46);
+        pm.draw_pixmap(px as i32, py as i32, pic.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        stroke_rrect(&mut pm, px - 0.5, py - 0.5, pw + 1.0, ph + 1.0, 1.0, 1.0, layer(), la(40));
+        if v.hover == Some(Item::Picture) {
+            // (under the pointer: a light veil and a pin in the middle say that a click pins it)
+            fill_rrect(&mut pm, px, py, pw, ph, 1.0, 0x000000, 70);
+            fill_circle(&mut pm, u(W / 2.0), u(PIC_H / 2.0), 17.0 * s, ACCENT, 255);
+            draw_icon(&mut pm, Icon::Pin, u(W / 2.0), u(PIC_H / 2.0), 16.0 * s, 0xffffff);
+        }
+        // The strip: a tick with what was done, and the buttons.
+        fill_rrect(&mut pm, u(0.0) + 1.0, u(PIC_H).round(), W * s - 2.0, 1.0, 0.0, layer(), la(20));
+        if v.hover.is_none() {
+            // (a tick for what was done; what could not be done has no tick)
+            let (icon, rgb) = if failed(&v.label) { (Icon::Info, 0xf2c078) } else { (Icon::Check, 0x7fd9a4) };
+            draw_icon(&mut pm, icon, u(18.0), u(PIC_H + BAR_H / 2.0), 14.0 * s, rgb);
+        }
+        for (item, [x, y, w, h]) in items() {
+            let icon = match item {
+                Item::Copy => Icon::Copy,
+                Item::Save => Icon::Save,
+                Item::Close => Icon::Close,
+                Item::Picture => continue,
+            };
+            let hot = v.hover == Some(item);
+            if hot {
+                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(34));
+            }
+            draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + h / 2.0), 15.0 * s, if hot { ink() } else { soft() });
+        }
+    }
+    let words = says(v);
+    let th = text::measure("Ag", Font::Body, s).1 as f32 / s;
+    let x = if v.hover.is_none() { 30.0 } else { 14.0 };
+    text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + (PIC_H + (BAR_H - th) / 2.0) * s).round() as i32, words, Font::Body, soft(), 255, s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_buttons_lie_in_the_strip_and_do_not_overlap() {
+        let its = items();
+        let buttons: Vec<[f32; 4]> = its.iter().filter(|(i, _)| *i != Item::Picture).map(|(_, r)| *r).collect();
+        assert_eq!(buttons.len(), 3);
+        for r in &buttons {
+            assert!(r[0] >= 0.0 && r[0] + r[2] <= W && r[1] >= PIC_H && r[1] + r[3] <= H, "{r:?}");
+            assert!(r[2] >= 24.0 && r[3] >= 24.0);
+        }
+        for (a, ra) in buttons.iter().enumerate() {
+            for rb in buttons.iter().skip(a + 1) {
+                assert!(ra[0] + ra[2] <= rb[0] || rb[0] + rb[2] <= ra[0], "{ra:?} {rb:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_part_is_hit_where_it_is_drawn() {
+        for (item, r) in items() {
+            assert_eq!(item_at(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0), Some(item));
+        }
+        assert_eq!(item_at(W / 2.0, PIC_H / 2.0), Some(Item::Picture));
+        assert_eq!(item_at(10.0, PIC_H + BAR_H / 2.0), None);
+        assert_eq!(item_at(-1.0, 10.0), None);
+        assert_eq!(item_at(W + 1.0, 10.0), None);
+        assert_eq!(item_at(10.0, H + 1.0), None);
+    }
+
+    #[test]
+    fn a_picture_fits_its_part_and_keeps_its_shape() {
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            for (w, h) in [(1920u32, 1080u32), (1080, 1920), (3000, 200), (200, 3000), (640, 480), (7680, 4320)] {
+                let (fw, fh) = fit(w, h, s);
+                assert!(fw as f32 <= (W - 2.0 * INSET) * s + 1.0 && fh as f32 <= (PIC_H - 2.0 * INSET) * s + 1.0, "{w}x{h} at {s}: {fw}x{fh}");
+                assert!(fw >= 1 && fh >= 1);
+                // (the same shape, to within a pixel of rounding)
+                let (a, b) = (w as f32 / h as f32, fw as f32 / fh as f32);
+                assert!(fw <= 3 || fh <= 3 || (a / b - 1.0).abs() < 0.12, "{w}x{h}: {fw}x{fh}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_picture_is_not_made_larger() {
+        assert_eq!(fit(40, 30, 1.0), (40, 30));
+        assert_eq!(fit(1, 1, 2.0), (1, 1));
+        assert_eq!(fit(0, 0, 1.0), (1, 1));
+    }
+
+    #[test]
+    fn the_strip_says_what_was_done_or_what_a_click_does() {
+        let mut v = View { label: "Copied".into(), hover: None };
+        assert_eq!(says(&v), "Copied");
+        v.hover = Some(Item::Picture);
+        assert_eq!(says(&v), "Click to pin");
+        v.hover = Some(Item::Save);
+        assert_eq!(says(&v), "Save");
+        v.hover = Some(Item::Copy);
+        assert_eq!(says(&v), "Copy");
+        v.hover = Some(Item::Close);
+        assert_eq!(says(&v), "Close");
+    }
+
+    #[test]
+    fn a_failure_is_told_from_what_was_done() {
+        assert!(failed("Could not copy"));
+        assert!(failed("Could not save"));
+        assert!(!failed("Copied"));
+        assert!(!failed("Saved"));
+    }
+
+    #[test]
+    fn the_picture_itself_is_on_the_card() {
+        // (a picture of one loud colour: that colour is in the middle of the card)
+        let img = Image { w: 300, h: 200, px: [10u8, 220, 30, 255].repeat(300 * 200) };
+        let s = 1.0;
+        let pic = small(&img, s).unwrap();
+        let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        draw(&mut buf, lw, lh, s, &View { label: "Copied".into(), hover: None }, None, &pic);
+        let i = ((((M + PIC_H / 2.0) * s) as i32 * lw + ((M + W / 2.0) * s) as i32) * 4) as usize;
+        assert!(buf[i] < 40 && buf[i + 1] > 180 && buf[i + 2] < 60, "{:?}", &buf[i..i + 4]);
+    }
+
+    #[test]
+    fn the_card_is_drawn_whole_for_any_picture() {
+        for (w, h) in [(300u32, 200u32), (20, 600), (900, 10), (1, 1)] {
+            let img = Image { w, h, px: [40u8, 90, 200, 0].repeat((w * h) as usize) };
+            for s in [1.0f32, 1.5] {
+                let pic = small(&img, s).expect("a small picture");
+                assert_eq!((pic.width(), pic.height()), fit(w, h, s));
+                let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+                let mut buf = vec![0u8; (lw * lh * 4) as usize];
+                for hover in [None, Some(Item::Picture), Some(Item::Copy), Some(Item::Save), Some(Item::Close)] {
+                    draw(&mut buf, lw, lh, s, &View { label: "Copied".into(), hover }, None, &pic);
+                    // (something is there, in the middle of the picture's part and in the strip)
+                    let at = |x: f32, y: f32| ((((M + y) * s) as i32 * lw + ((M + x) * s) as i32) * 4 + 3) as usize;
+                    assert!(buf[at(W / 2.0, PIC_H / 2.0)] > 200);
+                    assert!(buf[at(W / 2.0, PIC_H + BAR_H / 2.0)] > 100);
+                    // (and the far corner of the room for the shadow is clear)
+                    assert_eq!(buf[3], 0);
+                }
+            }
+        }
+    }
+}

@@ -16,6 +16,53 @@ thread_local! {
     static THUMBS: std::cell::RefCell<std::collections::HashMap<String, Option<Pixmap>>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+thread_local! {
+    /// The part of the window that does not change while it is open (its shadow, the glass,
+    /// the footer strip, the feather, the card), drawn once: what it was drawn for, and the
+    /// pixels. Scrolling then only draws the rows over a copy of it.
+    static CHROME: std::cell::RefCell<Option<((i32, i32, u32, u8, u64), Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What the unchanging part depends on: the size, the scaling, the theme and what is behind
+/// the window (a quick sum of its blurred picture).
+fn chrome_key(lw: i32, lh: i32, s: f32, bd: Option<&Pixmap>) -> (i32, i32, u32, u8, u64) {
+    let behind = bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0);
+    (lw, lh, s.to_bits(), theme(), behind)
+}
+
+/// What moves in the list: the highlight that follows the mouse (and the arrow keys) from
+/// row to row (where it is, how much it shows), and since when the window is open (its rows
+/// arrive one after the other).
+struct Motion {
+    y: crate::ui::anim::Glide,
+    on: crate::ui::anim::Glide,
+    opened: std::time::Instant,
+}
+
+thread_local! {
+    static MOTION: std::cell::RefCell<Option<Motion>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How long the rows take to arrive, the last of them included.
+const ARRIVE: f32 = 0.45;
+
+/// The window was just opened: it calls this, and then draws again for as long as
+/// `animating` says so. Without the call nothing in the list moves.
+pub fn opened() {
+    use crate::ui::anim::Glide;
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), on: Glide::at(0.0), opened: std::time::Instant::now() }));
+}
+
+/// The window was closed.
+pub fn closed() {
+    MOTION.with(|m| *m.borrow_mut() = None);
+}
+
+/// True while something in the list is moving: its window draws it again for every frame.
+pub fn animating() -> bool {
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.on.busy() || m.opened.elapsed().as_secs_f32() < ARRIVE).unwrap_or(false))
+}
+
 /// A picture entry's thumbnail, ready to draw (read once, then kept).
 fn thumb(e: &Entry) -> Option<Pixmap> {
     THUMBS.with(|t| {
@@ -48,7 +95,7 @@ const FOOT_H: f32 = 56.0;
 /// src/win/history.rs, src/mac/history.rs).
 pub const PINS: bool = true;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
     /// The pin at the top right: keeps the window open, above everything.
     Pin,
@@ -75,10 +122,34 @@ pub struct View {
     pub this: &'static str,
     /// The window is pinned: it stays open, above everything.
     pub pinned: bool,
-    /// An entry was just pasted (true) or copied (false): which one, and how far the sign of
-    /// it has faded, 0 to 1.
-    pub flash: Option<(usize, f32, bool)>,
+    /// Something was just done with an entry: which one, how far the sign of it has faded
+    /// (0 to 1), and what.
+    pub flash: Option<(usize, f32, Did)>,
 }
+
+/// What was just done with an entry; its row says so for a moment.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Did {
+    Copied,
+    Pasted,
+    Pinned,
+    Unpinned,
+}
+
+impl Did {
+    pub fn word(self) -> &'static str {
+        match self {
+            Did::Copied => "Copied",
+            Did::Pasted => "Pasted",
+            Did::Pinned => "Pinned",
+            Did::Unpinned => "Unpinned",
+        }
+    }
+}
+
+/// How wide the part of a row is that belongs to its pin (the whole height of the row: a
+/// target that is easy to hit).
+pub const PIN_W: f32 = 38.0;
 
 /// Every clickable part as (item, [x, y, w, h]) in design units.
 pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
@@ -87,13 +158,13 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
         out.push((Item::Pin, [W - P - 26.0 - 32.0, P - 4.0, 28.0, 28.0]));
     }
     if v.entries.iter().any(|e| !e.pinned) {
-        out.push((Item::Clear, [W - P - 104.0, H - FOOT_H + 12.0, 104.0, 32.0]));
+        out.push((Item::Clear, [W - P - 124.0, H - FOOT_H + 12.0, 124.0, 32.0]));
     }
     for (k, i) in (v.scroll..v.entries.len().min(v.scroll + ROWS)).enumerate() {
         let (x, y, w) = (P + 4.0, CARD_Y + 4.0 + k as f32 * ROW_H, W - 2.0 * P - 8.0);
         // (the pin first: it lies on its row and must win the hit test)
         if PINS {
-            out.push((Item::RowPin(i), [x + w - 30.0, y + 8.0, 24.0, ROW_H - 16.0]));
+            out.push((Item::RowPin(i), [x + w - PIN_W, y, PIN_W, ROW_H]));
         }
         out.push((Item::Row(i), [x, y, w, ROW_H]));
     }
@@ -111,17 +182,11 @@ fn first_line(t: &str) -> String {
     }
 }
 
-/// Draws the window into a premultiplied BGRA buffer of lw x lh pixels (the window and the
-/// room for its shadow). `bd` is the blurred screen behind it.
-pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
-    buf.fill(0);
-    let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
-    let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
-    let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
-    {
-        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
-        let o = M * s;
-        let u = |x: f32| o + x * s;
+/// The part of the window that does not change while it is open (see `CHROME`).
+fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, bd: Option<&Pixmap>) {
+    let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+    let o = M * s;
+    let u = |x: f32| o + x * s;
         let bottom = u(H).round();
         glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 14.0 * s, s, 132);
 
@@ -146,6 +211,36 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 
         // Header: the feather, the title, what it is.
         draw_logo(&mut pm, u(P + 2.0), u(P + 2.0), 44.0 * s);
+        // The card with the entries.
+        let top = u(CARD_Y).round();
+        let height = u(CARD_Y + CARD_H).round() - top;
+        fill_rrect(&mut pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, layer(), la(13));
+        stroke_rrect(&mut pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, 1.0, layer(), la(20));
+}
+
+/// Draws the window into a premultiplied BGRA buffer of lw x lh pixels (the window and the
+/// room for its shadow). `bd` is the blurred screen behind it.
+pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
+    let key = chrome_key(lw, lh, s, bd);
+    let cached = CHROME.with(|c| match c.borrow().as_ref() {
+        Some((k, px)) if *k == key && px.len() == buf.len() => {
+            buf.copy_from_slice(px);
+            true
+        }
+        _ => false,
+    });
+    if !cached {
+        buf.fill(0);
+        draw_chrome(buf, lw, lh, s, bd);
+        CHROME.with(|c| *c.borrow_mut() = Some((key, buf.to_vec())));
+    }
+    let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
+    let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
+    let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+        let o = M * s;
+        let u = |x: f32| o + x * s;
         let what = if PINS { "A click pastes it; a right click only copies" } else { "What you copied lately; a click copies it again" };
         labels.push((what.into(), P + 62.0, P + 32.0, Font::Small, muted()));
         if v.hover == Some(Item::Close) {
@@ -163,11 +258,6 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             draw_icon(&mut pm, Icon::Pin, u(x + 14.0), u(y + 14.0), 15.0 * s, if v.pinned { ACCENT } else { muted() });
         }
 
-        // The card with the entries.
-        let top = u(CARD_Y).round();
-        let height = u(CARD_Y + CARD_H).round() - top;
-        fill_rrect(&mut pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, layer(), la(13));
-        stroke_rrect(&mut pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, 1.0, layer(), la(20));
         if v.entries.is_empty() {
             let mid = W / 2.0;
             draw_icon(&mut pm, Icon::Copy, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint());
@@ -176,36 +266,64 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let t = "Text and screenshots you copy show here";
             labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + CARD_H / 2.0 + 20.0, Font::Small, muted()));
         }
-        for (item, [x, y, w, h]) in items(v) {
+        // The row under the mouse (or the one the arrow keys chose): a highlight that glides
+        // from row to row. And since when the window is open, while its rows still arrive.
+        let rows: Vec<(Item, [f32; 4])> = items(v).into_iter().filter(|(it, _)| matches!(it, Item::Row(_))).collect();
+        let lit_row = rows.iter().find(|(it, _)| match it {
+            Item::Row(i) => v.hover == Some(*it) || v.hover == Some(Item::RowPin(*i)) || (v.hover.is_none() && v.selected == *i && !v.pinned),
+            _ => false,
+        });
+        let target = lit_row.map(|(_, r)| r[1]);
+        let (lit, since) = MOTION.with(|m| match m.borrow_mut().as_mut() {
+            Some(mo) if !crate::ui::anim::reduced() => {
+                match target {
+                    Some(y) => {
+                        if mo.on.val() <= 0.0 {
+                            mo.y = crate::ui::anim::Glide::at(y);
+                        }
+                        mo.y.go(y, 0.11, true);
+                        mo.on.go(1.0, 0.09, true);
+                    }
+                    None => mo.on.go(0.0, 0.12, true),
+                }
+                let t = mo.opened.elapsed().as_secs_f32();
+                (Some((mo.y.val(), mo.on.val())), (t < ARRIVE).then_some(t))
+            }
+            _ => (target.map(|y| (y, 1.0)), None),
+        });
+        if let (Some((y, on)), Some((_, [x, _, w, h]))) = (lit.filter(|l| l.1 > 0.01), rows.first()) {
+            fill_rrect(&mut pm, u(*x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, layer(), (la(20) as f32 * on) as u8);
+        }
+        for (item, [x, y, w, h]) in rows.iter().copied() {
             let Item::Row(i) = item else { continue };
             let e = &v.entries[i];
             let k = i - v.scroll;
+            // (each row a moment after the one above it, rising into its place)
+            let y = y + since.map(|t| (1.0 - crate::ui::anim::ease_out((t - k as f32 * 0.025) / 0.2)) * 8.0).unwrap_or(0.0);
             if k > 0 {
                 fill_rect(&mut pm, u(P + 12.0), u(y).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(14));
             }
             let on_row = v.hover == Some(item) || v.hover == Some(Item::RowPin(i));
-            if on_row || (v.hover.is_none() && v.selected == i && !v.pinned) {
-                fill_rrect(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, layer(), la(20));
-            }
             // Just pasted or copied: the row lights up and says so, and both fade.
-            let flash = v.flash.filter(|(row, _, _)| *row == i).map(|(_, p, pasted)| (1.0 - p.clamp(0.0, 1.0), pasted));
+            let flash = v.flash.filter(|(row, _, _)| *row == i).map(|(_, p, did)| (1.0 - p.clamp(0.0, 1.0), did));
             if let Some((a, _)) = flash {
                 fill_rrect(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, ACCENT, (70.0 * a) as u8);
             }
-            // The entry's pin, at the far right: coloured on a pinned entry, faint under the
-            // pointer on the others.
+            // The entry's pin, at the far right, on every row: coloured on a pinned entry,
+            // faint on the others, clearer under the pointer.
             let side = if PINS { 26.0 } else { 0.0 };
-            if PINS && (e.pinned || on_row) {
+            if PINS {
                 let hot = v.hover == Some(Item::RowPin(i));
                 if hot {
-                    fill_rrect(&mut pm, u(x + w - 30.0), u(y + 8.0), 24.0 * s, (h - 16.0) * s, 6.0 * s, layer(), la(26));
+                    fill_rrect(&mut pm, u(x + w - 32.0), u(y + 6.0), 28.0 * s, (h - 12.0) * s, 6.0 * s, layer(), la(30));
                 }
-                draw_icon(&mut pm, Icon::Pin, u(x + w - 18.0), u(y + h / 2.0), 13.0 * s, if e.pinned { ACCENT } else if hot { soft() } else { faint() });
+                let rgb = if e.pinned { ACCENT } else if hot { ink() } else if on_row { soft() } else { faint() };
+                draw_icon(&mut pm, Icon::Pin, u(x + w - 18.0), u(y + h / 2.0), 13.0 * s, rgb);
             }
             // Right: where it came from and how long ago (or what was just done with it);
             // left: the text, up to them.
             let (meta, meta_rgb) = match flash {
-                Some((a, pasted)) if a > 0.25 => (if pasted { "Pasted".to_string() } else { "Copied".to_string() }, ACCENT),
+                Some((a, did)) if a > 0.25 => (did.word().to_string(), ACCENT),
                 _ => (format!("{} · {}", if e.from.is_empty() { v.this } else { e.from.as_str() }, age(e.at)), muted()),
             };
             let meta = crate::ui::panel::fit_end(&meta, 150.0 - side, Font::Small, s);
@@ -245,11 +363,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
 
         // The footer: how much is kept, and "Clear all".
+        let y_foot = H - FOOT_H;
         let pins = v.entries.iter().filter(|e| e.pinned).count();
         let t = if pins > 0 {
-            format!("{} of {} kept on this computer · {} pinned", v.entries.len() - pins, crate::history::MAX_ITEMS, pins)
+            format!("{} of {} kept on this computer · {} pinned", v.entries.len() - pins, crate::history::max_items(), pins)
         } else {
-            format!("{} of {} kept on this computer", v.entries.len(), crate::history::MAX_ITEMS)
+            format!("{} of {} kept on this computer", v.entries.len(), crate::history::max_items())
         };
         labels.push((t, P + 4.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
         for (item, [x, y, w, h]) in items(v) {
@@ -259,7 +378,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let hot = v.hover == Some(item);
             fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
             stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
-            let t = "Clear all";
+            // (the pinned entries stay: the button says so when there are some)
+            let t = if pins > 0 { "Clear unpinned" } else { "Clear all" };
             labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
         }
     }
@@ -279,4 +399,58 @@ pub fn follow(v: &mut View) {
         v.scroll = v.selected + 1 - ROWS;
     }
     v.scroll = v.scroll.min(v.entries.len().saturating_sub(ROWS));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(n: usize) -> View {
+        let entries = (0..n).map(|i| Entry { text: format!("entry {i}"), at: 1000 - i as u64, ..Default::default() }).collect();
+        View { entries, scroll: 0, selected: 0, hover: None, this: "This PC", pinned: false, flash: None }
+    }
+
+    fn at(v: &View, x: f32, y: f32) -> Option<Item> {
+        items(v).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+
+    #[test]
+    fn every_row_has_a_pin_that_wins_over_its_row() {
+        let v = view(4);
+        for i in 0..4 {
+            let (_, r) = items(&v).into_iter().find(|(it, _)| *it == Item::Row(i)).expect("a row");
+            // (anywhere in the pin's part of the row, top to bottom)
+            for dy in [1.0, r[3] / 2.0, r[3] - 1.0] {
+                assert_eq!(at(&v, r[0] + r[2] - 5.0, r[1] + dy), Some(Item::RowPin(i)));
+                assert_eq!(at(&v, r[0] + r[2] - PIN_W + 1.0, r[1] + dy), Some(Item::RowPin(i)));
+            }
+            assert_eq!(at(&v, r[0] + r[2] - PIN_W - 2.0, r[1] + r[3] / 2.0), Some(Item::Row(i)));
+            assert_eq!(at(&v, r[0] + 5.0, r[1] + r[3] / 2.0), Some(Item::Row(i)));
+        }
+    }
+
+    #[test]
+    fn the_pin_is_wide_enough_to_hit() {
+        assert!(PIN_W >= 32.0);
+        assert!(ROW_H >= 32.0);
+    }
+
+    #[test]
+    fn what_was_done_has_its_word() {
+        assert_eq!(Did::Copied.word(), "Copied");
+        assert_eq!(Did::Pasted.word(), "Pasted");
+        assert_eq!(Did::Pinned.word(), "Pinned");
+        assert_eq!(Did::Unpinned.word(), "Unpinned");
+    }
+
+    #[test]
+    fn the_list_follows_the_chosen_entry() {
+        let mut v = view(ROWS + 6);
+        v.selected = ROWS + 3;
+        follow(&mut v);
+        assert!(v.selected >= v.scroll && v.selected < v.scroll + ROWS);
+        v.selected = 0;
+        follow(&mut v);
+        assert_eq!(v.scroll, 0);
+    }
 }

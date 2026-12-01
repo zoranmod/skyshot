@@ -108,6 +108,9 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-ocr" => crate::mac::ocr::selftest(path),
         "--selftest-keychain" => keychain(path),
         "--selftest-icon" => icon::selftest(path),
+        "--selftest-png" => png_roundtrip(path),
+        "--selftest-claim" => { let _ = std::fs::write(path, match crate::mac::rec::claim_busy() { Ok(Some(_)) => "taken", Ok(None) => "unguarded", Err(()) => "held elsewhere" }); }
+        "--selftest-busy" => { let _ = std::fs::write(path, format!("{}", crate::mac::rec::recording_elsewhere())); }
         "--make-iconset" => iconset(path),
         _ => return false,
     }
@@ -125,17 +128,10 @@ fn overlay(path: &str, sc: f32) {
     let u = |v: f32| (v * sc) as i32;
     for (i, c) in COLORS.iter().enumerate() {
         let y = (s.t + u(40.0) + i as i32 * u(45.0)) as f32;
-        ov.marks.push(Mark::Arrow(Arrow {
-            x1: (s.l + u(60.0)) as f32,
-            y1: y,
-            x2: (s.l + u(360.0) + i as i32 * u(40.0)) as f32,
-            y2: y + 30.0 * sc,
-            color: *c,
-            width: [3.0, 5.0, 8.0][i % 3] * sc,
-        }));
+        ov.marks.push(Mark::Arrow(Arrow::new((s.l + u(60.0)) as f32, y, (s.l + u(360.0) + i as i32 * u(40.0)) as f32, y + 30.0 * sc, *c, [3.0, 5.0, 8.0][i % 3] * sc)));
     }
     ov.selected = Some(2);
-    ov.marks.push(Mark::Blur { l: (s.l + u(40.0)) as f32, t: (s.b - u(130.0)) as f32, r: (s.l + u(400.0)) as f32, b: (s.b - u(30.0)) as f32 });
+    ov.marks.push(Mark::Blur { l: (s.l + u(40.0)) as f32, t: (s.b - u(130.0)) as f32, r: (s.l + u(400.0)) as f32, b: (s.b - u(30.0)) as f32, k: sc });
     ov.marks.push(Mark::Text { x: (s.l + u(430.0)) as f32, y: (s.b - u(120.0)) as f32, text: "Text on the picture".to_string(), color: 0xffcc00, px: text_px(5.0, sc) });
     ov.marks.push(Mark::Step { x: (s.r - u(60.0)) as f32, y: (s.t + u(60.0)) as f32, n: 1, color: 0x0a84ff, r: step_r(5.0, sc) });
     if let Some(bar) = ov.layout() {
@@ -163,6 +159,17 @@ fn menu(path: &str, s: f32) {
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, php);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     panel::render(&mut layer, ww, wh, s, Some(panel::Item::Act(0)), bd.as_ref());
+    // (`SKYSHOT_BENCH=file`: how long a frame of the panel takes to draw, on average, with the
+    // mouse going from row to row)
+    if let Some(f) = super::test_env("SKYSHOT_BENCH") {
+        let mut l = vec![0u8; layer.len()];
+        let t0 = std::time::Instant::now();
+        for k in 0..40 {
+            panel::render(&mut l, ww, wh, s, Some(panel::Item::Act(k % 5)), bd.as_ref());
+        }
+        let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
+        return;
+    }
     if std::env::var_os("SKYSHOT_SELFTEST_ALPHA").is_some() {
         save_alpha(path, ww, wh, &layer);
         return;
@@ -482,13 +489,39 @@ fn history(path: &str, s: f32) {
     };
     // (`SKYSHOT_HISTORY_PINNED`: the window pinned, with the sign of a paste on its second row)
     let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
-    let view = View { entries, scroll: 0, selected: 0, hover: if pinned { None } else { Some(Item::Row(1)) }, this: "This Mac", pinned, flash: pinned.then_some((1, 0.2, true)) };
+    let view = View { entries, scroll: 0, selected: 0, hover: if pinned { None } else { Some(Item::Row(1)) }, this: "This Mac", pinned, flash: pinned.then_some((1, 0.2, crate::ui::history::Did::Pasted)) };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     draw(&mut layer, ww, wh, s, &view, bd.as_ref());
+    // (`SKYSHOT_BENCH=file`: how long a frame of scrolling takes to draw, on average)
+    if let Some(f) = super::test_env("SKYSHOT_BENCH") {
+        let mut v = View { entries: (0..50).map(|i| Entry { text: format!("Entry number {i} with some text"), at: now - i * 60, ..Default::default() }).collect(), ..view };
+        let mut l = vec![0u8; layer.len()];
+        let t0 = std::time::Instant::now();
+        for k in 0..40 {
+            v.scroll = k % 40;
+            draw(&mut l, ww, wh, s, &v, bd.as_ref());
+        }
+        let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
+        return;
+    }
     over(&mut base, &layer);
     save(path, ww, wh, base);
+}
+
+/// `--selftest-png out.png`: a picture written as a Retina screenshot is (at 200 percent, the
+/// density in the file), then read back; "same" or "differs" is written beside it (out.png.txt).
+fn png_roundtrip(path: &str) {
+    use crate::output::{decode_png, encode_png, Image, PNG_SCALE};
+    let (w, h) = (37u32, 23u32);
+    let px: Vec<u8> = (0..w * h).flat_map(|i| [(i * 7) as u8, (i * 13) as u8, (i * 29) as u8, 255]).collect();
+    PNG_SCALE.store(200, std::sync::atomic::Ordering::Relaxed);
+    let Some(data) = encode_png(&Image { w, h, px: px.clone() }) else { return };
+    let _ = crate::config::write_safely(std::path::Path::new(path), &data);
+    let back = std::fs::read(path).ok().and_then(|d| decode_png(&d));
+    let same = back.map(|b| b.w == w && b.h == h && b.px == px).unwrap_or(false);
+    let _ = std::fs::write(format!("{path}.txt"), if same { "same" } else { "differs" });
 }

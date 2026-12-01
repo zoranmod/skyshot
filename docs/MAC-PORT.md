@@ -11,7 +11,7 @@ Lightshot for its owner, who uses it many times a day. What matters most to him:
 
 - **It appears instantly.** On Windows the overlay is on screen about 45 ms after the key press,
   and most of that is the system copying the screen. The app stays resident and does nothing while idle.
-- **It is small and has no dependencies to install.** One file of under 2 MB.
+- **It is small and has no dependencies to install.** One file of about 2 MB.
 - **It looks premium**, in the same family as his other app, Skyfold: see-through glass panels over
   a blurred backdrop, hairline strokes, soft shadows, tinted icon tiles, line icons on a 20 x 20
   grid with 1.6 px round strokes. Three themes: Dark, Light, OLED.

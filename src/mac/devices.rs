@@ -7,8 +7,7 @@ use crate::glass;
 use crate::sync;
 use crate::ui::devices::{draw, items, Item, Page, View, H, M, W};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{class, msg_send};
+use objc2::msg_send;
 use objc2_foundation::NSString;
 use std::cell::RefCell;
 use std::time::Instant;
@@ -102,7 +101,7 @@ fn close() {
 /// lets a program read the clipboard without asking when the user pastes.
 fn clipboard_digits() -> String {
     unsafe {
-        let pb: Retained<AnyObject> = msg_send![class!(NSPasteboard), generalPasteboard];
+        let pb = super::clip::pasteboard();
         let kind = NSString::from_str("public.utf8-plain-text");
         let s: Option<Retained<NSString>> = msg_send![&*pb, stringForType: &*kind];
         s.map(|s| s.to_string().chars().filter(|c| c.is_ascii_digit()).take(6).collect()).unwrap_or_default()

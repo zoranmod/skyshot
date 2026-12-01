@@ -10,6 +10,9 @@ use crate::output::{self, Image};
 use crate::ui::pin::{self, Item, View, M};
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
 use tiny_skia::Pixmap;
 
 struct Pin {
@@ -23,6 +26,9 @@ struct Pin {
     y: f64,
     /// Pixels to the point of the screen it is on.
     k: f64,
+    /// Pixels to the point of the screen it was taken on: what a copy or a file of it says
+    /// (a later capture on another screen does not change it).
+    density: f64,
     over: bool,
     hover: Option<Item>,
     /// The button the mouse went down on.
@@ -34,6 +40,9 @@ struct Pin {
     last_up: Option<(Instant, i32, i32)>,
     /// The wheel's fine movement not yet a whole step.
     wheel: f64,
+    /// Being made larger or smaller by a corner: which one, and where the picture stood and how
+    /// large it was (points; pixels) when the button went down.
+    resize: Option<(pin::Corner, f64, f64, i32, i32)>,
 }
 
 enum Act {
@@ -43,7 +52,13 @@ enum Act {
     Close,
 }
 
+/// Where the pointer is (points); a test puts it somewhere of its own instead.
+fn pointer() -> (f64, f64) {
+    TEST_POINTER.with(|t| t.get()).unwrap_or_else(capture::mouse)
+}
+
 thread_local! {
+    static TEST_POINTER: Cell<Option<(f64, f64)>> = const { Cell::new(None) };
     static PINS: RefCell<Vec<Pin>> = const { RefCell::new(Vec::new()) };
     static NEXT: Cell<u32> = const { Cell::new(1) };
 }
@@ -72,11 +87,42 @@ impl Pin {
         self.surface.invalidate(None);
     }
 
+    /// Only puts the window where the picture stands, as it is drawn: while it is dragged the
+    /// picture is not drawn again, so it keeps up with the mouse.
+    fn place(&mut self) {
+        let (pw, ph) = self.size();
+        let m = self.m();
+        let k = self.k;
+        self.surface.resize(self.x - m as f64 / k, self.y - m as f64 / k, (pw + 2 * m) as f64 / k, (ph + 2 * m) as f64 / k);
+    }
+
     /// The button at a point of the window (pixels of its buffer).
     fn item_at(&self, cx: i32, cy: i32) -> Option<Item> {
         let (pw, ph) = self.size();
         let (x, y) = ((cx - self.m()) as f32, (cy - self.m()) as f32);
         pin::items(pw, ph, self.k as f32).into_iter().find(|(_, [bx, by, bw, bh])| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|(it, _)| it)
+    }
+
+    /// The corner under a point of the window, where no button is.
+    fn corner_at(&self, cx: i32, cy: i32) -> Option<pin::Corner> {
+        if self.item_at(cx, cy).is_some() {
+            return None;
+        }
+        let (pw, ph) = self.size();
+        pin::corner_at((cx - self.m()) as f32, (cy - self.m()) as f32, pw, ph, self.k as f32)
+    }
+
+    /// The pointer for what is under it: the diagonal arrows over a corner.
+    fn set_cursor(&self, corner: Option<pin::Corner>) {
+        unsafe {
+            let cur: Retained<AnyObject> = match corner {
+                // (from a corner of a frame, both ways)
+                Some(pin::Corner::TopLeft | pin::Corner::BottomRight) => msg_send![class!(NSCursor), frameResizeCursorFromPosition: 3usize, inDirections: 3usize],
+                Some(_) => msg_send![class!(NSCursor), frameResizeCursorFromPosition: 9usize, inDirections: 3usize],
+                None => msg_send![class!(NSCursor), arrowCursor],
+            };
+            let _: () = msg_send![&*cur, set];
+        }
     }
 
     /// Whether a point of the window is on the picture itself (not its shadow).
@@ -105,7 +151,7 @@ pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
     let (w, h) = (img.w as f64 / k, img.h as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0 };
+    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
@@ -125,13 +171,20 @@ fn close(id: u32) {
 }
 
 fn perform(id: u32, act: Act) {
-    let copy = || PINS.with(|p| p.try_borrow().ok()?.iter().find(|x| x.id == id).map(|x| Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() }));
+    // (with the density it was taken at: the PNG says it, whatever the last capture was)
+    let copy = || {
+        PINS.with(|p| {
+            let p = p.try_borrow().ok()?;
+            let x = p.iter().find(|x| x.id == id)?;
+            Some((Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() }, x.density))
+        })
+    };
     match act {
         Act::None => {}
         Act::Close => close(id),
         Act::Copy => {
-            let Some(img) = copy() else { return };
-            if super::overlay::copy_out(img) {
+            let Some((img, k)) = copy() else { return };
+            if super::overlay::copy_out(img, k) {
                 if config::get().toasts {
                     crate::notify("Copied to the clipboard", "");
                 }
@@ -140,9 +193,9 @@ fn perform(id: u32, act: Act) {
             }
         }
         Act::Save => {
-            let Some(img) = copy() else { return };
+            let Some((img, k)) = copy() else { return };
             let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-            let ok = output::encode_as(&img, "png").map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+            let ok = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
             if !ok {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);
@@ -168,15 +221,37 @@ pub fn event(id: u32, ev: Ev) {
                 Act::None
             }
             Ev::MouseMove(cx, cy) => {
+                // Resizing: the box from the corner across to the pointer, the shape kept, that
+                // corner staying where it is.
+                if let Some((corner, x0, y0, pw0, ph0)) = p.resize {
+                    let k = p.k;
+                    let (ax, ay) = match corner {
+                        pin::Corner::BottomRight => (x0, y0),
+                        pin::Corner::BottomLeft => (x0 + pw0 as f64 / k, y0),
+                        pin::Corner::TopRight => (x0, y0 + ph0 as f64 / k),
+                        pin::Corner::TopLeft => (x0 + pw0 as f64 / k, y0 + ph0 as f64 / k),
+                    };
+                    let (mx, my) = pointer();
+                    let zoom = pin::zoom_for(((mx - ax).abs() * k) as f32, ((my - ay).abs() * k) as f32, p.img.w, p.img.h);
+                    if zoom != p.zoom {
+                        p.zoom = zoom;
+                        let (nw, nh) = p.size();
+                        let (nx, ny) = pin::anchored(corner, (x0 * k).round() as i32, (y0 * k).round() as i32, pw0, ph0, nw, nh);
+                        (p.x, p.y) = (nx as f64 / k, ny as f64 / k);
+                        p.show();
+                    }
+                    return Act::None;
+                }
                 if let Some(((dx, dy), _)) = p.drag {
-                    let (mx, my) = capture::mouse();
+                    let (mx, my) = pointer();
                     (p.x, p.y) = (mx - dx, my - dy);
                     p.drag = Some(((dx, dy), true));
-                    p.show();
+                    p.place();
                     return Act::None;
                 }
                 let over = p.on_picture(cx, cy);
                 let hover = if over { p.item_at(cx, cy) } else { None };
+                p.set_cursor(if over { p.corner_at(cx, cy) } else { None });
                 if over != p.over || hover != p.hover {
                     p.over = over;
                     p.hover = hover;
@@ -198,13 +273,23 @@ pub fn event(id: u32, ev: Ev) {
                     return Act::None;
                 }
                 p.press = p.item_at(cx, cy);
+                if let (None, Some(corner)) = (p.press, p.corner_at(cx, cy)) {
+                    let (pw, ph) = p.size();
+                    p.resize = Some((corner, p.x, p.y, pw, ph));
+                    return Act::None;
+                }
                 if p.press.is_none() {
-                    let (mx, my) = capture::mouse();
+                    let (mx, my) = pointer();
                     p.drag = Some(((mx - p.x, my - p.y), false));
                 }
                 Act::None
             }
             Ev::MouseUp(cx, cy) => {
+                // (the end of a resize: never the first click of a double click that closes)
+                if p.resize.take().is_some() {
+                    p.last_up = None;
+                    return Act::None;
+                }
                 if let Some((_, moved)) = p.drag.take() {
                     if moved {
                         // (it may have been dropped on a screen with another scaling)
@@ -232,7 +317,7 @@ pub fn event(id: u32, ev: Ev) {
                     None => Act::None,
                 }
             }
-            Ev::MiddleUp => Act::Close,
+            Ev::MiddleUp(..) => Act::Close,
             Ev::Wheel(dy, precise) => {
                 // Larger or smaller, about the point under the pointer.
                 p.wheel += if precise { dy / 10.0 } else { dy.signum() };
@@ -244,7 +329,7 @@ pub fn event(id: u32, ev: Ev) {
                     if zoom == p.zoom {
                         continue;
                     }
-                    let (mx, my) = capture::mouse();
+                    let (mx, my) = pointer();
                     let (fx, fy) = ((mx - p.x) * p.k / pw as f64, (my - p.y) * p.k / ph as f64);
                     p.zoom = zoom;
                     let (nw, nh) = p.size();
@@ -275,16 +360,52 @@ pub fn test_drive() {
                 event(id, Ev::Wheel(1.0, false));
             }
             PINS.with(|p| {
-                if let Some(p) = p.borrow().iter().find(|p| p.id == id) {
+                if let Some(p) = p.borrow_mut().iter_mut().find(|p| p.id == id) {
                     super::log(&format!("pin test: zoom {:.2}, window {} x {} px", p.zoom, p.surface.w, p.surface.h));
+                    // (what a step of dragging costs: drawn again before, only moved now)
+                    let t0 = Instant::now();
+                    p.show();
+                    let drawn = t0.elapsed().as_secs_f64() * 1000.0;
+                    let (x0, y0) = (p.x, p.y);
+                    let t0 = Instant::now();
+                    for i in 0..10 {
+                        p.x = x0 + i as f64 * 3.0;
+                        p.y = y0 + i as f64 * 2.0;
+                        p.place();
+                    }
+                    let moved = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+                    let f: objc2_foundation::NSRect = unsafe { objc2::msg_send![&*p.surface.win, frame] };
+                    super::log(&format!("pin test: a step of dragging: drawing again {drawn:.1} ms, only moving {moved:.2} ms; window now at x {:.0} (moved {:.0} points)", f.origin.x, p.x - x0));
                 }
             });
+        }
+    });
+    // (its bottom right corner taken and pulled 120 points right and down, then its top left
+    // corner pulled back in: the corner across stays where it is, the shape stays)
+    super::later(3.0, || {
+        let Some(id) = PINS.with(|p| p.borrow().last().map(|p| p.id)) else { return };
+        let at = |id: u32| PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| (p.x, p.y, p.size(), p.m(), p.k)));
+        let Some((x, y, (pw, ph), m, k)) = at(id) else { return };
+        event(id, Ev::MouseDown(m + pw - 3, m + ph - 3));
+        TEST_POINTER.with(|t| t.set(Some((x + pw as f64 / k + 120.0, y + ph as f64 / k + 120.0))));
+        event(id, Ev::MouseMove(0, 0));
+        event(id, Ev::MouseUp(0, 0));
+        let Some((x1, y1, (pw1, ph1), m1, _)) = at(id) else { return };
+        super::log(&format!("pin test: bottom right pulled: {pw} x {ph} -> {pw1} x {ph1} px; top left stayed {}; shape kept {}", (x1 - x).abs() < 0.6 && (y1 - y).abs() < 0.6, ((pw1 as f64 / ph1 as f64) - (pw as f64 / ph as f64)).abs() < 0.02));
+        let (right, bottom) = (x1 + pw1 as f64 / k, y1 + ph1 as f64 / k);
+        event(id, Ev::MouseDown(m1 + 2, m1 + 2));
+        TEST_POINTER.with(|t| t.set(Some((x1 + 150.0, y1 + 150.0))));
+        event(id, Ev::MouseMove(0, 0));
+        event(id, Ev::MouseUp(0, 0));
+        TEST_POINTER.with(|t| t.set(None));
+        if let Some((x2, y2, (pw2, ph2), _, _)) = at(id) {
+            super::log(&format!("pin test: top left pulled in: {pw1} x {ph1} -> {pw2} x {ph2} px; bottom right stayed {}; still pinned {}", ((x2 + pw2 as f64 / k) - right).abs() < 0.6 && ((y2 + ph2 as f64 / k) - bottom).abs() < 0.6, count()));
         }
     });
     super::later(4.0, || {
         let id = PINS.with(|p| p.borrow().last().map(|p| p.id));
         if let Some(id) = id {
-            event(id, Ev::MiddleUp);
+            event(id, Ev::MiddleUp(0, 0));
         }
         super::log(&format!("pin test: after the middle button, pinned {}", count()));
     });

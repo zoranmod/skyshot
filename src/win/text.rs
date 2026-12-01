@@ -4,7 +4,6 @@
 
 use crate::text::Font;
 use crate::wide;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -24,18 +23,50 @@ struct Tr {
     sized: HashMap<i32, HFONT>,
 }
 
-thread_local! {
-    static TR: RefCell<Option<Tr>> = const { RefCell::new(None) };
-}
+// One for the whole program, behind a lock. It used to be one for each thread, never given
+// back: a program that draws text on many short-lived threads (the unit tests do) ran out of
+// Windows' drawing handles, and giving them back as each thread ended crashed now and then.
+// SAFETY: a memory drawing context, its picture and fonts are not tied to the thread that
+// made them; the lock lets one thread at a time use them.
+unsafe impl Send for Tr {}
+
+static TR: std::sync::Mutex<Option<Tr>> = std::sync::Mutex::new(None);
+
+
 
 fn make_font(px: i32, weight: i32) -> HFONT {
     let face = wide("Segoe UI Variable Text");
     unsafe { CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4 /* ANTIALIASED */, 0, face.as_ptr()) }
 }
 
+/// Makes the drawing context on a thread of its own that never ends. Windows frees a memory
+/// drawing context made from no other when the thread that made it ends; made on whichever
+/// thread drew text first (a connection's, a test's), it would go with that thread.
 fn make(scale: f32) -> Option<Tr> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("skyshot-text".into())
+        .spawn(move || {
+            let made = make_here(scale);
+            let lives = made.is_some();
+            let _ = tx.send(made);
+            // (it stays for as long as its context is in use; with nothing made it ends)
+            if lives {
+                loop {
+                    std::thread::park();
+                }
+            }
+        })
+        .ok()?;
+    rx.recv().ok()?
+}
+
+fn make_here(scale: f32) -> Option<Tr> {
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
         let mut bi: BITMAPINFO = zeroed();
         bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         bi.bmiHeader.biWidth = SW;
@@ -59,12 +90,15 @@ fn make(scale: f32) -> Option<Tr> {
 
 /// `scale` is given for interface text; text of a fixed pixel height passes None.
 fn with<T>(scale: Option<f32>, f: impl FnOnce(&mut Tr) -> T) -> Option<T> {
-    TR.with(|t| {
-        let mut t = t.borrow_mut();
+    {
+        let mut t = TR.lock().unwrap_or_else(|e| e.into_inner());
         let scale = scale.unwrap_or_else(|| t.as_ref().map(|tr| tr.scale).unwrap_or(1.0));
         // (a new scaling only replaces the interface fonts; the rest is kept)
         match t.as_mut() {
             Some(tr) if (tr.scale - scale).abs() > 0.001 => unsafe {
+                // (one of them is still selected for drawing: a font must not be deleted
+                // while it is, so the system's own takes its place first)
+                SelectObject(tr.dc, GetStockObject(13 /* SYSTEM_FONT */));
                 for f in tr.fonts {
                     DeleteObject(f);
                 }
@@ -76,7 +110,7 @@ fn with<T>(scale: Option<f32>, f: impl FnOnce(&mut Tr) -> T) -> Option<T> {
             None => *t = make(scale),
         }
         t.as_mut().map(f)
-    })
+    }
 }
 
 fn sized(tr: &mut Tr, px: f32) -> HFONT {
@@ -97,6 +131,16 @@ unsafe fn draw_with(tr: &Tr, font: HFONT, buf: &mut [u8], bw: i32, bh: i32, x: i
     SelectObject(tr.dc, font);
     let mut sz: SIZE = zeroed();
     GetTextExtentPoint32W(tr.dc, w.as_ptr(), w.len() as i32, &mut sz);
+    // (wider than the picture it is drawn through: in two halves, one after the other. The
+    // end of a very long line was simply missing.)
+    if sz.cx > SW && s.chars().count() > 1 {
+        let half = s.char_indices().nth(s.chars().count() / 2).map(|(i, _)| i).unwrap_or(s.len());
+        let (a, b) = s.split_at(half);
+        let first = measure_with(tr, font, a).0;
+        draw_with(tr, font, buf, bw, bh, x, y, a, rgb, alpha);
+        draw_with(tr, font, buf, bw, bh, x + first, y, b, rgb, alpha);
+        return;
+    }
     let (tw, th) = (sz.cx.min(SW), sz.cy.min(SH));
     if tw <= 0 || th <= 0 {
         return;

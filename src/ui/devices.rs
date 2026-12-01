@@ -223,7 +223,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push(("Join a group, then the code: they connect".into(), P + 52.0, CARD_Y + 86.0, Font::Small, muted()));
                 line(&mut pm, CARD_Y + 112.0);
                 draw_icon(&mut pm, Icon::Info, u(P + 26.0), u(CARD_Y + 139.0), 18.0 * s, muted());
-                labels.push(("Directly, sealed, on this network only".into(), P + 52.0, CARD_Y + 122.0, Font::Body, soft()));
+                labels.push(("Encrypted, on your local network only".into(), P + 52.0, CARD_Y + 122.0, Font::Body, soft()));
                 labels.push(("No account, nothing goes to the internet".into(), P + 52.0, CARD_Y + 141.0, Font::Small, muted()));
             }
             Page::Code => {

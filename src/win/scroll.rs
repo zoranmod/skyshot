@@ -108,7 +108,8 @@ pub fn finished() {
         }
         return;
     };
-    let ok = png.map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+    // (written whole or not at all: a picture that is replaced survives a full disk)
+    let ok = png.map(|d| crate::config::write_safely(&path, &d)).unwrap_or(false);
     if ok {
         // (a page taller than the limit is cut there: say so, or it looks like a fault)
         let part = PART.swap(false, Ordering::SeqCst);
@@ -125,7 +126,7 @@ pub fn finished() {
         };
         crate::notify(title, &path.to_string_lossy());
     } else {
-        crate::notify("Skyshot", "The page was copied, but could not be saved.");
+        crate::notify("Skyshot", if copied { "The page was copied, but could not be saved." } else { "The page could not be saved." });
     }
 }
 

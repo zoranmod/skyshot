@@ -81,7 +81,11 @@ fn start_work(w: &mut Win) {
     std::thread::spawn(move || {
         let code = match setup::install_admin() {
             Some(0) => 0,
-            Some(_) => 1,
+            Some(c) => {
+                // (3: a recording was still being written; the page says that)
+                crate::ui::setup::BUSY.store(c == 3, std::sync::atomic::Ordering::SeqCst);
+                1
+            }
             None => 2,
         };
         unsafe {

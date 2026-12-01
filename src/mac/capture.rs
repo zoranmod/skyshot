@@ -86,10 +86,117 @@ pub fn ask() -> bool {
     unsafe { CGRequestScreenCaptureAccess() }
 }
 
-/// A picture of a rectangle of the screen (points), as (width, height, BGRA pixels).
+/// Skyshot's own windows that never show in a capture (the thumbnail, a note, the recording's
+/// control): their numbers, as the window server knows them.
+static KEPT_OUT: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Leaves a window out of every capture from now on (`false`: lets it in again).
+pub fn keep_out(window: u32, out: bool) {
+    let mut l = KEPT_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    l.retain(|&n| n != window);
+    if out {
+        l.push(window);
+    }
+}
+
+fn kept_out() -> Vec<u32> {
+    KEPT_OUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What ScreenCaptureKit can capture now: the displays and the windows on screen.
+fn shareable() -> Option<Retained<AnyObject>> {
+    let (tx, rx) = mpsc::channel::<Option<SendObj>>();
+    let done = RcBlock::new(move |content: *mut AnyObject, _err: *mut AnyObject| {
+        let _ = tx.send(unsafe { Retained::retain(content) }.map(SendObj));
+    });
+    unsafe {
+        let _: () = msg_send![class!(SCShareableContent), getShareableContentExcludingDesktopWindows: false, onScreenWindowsOnly: true, completionHandler: &*done];
+    }
+    Some(rx.recv_timeout(Duration::from_secs(3)).ok()??.0)
+}
+
+/// The windows of `content` whose numbers are in `ids`.
+fn windows_of(content: &AnyObject, ids: &[u32]) -> Retained<NSArray<AnyObject>> {
+    unsafe {
+        let all: Retained<NSArray<AnyObject>> = msg_send![content, windows];
+        let found: Vec<Retained<AnyObject>> = all
+            .iter()
+            .filter(|w| {
+                let id: u32 = msg_send![&**w, windowID];
+                ids.contains(&id)
+            })
+            .collect();
+        NSArray::from_retained_slice(&found)
+    }
+}
+
+/// Takes a picture through a filter and a configuration (waits up to three seconds).
+fn shoot(filter: &AnyObject, cfg: &AnyObject) -> Option<(i32, i32, Vec<u8>)> {
+    let (tx, rx) = mpsc::channel::<Option<Owned>>();
+    let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
+        let _ = tx.send(Owned::retain(image as Ref));
+    });
+    unsafe {
+        let _: () = msg_send![&*cfg, setPixelFormat: u32::from_be_bytes(*b"BGRA")];
+        let _: () = msg_send![&*cfg, setColorSpaceName: kCGColorSpaceSRGB as *const CFString];
+        let _: () = msg_send![class!(SCScreenshotManager), captureImageWithFilter: filter, configuration: cfg, completionHandler: &*done];
+    }
+    let held = rx.recv_timeout(Duration::from_secs(3)).ok()??;
+    to_bgra(held)
+}
+
+/// A rectangle of one screen (points) without the windows kept out of captures.
+fn capture_points_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option<(i32, i32, Vec<u8>)> {
+    let screen = screen_at(x + w / 2.0, y + h / 2.0)?;
+    let content = shareable()?;
+    unsafe {
+        let displays: Retained<NSArray<AnyObject>> = msg_send![&*content, displays];
+        let display = displays.iter().find(|d| {
+            let id: u32 = msg_send![&**d, displayID];
+            id == screen.id
+        })?;
+        let skip = windows_of(&content, out);
+        let filter: objc2::rc::Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
+        let filter: Retained<AnyObject> = msg_send![filter, initWithDisplay: &*display, excludingWindows: &*skip];
+        let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
+        let _: () = msg_send![&*cfg, setSourceRect: NSRect::new(NSPoint::new(x - screen.x, y - screen.y), NSSize::new(w, h))];
+        let _: () = msg_send![&*cfg, setWidth: (w * screen.scale).round() as usize];
+        let _: () = msg_send![&*cfg, setHeight: (h * screen.scale).round() as usize];
+        let _: () = msg_send![&*cfg, setShowsCursor: false];
+        shoot(&filter, &cfg)
+    }
+}
+
+/// One window, whole, wherever it lies (across screens, or under others), at `scale` pixels
+/// to the point, with the pointer in it when `cursor`. `window` is its number.
+pub fn capture_window(window: u32, scale: f64, cursor: bool) -> Option<(i32, i32, Vec<u8>)> {
+    let content = shareable()?;
+    let list = windows_of(&content, &[window]);
+    let win = list.iter().next()?;
+    unsafe {
+        let frame: NSRect = msg_send![&*win, frame];
+        let filter: objc2::rc::Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
+        let filter: Retained<AnyObject> = msg_send![filter, initWithDesktopIndependentWindow: &*win];
+        let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
+        let _: () = msg_send![&*cfg, setWidth: (frame.size.width * scale).round() as usize];
+        let _: () = msg_send![&*cfg, setHeight: (frame.size.height * scale).round() as usize];
+        let _: () = msg_send![&*cfg, setShowsCursor: cursor];
+        let _: () = msg_send![&*cfg, setIgnoreShadowsSingleWindow: true];
+        shoot(&filter, &cfg)
+    }
+}
+
+/// A picture of a rectangle of the screen (points), as (width, height, BGRA pixels). Windows
+/// kept out of captures are not in it.
 pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u8>)> {
     if w <= 0.0 || h <= 0.0 {
         return None;
+    }
+    let out = kept_out();
+    if !out.is_empty() {
+        if let Some(got) = capture_points_without(x, y, w, h, &out) {
+            return Some(got);
+        }
     }
     let (tx, rx) = mpsc::channel::<Option<Owned>>();
     let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
@@ -116,7 +223,14 @@ pub fn capture_screen(screen: &Screen, cursor: bool) -> Option<(i32, i32, Vec<u8
         let _ = tx.send(Owned::retain(image as Ref));
     });
     unsafe {
-        let none: Retained<NSArray<AnyObject>> = NSArray::new();
+        let out = kept_out();
+        let none: Retained<NSArray<AnyObject>> = match out.is_empty() {
+            true => NSArray::new(),
+            false => match shareable() {
+                Some(c) => windows_of(&c, &out),
+                None => NSArray::new(),
+            },
+        };
         let filter: objc2::rc::Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
         let filter: Retained<AnyObject> = msg_send![filter, initWithDisplay: &*display, excludingWindows: &*none];
         let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];

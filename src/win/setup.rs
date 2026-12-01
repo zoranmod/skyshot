@@ -89,15 +89,83 @@ fn elevated(args: &str, wait: bool) -> Option<u32> {
     }
 }
 
-/// Stops every running Skyshot except the two processes of this install or uninstall.
-fn stop_others(keep: u32) {
-    let _ = std::process::Command::new(crate::output::system_tool("taskkill.exe"))
-        .args(["/F", "/IM", "skyshot.exe", "/FI", &format!("PID ne {keep}"), "/FI", &format!("PID ne {}", std::process::id())])
-        .creation_flags(NO_WINDOW)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+/// Makes room for replacing or removing the installed program: every other running Skyshot
+/// (but the two processes of this install or uninstall) is asked to leave, by telling its tray
+/// window to close. A copy that is recording finishes the recording, keeps the file and
+/// quits; this waits for that, for as long as a minute. False when a recording is still
+/// being written after that: then nothing may be replaced, and the user tries again.
+/// What is still running afterwards is ended only if it is the installed program itself (its
+/// file has to be free); a copy run from somewhere else is never ended.
+fn stop_others(keep: u32) -> bool {
+    unsafe {
+        use windows_sys::Win32::System::Threading::{CreateMutexW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess};
+        // Said first, and for as long as this process lives: no copy starts a recording from
+        // here on (see rec.rs), so that none can begin between the last look and the
+        // replacing of the program. (Never closed: it goes when this process ends.)
+        CreateMutexW(std::ptr::null(), 0, wide(super::rec::INSTALLING).as_ptr());
+        // A copy that is recording is asked nothing: being asked to close stops its recording
+        // (what was recorded would be kept, what comes next would not be). The page says that
+        // a recording is going on; the user stops it and installs again.
+        if super::rec::recording_somewhere() {
+            return false;
+        }
+        let class = wide("SkyshotTray");
+        let mut asked: Vec<HANDLE> = Vec::new();
+        let mut w: HWND = std::ptr::null_mut();
+        loop {
+            w = FindWindowExW(std::ptr::null_mut(), w, class.as_ptr(), std::ptr::null());
+            if w.is_null() {
+                break;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, &mut pid);
+            if pid == 0 || pid == keep || pid == std::process::id() {
+                continue;
+            }
+            // (to wait for it, to ask where it runs from, and to end it if it must be)
+            let h = OpenProcess(0x0010_0000 | 0x1000 | 0x0001 /* SYNCHRONIZE, QUERY_LIMITED_INFORMATION, TERMINATE */, 0, pid);
+            PostMessageW(w, WM_CLOSE, 0, 0);
+            if !h.is_null() {
+                asked.push(h);
+            }
+        }
+        let done = |asked: Vec<HANDLE>| {
+            for h in asked {
+                CloseHandle(h);
+            }
+        };
+        // A recording is being stopped and its file finished: waited for, never cut short.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while super::rec::recording_somewhere() {
+            if std::time::Instant::now() > until {
+                done(asked);
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        // (then each copy has a moment to quit)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        for h in &asked {
+            let left = until.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+            WaitForSingleObject(*h, left);
+        }
+        let installed = [program_dir().join("skyshot.exe"), old_dir().join("skyshot.exe")];
+        for h in &asked {
+            if WaitForSingleObject(*h, 0) == 0 {
+                continue; // (it has quit)
+            }
+            let mut buf = [0u16; 1024];
+            let mut n = buf.len() as u32;
+            let path = if QueryFullProcessImageNameW(*h, 0, buf.as_mut_ptr(), &mut n) != 0 { PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])) } else { PathBuf::new() };
+            if installed.iter().any(|i| same(i, &path)) && !super::rec::recording_somewhere() {
+                TerminateProcess(*h, 1);
+                WaitForSingleObject(*h, 3000);
+            }
+        }
+        done(asked);
+    }
     std::thread::sleep(std::time::Duration::from_millis(400));
+    true
 }
 
 /// Deletes a folder with everything in it a moment from now, once the programs in it have
@@ -168,7 +236,10 @@ pub fn install_elevated(asker: u32) -> i32 {
     let Ok(exe) = std::env::current_exe() else { return 1 };
     let dir = program_dir();
     let dst = dir.join("skyshot.exe");
-    stop_others(asker);
+    // (a recording that could not be finished in time: nothing is replaced)
+    if !stop_others(asker) {
+        return 3;
+    }
     if std::fs::create_dir_all(&dir).is_err() {
         return 1;
     }
@@ -263,7 +334,9 @@ pub fn run_update() {
 pub fn uninstall_elevated(asker: u32) -> i32 {
     // (the asking process quits by itself right after starting this one)
     std::thread::sleep(std::time::Duration::from_millis(600));
-    stop_others(asker);
+    if !stop_others(asker) {
+        return 3;
+    }
     unsafe {
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, wide(UNINSTALL_KEY).as_ptr());
     }

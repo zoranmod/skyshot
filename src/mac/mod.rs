@@ -9,6 +9,8 @@ pub mod history;
 pub mod flyout;
 pub mod overlay;
 pub mod rec;
+pub mod thumb;
+pub mod quick;
 pub mod scroll;
 pub mod ocr;
 pub mod pin;
@@ -98,6 +100,8 @@ pub enum Timer {
     OverlayFrame,
     /// The history window's frames (turning solid, the sign of a paste).
     HistoryFrame,
+    /// The thumbnail's fade.
+    Thumb,
 }
 
 define_class!(
@@ -116,6 +120,11 @@ define_class!(
         #[unsafe(method(noteTick:))]
         fn note_tick(&self, _t: Option<&AnyObject>) {
             toast::tick();
+        }
+
+        #[unsafe(method(thumbTick:))]
+        fn thumb_tick(&self, _t: Option<&AnyObject>) {
+            thumb::tick();
         }
 
         #[unsafe(method(recTick:))]
@@ -251,6 +260,9 @@ thread_local! {
     /// Whether the system's question about seeing the screen was already put in this run.
     static ASKED: Cell<bool> = const { Cell::new(false) };
     static LOCK: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
+    /// Whether the panel was open when a button went down on the menu bar icon (the panel may
+    /// be gone by the time the click is let go: that click is to close it, not to open it again).
+    static OPEN_AT_PRESS: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// The target's address, for the threads that report back to the main one.
@@ -414,6 +426,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Settings => settings::event(ev),
         Kind::Welcome => welcome::event(ev),
         Kind::Pinned(id) => pin::event(id, ev),
+        Kind::Thumb => thumb::event(ev),
     }
 }
 
@@ -447,6 +460,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::WelcomeFrame => sel!(welcomeFrame:),
         Timer::OverlayFrame => sel!(overlayFrame:),
         Timer::HistoryFrame => sel!(historyFrame:),
+        Timer::Thumb => sel!(thumbTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -503,11 +517,11 @@ pub fn full_save() {
         return;
     };
     log(&format!("full screen: saving to {}", path.display()));
-    let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+    let ok = output::encode_png_at(&img, (screen.scale * 100.0).round() as u32).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
-        notify("Full screen saved", &path.to_string_lossy());
+        thumb::show(img, screen.scale, "Saved");
     } else {
         notify("Skyshot", "The screenshot could not be saved.");
     }
@@ -527,6 +541,8 @@ fn hotkey(id: u32) {
         1 => overlay::open(false),
         3 => overlay::open(true),
         2 if !overlay::is_open() => full_save(),
+        6 if !overlay::is_open() => quick::repeat_area(),
+        7 if !overlay::is_open() => quick::active_window(),
         _ => {}
     }
 }
@@ -624,6 +640,18 @@ fn status_clicked() {
         })
         .unwrap_or(false)
     };
+    icon_clicked(right);
+}
+
+/// A button went down on the menu bar icon: whether the panel is open then is kept, for the
+/// click's end (`icon_clicked`).
+fn icon_pressed() {
+    OPEN_AT_PRESS.with(|o| o.set(Some(flyout::is_open())));
+}
+
+/// The click on the icon, once it is let go (the right button opens or closes the panel).
+fn icon_clicked(right: bool) {
+    let open_at_press = OPEN_AT_PRESS.with(|o| o.take()).unwrap_or(false);
     if !right {
         flyout::close();
         // (a moment for the icon's highlight to leave the screen before it is captured; the
@@ -632,7 +660,8 @@ fn status_clicked() {
         later(0.08, move || overlay::open_from_icon(at));
         return;
     }
-    if flyout::is_open() {
+    // (open when the button went down: this click closes it, however long it was held)
+    if flyout::is_open() || open_at_press {
         flyout::close();
         return;
     }
@@ -640,6 +669,37 @@ fn status_clicked() {
         return;
     }
     open_panel();
+}
+
+/// Watches the buttons going down in Skyshot's own windows: one on the menu bar icon notes
+/// whether the panel was open (`icon_pressed`). The event goes on unchanged.
+fn watch_icon_presses() {
+    // (left and right button down)
+    let mask: u64 = (1 << 1) | (1 << 3);
+    let block = block2::RcBlock::new(|e: *mut AnyObject| -> *mut AnyObject {
+        if let Some(ev) = unsafe { e.as_ref() } {
+            let win: Option<Retained<AnyObject>> = unsafe { msg_send![ev, window] };
+            let icon_win = STATUS.with(|s| {
+                let s = s.borrow();
+                let item = s.as_ref()?;
+                unsafe {
+                    let button: Option<Retained<AnyObject>> = msg_send![&**item, button];
+                    msg_send![&*button?, window]
+                }
+            });
+            if let (Some(a), Some(b)) = (win, icon_win) {
+                if Retained::as_ptr(&a) == Retained::as_ptr(&b) {
+                    icon_pressed();
+                }
+            }
+        }
+        e
+    });
+    unsafe {
+        let m: Option<Retained<AnyObject>> = msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: mask, handler: &*block];
+        // (kept for the life of the program)
+        std::mem::forget(m);
+    }
 }
 
 /// Opens the panel under the menu bar icon.
@@ -687,6 +747,7 @@ fn add_status_item() {
         }
         STATUS.with(|s| *s.borrow_mut() = Some(item));
     }
+    watch_icon_presses();
 }
 
 pub fn quit() {
@@ -725,6 +786,9 @@ pub fn run() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
+    // (Reduce motion is followed from the start, not only once Settings has been opened; each
+    // window looks again when it opens)
+    crate::ui::anim::set_reduced(settings::reduce_motion());
     unsafe {
         let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
         // No Dock icon and no menu of its own: it lives in the menu bar.
@@ -751,6 +815,9 @@ pub fn start_in_place() {
         quit();
         return;
     }
+    // (a history that is not kept starts its run here, not at its first use: only in the copy
+    // that runs, so a copy whose installer is still open never takes the list over from it)
+    crate::history::start();
     // Skyshot's own folder (settings, the clipboard history and its pictures, the group's key)
     // is for this user only: nothing inside it can be read by another, whatever a file's own
     // permissions say.
@@ -770,7 +837,7 @@ pub fn start_in_place() {
     let keys_ok = register_hotkeys();
     log(&format!("started; hotkeys registered: {keys_ok}; screen access: {}", capture::allowed()));
     if !keys_ok {
-        later(0.5, || notify("A shortcut is taken", "Change it in the panel behind the menu bar icon"));
+        later(0.5, || notify("A shortcut is taken", "Open Settings → Shortcuts to choose a new shortcut."));
     }
     // Started by the installer: it says whether Skyshot is to start at login (only the
     // installed copy can sign itself up for that).
@@ -929,9 +996,12 @@ fn tests(args: &[String]) {
             later(1.0, move || {
                 overlay::open(false);
                 overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
-                if what == "empty" {
+                if what == "reopen" {
+                    overlay::test_reading_after_close();
+                } else if what == "empty" {
                     overlay::test_nothing_read();
                     log(&format!("ocr test: nothing read; overlay open {}", overlay::is_open()));
+                    log(&format!("ocr test: words read from another selection thrown away {}", overlay::test_stale_read()));
                 } else if what == "text" || what == "pick" {
                     overlay::close_for_test();
                     overlay::test_text_drag();
@@ -983,9 +1053,184 @@ fn tests(args: &[String]) {
                 later(4.0, || log(&format!("loupe test: C asked to copy the colour: {}; overlay open {}", overlay::test_copy_colour(), overlay::is_open())));
             }
         }
+        // `SKYSHOT_ICON_PANEL_TEST=1`: right clicks on the menu bar icon, as its handlers get
+        // them: one while the panel is open closes it, even when the panel went before the
+        // button was let go and the click was held long; the next opens it again.
+        if test_env("SKYSHOT_ICON_PANEL_TEST").is_some() {
+            later(1.0, || {
+                open_panel();
+                log(&format!("icon panel test: opened {}", flyout::is_open()));
+                icon_pressed();
+                // (the panel loses the keyboard as the button goes down, and goes)
+                flyout::close();
+            });
+            later(1.6, || {
+                icon_clicked(true);
+                log(&format!("icon panel test: a long right click while it was open: open now {}", flyout::is_open()));
+            });
+            later(2.2, || {
+                icon_pressed();
+                icon_clicked(true);
+                log(&format!("icon panel test: the next right click: open now {}", flyout::is_open()));
+            });
+            later(2.8, || {
+                icon_pressed();
+                icon_clicked(true);
+                log(&format!("icon panel test: and one more: open now {}", flyout::is_open()));
+            });
+            // (a press on the panel's shadow room, over the menu bar, closes it; one on the
+            // panel's own edge does not)
+            later(3.4, || {
+                let open = flyout::is_open() || {
+                    open_panel();
+                    flyout::is_open()
+                };
+                let k = capture::screens().first().map(|s| s.scale).unwrap_or(2.0);
+                let m = (crate::ui::panel::M as f64 * k) as i32;
+                flyout::event(Ev::MouseDown(m + 4, m + 4));
+                let after_edge = flyout::is_open();
+                flyout::event(Ev::MouseDown(m + 40, m / 2));
+                log(&format!("icon panel test: open {open}; a press just inside the panel: open {after_edge}; on the shadow room above it: open {}", flyout::is_open()));
+            });
+        }
+        // `SKYSHOT_PANEL_TEST=folder`: the panel opened and its motion watched (flyout.rs).
+        if let Some(dir) = test_env("SKYSHOT_PANEL_TEST") {
+            later(1.0, move || flyout::test_motion(std::path::PathBuf::from(dir)));
+        }
+        // `SKYSHOT_TOOLS_TEST=folder`: every tool and variant picked and used (see
+        // overlay::test_tools), then the overlay closed.
+        if let Some(dir) = test_env("SKYSHOT_TOOLS_TEST") {
+            later(1.0, move || {
+                overlay::open(false);
+                overlay::test_tools(std::path::Path::new(&dir));
+            });
+            later(4.0, overlay::test_close);
+        }
+        // `SKYSHOT_DRAG_COPY_TEST=1`: an area dragged with the middle button is copied at once
+        // (see overlay::test_drag_copy).
+        if test_env("SKYSHOT_DRAG_COPY_TEST").is_some() {
+            later(1.0, || {
+                overlay::open(false);
+                overlay::test_drag_copy();
+            });
+            later(3.0, overlay::test_close);
+        }
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {
             later(1.0, pin::test_drive);
+        }
+        // `SKYSHOT_QUICK_CORNER=1`: the screen's bottom right corner taken twice by "Repeat
+        // last area", the second time while the first one's thumbnail shows there: the two
+        // pictures must be alike (the thumbnail is never in a capture).
+        if test_env("SKYSHOT_QUICK_CORNER").is_some() {
+            later(1.0, || {
+                if let Some(s) = capture::screens().first() {
+                    let (w, h) = ((s.w * s.scale) as i32, (s.h * s.scale) as i32);
+                    let id = s.id;
+                    config::update(|c| {
+                        c.last_shot = Some([w - 700, h - 600, w, h]);
+                        c.last_shot_display = Some(id);
+                    });
+                }
+                hotkey(6);
+                let first = thumb::test_image();
+                later(0.6, move || {
+                    hotkey(6);
+                    let second = thumb::test_image();
+                    let differ = match (&first, &second) {
+                        (Some(a), Some(b)) if a.px.len() == b.px.len() => a.px.chunks(4).zip(b.px.chunks(4)).filter(|(x, y)| x[..3] != y[..3]).count(),
+                        _ => usize::MAX,
+                    };
+                    let n = first.as_ref().map(|a| a.px.len() / 4).unwrap_or(0);
+                    // (where they differ: a thumbnail would fill its own place at the bottom right)
+                    let mut bounds = (i32::MAX, i32::MAX, -1, -1);
+                    if let (Some(a), Some(b)) = (&first, &second) {
+                        if a.px.len() == b.px.len() {
+                            for (i, (x, y)) in a.px.chunks(4).zip(b.px.chunks(4)).enumerate() {
+                                if x[..3] != y[..3] {
+                                    let (px, py) = ((i as u32 % a.w) as i32, (i as u32 / a.w) as i32);
+                                    bounds = (bounds.0.min(px), bounds.1.min(py), bounds.2.max(px), bounds.3.max(py));
+                                }
+                            }
+                        }
+                    }
+                    log(&format!("quick corner test: the thumbnail was showing {}; pixels that differ between the two pictures: {differ} of {n}, within {bounds:?}", thumb::is_open()));
+                });
+            });
+        }
+        // `SKYSHOT_QUICK_CURSOR=1`: the area around the pointer taken again by "Repeat last
+        // area", without and then with "Capture the cursor in screenshots": the pictures must
+        // differ there (the pointer is drawn only when asked for).
+        if test_env("SKYSHOT_QUICK_CURSOR").is_some() {
+            later(1.0, || {
+                let (mx, my) = capture::mouse();
+                let Some(s) = capture::screen_at(mx, my) else { return };
+                let (px, py) = (((mx - s.x) * s.scale) as i32, ((my - s.y) * s.scale) as i32);
+                let id = s.id;
+                config::update(|c| {
+                    c.last_shot = Some([px - 60, py - 60, px + 60, py + 60]);
+                    c.last_shot_display = Some(id);
+                    c.capture_cursor = false;
+                });
+                hotkey(6);
+                let without = thumb::test_image();
+                config::update(|c| c.capture_cursor = true);
+                hotkey(6);
+                let with = thumb::test_image();
+                // (the two ways of taking the screen may round colours a little differently:
+                // only a clear difference counts, and where it lies)
+                let mut differ = 0usize;
+                let mut bounds = (i32::MAX, i32::MAX, -1, -1);
+                match (&without, &with) {
+                    (Some(a), Some(b)) if a.px.len() == b.px.len() => {
+                        for (i, (x, y)) in a.px.chunks(4).zip(b.px.chunks(4)).enumerate() {
+                            if (0..3).any(|c| (x[c] as i32 - y[c] as i32).abs() > 40) {
+                                differ += 1;
+                                let (px, py) = ((i as u32 % a.w) as i32, (i as u32 / a.w) as i32);
+                                bounds = (bounds.0.min(px), bounds.1.min(py), bounds.2.max(px), bounds.3.max(py));
+                            }
+                        }
+                    }
+                    _ => differ = usize::MAX,
+                }
+                log(&format!("quick cursor test: pixels clearly different with the pointer asked for: {differ} of {}, within {bounds:?} (the pointer's tip at 60, 60)", without.map(|a| a.px.len() / 4).unwrap_or(0)));
+            });
+        }
+        // `SKYSHOT_QUICK_TEST=1`: the last area taken again (its thumbnail shows), the card's
+        // Copy, Save and picture (it pins) clicked; then the window in front taken.
+        if test_env("SKYSHOT_QUICK_TEST").is_some() {
+            later(1.0, || {
+                // (no area yet; then one on a screen that is not there; then one on the main one)
+                config::update(|c| c.last_shot = None);
+                hotkey(6);
+                config::update(|c| {
+                    c.last_shot = Some([200, 200, 900, 700]);
+                    c.last_shot_display = Some(u32::MAX);
+                });
+                hotkey(6);
+                log(&format!("quick test: no area, then a screen that is gone: thumbnails {:?}", thumb::test_state()));
+                let id = capture::screens().first().map(|s| s.id);
+                config::update(|c| c.last_shot_display = id);
+                hotkey(6);
+                log(&format!("quick test: last area: thumbnail {:?}", thumb::test_state()));
+                if let Some(d) = test_env("SKYSHOT_QUICK_SHOT") {
+                    thumb::test_save(std::path::Path::new(&d));
+                }
+                thumb::test_click(crate::ui::thumb::Item::Copy);
+                log(&format!("quick test: Copy: {:?}", thumb::test_state()));
+                thumb::test_click(crate::ui::thumb::Item::Save);
+                log(&format!("quick test: Save: {:?}; files in the folder {}", thumb::test_state(), std::fs::read_dir(output::pictures_dir()).map(|d| d.count()).unwrap_or(0)));
+            });
+            later(2.5, || {
+                thumb::test_click(crate::ui::thumb::Item::Picture);
+                log(&format!("quick test: the picture clicked: pinned {}; thumbnail {:?}", pin::count(), thumb::test_state()));
+                hotkey(7);
+                log(&format!("quick test: the window in front: thumbnail {:?}", thumb::test_state()));
+            });
+        }
+        // `SKYSHOT_HISTORY_SETTINGS_TEST=1`: the history's two settings used (settings.rs).
+        if test_env("SKYSHOT_HISTORY_SETTINGS_TEST").is_some() {
+            later(1.0, settings::test_history_settings);
         }
         // `SKYSHOT_SETTINGS_TEST=1`: opens the panel, its Settings button, goes to Capture,
         // turns the guide lines over, and closes (pictures are taken from outside).

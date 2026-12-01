@@ -214,6 +214,17 @@ fn start_work() {
 /// and takes its place.
 fn install() -> bool {
     let Some(from) = bundle() else { return false };
+    // (the copy in Applications is recording: it is not stopped for this, nothing is touched)
+    // (looked at before the copying too, to spare it: let go again at once)
+    if super::test_env("SKYSHOT_INSTALL_DIR").is_none() {
+        match super::rec::claim_busy() {
+            Ok(Some(_)) => {}
+            held => {
+                BUSY.store(if held.is_err() { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
+        }
+    }
     let to = installed_copy();
     let fresh = super::update::unique(&apps_dir(), ".Skyshot.app.installing");
     // (ditto copies an app bundle whole: its signature and attributes stay as they are; the
@@ -224,6 +235,22 @@ fn install() -> bool {
         let _ = std::fs::remove_dir_all(&fresh);
         return false;
     }
+    // (looked at again just before the copy in Applications is asked to quit, and held: a
+    // recording that began while this copy was being staged refuses this, and none can begin
+    // from now until the new copy is in place)
+    let _guard = if super::test_env("SKYSHOT_INSTALL_DIR").is_none() {
+        // (a guard that cannot be taken or looked at is no guard: the install waits then)
+        match super::rec::claim_busy() {
+            Ok(Some(g)) => Some(g),
+            held => {
+                let _ = std::fs::remove_dir_all(&fresh);
+                BUSY.store(if held.is_err() { 1 } else { 2 }, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
+        }
+    } else {
+        None
+    };
     quit_others();
     // The copy already there steps aside under a name of its own and comes back if the new one
     // cannot take its place; it is thrown away once the new one has started (update.rs,
@@ -250,8 +277,13 @@ fn install() -> bool {
     true
 }
 
-/// Asks every other running Skyshot to quit and waits a moment for it. (Not in a test that
-/// installs somewhere else: the copy in Applications is left alone then.)
+/// The installing stopped because the copy in Applications is recording.
+/// (1: it is recording; 2: whether it is could not be found out)
+static BUSY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Asks the Skyshot running from Applications to quit and waits a moment for it; a copy
+/// running from anywhere else is left alone. (Not in a test that installs somewhere else: the
+/// copy in Applications is left alone then.)
 fn quit_others() {
     if super::test_env("SKYSHOT_INSTALL_DIR").is_some() {
         return;
@@ -259,12 +291,15 @@ fn quit_others() {
     unsafe {
         let id = NSString::from_str("com.zoranmod.skyshot");
         let me = std::process::id() as i32;
+        let installed = installed_copy();
         let others = || -> Vec<Retained<AnyObject>> {
             let list: Retained<NSArray<AnyObject>> = msg_send![class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: &*id];
             list.iter()
                 .filter(|a| {
                     let pid: i32 = msg_send![&**a, processIdentifier];
-                    pid != me
+                    let url: Option<Retained<AnyObject>> = msg_send![&**a, bundleURL];
+                    let path: Option<Retained<NSString>> = url.and_then(|u| msg_send![&*u, path]);
+                    pid != me && path.map(|p| same(Path::new(&p.to_string()), &installed)).unwrap_or(false)
                 })
                 .collect()
         };
@@ -285,6 +320,9 @@ fn quit_others() {
 
 /// The copying is over (said on the main thread).
 pub fn finished(ok: bool) {
+    // (given up for a recording: the page says so)
+    let busy = BUSY.swap(0, std::sync::atomic::Ordering::SeqCst);
+    crate::ui::setup::BUSY.store(busy == 1, std::sync::atomic::Ordering::SeqCst);
     super::stop_timer(super::Timer::Setup);
     WIN.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
@@ -295,6 +333,11 @@ pub fn finished(ok: bool) {
         }
     });
     super::log(&format!("setup: installed: {ok}"));
+    match busy {
+        1 => crate::notify("Skyshot is recording", "Stop the recording, then install again."),
+        2 => crate::notify("Skyshot could not check for a recording", "Quit Skyshot from its menu, then install again."),
+        _ => {}
+    }
 }
 
 /// The timer of the travelling bar.

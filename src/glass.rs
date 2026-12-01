@@ -129,20 +129,3 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
     // One hairline of one physical pixel, which also follows the rounded corners.
     stroke_rrect(pm, x, y, w, h, r, 1.0, layer(), la(30));
 }
-
-/// Blurs what is already drawn inside the rectangle (the blur tool).
-pub fn blur_rect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32) {
-    let (pw, ph) = (pm.width() as usize, pm.height() as usize);
-    let (xi, yi, wi, hi) = (x.round() as i32, y.round() as i32, w.round() as i32, h.round() as i32);
-    let Some(bd) = backdrop(pm.as_ref().data(), pw, ph, xi, yi, wi, hi) else { return };
-    let Some(rect) = Rect::from_xywh(xi as f32, yi as f32, wi as f32, hi as f32) else { return };
-    let mut p = Paint::default();
-    p.shader = Pattern::new(
-        bd.as_ref(),
-        SpreadMode::Pad,
-        FilterQuality::Bilinear,
-        1.0,
-        Transform::from_scale(DOWN as f32, DOWN as f32).post_translate(xi as f32, yi as f32),
-    );
-    pm.fill_rect(rect, &p, Transform::identity(), None);
-}

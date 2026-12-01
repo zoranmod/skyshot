@@ -14,7 +14,7 @@
 use crate::glass::{self, Layer};
 use crate::history::Entry;
 use crate::ui::anim;
-use crate::ui::history::{draw, follow, items, Item, View, H, HEAD, M, ROWS, W};
+use crate::ui::history::{draw, follow, items, Did, Item, View, H, HEAD, M, ROWS, W};
 use crate::{capture, config, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -59,7 +59,7 @@ struct Win {
     /// The pointer is over the window.
     inside: bool,
     /// The entry that was just pasted (true) or copied, and how far the sign of it has faded.
-    flash: Option<((bool, String), f32, bool)>,
+    flash: Option<((bool, String), f32, Did)>,
     last: Instant,
     ticking: bool,
 }
@@ -85,6 +85,8 @@ impl Win {
         self.view.flash = self.flash.as_ref().and_then(|(id, p, pasted)| self.view.entries.iter().position(|e| e.id() == *id).map(|row| (row, *p, *pasted)));
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
+        // (the highlight gliding from row to row, the rows arriving)
+        moving |= crate::ui::history::animating();
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         let opacity = IDLE + (1.0 - IDLE) * anim::ease_out(self.solid);
         self.layer.present(self.hwnd, self.x, self.y + dy, (a as f32 * opacity) as u8);
@@ -102,6 +104,15 @@ impl Win {
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
         items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+
+    /// Works out again what lies under the pointer (the list changed under it).
+    fn rehover(&mut self) {
+        unsafe {
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
+            self.view.hover = self.item_at(pt.x - self.x, pt.y - self.y);
+        }
     }
 
     fn scroll(&mut self, by: isize) {
@@ -185,6 +196,7 @@ fn open_at(at: Option<(i32, i32)>) {
         let hwnd = CreateWindowExW(ex, class.as_ptr(), wide("Clipboard history").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned, flash: None };
+        crate::ui::history::opened();
         let mut w = Win {
             hwnd,
             layer,
@@ -226,6 +238,7 @@ fn close(back: bool) -> bool {
             KillTimer(w.hwnd, T_LOOK);
             KillTimer(w.hwnd, T_FRAME);
             DestroyWindow(w.hwnd);
+            crate::ui::history::closed();
             if back && !w.view.pinned && !w.before.is_null() && IsWindow(w.before) != 0 {
                 SetForegroundWindow(w.before);
             }
@@ -253,7 +266,9 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::Pin if !right => Act::PinWindow,
         Item::Clear if !right => {
             // (the pinned entries stay)
-            crate::history::clear();
+            if !crate::history::clear() {
+                crate::notify("Skyshot", "The history could not be cleared. Try again.");
+            }
             w.reload();
             w.view.scroll = 0;
             w.render();
@@ -263,11 +278,27 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
             let Some(e) = w.view.entries.get(i).cloned() else { return Act::None };
             let (pic, id) = e.id();
             match crate::history::set_pin(pic, &id, !e.pinned) {
-                // (the other computers of the group hold it pinned, or not, too)
-                Some(now) => crate::sync::pin_changed(&now),
-                None => crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED)),
+                Some(now) => {
+                    // (the other computers of the group hold it pinned, or not, too)
+                    crate::sync::pin_changed(&now);
+                    // The entry goes to its new place in the list: its row says what was
+                    // done, and the list is moved so that it is still in view.
+                    w.reload();
+                    if let Some(row) = w.view.entries.iter().position(|x| x.id() == (pic, id.clone())) {
+                        w.view.selected = row;
+                        follow(&mut w.view);
+                    }
+                    w.flash = Some(((pic, id), 0.0, if now.pinned { Did::Pinned } else { Did::Unpinned }));
+                    w.last = Instant::now();
+                }
+                None => {
+                    crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED));
+                    w.reload();
+                }
             }
-            w.reload();
+            // (another entry lies under the pointer now: the hover is worked out again, so
+            // that the next click is on what is seen there)
+            w.rehover();
             w.render();
             Act::None
         }
@@ -286,7 +317,7 @@ fn put(e: &Entry) -> bool {
     if !e.is_image() {
         return super::clip::copy_again(&e.text);
     }
-    let png = crate::history::image_path(e).and_then(|p| std::fs::read(p).ok());
+    let png = crate::history::image_png(e);
     let img = png.as_deref().and_then(crate::output::decode_png);
     match (img, png) {
         (Some(img), Some(png)) if crate::output::copy_with_png(crate::tray_hwnd(), &img, Some(&png)) => {
@@ -298,26 +329,43 @@ fn put(e: &Entry) -> bool {
     }
 }
 
-/// Sends Ctrl+V to whatever has the keyboard, a moment from now (once it has the keyboard
-/// back, when this window had taken it). A test run sends keys only when it asks to
+/// Sends Ctrl+V to `target`, the window the user was typing in, once it has the keyboard
+/// (a moment, when this window had taken it). False when it does not have it (another window
+/// came in front meanwhile) or Windows did not take the keys: the entry is on the clipboard
+/// and nothing was typed anywhere. A test run sends keys only when it asks to
 /// (`SKYSHOT_HISTORY_KEYS=1`): it must not type into the user's programs.
-fn paste_keys(after_ms: u64) {
+fn paste_keys(target: HWND) -> bool {
     if crate::test_mode() && crate::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
-        return;
+        return true;
     }
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(after_ms));
+    unsafe {
+        let mut there = false;
+        for _ in 0..30 {
+            if !target.is_null() && GetForegroundWindow() == target {
+                there = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !there {
+            return false;
+        }
         let key = |vk: u16, up: bool| {
-            let mut i: INPUT = unsafe { zeroed() };
+            let mut i: INPUT = zeroed();
             i.r#type = INPUT_KEYBOARD;
             i.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 };
             i
         };
         let keys = [key(VK_CONTROL, false), key(0x56 /* V */, false), key(0x56, true), key(VK_CONTROL, true)];
-        unsafe {
-            SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32);
+        let sent = SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) as usize;
+        if sent > 0 && sent < keys.len() {
+            // (Windows took only some of them: whatever went down is let up, so that no key
+            // stays held in the program the user is in)
+            let up = [key(0x56, true), key(VK_CONTROL, true)];
+            SendInput(up.len() as u32, up.as_ptr(), size_of::<INPUT>() as i32);
         }
-    });
+        sent == keys.len()
+    }
 }
 
 fn perform(act: Act) {
@@ -327,18 +375,53 @@ fn perform(act: Act) {
             close(true);
         }
         Act::PinWindow => {
-            // The other kind of window (one takes the keyboard, the other never does): closed
-            // and opened again in the same place.
-            let at = WIN.with(|c| c.borrow().as_ref().map(|w| (w.x, w.y)));
+            // The other kind of window (one takes the keyboard, the other never does), changed
+            // where it stands: nothing is closed, opened or drawn anew.
             let now = !config::get().history_pinned;
+            let Some((hwnd, at, before)) = WIN.with(|c| {
+                let mut g = c.borrow_mut();
+                let w = g.as_mut()?;
+                w.view.pinned = now;
+                w.inside = true;
+                w.last = Instant::now();
+                Some((w.hwnd, (w.x, w.y), w.before))
+            }) else {
+                return;
+            };
             config::update(|c| {
                 c.history_pinned = now;
-                if let (true, Some((x, y))) = (now, at) {
-                    c.history_pos = Some([x, y]);
+                if now {
+                    c.history_pos = Some([at.0, at.1]);
                 }
             });
-            close(true);
-            open_at(at);
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let ex = if now { ex | WS_EX_NOACTIVATE } else { ex & !WS_EX_NOACTIVATE };
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+                if now {
+                    // (pinned, it never has the keyboard: back to the window that had it)
+                    if !before.is_null() && IsWindow(before) != 0 {
+                        SetForegroundWindow(before);
+                    }
+                } else {
+                    // (unpinned, it has the keyboard like a menu; what had it gets it back
+                    // when this window closes)
+                    let had = GetForegroundWindow();
+                    if had != hwnd {
+                        WIN.with(|c| {
+                            if let Some(w) = c.borrow_mut().as_mut() {
+                                w.before = had;
+                            }
+                        });
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            WIN.with(|c| {
+                if let Some(w) = c.borrow_mut().as_mut() {
+                    w.render();
+                }
+            });
         }
         Act::Paste(e) => put_and(e, true),
         Act::Copy(e) => put_and(e, false),
@@ -348,30 +431,36 @@ fn perform(act: Act) {
 /// Puts the entry on the clipboard and, for a paste, sends Ctrl+V to where the user was. The
 /// pinned window stays open and its row says what was done; the other kind closes.
 fn put_and(e: Entry, paste: bool) {
+    // Where the keys go: the window that has the keyboard now (pinned, this one never takes
+    // it) or the one that had it before this window opened. Settled at the click, before the
+    // clipboard work: a large picture takes a moment, and the user may have gone elsewhere.
+    let (pinned, target) = WIN.with(|c| match c.borrow().as_ref() {
+        Some(w) if w.view.pinned => (true, unsafe { GetForegroundWindow() }),
+        Some(w) => (false, w.before),
+        None => (false, std::ptr::null_mut()),
+    });
     if !put(&e) {
         crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "The clipboard is in use by another program. Try again." });
         return;
     }
-    let pinned = WIN.with(|c| {
-        let mut g = c.borrow_mut();
-        let Some(w) = g.as_mut() else { return false };
-        if w.view.pinned {
-            w.reload();
-            w.flash = Some((e.id(), 0.0, paste));
-            w.last = Instant::now();
-            w.render();
-        }
-        w.view.pinned
-    });
     if !pinned {
         close(true);
-        if !paste && config::get().toasts {
-            crate::notify("Copied to the clipboard", "");
-        }
     }
-    if paste {
-        // (unpinned, the window that had the keyboard needs a moment to have it back)
-        paste_keys(if pinned { 30 } else { 120 });
+    // (said only once it is known: "Pasted" when the keys went to that window, else "Copied")
+    let pasted = paste && paste_keys(target);
+    if pinned {
+        WIN.with(|c| {
+            if let Some(w) = c.borrow_mut().as_mut() {
+                w.reload();
+                w.flash = Some((e.id(), 0.0, if pasted { Did::Pasted } else { Did::Copied }));
+                w.last = Instant::now();
+                w.render();
+            }
+        });
+    } else if paste && !pasted {
+        crate::notify("Copied to the clipboard", "Press Ctrl+V to paste it.");
+    } else if !paste && config::get().toasts {
+        crate::notify("Copied to the clipboard", "");
     }
 }
 
@@ -444,6 +533,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut again = false;
                 if crate::history::changes() != w.seen {
                     w.reload();
+                    if w.view.hover.is_some() {
+                        w.rehover();
+                    }
                     again = true;
                 }
                 // (pinned: solid under the pointer, see-through when it is elsewhere)
@@ -529,7 +621,7 @@ pub fn selftest(path: &str) {
         ]
     };
     let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
-    let view = View { entries, scroll: 0, selected: 2, hover: if pinned { None } else { Some(Item::Row(2)) }, this: "This PC", pinned, flash: pinned.then_some((1, 0.2, true)) };
+    let view = View { entries, scroll: 0, selected: 2, hover: if pinned { None } else { Some(Item::Row(2)) }, this: "This PC", pinned, flash: pinned.then_some((1, 0.2, Did::Pasted)) };
     unsafe {
         let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
@@ -538,6 +630,17 @@ pub fn selftest(path: &str) {
         let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
         let Some(mut layer) = Layer::new(ww, wh) else { return };
         draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
+        // (`SKYSHOT_BENCH=file`: how long a frame of scrolling takes to draw, on average)
+        if let Some(f) = crate::test_env("SKYSHOT_BENCH") {
+            let mut v = view;
+            v.entries = (0..50).map(|i| Entry { text: format!("Entry number {i} with some text"), at: now - i * 60, ..Default::default() }).collect();
+            let t0 = std::time::Instant::now();
+            for k in 0..40 {
+                v.scroll = k % 40;
+                draw(layer.bytes(), ww, wh, s, &v, bd.as_ref());
+            }
+            let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
+        }
         crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
     }
 }

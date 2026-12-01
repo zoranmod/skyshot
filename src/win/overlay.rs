@@ -35,12 +35,13 @@ struct Host {
 const T_GLIDE: usize = 0x611D;
 
 impl Host {
-    /// The bitmap the window is painted from: BGRA, the size of the shot.
-    fn frame(&self) -> &'static mut [u8] {
+    /// The overlay and the bitmap the window is painted from (BGRA, the size of the shot),
+    /// both lent for as long as the host is held: the bitmap is freed when the host goes.
+    fn parts(&mut self) -> (&mut Overlay, &mut [u8]) {
         let n = self.ov.shot.w as usize * self.ov.shot.h as usize * 4;
         unsafe {
             GdiFlush();
-            std::slice::from_raw_parts_mut(self.bits, n)
+            (&mut self.ov, std::slice::from_raw_parts_mut(self.bits, n))
         }
     }
 
@@ -123,8 +124,7 @@ pub fn selftest(path: &str) {
     let img = OV.with(|o| {
         let mut g = o.borrow_mut();
         let host = g.as_mut()?;
-        let frame = host.frame();
-        let ov = &mut host.ov;
+        let (ov, frame) = host.parts();
         if let Ok(spec) = std::env::var("SKYSHOT_SELFTEST_MARKS") {
             for part in spec.split(';') {
                 let w: Vec<&str> = part.split_whitespace().collect();
@@ -132,9 +132,48 @@ pub fn selftest(path: &str) {
                 let col = |i: usize| COLORS[(n(i) as usize).min(COLORS.len() - 1)];
                 match w.first().copied() {
                     Some("sel") => ov.sel = Some(R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 }),
-                    Some("arrow") => ov.marks.push(Mark::Arrow(Arrow { x1: n(1), y1: n(2), x2: n(3), y2: n(4), color: col(5), width: n(6) })),
+                    Some("arrow") => ov.marks.push(Mark::Arrow(Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6)))),
+                    // (the newer marks: a double arrow, a line, an arrow bent by its middle; a
+                    // pen and a marker through points; shapes; a callout; pixels; a spotlight;
+                    // a lens over a box that shows the place at the last two numbers)
+                    Some("double") | Some("line") => {
+                        let mut a = Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6));
+                        a.heads = if w[0] == "double" { 2 } else { 0 };
+                        ov.marks.push(Mark::Arrow(a))
+                    }
+                    Some("bent") => {
+                        let mut a = Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6));
+                        (a.bx, a.by) = (n(7), n(8));
+                        ov.marks.push(Mark::Arrow(a))
+                    }
+                    Some("pen") | Some("marker") => {
+                        let mut pts: Vec<(f32, f32)> = (3..w.len()).step_by(2).map(|i| (n(i), n(i + 1))).collect();
+                        smooth(&mut pts);
+                        ov.marks.push(Mark::Pen { pts, color: col(1), width: n(2), marker: w[0] == "marker" })
+                    }
+                    Some(k @ ("ellipse" | "filled" | "triangle" | "star" | "check")) => {
+                        let kind = match k {
+                            "ellipse" => ShapeKind::Ellipse,
+                            "filled" => ShapeKind::Filled,
+                            "triangle" => ShapeKind::Triangle,
+                            "star" => ShapeKind::Star,
+                            _ => ShapeKind::Check,
+                        };
+                        ov.marks.push(Mark::Shape { l: n(1), t: n(2), r: n(3), b: n(4), color: col(5), width: n(6), kind })
+                    }
+                    Some("callout") => ov.marks.push(Mark::Callout { x: n(1), y: n(2), color: col(3), px: n(4), text: w[5.min(w.len())..].join(" "), dx: 0.0, dy: 0.0 }),
+                    Some("label") => ov.marks.push(Mark::Label { x: n(1), y: n(2), color: col(3), px: n(4), text: w[5.min(w.len())..].join(" ") }),
+                    Some("pixel") => ov.marks.push(Mark::Pixel { l: n(1), t: n(2), r: n(3), b: n(4), k: if n(5) > 0.0 { n(5) } else { 1.0 } }),
+                    Some("spot") => ov.marks.push(Mark::Spot { l: n(1), t: n(2), r: n(3), b: n(4) }),
+                    Some("lens") => ov.marks.push(Mark::Lens { l: n(1), t: n(2), r: n(3), b: n(4), sx: n(5), sy: n(6) }),
+                    // (`tool N V`: tool N of the toolbar in use, drawing its variant V)
+                    Some("tool") => {
+                        let t = crate::ui::overlay::Tool::ALL[(n(1) as usize).min(6)];
+                        ov.vars[t.idx()] = (n(2) as u8).min(t.count() - 1);
+                        ov.tool = t;
+                    }
                     Some("rect") => ov.marks.push(Mark::Rect { l: n(1), t: n(2), r: n(3), b: n(4), color: col(5), width: n(6) }),
-                    Some("blur") => ov.marks.push(Mark::Blur { l: n(1), t: n(2), r: n(3), b: n(4) }),
+                    Some("blur") => ov.marks.push(Mark::Blur { l: n(1), t: n(2), r: n(3), b: n(4), k: if n(5) > 0.0 { n(5) } else { 1.0 } }),
                     Some("step") => ov.marks.push(Mark::Step { x: n(1), y: n(2), n: n(3) as u32, color: col(4), r: n(5) }),
                     Some("text") => ov.marks.push(Mark::Text { x: n(1), y: n(2), color: col(3), px: n(4), text: w[5.min(w.len())..].join(" ") }),
                     _ => {}
@@ -142,6 +181,8 @@ pub fn selftest(path: &str) {
             }
             let s = ov.sel?;
             ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
+            // (the toolbar's row and the tile of the tool in use, as they are once open)
+            ov.refresh();
             // (`SKYSHOT_SELFTEST_TURN=0..1`: that moment of the toolbar turning from under the
             // selection to its right side; over 1, of gliding from under it to above it)
             if let Some(t) = std::env::var("SKYSHOT_SELFTEST_TURN").ok().and_then(|v| v.parse::<f32>().ok()) {
@@ -157,7 +198,7 @@ pub fn selftest(path: &str) {
             // (room around the selection for the toolbar: more while it is shown turning)
             let room = if std::env::var_os("SKYSHOT_SELFTEST_TURN").is_some() { 130 } else { 0 };
             let (l, t) = ((s.l - 60 - room).max(0), (s.t - 70 - room).max(0));
-            return output::crop(&full, l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + 110 + room).min(ov.shot.h), &[]);
+            return output::crop(&full, l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + if ov.row_layout().is_some() { 160 } else { 110 } + room).min(ov.shot.h), &[]);
         }
         let (w, h) = (ov.shot.w.min(1400), ov.shot.h.min(900));
         let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };
@@ -165,17 +206,10 @@ pub fn selftest(path: &str) {
         let sc = ov.scale;
         for (i, c) in COLORS.iter().enumerate() {
             let y = (s.t + 40 + i as i32 * 45) as f32;
-            ov.marks.push(Mark::Arrow(Arrow {
-                x1: (s.l + 60) as f32,
-                y1: y,
-                x2: (s.l + 360 + i as i32 * 40) as f32,
-                y2: y + 30.0,
-                color: *c,
-                width: [3.0, 5.0, 8.0][i % 3] * sc,
-            }));
+            ov.marks.push(Mark::Arrow(Arrow::new((s.l + 60) as f32, y, (s.l + 360 + i as i32 * 40) as f32, y + 30.0, *c, [3.0, 5.0, 8.0][i % 3] * sc)));
         }
         ov.selected = Some(2);
-        ov.marks.push(Mark::Blur { l: (s.l + 40) as f32, t: (s.b - 130) as f32, r: (s.l + 400) as f32, b: (s.b - 30) as f32 });
+        ov.marks.push(Mark::Blur { l: (s.l + 40) as f32, t: (s.b - 130) as f32, r: (s.l + 400) as f32, b: (s.b - 30) as f32, k: sc });
         if let Some(bar) = ov.layout() {
             let r = bar.items[bar.items.len() - 4].1;
             ov.mouse = ((r.l + r.r) / 2, (r.t + r.b) / 2);
@@ -292,7 +326,7 @@ pub fn open(video: bool) {
         let wins = windows_on_screen(hwnd, &shot);
         let t_wins = t0.elapsed();
         let mons = monitors(&shot);
-        let mut ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
+        let mut ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
         if FROM_ICON.with(|f| f.replace(false)) {
             ov.opened_at = Some((at.x - ov.shot.x, at.y - ov.shot.y));
         }
@@ -301,8 +335,12 @@ pub fn open(video: bool) {
             ov.opened_at = Some((x - ov.shot.x, y - ov.shot.y));
         }
         let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, half: 0 };
+        super::fade::sample_motion();
         host.ov.animate = true;
-        host.ov.compose(host.frame(), host.ov.bounds());
+        {
+            let (ov, frame) = host.parts();
+            ov.compose(frame, ov.bounds());
+        }
         let t_compose = t0.elapsed();
         host.ov.prev_ext = host.ov.extent();
         let size = (host.ov.shot.w, host.ov.shot.h);
@@ -481,6 +519,14 @@ fn perform(hwnd: HWND, act: Action) {
             })
         })
     };
+    // The area of a capture that was completed (copied, saved, pinned): what "Repeat last
+    // area" takes again. An area that was only selected and then closed is not one.
+    let completed = || {
+        let rect = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.map(|s| [s.l + h.ov.shot.x, s.t + h.ov.shot.y, s.r + h.ov.shot.x, s.b + h.ov.shot.y])));
+        if let Some(rect) = rect {
+            config::update(|c| c.last_shot = Some(rect));
+        }
+    };
     let notify = config::get().toasts;
     match act {
         Action::Ocr => {
@@ -549,7 +595,7 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Pin => {
             let Some((img, x, y)) = cut(true) else { return };
             if crate::pin::count() >= crate::ui::pin::MAX {
-                crate::notify("Skyshot", "That many pictures are pinned already. Close one first.");
+                crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
@@ -558,6 +604,7 @@ fn perform(hwnd: HWND, act: Action) {
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
+            completed();
             close(hwnd);
             return;
         }
@@ -568,13 +615,16 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Copy => {
             // (the picture stays open until it is on the clipboard: a copy that fails loses
             // nothing, and can be tried again)
+            // (kept for the thumbnail that says it was copied)
+            let shown = notify.then(|| img.clone());
             if !copy_out(img) {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
             } else {
+                completed();
                 close(hwnd);
                 config::count(config::Counted::Shot);
-                if notify {
-                    crate::notify("Copied to the clipboard", "");
+                if let Some(img) = shown {
+                    crate::shot_done("Copied", img);
                 }
             }
         }
@@ -595,9 +645,12 @@ fn perform(hwnd: HWND, act: Action) {
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again, or copy it.");
                 return;
             }
+            completed();
             close(hwnd);
             config::count(config::Counted::Shot);
-            if notify {
+            if notify && ext == "png" {
+                crate::shot_done("Saved", img);
+            } else if notify {
                 crate::notify("Screenshot saved", &path.to_string_lossy());
             }
         }
@@ -645,7 +698,10 @@ impl Host {
                 WM_ERASEBKGND => (Some(1), Action::None),
                 WM_PAINT => {
                     let t0 = std::time::Instant::now();
-                    self.ov.update_frame(self.frame());
+                    {
+                        let (ov, frame) = self.parts();
+                        ov.update_frame(frame);
+                    }
                     // (`SKYSHOT_BENCH=file`: how long each frame took to draw)
                     if let Some(f) = crate::test_env("SKYSHOT_BENCH") {
                         use std::io::Write;
@@ -672,18 +728,68 @@ impl Host {
                 WM_LBUTTONDOWN => {
                     let (x, y) = xy(lp);
                     SetCapture(self.hwnd);
+                    self.ov.shift = wp & 0x4 != 0;
+                    // (MK_CONTROL: an area dragged with Ctrl held is copied at once)
+                    self.ov.cmd = wp & 0x8 != 0;
                     self.ov.lbutton_down(x, y);
                     (Some(0), Action::None)
                 }
+                // The middle button: the area dragged with it is copied at once.
+                WM_MBUTTONDOWN => {
+                    let (x, y) = xy(lp);
+                    SetCapture(self.hwnd);
+                    self.ov.shift = wp & 0x4 != 0;
+                    self.ov.mbutton_down(x, y);
+                    (Some(0), Action::None)
+                }
+                WM_MBUTTONUP => {
+                    let (x, y) = xy(lp);
+                    let a = self.ov.mbutton_up(x, y);
+                    // (MK_LBUTTON: the left button is still dragging something of its own)
+                    if wp & 0x1 == 0 {
+                        ReleaseCapture();
+                    }
+                    (Some(0), a)
+                }
                 WM_MOUSEMOVE => {
                     let (x, y) = xy(lp);
+                    self.ov.shift = wp & 0x4 != 0;
                     self.ov.mouse_move(x, y);
                     (Some(0), Action::None)
                 }
                 WM_LBUTTONUP => {
                     let (x, y) = xy(lp);
+                    self.ov.shift = wp & 0x4 != 0;
                     let a = self.ov.lbutton_up(x, y);
-                    ReleaseCapture();
+                    // (MK_MBUTTON: the middle button is still dragging an area of its own)
+                    if wp & 0x10 == 0 {
+                        ReleaseCapture();
+                    }
+                    // The selection may now lie on a monitor with another scaling: the toolbar
+                    // and the handles are sized for the monitor it is on. (A test renders at
+                    // the system's scaling throughout.)
+                    if let (false, Some(s)) = (crate::oneshot(), self.ov.sel) {
+                        let scale = crate::scale_at(self.ov.shot.x + (s.l + s.r) / 2, self.ov.shot.y + (s.t + s.b) / 2);
+                        self.ov.set_scale(scale);
+                    }
+                    // (a test reads where the toolbar's buttons and the shapes menu are:
+                    // `SKYSHOT_BAR_OUT=file`, one "name x y" a line, the middle of each)
+                    if let Some(f) = crate::test_env("SKYSHOT_BAR_OUT") {
+                        let mut out = String::new();
+                        if let Some(bar) = self.ov.layout() {
+                            for (b, r) in &bar.items {
+                                out.push_str(&format!("{} {} {}
+", self.ov.btn_name(*b), (r.l + r.r) / 2, (r.t + r.b) / 2));
+                            }
+                        }
+                        if let Some(row) = self.ov.row_layout() {
+                            for (b, r) in &row.items {
+                                out.push_str(&format!("{} {} {}
+", self.ov.btn_name(*b), (r.l + r.r) / 2, (r.t + r.b) / 2));
+                            }
+                        }
+                        let _ = std::fs::write(f, out);
+                    }
                     (Some(0), a)
                 }
                 WM_RBUTTONUP => {
@@ -694,6 +800,14 @@ impl Host {
                 WM_MOUSEWHEEL => {
                     let d = ((wp >> 16) & 0xffff) as i16;
                     self.ov.wheel(d > 0);
+                    (Some(0), Action::None)
+                }
+                // Shift pressed or let go in the middle of a drag: what is being drawn is
+                // straightened (or freed) at once, not only at the next move of the mouse.
+                WM_KEYDOWN | WM_KEYUP if wp as u16 == VK_SHIFT => {
+                    self.ov.shift = msg == WM_KEYDOWN;
+                    let (x, y) = self.ov.mouse;
+                    self.ov.mouse_move(x, y);
                     (Some(0), Action::None)
                 }
                 WM_KEYDOWN => {

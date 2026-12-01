@@ -670,7 +670,12 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     // holds, and gets what it lacks (an older Skyshot does not know this message and lets it be).
     let (takes_text, takes_pictures) = (TAKE_TEXT.load(Ordering::SeqCst), TAKE_PICTURES.load(Ordering::SeqCst));
     if takes_text || takes_pictures {
-        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), pins: true, items: crate::history::summary(), unpinned: crate::history::unpinned() });
+        // (only of the kinds that are shared: with text switched off, the other computers
+        // are not told which texts are here, when they were copied or which are pinned)
+        let shared = |picture: bool| if picture { takes_pictures } else { takes_text };
+        let items = crate::history::summary().into_iter().filter(|h| shared(h.0)).collect();
+        let unpinned = crate::history::unpinned().into_iter().filter(|u| shared(u.0)).collect();
+        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), pins: true, items, unpinned });
     }
     let mut caught_up = false;
 
@@ -916,7 +921,7 @@ fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: b
             if !pictures || !TAKE_PICTURES.load(Ordering::SeqCst) {
                 continue;
             }
-            let Some(png) = crate::history::image_path(&e).and_then(|p| std::fs::read(p).ok()) else { continue };
+            let Some(png) = crate::history::image_png(&e) else { continue };
             if png.len() > PICTURE_MAX || bytes + png.len() > PAST_PICTURES_MAX {
                 continue;
             }
@@ -991,7 +996,7 @@ pub fn pin_changed(e: &crate::history::Entry) {
             let (picture, id) = e.id();
             Msg::Unpin { picture, id, at: e.pin_at }
         } else if e.is_image() {
-            let Some(png) = crate::history::image_path(&e).and_then(|p| std::fs::read(p).ok()).filter(|p| p.len() <= PICTURE_MAX) else { return };
+            let Some(png) = crate::history::image_png(&e).filter(|p| p.len() <= PICTURE_MAX) else { return };
             Msg::PinnedPicture { at: e.at, pin_at: e.pin_at, from, png }
         } else {
             Msg::PinnedText { at: e.at, pin_at: e.pin_at, from, text: lf(&e.text) }

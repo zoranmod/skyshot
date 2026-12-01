@@ -6,7 +6,8 @@
 
 <p align="center">
   <b>Fast screenshots and screen recording for Windows and macOS.</b><br>
-  A free, open-source tray tool: press one key, drag, mark it up, copy or save.
+  A free, open-source tray tool: press one key, drag, mark it up, copy or save.<br>
+  The aim: the fastest and most capable screenshot tool there is.
 </p>
 
 <p align="center">
@@ -31,7 +32,7 @@
 ---
 
 Fast screenshots and screen recording for Windows 10 and 11 and for macOS, in one small program
-(under 2 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
+(about 2 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
 want, mark it up, and copy or save.
 
 Free and open source (GPL-3.0). No account, no upload: your pictures and recordings stay on your
@@ -87,16 +88,18 @@ Applications to the Bin.
 
 | | |
 |---|---|
-| **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. A magnifier beside the pointer shows the pixels around it, where it is and its colour (C copies the colour). Clicked the tray icon by mistake? Click the same spot again and the capture closes. |
+| **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. Drag with the middle mouse button, or with Ctrl held (Cmd on a Mac), and the area is copied the moment you let go. A magnifier beside the pointer shows the pixels around it, where it is and its colour (C copies the colour). Clicked the tray icon by mistake? Click the same spot again and the capture closes. |
 | **Mark it up** | Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur. A slider (or the mouse wheel) sets the size, a palette the colour. Anything already placed can be selected, moved, reshaped, recoloured or deleted, and it all travels with the frame when you move it. |
 | **Copy or save** | Ctrl+C copies, Ctrl+S saves a lossless PNG as `Screenshot 1.png`, `Screenshot 2.png`, ... in your folder. |
+| **Quick captures** | Alt+Shift+Print Screen (Option+Shift+R on a Mac) takes the area of your last capture again, as the screen is now. Alt+Print Screen (Option+Shift+W on a Mac) takes the window in front. Both are copied at once, with no overlay. |
+| **Thumbnail** | After a capture its small picture waits in the corner of the screen for a few seconds: copy it again, save it, or click it to pin it. It follows the switch for the notes in Settings. |
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |
 | **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
 | **Record video** | Ctrl+Print Screen, then drag: recording starts at once. MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. |
 | **Save as PDF** | Ctrl+P saves the screenshot as a one-page PDF. |
 | **Copy text** | Ctrl+Shift+Print Screen (Option+Shift+T on a Mac), or Ctrl+T on a selection: drag over an area and the text in it is read; a thin line marks each word read. Drag over the words you want (or take them all), then Copy or Enter. It is read on your computer; nothing is sent. |
-| **Pin a screenshot** | Ctrl+F on a selection: it stays above the other windows where it was taken, with its marks. Drag it to move it, turn the wheel to make it larger or smaller, double-click or middle-click to close it; its buttons copy and save it. |
-| **Clipboard history** | Win+Alt+V (Option+Shift+V on a Mac): the last 50 things: the text you copied and the screenshots Skyshot copied, each with a small picture. A click pastes an entry where you are typing; a right click only copies it. The window can be pinned (it stays open above everything, see-through until the pointer is on it), and so can entries you use often: they stay at the top, through Clear all too. Computers in a group bring each other's list, and its pins, up to date. |
+| **Pin a screenshot** | Ctrl+F on a selection: it stays above the other windows where it was taken, with its marks. Drag it to move it, drag a corner or turn the wheel to make it larger or smaller, double-click or middle-click to close it; its buttons copy and save it. |
+| **Clipboard history** | Win+Alt+V (Option+Shift+V on a Mac): the last 50 things (1 to 100 in Settings, kept after a restart or not, as you choose): the text you copied and the screenshots Skyshot copied, each with a small picture. A click pastes an entry where you are typing; a right click only copies it. The window can be pinned (it stays open above everything, see-through until the pointer is on it), and so can entries you use often: they stay at the top, through Clear all too. Computers in a group bring each other's list, and its pins, up to date. |
 | **Devices** | Put your computers in a group with a six-digit code: copied text, and screenshots copied with Skyshot, are there on the others. Directly on your network, no account. |
 | **Tray panel** | Right-click the feather: the five actions with their shortcuts, and Settings. |
 | **Settings** | One window with tabs: starting with the system, the theme (Dark, Light or OLED), updates, guide lines and the magnifier, where files go and whether to ask each time, your own shortcuts, devices. |
@@ -109,6 +112,9 @@ Applications to the Bin.
 | Print Screen | Capture an area |
 | Shift+Print Screen | Full screen to a file |
 | Ctrl+Print Screen | Record video |
+| Alt+Shift+Print Screen | The last area again, copied at once |
+| Alt+Print Screen | The window in front, copied at once |
+| Middle button, or Ctrl+drag | Drag an area and it is copied when you let go |
 | Win+Alt+V | Clipboard history |
 | Ctrl+Shift+Print Screen | Copy text from an area |
 | Ctrl+T | Copy the text in the selection |

@@ -37,6 +37,33 @@ struct Rec {
     paused: Arc<AtomicBool>,
     paused_since: Option<Instant>,
     paused_total: std::time::Duration,
+    /// Held from the start of the recording until its file is written: an installer that is
+    /// about to replace the program sees it and waits (see `recording_somewhere`).
+    busy: HANDLE,
+}
+
+/// The name of the mark a recording copy of Skyshot holds, in this user's session.
+const BUSY: &str = "Local\\Skyshot_Recording";
+
+/// The name of the mark an installer holds while it replaces the program.
+pub const INSTALLING: &str = "Local\\Skyshot_Installing";
+
+/// Whether a mark of this name is held by some program in this session. (One that may not be
+/// opened is there all the same: an installer runs with more rights than this program.)
+fn held(name: &str) -> bool {
+    unsafe {
+        let h = windows_sys::Win32::System::Threading::OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, wide(name).as_ptr());
+        if h.is_null() {
+            return GetLastError() == 5; // ERROR_ACCESS_DENIED
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
+/// Whether any copy of Skyshot in this session is recording or still writing a recording.
+pub fn recording_somewhere() -> bool {
+    held(BUSY)
 }
 
 thread_local! {
@@ -50,6 +77,11 @@ pub fn active() -> bool {
 /// Starts recording the rectangle (screen coordinates), as an MP4 or as an animated GIF.
 pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
     if active() {
+        return;
+    }
+    // (the program is being replaced: a recording begun now would be cut short)
+    if held(INSTALLING) {
+        crate::notify("Skyshot is being updated", "Record again once the new version has started.");
         return;
     }
     let (w, h) = ((r - l) & !1, (b - t) & !1);
@@ -157,6 +189,7 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
         });
 
         let mut rec = Rec {
+            busy: windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide(BUSY).as_ptr()),
             stop,
             thread: Some(thread),
             path,
@@ -196,11 +229,25 @@ pub fn stop() {
 
 /// The recording thread is done: tidy up and say where the file is.
 pub fn finished(ok: bool) {
+    finish(ok, false)
+}
+
+/// The same when the program is leaving: the file stays in the recordings folder under its
+/// own name, and no dialog or note holds the program up.
+pub fn finished_quietly(ok: bool) {
+    finish(ok, true)
+}
+
+fn finish(ok: bool, quiet: bool) {
     let Some(mut rec) = REC.with(|c| c.borrow_mut().take()) else { return };
     if let Some(t) = rec.thread.take() {
         let _ = t.join();
     }
     unsafe {
+        // (the file is written: an installer that waited for it may go on)
+        if !rec.busy.is_null() {
+            CloseHandle(rec.busy);
+        }
         if !rec.pill.is_null() {
             KillTimer(rec.pill, 1);
             DestroyWindow(rec.pill);
@@ -208,6 +255,14 @@ pub fn finished(ok: bool) {
         if !rec.frame.is_null() {
             DestroyWindow(rec.frame);
         }
+    }
+    if quiet {
+        if ok {
+            crate::config::count(crate::config::Counted::Recording);
+        } else {
+            let _ = std::fs::remove_file(&rec.path);
+        }
+        return;
     }
     if ok {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {

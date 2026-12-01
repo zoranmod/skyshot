@@ -34,6 +34,9 @@ thread_local! {
     static FLY: RefCell<Option<Flyout>> = const { RefCell::new(None) };
 }
 
+/// The timer that asks for frames while something on the panel moves.
+const T_MOVE: usize = 8;
+
 pub fn is_open() -> bool {
     FLY.with(|f| f.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }
@@ -99,6 +102,7 @@ pub fn open() {
             return;
         };
         let mut f = Flyout { hwnd, layer, bd, scale: s, hover: None, x, y, tracking: false, fade: super::fade::Fade::new() };
+        panel::opened();
         f.render();
         FLY.with(|c| *c.borrow_mut() = Some(f));
         ShowWindow(hwnd, SW_SHOW);
@@ -138,11 +142,25 @@ pub fn end_capture() {
 
 pub fn close() {
     end_capture();
+    panel::closed();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         unsafe {
             DestroyWindow(f.hwnd);
         }
     }
+}
+
+thread_local! {
+    /// When the panel last closed because another window took the keyboard from it.
+    static LOST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the panel is open, or has this very moment closed because the keyboard was taken
+/// from it: a press on the tray icon does that, just before the icon's message comes. (A
+/// panel closed in any other way, a click beside it or one of its rows, does not count: the
+/// next click on the icon opens it again at once.)
+pub fn open_or_just_lost() -> bool {
+    is_open() || LOST.with(|c| c.get()).map(|t| t.elapsed().as_millis() < 150).unwrap_or(false)
 }
 
 /// Draws the panel again, when it is open (an update look has ended).
@@ -190,7 +208,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         Some(Some(a)) => {
             match a {
                 Act::None => {}
-                Act::Close => close(),
+                Act::Close => {
+                    if msg == WM_ACTIVATE && is_open() {
+                        LOST.with(|c| c.set(Some(std::time::Instant::now())));
+                    }
+                    close()
+                }
                 Act::Click(item) => click(item),
                 Act::SetKey(h) => set_key(h),
                 Act::CancelKey => {
@@ -338,9 +361,21 @@ impl Flyout {
                     SetCursor(LoadCursorW(null_mut(), id));
                     Some(Act::None)
                 }
-                WM_LBUTTONUP => {
-                    let h = self.item_at((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
-                    Some(h.map(Act::Click).unwrap_or(Act::None))
+                WM_LBUTTONUP | WM_RBUTTONUP => {
+                    let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                    // The window is larger than the panel, by the room for its shadow, and
+                    // that room lies over the tray icon the panel was opened from: a click
+                    // there never reaches the icon. It is a click beside the panel, and
+                    // closes it (so a second click on the icon closes the panel).
+                    let m = (M * self.scale) as i32;
+                    let beside = mx < m || my < m || mx >= self.layer.w - m || my >= self.layer.h - m;
+                    if beside {
+                        Some(Act::Close)
+                    } else if msg == WM_LBUTTONUP {
+                        Some(self.item_at(mx, my).map(Act::Click).unwrap_or(Act::None))
+                    } else {
+                        Some(Act::None)
+                    }
                 }
                 // Waiting for a shortcut: the first key that is not a modifier, with the
                 // modifiers held. Print Screen only ever sends a key-up.
@@ -377,6 +412,11 @@ impl Flyout {
                     self.render();
                     Some(Act::None)
                 }
+                // (a frame of what moves on the panel: the highlight, the rows arriving)
+                WM_TIMER if wp == T_MOVE => {
+                    self.render();
+                    Some(Act::None)
+                }
                 WM_TIMER if wp == 7 => {
                     if !crate::update::checking() {
                         KillTimer(self.hwnd, 7);
@@ -394,6 +434,14 @@ impl Flyout {
         if !self.hwnd.is_null() {
             let (a, dy) = self.fade.step(self.hwnd, self.scale);
             self.layer.present(self.hwnd, self.x, self.y + dy, a);
+            // (frames for as long as something on the panel moves)
+            unsafe {
+                if panel::animating() {
+                    SetTimer(self.hwnd, T_MOVE, 15, None);
+                } else {
+                    KillTimer(self.hwnd, T_MOVE);
+                }
+            }
         }
     }
 }

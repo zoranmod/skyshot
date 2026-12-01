@@ -44,10 +44,25 @@ pub struct Config {
     pub videos_dir: String,
     /// The last selection in screen coordinates [left, top, right, bottom].
     pub last_rect: Option<[i32; 4]>,
+    /// The area of the last capture that was completed (copied, saved, pinned): what "Repeat
+    /// last area" takes again. Apart from `last_rect`, which is whatever was selected when
+    /// the overlay closed, also when nothing was done with it.
+    pub last_shot: Option<[i32; 4]>,
+    /// The screen `last_shot` was taken on, as each system names it (a Mac's display id);
+    /// None where the coordinates alone say it.
+    pub last_shot_display: Option<u32>,
     /// When Skyshot last asked GitHub for a newer version (seconds since 1970; 0: never), and
     /// whether it got an answer.
     pub update_checked_at: u64,
     pub update_check_ok: bool,
+    /// The newer version the last look found ("" when none): kept here so that it is still
+    /// known after Skyshot was closed and opened again.
+    pub update_available: String,
+    /// The clipboard history is still there after Skyshot was closed and opened again
+    /// (pinned entries always are).
+    pub history_keep: bool,
+    /// How many entries the clipboard history keeps, 1 to 100 (pinned ones apart).
+    pub history_max: usize,
     /// Shortcuts for: capture area, full screen to a file, record video.
     pub hotkeys: [Hotkey; 3],
     /// The shortcut that opens the clipboard history (apart from the three above, so that
@@ -55,11 +70,18 @@ pub struct Config {
     pub history_hotkey: Hotkey,
     /// The shortcut of "Copy text" (the text in an area of the screen, to the clipboard).
     pub text_hotkey: Hotkey,
+    /// "Repeat last area": the area chosen last time is taken again at once, and copied.
+    pub repeat_hotkey: Hotkey,
+    /// "Active window": the window in front is taken at once, and copied.
+    pub window_hotkey: Hotkey,
     /// The look: 0 dark, 1 light, 2 OLED.
     pub theme: u8,
     /// The side of the selection the toolbar was last put on by hand: 0 its own choice, 1 below,
     /// 2 above, 3 left, 4 right.
     pub bar_side: u8,
+    /// The variant each drawing tool draws (the one chosen last from its row), in the
+    /// toolbar's order: arrow, shape, pen, text, step, hide, focus.
+    pub vars: [u8; 7],
     /// How much Skyshot has been used on this computer (kept here only, never sent).
     pub stats: Stats,
     /// The clipboard history window is pinned: it stays open, above everything.
@@ -129,11 +151,40 @@ pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 2 | 4, vk: 0x2C };
 #[cfg(target_os = "macos")]
 pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 17 };
 
-/// All five shortcuts, in the order of the panel's actions: capture area, full screen, record
-/// video, clipboard history, copy text.
-pub fn hotkeys() -> [Hotkey; 5] {
+/// "Repeat last area": Alt+Shift+Print Screen on Windows, Option+Shift+R on a Mac.
+#[cfg(windows)]
+pub const DEFAULT_REPEAT_HOTKEY: Hotkey = Hotkey { mods: 1 | 4, vk: 0x2C };
+#[cfg(target_os = "macos")]
+pub const DEFAULT_REPEAT_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 15 };
+
+/// "Active window": Alt+Print Screen on Windows (the system's own key for it, which copies the
+/// window without a word; Skyshot's shows what was taken), Option+Shift+W on a Mac.
+#[cfg(windows)]
+pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 1, vk: 0x2C };
+#[cfg(target_os = "macos")]
+pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 13 };
+
+/// How many shortcuts there are.
+pub const HOTKEYS: usize = 7;
+
+/// All the shortcuts: first those of the panel's actions, in their order (capture area, full
+/// screen, record video, clipboard history, copy text), then repeat last area and active
+/// window.
+pub fn hotkeys() -> [Hotkey; HOTKEYS] {
     let c = get();
-    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey, c.text_hotkey]
+    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey, c.text_hotkey, c.repeat_hotkey, c.window_hotkey]
+}
+
+/// The shortcuts a fresh Skyshot has, in the order of `hotkeys`.
+pub fn default_hotkeys() -> [Hotkey; HOTKEYS] {
+    [DEFAULT_HOTKEYS[0], DEFAULT_HOTKEYS[1], DEFAULT_HOTKEYS[2], DEFAULT_HISTORY_HOTKEY, DEFAULT_TEXT_HOTKEY, DEFAULT_REPEAT_HOTKEY, DEFAULT_WINDOW_HOTKEY]
+}
+
+/// Sets every shortcut to the one a fresh Skyshot has ("Reset to defaults").
+pub fn reset_hotkeys() {
+    for (i, h) in default_hotkeys().into_iter().enumerate() {
+        set_hotkey(i, h);
+    }
 }
 
 /// Sets the shortcut of the panel's action `i` (as `hotkeys` counts them).
@@ -141,7 +192,9 @@ pub fn set_hotkey(i: usize, h: Hotkey) {
     update(|c| match i {
         0..=2 => c.hotkeys[i] = h,
         3 => c.history_hotkey = h,
-        _ => c.text_hotkey = h,
+        4 => c.text_hotkey = h,
+        5 => c.repeat_hotkey = h,
+        _ => c.window_hotkey = h,
     });
 }
 
@@ -162,13 +215,21 @@ impl Default for Config {
             shots_dir: String::new(),
             videos_dir: String::new(),
             last_rect: None,
+            last_shot: None,
+            last_shot_display: None,
             update_checked_at: 0,
             update_check_ok: false,
+            update_available: String::new(),
+            history_keep: true,
+            history_max: crate::history::MAX_ITEMS,
             hotkeys: DEFAULT_HOTKEYS,
             history_hotkey: DEFAULT_HISTORY_HOTKEY,
             text_hotkey: DEFAULT_TEXT_HOTKEY,
+            repeat_hotkey: DEFAULT_REPEAT_HOTKEY,
+            window_hotkey: DEFAULT_WINDOW_HOTKEY,
             theme: 0,
             bar_side: 0,
+            vars: [0; 7],
             stats: Stats::default(),
             history_pinned: false,
             history_pos: None,
@@ -182,18 +243,24 @@ thread_local! {
 
 /// The folder of Skyshot's settings. (`SKYSHOT_CONFIG_DIR` gives a test instance its own.)
 pub fn dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("SKYSHOT_CONFIG_DIR") {
-        return PathBuf::from(d);
+    // (the unit tests never touch the real settings: they get a folder of their own)
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("skyshot-unit-tests-{}", std::process::id()));
+    #[cfg(not(test))]
+    {
+        if let Some(d) = std::env::var_os("SKYSHOT_CONFIG_DIR") {
+            return PathBuf::from(d);
+        }
+        base_dir()
     }
-    base_dir()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn base_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Skyshot")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn base_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Skyshot")
 }
@@ -205,15 +272,16 @@ fn path() -> PathBuf {
 /// Writes a file whole or not at all: into a temporary file beside it, then put in its place
 /// (a crash or a full disk halfway leaves the old file as it was).
 pub fn write_safely(p: &std::path::Path, data: &[u8]) -> bool {
-    let tmp = p.with_extension("tmp");
-    let ok = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })()
-    .is_ok();
+    // (a name of its own beside the file: "picture.tmp" may be somebody's file, and it was
+    // written over and then taken away)
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = p.with_file_name(format!(".{name}.{:016x}.part", u64::from_le_bytes(crate::sync::proto::random())));
+    use std::io::Write;
+    // (made new: a file that already has that name is somebody else's, and is left alone,
+    // also when this write is given up)
+    let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) else { return false };
+    let ok = f.write_all(data).and_then(|_| f.sync_all()).is_ok();
+    drop(f);
     if ok && std::fs::rename(&tmp, p).is_ok() {
         return true;
     }
@@ -236,8 +304,13 @@ fn load() -> Config {
     }
     std::fs::read_to_string(path())
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .map(|s| read(&s))
         .unwrap_or_default()
+}
+
+/// The settings a file's text holds; text that is not settings gives the usual ones.
+fn read(text: &str) -> Config {
+    serde_json::from_str(text).unwrap_or_default()
 }
 
 pub fn get() -> Config {
@@ -256,4 +329,127 @@ pub fn update(f: impl FnOnce(&mut Config)) {
             write_safely(&p, s.as_bytes());
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("skyshot-write-tests-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_file_is_written_whole() {
+        let d = folder("whole");
+        assert!(write_safely(&d.join("picture.png"), b"picture"));
+        assert_eq!(std::fs::read(d.join("picture.png")).unwrap(), b"picture");
+    }
+
+    #[test]
+    fn writing_a_file_leaves_nothing_else_behind() {
+        let d = folder("clean");
+        write_safely(&d.join("picture.png"), b"picture");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn writing_a_file_does_not_touch_a_tmp_file_of_the_same_name() {
+        // (it used to write "picture.tmp" and take it away again: somebody's file was gone)
+        let d = folder("tmp");
+        std::fs::write(d.join("picture.tmp"), b"somebody's").unwrap();
+        assert!(write_safely(&d.join("picture.png"), b"picture"));
+        assert_eq!(std::fs::read(d.join("picture.tmp")).unwrap(), b"somebody's");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn writing_over_a_file_replaces_it() {
+        let d = folder("over");
+        write_safely(&d.join("settings.json"), b"old");
+        assert!(write_safely(&d.join("settings.json"), b"new"));
+        assert_eq!(std::fs::read(d.join("settings.json")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_says_so_and_leaves_nothing() {
+        let d = folder("missing");
+        assert!(!write_safely(&d.join("no-such-folder").join("picture.png"), b"picture"));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_without_an_extension_is_written_too() {
+        let d = folder("plain");
+        assert!(write_safely(&d.join("notes"), b"x"));
+        assert_eq!(std::fs::read(d.join("notes")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn the_first_settings_are_the_usual_ones() {
+        let c = Config::default();
+        assert_eq!(c.vars, [0; 7]);
+        assert_eq!(c.bar_side, 0);
+        assert!(serde_json::to_string(&c).unwrap().contains("\"vars\""));
+    }
+
+    #[test]
+    fn settings_that_are_not_settings_give_the_usual_ones() {
+        // (what `load` does with a file that is damaged: every setting is the usual one)
+        let usual = serde_json::to_string(&Config::default()).unwrap();
+        for text in ["", "{", "[]", "null", "42", "{\"vars\":\"x\"}", "{\"toasts\":\"yes\"}", "\u{0}\u{1}"] {
+            assert_eq!(serde_json::to_string(&read(text)).unwrap(), usual, "{text:?}");
+        }
+        // (a setting this version does not know is passed over, and the rest is read)
+        let c = read("{\"no_such_setting\":5,\"toasts\":false}");
+        assert!(!c.toasts);
+        assert_eq!(c.vars, [0; 7]);
+    }
+
+    #[test]
+    fn a_write_that_meets_another_files_name_leaves_that_file_alone() {
+        // (every staging name taken is not something a test can force; what can be shown is
+        // that a write into a folder that is not there fails and leaves nothing behind)
+        let dir = dir().join("no such folder for a write");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!write_safely(&dir.join("file.txt"), b"data"));
+        assert!(!dir.exists());
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn every_shortcut_has_a_default_and_no_two_are_the_same() {
+        let d = default_hotkeys();
+        assert_eq!(d.len(), HOTKEYS);
+        for (i, a) in d.iter().enumerate() {
+            assert!(a.vk != 0);
+            for b in d.iter().skip(i + 1) {
+                assert!(a != b, "two shortcuts are the same keys");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fresh_skyshot_has_the_default_shortcuts() {
+        let c = Config::default();
+        assert!(c.repeat_hotkey == DEFAULT_REPEAT_HOTKEY);
+        assert!(c.window_hotkey == DEFAULT_WINDOW_HOTKEY);
+        assert!(c.history_hotkey == DEFAULT_HISTORY_HOTKEY);
+        assert!(c.text_hotkey == DEFAULT_TEXT_HOTKEY);
+    }
+
+    #[test]
+    fn settings_written_before_the_new_shortcuts_get_their_defaults() {
+        let c: Config = serde_json::from_str("{\"toasts\":false}").expect("old settings");
+        assert!(!c.toasts);
+        assert!(c.repeat_hotkey == DEFAULT_REPEAT_HOTKEY);
+        assert!(c.window_hotkey == DEFAULT_WINDOW_HOTKEY);
+    }
 }

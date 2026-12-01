@@ -33,6 +33,8 @@ struct Win {
     ticking: bool,
     /// Dragging by the header: where the pointer and the window were when it began.
     drag: Option<((f64, f64), NSPoint)>,
+    /// The history's size slider is held: it follows the pointer until the button is let go.
+    sliding: bool,
 }
 
 thread_local! {
@@ -147,7 +149,7 @@ pub fn open(tab: Option<usize>) {
     let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
     let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0 };
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
-    let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, old: None, cross: 1.0, ticking: false, drag: None };
+    let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, old: None, cross: 1.0, ticking: false, drag: None, sliding: false };
     w.render();
     w.surface.show(true);
     WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -156,6 +158,9 @@ pub fn open(tab: Option<usize>) {
 }
 
 pub fn close() {
+    // (closed in the middle of a drag of the history's slider: the number shown is kept, as
+    // if it had been let go)
+    crate::ui::settings::end_slide();
     super::stop_timer(super::Timer::Settings);
     super::stop_timer(super::Timer::SettingsFrame);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
@@ -239,11 +244,7 @@ fn perform(act: Act) {
                     // (all four together: if another app holds one of the defaults, the ones
                     // that worked come back, and the note says so)
                     let old = config::hotkeys();
-                    for (i, h) in config::DEFAULT_HOTKEYS.iter().enumerate() {
-                        config::set_hotkey(i, *h);
-                    }
-                    config::set_hotkey(3, config::DEFAULT_HISTORY_HOTKEY);
-                    config::set_hotkey(4, config::DEFAULT_TEXT_HOTKEY);
+                    config::reset_hotkeys();
                     if !crate::register_hotkeys() {
                         for (i, h) in old.iter().enumerate() {
                             config::set_hotkey(i, *h);
@@ -263,6 +264,7 @@ fn perform(act: Act) {
                     crate::sync::take_pictures(config::get().share_pictures);
                 }
                 Item::OpenDevices => super::devices::open(),
+                Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::Welcome => {
                     close();
                     super::welcome::open(0);
@@ -297,6 +299,24 @@ pub fn event(ev: Ev) {
         match ev {
             Ev::Draw(dirty) => {
                 w.surface.blit(dirty);
+                Act::None
+            }
+            // (the history's size: the number follows the pointer, and is written once let go)
+            Ev::MouseDown(x, y) if w.item_at(x, y) == Some(Item::HistoryMax) => {
+                w.sliding = true;
+                crate::ui::settings::slide_history_max(&w.view, w.s, x as f32 / w.s - M);
+                w.render();
+                Act::None
+            }
+            Ev::MouseMove(x, _) if w.sliding => {
+                crate::ui::settings::slide_history_max(&w.view, w.s, x as f32 / w.s - M);
+                w.render();
+                Act::None
+            }
+            Ev::MouseUp(..) | Ev::ResignKey if w.sliding => {
+                w.sliding = false;
+                crate::ui::settings::commit_history_max();
+                w.render();
                 Act::None
             }
             Ev::MouseDown(x, y) => {
@@ -372,4 +392,43 @@ pub fn test_click(item: Item) {
         Item::Tab(t) => Act::Tab(t),
         i => Act::Do(i),
     });
+}
+
+/// For the tests (`SKYSHOT_HISTORY_SETTINGS_TEST=1`): on the General tab, the history's size
+/// slider is pressed near its left end, dragged to its middle and past its right end, and let
+/// go; then the switch that keeps the history is clicked twice. The log says what was set.
+pub fn test_history_settings() {
+    open(Some(0));
+    let at = |frac: f32| {
+        WIN.with(|c| {
+            let g = c.borrow();
+            let w = g.as_ref()?;
+            let mut v = w.view.clone();
+            v.slide = 0.0;
+            let (_, r) = items(&v, w.s).into_iter().find(|(i, _)| *i == Item::HistoryMax)?;
+            Some((((r[0] + r[2] * frac + M) * w.s) as i32, ((r[1] + r[3] / 2.0 + M) * w.s) as i32))
+        })
+    };
+    let (Some(a), Some(b), Some(c)) = (at(0.02), at(0.5), at(1.5)) else {
+        super::log("history settings test: no slider on the General tab");
+        return;
+    };
+    let before = config::get().history_max;
+    event(Ev::MouseDown(a.0, a.1));
+    super::log(&format!("history settings test: pressed near the left: shows {}, setting still {}", crate::ui::settings::history_max_shown(), config::get().history_max));
+    event(Ev::MouseMove(b.0, b.1));
+    super::log(&format!("history settings test: in the middle: shows {}", crate::ui::settings::history_max_shown()));
+    event(Ev::MouseMove(c.0, c.1));
+    event(Ev::MouseUp(c.0, c.1));
+    super::log(&format!("history settings test: let go past the right end: setting {before} -> {}", config::get().history_max));
+    // (pressed in the middle, and the window closed before the button is let go)
+    event(Ev::MouseDown(b.0, b.1));
+    close();
+    super::log(&format!("history settings test: closed while held in the middle: setting {}, shows {}", config::get().history_max, crate::ui::settings::history_max_shown()));
+    open(Some(0));
+    let keep = config::get().history_keep;
+    test_click(Item::HistoryKeep);
+    let once = config::get().history_keep;
+    test_click(Item::HistoryKeep);
+    super::log(&format!("history settings test: keep {keep} -> {once} -> {}", config::get().history_keep));
 }

@@ -21,7 +21,7 @@ use crate::config;
 use crate::glass;
 use crate::history::Entry;
 use crate::ui::anim;
-use crate::ui::history::{draw, follow, items, Item, View, H, HEAD, M, ROWS, W};
+use crate::ui::history::{draw, follow, items, Did, Item, View, H, HEAD, M, ROWS, W};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
@@ -32,6 +32,8 @@ use tiny_skia::Pixmap;
 
 /// How see-through the pinned window is while the pointer is elsewhere (its opacity, 0 to 1).
 const IDLE: f32 = 0.5;
+/// The time of a frame while something moves (seconds).
+const FRAME: f32 = 0.015;
 
 struct Win {
     surface: Surface,
@@ -52,7 +54,7 @@ struct Win {
     /// The pointer is over the window.
     inside: bool,
     /// The entry that was just pasted (true) or copied, and how far the sign of it has faded.
-    flash: Option<((bool, String), f32, bool)>,
+    flash: Option<((bool, String), f32, Did)>,
     last: Instant,
     ticking: bool,
 }
@@ -61,6 +63,8 @@ thread_local! {
     static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
     /// Said once in this run: a click copies, but pasting needs Accessibility.
     static TOLD: Cell<bool> = const { Cell::new(false) };
+    /// How many times the window was drawn (for the tests).
+    static DRAWN: Cell<u32> = const { Cell::new(0) };
 }
 
 impl Win {
@@ -78,9 +82,12 @@ impl Win {
         }
         // (the sign follows its entry, wherever that went in the list)
         self.view.flash = self.flash.as_ref().and_then(|(id, p, pasted)| self.view.entries.iter().position(|e| e.id() == *id).map(|row| (row, *p, *pasted)));
+        DRAWN.with(|d| d.set(d.get() + 1));
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
+        // (the highlight gliding from row to row, the rows arriving)
+        moving |= crate::ui::history::animating();
         if self.view.pinned {
             let a = IDLE + (1.0 - IDLE) * anim::ease_out(self.solid);
             unsafe {
@@ -88,7 +95,7 @@ impl Win {
             }
         }
         if moving && !self.ticking {
-            super::start_timer(super::Timer::HistoryFrame, 0.015);
+            super::start_timer(super::Timer::HistoryFrame, FRAME as f64);
             self.ticking = true;
         } else if !moving && self.ticking {
             super::stop_timer(super::Timer::HistoryFrame);
@@ -101,10 +108,25 @@ impl Win {
         items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
     }
 
+    /// Moves the list by some rows. It is drawn at once if the last frame is a frame's time
+    /// old, otherwise on the next frame: a trackpad sends many small movements, and each is not
+    /// drawn on its own.
     fn scroll(&mut self, by: isize) {
         let max = self.view.entries.len().saturating_sub(ROWS) as isize;
-        self.view.scroll = (self.view.scroll as isize + by).clamp(0, max) as usize;
-        self.render();
+        let to = (self.view.scroll as isize + by).clamp(0, max) as usize;
+        if to == self.view.scroll {
+            return;
+        }
+        self.view.scroll = to;
+        if self.ticking {
+            return;
+        }
+        if self.last.elapsed().as_secs_f32() >= FRAME {
+            self.render();
+        } else {
+            super::start_timer(super::Timer::HistoryFrame, FRAME as f64);
+            self.ticking = true;
+        }
     }
 
     /// Reads the list again, keeping the chosen entry chosen wherever it went.
@@ -125,6 +147,14 @@ impl Win {
     }
 
     /// Whether the pointer is over the window's card (not its shadow room).
+    /// What is under the pointer now, worked out again (after the list changed under it).
+    fn rehover(&mut self) {
+        let (x, y) = self.corner();
+        let (mx, my) = capture::mouse();
+        let s = self.s as f64;
+        self.view.hover = if self.pointer_inside() { self.item_at(((mx - x) * s) as i32, ((my - y) * s) as i32) } else { None };
+    }
+
     fn pointer_inside(&self) -> bool {
         let (x, y) = self.corner();
         let (mx, my) = capture::mouse();
@@ -154,6 +184,7 @@ pub fn open() {
 
 /// `at`: the window's top left corner, shadow room included (points).
 fn open_at(at: Option<(f64, f64)>) {
+    crate::ui::anim::set_reduced(super::settings::reduce_motion());
     if is_open() {
         return;
     }
@@ -187,6 +218,7 @@ fn open_at(at: Option<(f64, f64)>) {
     };
     let seen = crate::history::changes();
     let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
+    crate::ui::history::opened();
     let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -208,6 +240,7 @@ pub fn tick() {
         let mut again = false;
         if crate::history::changes() != w.seen {
             w.reload();
+            w.rehover();
             again = true;
             super::log(&format!("history window: {} entries now", w.view.entries.len()));
         }
@@ -244,6 +277,7 @@ fn close(back: bool) {
     super::stop_timer(super::Timer::HistoryFrame);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         w.surface.close();
+        crate::ui::history::closed();
         if back && !w.view.pinned {
             if let Some(app) = &w.before {
                 let _: bool = unsafe { msg_send![&**app, activateWithOptions: 0usize] };
@@ -269,8 +303,10 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::Close if !right => Act::Close,
         Item::Pin if !right => Act::PinWindow,
         Item::Clear if !right => {
-            // (the pinned entries stay)
-            crate::history::clear();
+            // (the pinned entries stay; a list that could not be written is left as it was)
+            if !crate::history::clear() {
+                crate::notify("Skyshot", "The history could not be cleared. Try again.");
+            }
             w.reload();
             w.view.scroll = 0;
             w.render();
@@ -279,12 +315,31 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::RowPin(i) if !right => {
             let Some(e) = w.view.entries.get(i).cloned() else { return Act::None };
             let (pic, id) = e.id();
-            match crate::history::set_pin(pic, &id, !e.pinned) {
+            let done = match crate::history::set_pin(pic, &id, !e.pinned) {
                 // (the other computers of the group hold it pinned, or not, too)
-                Some(now) => crate::sync::pin_changed(&now),
-                None => crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED)),
-            }
+                Some(now) => {
+                    crate::sync::pin_changed(&now);
+                    true
+                }
+                None => {
+                    crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED));
+                    false
+                }
+            };
+            // The entry moves (pinned ones stand first): it is chosen where it went, kept in
+            // view, and its row says what was done; what is under the pointer is worked out
+            // again, so a second click there is not on another entry's pin unawares.
             w.reload();
+            if done {
+                let key = e.id();
+                if let Some(row) = w.view.entries.iter().position(|x| x.id() == key) {
+                    w.view.selected = row;
+                    crate::ui::history::follow(&mut w.view);
+                }
+                w.flash = Some((key, 0.0, if e.pinned { Did::Unpinned } else { Did::Pinned }));
+                w.last = Instant::now();
+            }
+            w.rehover();
             w.render();
             Act::None
         }
@@ -311,28 +366,96 @@ fn put(e: &Entry) -> bool {
 /// when this window had taken it). That needs Accessibility; without it the entry is only
 /// copied, and that is said once. A test run sends keys only when it asks to
 /// (`SKYSHOT_HISTORY_KEYS=1`): it must not type into the user's apps.
-fn paste_keys(after: f64) {
+/// Whether Cmd+V can be sent at all (without Accessibility it cannot; that is said once).
+fn can_send_keys() -> bool {
     if super::test_mode() && super::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
-        super::log("history: Cmd+V would be sent now (a test sends no keys)");
-        return;
+        return true;
     }
     if !unsafe { AXIsProcessTrusted() } {
         if !TOLD.with(|t| t.replace(true)) {
             crate::notify("Copied: paste it with Cmd+V", "To paste with a click, allow Skyshot under Privacy & Security > Accessibility");
         }
-        return;
+        return false;
     }
-    super::later(after, || unsafe {
-        // (V is key 9; the Command flag goes with both its press and its release)
-        for down in [true, false] {
-            let e = CGEventCreateKeyboardEvent(std::ptr::null(), 9, down);
-            if !e.is_null() {
-                CGEventSetFlags(e, 0x0010_0000);
-                CGEventPost(0, e);
-                CFRelease(e);
-            }
+    true
+}
+
+/// The process id of the app in front (0 when none is).
+fn front_pid() -> i32 {
+    unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+        app.map(|a| msg_send![&*a, processIdentifier]).unwrap_or(0)
+    }
+}
+
+/// `expect`: the app the keys are meant for. When another one is in front by then, nothing is
+/// sent (it would paste into the wrong place): the entry stays copied, and that is said.
+/// The number of the latest paste asked for: a paste waiting to send its keys goes only if it
+/// is still the latest, and the pasteboard still holds what it put there.
+static PASTE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn paste_keys(after: f64, expect: i32, id: (bool, String)) {
+    let seq = PASTE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let board = super::clip::pasteboard_changes();
+    super::later(after, move || unsafe {
+        if PASTE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq || super::clip::pasteboard_changes() != board {
+            // (a newer paste, or something else copied meanwhile: this one is not sent)
+            super::log("history: a paste overtaken by a newer one, or by another copy: not sent");
+            said(&id, Did::Copied);
+            return;
         }
+        if front_pid() != expect {
+            super::log("history: the app in front changed: nothing pasted, only copied");
+            if !said(&id, Did::Copied) {
+                crate::notify("Copied: paste it with Cmd+V", "Another app came to the front, so nothing was pasted.");
+            }
+            return;
+        }
+        if super::test_mode() && super::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
+            super::log("history: Cmd+V would be sent now (a test sends no keys)");
+            said(&id, Did::Pasted);
+            return;
+        }
+        // (V is key 9; the Command flag goes with both its press and its release. Both are
+        // made before either is sent: never a press without its release.)
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), 9, true);
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), 9, false);
+        if down.is_null() || up.is_null() {
+            for e in [down, up] {
+                if !e.is_null() {
+                    CFRelease(e);
+                }
+            }
+            if !said(&id, Did::Copied) {
+                crate::notify("Copied: paste it with Cmd+V", "The keys could not be sent, so nothing was pasted.");
+            }
+            return;
+        }
+        for e in [down, up] {
+            CGEventSetFlags(e, 0x0010_0000);
+            CGEventPost(0, e);
+            CFRelease(e);
+        }
+        said(&id, Did::Pasted);
     });
+}
+
+/// The pinned window's row of that entry says what was done (false when there is no such
+/// window to say it).
+fn said(id: &(bool, String), did: Did) -> bool {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(w) = g.as_mut() else { return false };
+        if !w.view.pinned {
+            return false;
+        }
+        w.flash = Some((id.clone(), 0.0, did));
+        w.last = Instant::now();
+        w.render();
+        super::log(&format!("history: the row says {}", did.word()));
+        true
+    })
 }
 
 fn perform(act: Act) {
@@ -340,8 +463,8 @@ fn perform(act: Act) {
         Act::None => {}
         Act::Close => close(true),
         Act::PinWindow => {
-            // The other kind of window (one takes the keyboard, the other never does): closed
-            // and opened again in the same place.
+            // The other kind of window (one takes the keyboard, the other never does), turned
+            // into in place: no closing, no fading in, no rows arriving again.
             let at = WIN.with(|c| c.borrow().as_ref().map(|w| w.corner()));
             let now = !config::get().history_pinned;
             config::update(|c| {
@@ -350,8 +473,38 @@ fn perform(act: Act) {
                     c.history_pos = Some([x.round() as i32, y.round() as i32]);
                 }
             });
-            close(!now);
-            open_at(at);
+            let in_place = WIN.with(|c| c.borrow().as_ref().map(|w| w.surface.set_kind(!now)).unwrap_or(false));
+            if !in_place {
+                // (this macOS cannot turn a window into the other kind: a new one is made)
+                close(!now);
+                open_at(at);
+                return;
+            }
+            WIN.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return };
+                let Some(w) = g.as_mut() else { return };
+                w.view.pinned = now;
+                if now {
+                    // (the keyboard goes back to the app that had it: pasting goes there)
+                    w.inside = w.pointer_inside();
+                    if let Some(app) = &w.before {
+                        let _: bool = unsafe { msg_send![&**app, activateWithOptions: 0usize] };
+                    }
+                } else {
+                    // (it takes the keyboard; the app in front now is the one to paste into)
+                    w.before = unsafe {
+                        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+                        msg_send![&*ws, frontmostApplication]
+                    };
+                    w.solid = 1.0;
+                    unsafe {
+                        let _: () = msg_send![&*w.surface.win, setAlphaValue: 1.0f64];
+                    }
+                    w.surface.show(true);
+                }
+                w.last = Instant::now();
+                w.render();
+            });
         }
         Act::Paste(e) => put_and(e, true),
         Act::Copy(e) => put_and(e, false),
@@ -361,17 +514,37 @@ fn perform(act: Act) {
 /// Puts the entry on the pasteboard and, for a paste, sends Cmd+V to where the user was. The
 /// pinned window stays open and its row says what was done; the other kind closes.
 fn put_and(e: Entry, paste: bool) {
+    // The keys go to the app that was in front at the click: the one before this window took
+    // the keyboard, or, beside the pinned window that never takes it, the one in front now.
+    // (taken before the clipboard work, which takes a while for a large picture)
+    let expect = WIN.with(|c| {
+        let g = c.borrow();
+        let w = g.as_ref()?;
+        if w.view.pinned {
+            Some(front_pid())
+        } else {
+            w.before.as_ref().map(|a| unsafe { msg_send![&**a, processIdentifier] })
+        }
+    });
+    // (a test can ask for another app to seem in front by then: `SKYSHOT_HISTORY_OTHER_FRONT=1`)
+    let expect = if super::test_env("SKYSHOT_HISTORY_OTHER_FRONT").is_some() { Some(-1) } else { expect };
+    let expect = expect.filter(|&p| p != 0 && p != std::process::id() as i32);
     if !put(&e) {
         crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "That could not be copied. Try again." });
         return;
     }
+    // (with no app known to paste into, nothing is sent: it is only copied, and that is said)
+    let keys = paste && expect.is_some() && can_send_keys();
     let pinned = WIN.with(|c| {
         let mut g = c.borrow_mut();
         let Some(w) = g.as_mut() else { return false };
         if w.view.pinned {
             w.reload();
-            w.flash = Some((e.id(), 0.0, paste));
-            w.last = Instant::now();
+            // (the row says "Pasted" only once the keys were sent: see `paste_keys`)
+            if !keys {
+                w.flash = Some((e.id(), 0.0, Did::Copied));
+                w.last = Instant::now();
+            }
             w.render();
         }
         w.view.pinned
@@ -382,9 +555,12 @@ fn put_and(e: Entry, paste: bool) {
             crate::notify("Copied to the clipboard", "");
         }
     }
-    if paste {
+    if paste && !keys && expect.is_none() && !pinned {
+        crate::notify("Copied: paste it with Cmd+V", "Skyshot could not tell where to paste it.");
+    }
+    if let (true, Some(pid)) = (keys, expect) {
         // (unpinned, the app that had the keyboard needs a moment to have it back)
-        paste_keys(if pinned { 0.03 } else { 0.15 });
+        paste_keys(if pinned { 0.03 } else { 0.15 }, pid, e.id());
     }
 }
 
@@ -449,10 +625,10 @@ pub fn event(ev: Ev) {
             Ev::RightUp(x, y) => w.item_at(x, y).map(|i| click(w, i, true)).unwrap_or(Act::None),
             Ev::Wheel(dy, precise) => {
                 w.wheel += if precise { dy / 20.0 } else { dy.signum() };
-                while w.wheel.abs() >= 1.0 {
-                    let by = if w.wheel > 0.0 { -1 } else { 1 };
-                    w.wheel -= w.wheel.signum();
-                    w.scroll(by);
+                let rows = w.wheel.trunc();
+                if rows != 0.0 {
+                    w.wheel -= rows;
+                    w.scroll(-rows as isize);
                 }
                 Act::None
             }
@@ -482,7 +658,7 @@ pub fn event(ev: Ev) {
 /// screen, goes one entry down (`SKYSHOT_HISTORY_PICK=n`: to entry n) and clicks it (a test
 /// sends no Cmd+V unless `SKYSHOT_HISTORY_KEYS=1`). `SKYSHOT_HISTORY_IMAGE=file.png` first adds
 /// that PNG as a copied screenshot; a picture copied back is written as `pasted.png` from the
-/// (test) pasteboard. `SKYSHOT_HISTORY_CLEAR=1` clicks Clear all instead; `SKYSHOT_HISTORY_STAY`
+/// (test) pasteboard. `SKYSHOT_HISTORY_CLEAR=1` clicks Clear all (Clear unpinned) instead; `SKYSHOT_HISTORY_STAY`
 /// only opens it; `SKYSHOT_HISTORY_PIN_ROW=n` pins entry n and `SKYSHOT_HISTORY_PIN_WINDOW=1`
 /// pins the window, before the rest.
 pub fn test_drive(dir: std::path::PathBuf) {
@@ -495,6 +671,7 @@ pub fn test_drive(dir: std::path::PathBuf) {
     }
     open();
     super::later(1.0, move || {
+        super::log(&format!("history test: drawn {} times in the first second; still moving {}", DRAWN.with(|d| d.get()), crate::ui::history::animating()));
         if let Some(n) = super::test_env("SKYSHOT_HISTORY_PIN_ROW").and_then(|n| n.parse::<usize>().ok()) {
             WIN.with(|c| {
                 if let Some(w) = c.borrow_mut().as_mut() {
@@ -503,18 +680,41 @@ pub fn test_drive(dir: std::path::PathBuf) {
             });
             let e = crate::history::entries();
             super::log(&format!("history test: pinned row {n}; the first entry now {:?}, pinned {}", e.first().map(|e| e.text.clone()), e.first().map(|e| e.pinned).unwrap_or(false)));
+            WIN.with(|c| {
+                if let Some(w) = c.borrow().as_ref() {
+                    let chosen = w.view.entries.get(w.view.selected).map(|e| (e.text.clone(), e.pinned));
+                    super::log(&format!("history test: chosen now {chosen:?}; the row says {:?}; under the still pointer now {:?}", w.flash.as_ref().map(|f| f.2.word()), w.view.hover));
+                }
+            });
         }
-        if super::test_env("SKYSHOT_HISTORY_PIN_WINDOW").is_some() {
+        if let Some(how) = super::test_env("SKYSHOT_HISTORY_PIN_WINDOW") {
+            // (`=2`: pinned, and a moment later unpinned again)
+            let win = || WIN.with(|c| c.borrow().as_ref().map(|w| Retained::as_ptr(&w.surface.win) as usize).unwrap_or(0));
+            let first = win();
+            let drawn = DRAWN.with(|d| d.get());
             perform(Act::PinWindow);
-            let key: bool = WIN.with(|c| c.borrow().as_ref().map(|w| unsafe { msg_send![&*w.surface.win, isKeyWindow] }).unwrap_or(false));
-            super::log(&format!("history test: window pinned {}; it has the keyboard: {key}", config::get().history_pinned));
+            super::log(&format!("history test: window pinned {}; the same window {}; drawn {} more", config::get().history_pinned, win() == first, DRAWN.with(|d| d.get()) - drawn));
+            let key = || WIN.with(|c| c.borrow().as_ref().map(|w| unsafe { msg_send![&*w.surface.win, isKeyWindow] }).unwrap_or(false));
+            super::later(0.4, move || {
+                super::log(&format!("history test: pinned, it has the keyboard: {}", key()));
+                if how == "2" {
+                    perform(Act::PinWindow);
+                    super::later(0.4, move || super::log(&format!("history test: unpinned {}; the same window {}; it has the keyboard: {}", !config::get().history_pinned, win() == first, key())));
+                }
+            });
         }
-        if let Some(s) = capture::screens().first() {
-            if let Some((w, h, px)) = capture::capture_points(s.x, s.y, s.w, s.h) {
-                let img = crate::output::Image { w: w as u32, h: h as u32, px };
-                let _ = std::fs::write(dir.join("history.png"), crate::output::encode_png(&img).unwrap_or_default());
+        let shoot = |dir: &std::path::Path, name: &str| {
+            if let Some(s) = capture::screens().first() {
+                if let Some((w, h, px)) = capture::capture_points(s.x, s.y, s.w, s.h) {
+                    let img = crate::output::Image { w: w as u32, h: h as u32, px };
+                    let _ = std::fs::write(dir.join(name), crate::output::encode_png(&img).unwrap_or_default());
+                }
             }
-        }
+        };
+        shoot(&dir, "history.png");
+        // (and once what was just done has reached the screen: `later.png`)
+        let d2 = dir.clone();
+        super::later(0.3, move || shoot(&d2, "later.png"));
         if super::test_env("SKYSHOT_HISTORY_CLEAR").is_some() {
             WIN.with(|c| {
                 if let Some(w) = c.borrow_mut().as_mut() {
@@ -525,6 +725,38 @@ pub fn test_drive(dir: std::path::PathBuf) {
             return;
         }
         if super::test_env("SKYSHOT_HISTORY_STAY").is_some() {
+            return;
+        }
+        // (`SKYSHOT_HISTORY_TWICE=1`, with the window pinned: two entries pasted one right
+        // after the other; only the second may be sent)
+        if super::test_env("SKYSHOT_HISTORY_TWICE").is_some() {
+            let e = crate::history::entries();
+            if let (Some(a), Some(b)) = (e.first().cloned(), e.get(1).cloned()) {
+                perform(Act::Paste(a));
+                perform(Act::Paste(b));
+            }
+            return;
+        }
+        // (`SKYSHOT_HISTORY_SCROLL=1`: a trackpad's stream of small movements, one every 4 ms
+        // for a second, down and then back up; `=fast`: a quick flick, 15 movements of three
+        // rows each down and 15 up. The log says how often the window was drawn.)
+        if let Some(how) = super::test_env("SKYSHOT_HISTORY_SCROLL") {
+            DRAWN.with(|d| d.set(0));
+            let (n, by) = if how == "fast" { (30u32, 60.0) } else { (250, 3.0) };
+            for i in 0..n {
+                let dy = if i < n / 2 { -by } else { by };
+                super::later(i as f64 * 0.004, move || {
+                    event(Ev::Wheel(dy, true));
+                    if i == n / 2 - 1 {
+                        let at = WIN.with(|c| c.borrow().as_ref().map(|w| w.view.scroll).unwrap_or(0));
+                        super::log(&format!("history test: halfway, scrolled to row {at}"));
+                    }
+                });
+            }
+            super::later(1.5, move || {
+                let at = WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.scroll, w.view.entries.len())).unwrap_or((0, 0)));
+                super::log(&format!("history test: {n} movements, drawn {} times; back at row {} of {}", DRAWN.with(|d| d.get()), at.0, at.1));
+            });
             return;
         }
         let act = WIN.with(|c| {

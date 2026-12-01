@@ -11,6 +11,7 @@ pub mod layer;
 pub mod ocr;
 pub mod overlay;
 pub mod pin;
+pub mod quick;
 pub mod rec;
 pub mod scroll;
 pub mod secret;
@@ -18,6 +19,7 @@ pub mod settings;
 pub mod setup;
 pub mod setupwin;
 pub mod text;
+pub mod thumb;
 pub mod toast;
 pub mod update;
 pub mod welcome;
@@ -36,6 +38,13 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
+
+thread_local! {
+    /// Asked to leave while a recording was under way: quit as soon as its file is written.
+    static LEAVING: Cell<bool> = const { Cell::new(false) };
+    /// The tray panel was open when the right button went down on the icon.
+    static PANEL_WAS_OPEN: Cell<bool> = const { Cell::new(false) };
+}
 const HK_REGION: i32 = 1;
 const HK_FULL: i32 = 2;
 const HK_VIDEO: i32 = 3;
@@ -69,9 +78,13 @@ pub fn scale_at(x: i32, y: i32) -> f32 {
 pub fn register_hotkeys() -> bool {
     unsafe {
         let hwnd = tray_hwnd();
+        // (all let go first, then all taken: let go and taken one at a time, a shortcut that is
+        // moving to keys another of Skyshot's own still held could not be taken)
+        for id in 1..=config::HOTKEYS as i32 {
+            UnregisterHotKey(hwnd, id);
+        }
         let mut ok = true;
         for (i, h) in config::hotkeys().iter().enumerate() {
-            UnregisterHotKey(hwnd, i as i32 + 1);
             ok &= RegisterHotKey(hwnd, i as i32 + 1, h.mods | MOD_NOREPEAT, h.vk) != 0;
         }
         ok
@@ -80,7 +93,7 @@ pub fn register_hotkeys() -> bool {
 
 pub fn unregister_hotkeys() {
     unsafe {
-        for id in 1..=5 {
+        for id in 1..=config::HOTKEYS as i32 {
             UnregisterHotKey(tray_hwnd(), id);
         }
     }
@@ -270,6 +283,12 @@ pub fn open_history() {
     history::toggle();
 }
 
+/// A capture was made and copied or saved: its thumbnail in the corner (see thumb.rs), when
+/// the notes are on.
+pub fn shot_done(label: &str, img: output::Image) {
+    quick::done(label, img);
+}
+
 /// A small note on screen, in Skyshot's own look (see toast.rs).
 pub fn notify(title: &str, text: &str) {
     toast::show(title, text);
@@ -320,11 +339,12 @@ pub fn full_save() {
     let Some(shot) = capture::capture(cfg.capture_cursor) else { return };
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
     let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-    let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
-    // Always said, whatever the notification setting: nothing else shows that it happened.
+    // (written whole or not at all: a picture that is replaced survives a full disk)
+    let ok = output::encode_png(&img).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+    // Always shown, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
-        notify("Full screen saved", &path.to_string_lossy());
+        thumb::show("Saved", img);
     } else {
         notify("Skyshot", "The screenshot could not be saved.");
     }
@@ -342,6 +362,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp as i32 {
                 4 => open_history(),
                 5 => overlay::open_text(),
+                6 => quick::repeat(),
+                7 => quick::window(),
                 HK_REGION => overlay::open(false),
                 HK_VIDEO => overlay::open(true),
                 HK_FULL
@@ -354,12 +376,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TRAY => {
             let m = (lp as u32) & 0xffff;
+            // A right click on the icon while its panel is open closes the panel (as a second
+            // left click closes the overlay). Mostly the click never comes here: the panel's
+            // window lies over the icon and takes it (flyout.rs). Where the icon is clear of
+            // the panel, the press takes the keyboard from the panel, which closes it, and
+            // the release would open it again: so the press notes that the panel was open.
+            if m == WM_RBUTTONDOWN {
+                PANEL_WAS_OPEN.with(|p| p.set(flyout::open_or_just_lost()));
+            }
             if m == WM_LBUTTONUP || m == WM_RBUTTONUP {
+                let was_open = PANEL_WAS_OPEN.with(|p| p.replace(false)) && m == WM_RBUTTONUP;
                 if rec::active() {
                     rec::stop();
                 } else if m == WM_LBUTTONUP {
                     flyout::close();
                     overlay::open_from_icon();
+                } else if was_open {
+                    flyout::close();
                 } else if !overlay::is_open() {
                     flyout::open();
                 }
@@ -367,7 +400,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         rec::WM_REC_DONE => {
-            rec::finished(wp != 0);
+            if LEAVING.with(|l| l.get()) {
+                // (asked to leave while recording: the file is whole now and stays in its
+                // folder; nothing is asked or said on the way out)
+                rec::finished_quietly(wp != 0);
+                DestroyWindow(hwnd);
+            } else {
+                rec::finished(wp != 0);
+            }
+            0
+        }
+        // Asked to leave (an installer is about to replace this program): a recording is
+        // finished first, so that its file can be played.
+        WM_CLOSE => {
+            if rec::active() {
+                LEAVING.with(|l| l.set(true));
+                rec::stop();
+            } else {
+                DestroyWindow(hwnd);
+            }
             0
         }
         scroll::WM_SCROLL_DONE => {
@@ -409,7 +460,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // One-shot mode: quit when the overlay, a recording, the last note and the pinned
         // pictures are all gone.
         WM_TIMER if wp == 99 => {
-            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() && !update::busy() && pin::count() == 0 {
+            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() && !thumb::is_open() && !update::busy() && pin::count() == 0 {
                 PostQuitMessage(0);
             }
             0
@@ -565,6 +616,10 @@ pub fn run() {
             let _ = std::fs::write(&args[3], out);
             return;
         }
+        if args.len() == 4 && args[1] == "--selftest-thumb" {
+            thumb::selftest(&args[2], &args[3]);
+            return;
+        }
         if args.len() == 4 && args[1] == "--selftest-pin" {
             pin::selftest(&args[2], &args[3]);
             return;
@@ -635,6 +690,8 @@ pub fn run() {
 
             update::start();
             // Sharing between computers runs whenever this one is in a group.
+            // (read now: a history that is not kept forgets the earlier run from this moment)
+            crate::history::start();
             clip::start(hwnd);
             if crate::sync::view().in_group {
                 crate::sync::start();

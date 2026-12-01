@@ -63,6 +63,7 @@ pub fn open(video: bool) {
         return;
     }
     let cfg = config::get();
+    crate::ui::anim::set_reduced(super::settings::reduce_motion());
     let t0 = std::time::Instant::now();
     let Some((shot, screen)) = grab_screen() else {
         crate::notify("Skyshot", "The screen could not be captured.");
@@ -84,7 +85,7 @@ pub fn open(video: bool) {
     }
     let Some(mut surface) = Surface::new(Kind::Overlay, screen.x, screen.y, screen.w, screen.h, screen.scale, LEVEL_OVERLAY, true, true) else { return };
     let wins = windows_on_screen(&screen, surface.number(), bounds);
-    let mut ov = Overlay::new(shot, scale, video, sel, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
+    let mut ov = Overlay::new(shot, scale, video, sel, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
     // (this window gives frames while the toolbar glides: see `frame`)
     ov.animate = true;
     ov.compose(&mut surface.buf, bounds);
@@ -228,6 +229,15 @@ impl Host {
     }
 
     fn handle(&mut self, ev: Ev) -> Action {
+        // (Shift held while dragging keeps a mark straight or even: the overlay is told before
+        // each movement of the mouse, and again when Shift alone is pressed or let go)
+        if matches!(ev, Ev::MouseDown(..) | Ev::MouseMove(..) | Ev::MouseUp(..)) {
+            self.ov.shift = shift_held();
+        }
+        // (Cmd held as the left button goes down: the area dragged is copied at once)
+        if matches!(ev, Ev::MouseDown(..)) {
+            self.ov.cmd = cmd_held();
+        }
         let a = match ev {
             Ev::Draw(dirty) => {
                 self.ov.update_frame(&mut self.surface.buf);
@@ -257,7 +267,20 @@ impl Host {
                 Action::None
             }
             Ev::Key(k) => self.key(&k),
-            Ev::Exited | Ev::ResignKey | Ev::MiddleUp => Action::None,
+            Ev::Flags(shift) => {
+                if shift != self.ov.shift {
+                    self.ov.shift = shift;
+                    let (x, y) = self.ov.mouse;
+                    self.ov.mouse_move(x, y);
+                }
+                Action::None
+            }
+            Ev::MiddleDown(x, y) => {
+                self.ov.mbutton_down(x, y);
+                Action::None
+            }
+            Ev::MiddleUp(x, y) => self.ov.mbutton_up(x, y),
+            Ev::Exited | Ev::ResignKey => Action::None,
         };
         self.invalidate();
         self.set_cursor();
@@ -267,6 +290,18 @@ impl Host {
         }
         a
     }
+}
+
+/// Whether Shift is held now.
+fn shift_held() -> bool {
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    flags & (1 << 17) != 0
+}
+
+/// Whether Cmd is held now.
+fn cmd_held() -> bool {
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    flags & (1 << 20) != 0
 }
 
 /// One frame while the toolbar glides; the last one puts it in its place and stops the timer.
@@ -301,6 +336,8 @@ pub fn event(ev: Ev) {
 /// Takes the overlay off the screen and remembers its settings. Returns what it held.
 fn close() -> Option<Host> {
     let host = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.take()))?;
+    // (a text reading still under way belongs to this picture, not to the next)
+    OCR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     super::stop_timer(super::Timer::OverlayFrame);
     let (color, width, rect) = (host.ov.color, host.ov.width, host.ov.sel.map(|s| [s.l, s.t, s.r, s.b]));
     config::update(|c| {
@@ -343,14 +380,18 @@ fn perform(act: Action) {
         Action::Copy => {
             // (the overlay stays, with the selection and its marks, until the copy is done)
             let Some(img) = selected() else { return };
-            if !copy_out(img) {
+            let k = scale_now();
+            let keep = config::get().toasts.then(|| img.clone());
+            if !copy_out(img, k) {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
+            remember_shot();
             close();
             config::count(config::Counted::Shot);
-            if config::get().toasts {
-                crate::notify("Copied to the clipboard", "");
+            // (the thumbnail of what was copied, in place of a note)
+            if let Some(img) = keep {
+                super::thumb::show(img, k, "Copied");
             }
         }
         Action::TextPicked => copy_picked(),
@@ -378,19 +419,27 @@ fn perform(act: Action) {
                 super::log("ocr: nothing selected");
                 return;
             };
-            if READING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
+            // (each reading carries its number and the selection it was made of: one that comes
+            // back to another selection, or to an overlay opened since, is thrown away)
+            let sel = selection();
+            let gen = OCR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             super::log(&format!("ocr: reading {} x {} px", img.w, img.h));
             std::thread::spawn(move || {
                 let read = super::ocr::read(img);
-                *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
+                // (looked at under the lock: a request made or a picture closed meanwhile wins)
+                let mut slot = READ.lock().unwrap_or_else(|e| e.into_inner());
+                if OCR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                    *slot = Some((gen, sel, read));
+                }
             });
-            super::later(0.05, ocr_wait);
+            READING.store(gen, std::sync::atomic::Ordering::SeqCst);
+            // (this request's own wait: it ends with its answer, or as soon as it is not the
+            // latest any more)
+            super::later(0.05, move || ocr_wait(gen));
             // (the very first reading on a Mac loads the recognition first: say so if it takes
             // more than a moment)
-            super::later(1.0, || {
-                if READING.load(std::sync::atomic::Ordering::SeqCst) {
+            super::later(1.0, move || {
+                if READING.load(std::sync::atomic::Ordering::SeqCst) == gen {
                     crate::notify("Reading the text…", "The first time takes a little longer.");
                 }
             });
@@ -401,7 +450,7 @@ fn perform(act: Action) {
                 return;
             };
             if super::pin::count() >= crate::ui::pin::MAX {
-                crate::notify("Skyshot", "That many pictures are pinned already. Close one first.");
+                crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
@@ -410,6 +459,7 @@ fn perform(act: Action) {
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
+            remember_shot();
             close();
         }
         Action::Save | Action::SavePdf => {
@@ -431,7 +481,8 @@ fn perform(act: Action) {
             };
             // (the overlay stays, with the selection and its marks, until the file is written)
             let Some(img) = selected() else { return };
-            let ok = output::encode_as(&img, ext).map(|d| write_beside(&path, &d)).unwrap_or(false);
+            // (with this picture's own density, whatever was captured since it was opened)
+            let ok = output::encode_as_at(&img, ext, (scale_now() * 100.0).round() as u32).map(|d| write_beside(&path, &d)).unwrap_or(false);
             if !ok {
                 // (a numbered name reserved for it stays empty: it goes)
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -446,9 +497,13 @@ fn perform(act: Action) {
                 });
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again or copy it.");
             } else {
+                let k = scale_now();
+                remember_shot();
                 close();
                 config::count(config::Counted::Shot);
-                if config::get().toasts {
+                if config::get().toasts && ext == "png" {
+                    super::thumb::show(img, k, "Saved");
+                } else if config::get().toasts {
                     crate::notify("Screenshot saved", &path.to_string_lossy());
                 }
             }
@@ -456,26 +511,58 @@ fn perform(act: Action) {
     }
 }
 
-/// The text reading under way (see `Action::Ocr`), and what it found.
-static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static READ: std::sync::Mutex<Option<super::ocr::Read>> = std::sync::Mutex::new(None);
+/// The text reading under way (see `Action::Ocr`), and what it found: the reading's number,
+/// the selection it was made of, and the words.
+/// (the number of the reading under way, 0 when none is)
+static READING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ: std::sync::Mutex<Option<(u64, Option<[i32; 4]>, super::ocr::Read)>> = std::sync::Mutex::new(None);
+/// The number of the latest reading asked for; closing the overlay moves it on, so nothing read
+/// before lands on the next picture.
+static OCR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The selection now (left, top, right, bottom), if there is one.
+fn selection() -> Option<[i32; 4]> {
+    OV.with(|o| o.try_borrow().ok()?.as_ref()?.ov.sel.map(|s| [s.l, s.t, s.r, s.b]))
+}
 
 /// Waits on the main thread for the text reading; then copies the text and closes the overlay,
 /// or says that nothing was found (the overlay stays then).
-fn ocr_wait() {
-    let Some(read) = READ.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        super::later(0.05, ocr_wait);
+fn ocr_wait(gen: u64) {
+    WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let taken = {
+        let mut slot = READ.lock().unwrap_or_else(|e| e.into_inner());
+        if OCR_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen || !is_open() {
+            // (the picture was closed, or a newer reading was asked for: this wait ends, and
+            // anything of this request is thrown away; a newer request has its own wait)
+            if slot.as_ref().map(|r| r.0 == gen).unwrap_or(false) {
+                slot.take();
+            }
+            None
+        } else if slot.as_ref().map(|r| r.0 == gen).unwrap_or(false) {
+            Some(slot.take())
+        } else {
+            Some(None)
+        }
+    };
+    let Some(answer) = taken else {
+        let _ = READING.compare_exchange(gen, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+        super::log("ocr: a reading no longer wanted: its wait ends");
         return;
     };
-    READING.store(false, std::sync::atomic::Ordering::SeqCst);
+    let Some((_, sel, read)) = answer else {
+        super::later(0.05, move || ocr_wait(gen));
+        return;
+    };
+    let _ = READING.compare_exchange(gen, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+    if sel != selection() {
+        super::log("ocr: the selection changed while reading: thrown away");
+        return;
+    }
     super::log(&format!("ocr: read: {}", match &read {
         super::ocr::Read::Words(w) => format!("{} words", w.len()),
         super::ocr::Read::Nothing => "nothing".into(),
         super::ocr::Read::Unavailable => "unavailable".into(),
     }));
-    if !is_open() {
-        return;
-    }
     match read {
         // The words found are shown on the picture, to be picked with the mouse; Copy (or
         // Enter) copies them (`Action::TextPicked`).
@@ -511,6 +598,7 @@ fn copy_picked() {
         crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
         return;
     }
+    remember_shot();
     close();
     let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
     let more = t.chars().count() > first.chars().count();
@@ -542,8 +630,9 @@ fn selected_at() -> Option<(output::Image, f64, f64, f64)> {
 
 /// Puts a picture on the pasteboard as a PNG, and into the clipboard history (and to the other
 /// computers when sharing is on). False when the pasteboard did not take it.
-pub fn copy_out(img: output::Image) -> bool {
-    let Some(png) = output::encode_png(&img) else { return false };
+pub fn copy_out(img: output::Image, k: f64) -> bool {
+    // (the PNG says the density this picture was taken at, whatever was captured since)
+    let Some(png) = output::encode_png_at(&img, (k * 100.0).round() as u32) else { return false };
     if !output::copy_png(&png) {
         return false;
     }
@@ -559,6 +648,28 @@ pub fn copy_out(img: output::Image) -> bool {
 }
 
 /// What is selected, with its marks, as a picture (the overlay stays as it is).
+/// A capture was completed (copied, saved, pinned, its text copied): its area and screen are
+/// what "Repeat last area" takes again. (A selection closed unused changes nothing.)
+fn remember_shot() {
+    let Some((rect, display)) = OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let s = h.ov.sel?;
+        Some(([s.l, s.t, s.r, s.b], h.screen.id))
+    }) else {
+        return;
+    };
+    config::update(|c| {
+        c.last_shot = Some(rect);
+        c.last_shot_display = Some(display);
+    });
+}
+
+/// Pixels to the point of the screen the overlay is on.
+fn scale_now() -> f64 {
+    OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.screen.scale))).unwrap_or(2.0)
+}
+
 fn selected() -> Option<output::Image> {
     OV.with(|o| {
         let g = o.try_borrow().ok()?;
@@ -596,7 +707,7 @@ pub fn test_select(crop_to: &std::path::Path) {
         h.ov.lbutton_down(s.l, s.t);
         h.ov.mouse_move(s.r, s.b);
         h.ov.lbutton_up(s.r, s.b);
-        h.ov.marks.push(crate::draw::Mark::Arrow(crate::draw::Arrow { x1: (s.l + 80) as f32, y1: (s.t + 80) as f32, x2: (s.l + 500) as f32, y2: (s.t + 260) as f32, color: 0xff3b30, width: 5.0 * h.ov.scale }));
+        h.ov.marks.push(crate::draw::Mark::Arrow(crate::draw::Arrow::new((s.l + 80) as f32, (s.t + 80) as f32, (s.l + 500) as f32, (s.t + 260) as f32, 0xff3b30, 5.0 * h.ov.scale)));
         h.ov.mouse_move(s.l + 100, s.b + 60);
         h.invalidate();
         h.surface.invalidate(None);
@@ -671,11 +782,45 @@ pub fn test_text_drag() {
     perform(act);
 }
 
+/// How many times a reading's wait looked (for the tests: it must stop).
+static WAITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// For the tests: a reading asked for on one picture, that picture closed and another opened
+/// before its answer: its wait must end, not go on for ever.
+pub fn test_reading_after_close() {
+    let gen = OCR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    READING.store(gen, std::sync::atomic::Ordering::SeqCst);
+    super::later(0.05, move || ocr_wait(gen));
+    close();
+    open(false);
+    super::later(0.5, || {
+        let a = WAITS.load(std::sync::atomic::Ordering::SeqCst);
+        super::later(0.5, move || {
+            let b = WAITS.load(std::sync::atomic::Ordering::SeqCst);
+            super::log(&format!("ocr test: closed and opened again: waits {a} then {b}; still reading {}; open {}", READING.load(std::sync::atomic::Ordering::SeqCst) != 0, is_open()));
+            close();
+        });
+    });
+}
+
 /// For the tests: what an empty area gives (nothing read), while the overlay is open.
 pub fn test_nothing_read() {
-    *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::ocr::Read::Nothing);
-    READING.store(true, std::sync::atomic::Ordering::SeqCst);
-    ocr_wait();
+    let gen = OCR_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, selection(), super::ocr::Read::Nothing));
+    READING.store(gen, std::sync::atomic::Ordering::SeqCst);
+    ocr_wait(gen);
+}
+
+/// For the tests: words read from another selection than the one there now are thrown away
+/// (true when they were: none of them shows).
+pub fn test_stale_read() -> bool {
+    let gen = OCR_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    let other = selection().map(|[l, t, r, b]| [l + 1, t, r, b]);
+    let word = crate::ui::words::Word { x: 0.0, y: 0.0, w: 10.0, h: 10.0, text: "stale".into() };
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, other, super::ocr::Read::Words(vec![word])));
+    READING.store(gen, std::sync::atomic::Ordering::SeqCst);
+    ocr_wait(gen);
+    OV.with(|o| o.borrow().as_ref().map(|h| h.ov.words.is_none()).unwrap_or(false))
 }
 
 /// Opens the overlay from a click on the menu bar icon at `at` (points): a plain click on that
@@ -772,6 +917,176 @@ pub fn test_pick_and_copy(pick: bool) {
     });
     super::log(&format!("ocr test: Enter asked for TextPicked: {}", act == Action::TextPicked));
     perform(act);
+}
+
+/// For the tests (`SKYSHOT_DRAG_COPY_TEST=1`): an area dragged with the middle button, through
+/// the window's own events (down, moves, up), is copied at once; the log says the action and
+/// the size of the picture on the test pasteboard against the area dragged.
+pub fn test_drag_copy() {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return None };
+        let h = g.as_mut()?;
+        h.ov.animate = false;
+        let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+        let (a, b) = ((w / 4, hh / 4), (w / 2, hh / 2));
+        h.handle(Ev::MouseMove(a.0, a.1));
+        h.handle(Ev::MiddleDown(a.0, a.1));
+        for i in 1..=5 {
+            h.handle(Ev::MouseMove(a.0 + (b.0 - a.0) * i / 5, a.1 + (b.1 - a.1) * i / 5));
+        }
+        let act = h.handle(Ev::MiddleUp(b.0, b.1));
+        super::log(&format!("drag copy test: dragged {} x {} px, the middle button let go asked for Copy: {}", b.0 - a.0, b.1 - a.1, act == Action::Copy));
+        Some(act)
+    });
+    let Some(act) = act else {
+        super::log("drag copy test: no overlay");
+        return;
+    };
+    perform(act);
+    let size = super::clip::test_png().and_then(|d| crate::output::decode_png(&d)).map(|i| (i.w, i.h));
+    super::log(&format!("drag copy test: on the pasteboard {size:?}; overlay open {}", is_open()));
+}
+
+/// For the tests (`SKYSHOT_TOOLS_TEST=folder`): the middle of the screen selected, then every
+/// tool of the toolbar with every one of its variants picked (the variant from the tool's row)
+/// and one mark made with it, each in its own cell of the selection (text: "Hi" typed). Then a
+/// line dragged with Shift held, and Delete pressed. Saves the overlay with the shapes' row
+/// open (`row.png`), at the end (`bar.png`), and the selection as it would be copied
+/// (`tools.png`); the log says what each step did.
+pub fn test_tools(dir: &std::path::Path) {
+    use crate::draw::Mark;
+    use crate::ui::overlay::{Btn, Tool};
+    let _ = std::fs::create_dir_all(dir);
+    let snap = |h: &Host, name: &str| {
+        let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+        let mut px = vec![0u8; (w * hh * 4) as usize];
+        h.ov.compose(&mut px, R { l: 0, t: 0, r: w, b: hh });
+        let img = output::Image { w: w as u32, h: hh as u32, px };
+        let _ = std::fs::write(dir.join(name), output::encode_png(&img).unwrap_or_default());
+    };
+    let mid = |r: &R| ((r.l + r.r) / 2, (r.t + r.b) / 2);
+    let click = |h: &mut Host, (x, y): (i32, i32)| {
+        h.ov.mouse_move(x, y);
+        h.ov.lbutton_down(x, y);
+        h.ov.lbutton_up(x, y)
+    };
+    let drag = |h: &mut Host, (x1, y1): (i32, i32), (x2, y2): (i32, i32)| {
+        h.ov.mouse_move(x1, y1);
+        h.ov.lbutton_down(x1, y1);
+        for i in 1..=6 {
+            // (a little wave, so a pen's line is not straight)
+            let f = i as f32 / 6.0;
+            let wave = ((f * 6.0).sin() * (y2 - y1) as f32 * 0.15) as i32;
+            h.ov.mouse_move(x1 + ((x2 - x1) as f32 * f) as i32, y1 + ((y2 - y1) as f32 * f) as i32 + if i < 6 { wave } else { 0 });
+        }
+        h.ov.lbutton_up(x2, y2)
+    };
+    OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return };
+        let Some(h) = g.as_mut() else { return };
+        h.ov.animate = false;
+        let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+        let s = R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 };
+        drag(h, (s.l, s.t), (s.r, s.b));
+        let vertical = h.ov.layout().map(|b| b.vertical).unwrap_or(false);
+        super::log(&format!("tools test: toolbar standing {vertical}"));
+        // (a grid of cells over the selection: six across, four down)
+        let (cw, ch) = ((s.r - s.l) / 6, (s.b - s.t) / 4);
+        let mut k = 0;
+        for t in Tool::ALL {
+            for v in 0..t.count() {
+                if h.ov.tool != t {
+                    let Some(btn) = h.ov.layout().and_then(|b| b.items.iter().find(|(b, _)| *b == Btn::Tool(t)).map(|(_, r)| mid(r))) else {
+                        super::log(&format!("tools test: no {} on the toolbar", t.name()));
+                        return;
+                    };
+                    click(h, btn);
+                }
+                if let Some(row) = h.ov.row_layout() {
+                    if t == Tool::Shape && v == 0 {
+                        let (panel, bar) = (row.rect, h.ov.layout().map(|b| b.rect).unwrap_or(R { l: 0, t: 0, r: 0, b: 0 }));
+                        let apart = panel.r <= bar.l || panel.l >= bar.r || panel.b <= bar.t || panel.t >= bar.b;
+                        let on_screen = panel.l >= 0 && panel.t >= 0 && panel.r <= w && panel.b <= hh;
+                        super::log(&format!("tools test: the shapes' row {} x {} px at {}, {}, standing {}; clear of the toolbar {apart}; on the screen {on_screen}", panel.r - panel.l, panel.b - panel.t, panel.l, panel.t, row.vertical));
+                        snap(h, "row.png");
+                    }
+                    if let Some(cell) = row.items.iter().find(|(b, _)| *b == Btn::Var(v)).map(|(_, r)| mid(r)) {
+                        click(h, cell);
+                    }
+                } else if t.count() > 1 {
+                    super::log(&format!("tools test: {} opened no row", t.name()));
+                }
+                let before = h.ov.marks.len();
+                let (cx, cy) = (s.l + (k % 6) * cw, s.t + (k / 6) * ch);
+                let (a, b) = ((cx + cw / 6, cy + ch / 6), (cx + cw * 5 / 6, cy + ch * 5 / 6));
+                if t == Tool::Text {
+                    click(h, a);
+                    for c in "Hi".chars() {
+                        h.ov.type_char(c as u32);
+                    }
+                    let _ = h.ov.key_down(Key::Enter, false, false);
+                } else {
+                    drag(h, a, b);
+                }
+                k += 1;
+                // (an ellipse is taken hold of on its own line, not in the middle of its box)
+                if t == Tool::Shape && v == 1 {
+                    if let Some(Mark::Shape { l, t: top, r, b, .. }) = h.ov.marks.last().cloned() {
+                        let n = h.ov.marks.len() - 1;
+                        let (my, mx) = (((top + b) / 2.0) as i32, ((l + r) / 2.0) as i32);
+                        super::log(&format!("tools test: the ellipse taken on its line: {}; in its middle: {}", h.ov.mark_at(l as i32 + 2, my) == Some(n), h.ov.mark_at(mx, my) == Some(n)));
+                    }
+                }
+                let i = t.idx();
+                super::log(&format!("tools test: {} {v} ({}): chosen {}, remembered {}, marks {before} -> {}", t.name(), t.var(v).1, h.ov.vars[i], config::get().vars[i], h.ov.marks.len()));
+            }
+        }
+        // A line with Shift held: it keeps to the nearest of the straight and slanting ways.
+        if let Some(btn) = h.ov.layout().and_then(|b| b.items.iter().find(|(b, _)| *b == Btn::Tool(Tool::Arrow)).map(|(_, r)| mid(r))) {
+            click(h, btn);
+            if let Some(cell) = h.ov.row_layout().and_then(|r| r.items.iter().find(|(b, _)| *b == Btn::Var(2)).map(|(_, r)| mid(r))) {
+                click(h, cell);
+            }
+            let (cx, cy) = (s.l + (k % 6) * cw, s.t + (k / 6) * ch);
+            h.ov.shift = true;
+            drag(h, (cx + 10, cy + ch / 2), (cx + cw - 10, cy + ch / 2 + ch / 5));
+            h.ov.shift = false;
+            if let Some(Mark::Arrow(a)) = h.ov.marks.last() {
+                super::log(&format!("tools test: with Shift the line went from {:.0}, {:.0} to {:.0}, {:.0} (level: {})", a.x1, a.y1, a.x2, a.y2, (a.y1 - a.y2).abs() < 0.5));
+            }
+            let n = h.ov.marks.len();
+            let _ = h.ov.key_down(Key::Delete, false, false);
+            super::log(&format!("tools test: Delete: marks {n} -> {}", h.ov.marks.len()));
+        }
+        snap(h, "bar.png");
+        if let Some(img) = output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks) {
+            let _ = std::fs::write(dir.join("tools.png"), output::encode_png(&img).unwrap_or_default());
+            // (the copy is what the overlay shows: compared 24 pixels in from the frame, past
+            // its corner and side handles, with no mark chosen)
+            h.ov.selected = None;
+            h.ov.mouse_move(0, 0);
+            let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+            let mut px = vec![0u8; (w * hh * 4) as usize];
+            h.ov.compose(&mut px, R { l: 0, t: 0, r: w, b: hh });
+            let (mut differ, mut seen) = (0usize, 0usize);
+            let inset = 24;
+            for y in inset..(s.b - s.t - inset) {
+                for x in inset..(s.r - s.l - inset) {
+                    let a = (((s.t + y) * w + s.l + x) * 4) as usize;
+                    let b = ((y * img.w as i32 + x) * 4) as usize;
+                    seen += 1;
+                    if px[a..a + 3] != img.px[b..b + 3] {
+                        differ += 1;
+                        if differ <= 3 || differ % 200 == 0 {
+                            super::log(&format!("tools test: differs at {x}, {y}: overlay {:?} copy {:?}", &px[a..a + 3], &img.px[b..b + 3]));
+                        }
+                    }
+                }
+            }
+            super::log(&format!("tools test: the copy against the overlay: {differ} of {seen} pixels differ"));
+        }
+        h.invalidate();
+    });
 }
 
 /// For the tests: closes the overlay (to open it again another way).

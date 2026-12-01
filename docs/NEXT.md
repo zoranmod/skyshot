@@ -2,7 +2,57 @@
 
 Zajednička lista za Zorana i obje sesije (Mac i Windows). Pisana na bosanskom jer je podsjetnik
 za vlasnika; tekst u samom programu ostaje engleski. Svaka sesija dopisuje svoj dio i briše ono
-što je urađeno. Zadnja izmjena: 30. 11. 2026.
+što je urađeno. Zadnja izmjena: 1. 12. 2026.
+
+## U radu: velika prerada trake, alata i animacija (za 1.11.0)
+
+Zoranove odluke (30. 11. i 1. 12. 2026., iz klikabilnog prototipa `dist/prototype/toolbar.html`):
+kratka traka sa sedam porodica alata i drugim redom (varijante, boje, debljina) samo dok je alat
+izabran; novi alati (strelica s dva kraja, savijanje svake strelice, olovka, marker rukom,
+oblačić, pikselizacija, reflektor, lupa, trokut, zvijezda, kvačica); sve oznake se naknadno
+premještaju i mijenjaju; animacije "brzo i meko" svuda; sve u JEDNOJ probnoj kopiji.
+
+- Urađeno u zajedničkom kodu i na Windowsu: traka, drugi red, svi novi alati, savijanje,
+  premještanje, Shift, "sjedanje" oznake, poništavanje koje izblijedi, novi meni na desni klik
+  s ikonama i animacijom, ikone na 20 jedinica.
+- Mac: urađeno. `ov.shift` iz modifierFlags (i kad se pritisne samo Shift), proba svih alata
+  `SKYSHOT_TOOLS_TEST` na Retini s ležećom i uspravnom trakom: svih 18 varijanti radi, Shift
+  drži liniju vodoravnom, Delete briše. Nije probano rukom.
+- Stanje 1. 12. 2026.: Zoran je probao rukom na oba računara i kaže "za sada mi je dobro"
+  (probna kopija cef4d33 na PC-u i na Macu). Poslije prve probe još ugrađeno: red centriran uz
+  uspravnu traku, ruka iznad oznake, pomjeranje teksta, tekst na pločici, rep oblačića, jačina
+  zamućenja i pikselizacije, lupa koja se prevlači preko detalja, zakačena slika bez kašnjenja,
+  animacije u meniju ikone i u istoriji, lakše hvatanje oblika (isprekidani okvir je izbačen).
+- Prije objave 1.11.0: Codex pregleda cijeli kod, traži greške, pravi tri slike za stranicu s
+  novom trakom i daje ocjenu (prompt: `dist/codex/PROMPT.txt`, rezultat u `dist/codex/out/`).
+  Zatim ispravke nalaza, nove slike na stranici, pa 1.11.0 kad Zoran kaže.
+- Veličina: granica je 3 MB (Zoranova riječ, 1. 12. 2026.), ne 2 MB; ništa se ne žrtvuje
+  zbog veličine (originalna ikona i puna brzina uparivanja su vraćeni). Program je
+  2.021.376 bajta (1.10.0: 1.915.392).
+- Svih 38 Codexovih nalaza je ispravljeno (red u FEATURES.md); slika A je na stranici
+  (`site/assets/markup.webp`, `share.png`), stranica se objavljuje tek sa 1.11.0.
+- Poslije Zoranove ručne probe (1. 12. 2026.): desni klik na ikonu, kačenje u istoriji, dvije
+  nove postavke istorije (red "From the owner's hand test" u FEATURES.md). Prije objave
+  1.11.0: drugi, manji Codexov pregled samo izmjena od 13ffef9 (prompt:
+  `dist/codex/PROMPT2.txt`), pa Zoranova ručna proba.
+- Sve ostalo s liste (prečice "ponovi zadnje područje" i "aktivni prozor", sličica u uglu,
+  skraćivanje videa, automatsko zamućenje, tiha instalacija i winget, potpisivanje, Zoranove
+  odluke) ostaje za drugi dan, po Zoranovoj želji.
+
+## Objavljeno: 1.10.0 (30. 11. 2026.)
+
+- **v1.10.0** je najnovije izdanje (oznaka na c259ea4), tri datoteke; Zoran je potvrdio u oba
+  razgovora. `main` je ca2a54d; stranica ponovo objavljena, s novom slikom s oznakama
+  (izmišljena prodavnica s greškom pri plaćanju) umjesto plana bašte.
+- Šta donosi: lupa pri odabiru (koordinate, #RRGGBB, C kopira boju; na Macu tačke) i drugi
+  klik na ikonu zatvara hvatanje.
+- Ni 1.10.0 nije instalirana na Zoranove računare: ažurira je iz programa.
+- Od 1.10.0 izgrađeni programi nemaju putanje s korisničkim imenom (lična Rust postavka
+  `--remap-path-prefix` na oba računara, van repoa). Historija repoa je 30. 11. 2026.
+  prepisana: svi commitovi su pod zoranmod i skrivenom adresom.
+- Sljedeće (Zoranova ideja): dugme pravougaonika sa strelicom za izbor oblika (elipsa, linija,
+  marker, popunjeni pravougaonik), zadnji izabrani se pamti. Codex pravi prijedlog slika za
+  stranicu, da Zoran uporedi.
 
 ## Objavljeno: 1.9.0 (30. 11. 2026.)
 
@@ -122,8 +172,10 @@ Nije popravljeno, s razlogom:
   pristupa sadržaju (veza i dalje traži ključ grupe). Ostavljeno.
 - 15 Ime `.saving` dok je dijalog otvoren je predvidivo: ostavljeno (privremeni fajl kopije sada
   ima vlastito ime).
-- 21 Instalater gasi svaki `skyshot.exe`, i prenosivu kopiju koja možda snima. Promjena je u
-  najosjetljivijem dijelu ažuriranja i traži probu s pravim instalacijama: čeka Zoranovu odluku.
+- 21 Instalater gasi svaki `skyshot.exe`, i prenosivu kopiju koja možda snima: urađeno
+  1. 12. 2026. (kopije se prvo zamole da se ugase, snimanje se završi i fajl ostane; vidi
+  FEATURES.md, "The rest of Codex's review", nalaz 8). Nije isprobano s pravom instalacijom
+  dok druga kopija snima.
 - 40 Neuspjelo pisanje postavki se ne prijavljuje: traži da svaka izmjena postavki vraća uspjeh;
   ostavljeno za kasnije.
 

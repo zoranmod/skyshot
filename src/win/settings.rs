@@ -44,6 +44,8 @@ struct Win {
     old: Option<Vec<u8>>,
     cross: f32,
     ticking: bool,
+    /// The slider for the number of history entries is being dragged.
+    sliding: bool,
 }
 
 thread_local! {
@@ -172,7 +174,7 @@ pub fn open(tab: Option<usize>) {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
         let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0 };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, ticking: false };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, ticking: false, sliding: false };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_WATCH, 500, None);
@@ -184,6 +186,7 @@ pub fn open(tab: Option<usize>) {
 pub fn close() {
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         LAST_TAB.with(|t| t.set(w.view.tab));
+        crate::ui::settings::end_slide();
         if capturing().is_some() {
             flyout::end_capture();
         }
@@ -246,15 +249,23 @@ fn perform(act: Act) {
                 }
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
+                Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::ResetKeys => {
                     flyout::end_capture();
-                    for (i, h) in config::DEFAULT_HOTKEYS.iter().enumerate() {
-                        config::set_hotkey(i, *h);
-                    }
-                    config::set_hotkey(3, config::DEFAULT_HISTORY_HOTKEY);
-                    config::set_hotkey(4, config::DEFAULT_TEXT_HOTKEY);
+                    // (all together: if another app holds one of the defaults, the shortcuts
+                    // that worked come back, and the note says so)
+                    let old = config::hotkeys();
+                    config::reset_hotkeys();
                     if !crate::register_hotkeys() {
-                        crate::notify("A shortcut is taken", "Another app already uses one of the usual shortcuts. Close it, or choose other keys here.");
+                        for (i, h) in old.iter().enumerate() {
+                            config::set_hotkey(i, *h);
+                        }
+                        // (said as it is: the old ones are back only if Windows took them all)
+                        if crate::register_hotkeys() {
+                            crate::notify("A default shortcut is taken", "Another app uses one of them. Your shortcuts stay as they were.");
+                        } else {
+                            crate::notify("A shortcut is taken", "Another app uses one of your shortcuts. Check them in Settings > Shortcuts.");
+                        }
                     }
                 }
                 Item::ShareClip => {
@@ -289,6 +300,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let Ok(mut g) = c.try_borrow_mut() else { return None };
         let w = g.as_mut().filter(|w| w.hwnd == hwnd)?;
         match msg {
+            // The slider: pressed anywhere on its track it goes there, and follows the pointer
+            // until the button is let go (then the setting is written).
+            WM_LBUTTONDOWN if w.item_at(mx, my) == Some(Item::HistoryMax) => {
+                w.sliding = true;
+                SetCapture(hwnd);
+                crate::ui::settings::slide_history_max(&w.view, w.s, mx as f32 / w.s - M);
+                w.render();
+                Some(Act::None)
+            }
+            WM_MOUSEMOVE if w.sliding => {
+                crate::ui::settings::slide_history_max(&w.view, w.s, mx as f32 / w.s - M);
+                w.render();
+                Some(Act::None)
+            }
+            WM_LBUTTONUP if w.sliding => {
+                w.sliding = false;
+                ReleaseCapture();
+                crate::ui::settings::commit_history_max();
+                w.render();
+                Some(Act::None)
+            }
+            WM_CAPTURECHANGED if w.sliding => {
+                w.sliding = false;
+                crate::ui::settings::commit_history_max();
+                w.render();
+                Some(Act::None)
+            }
             WM_MOUSEMOVE => {
                 if !w.tracking {
                     let mut t: TRACKMOUSEEVENT = zeroed();

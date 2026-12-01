@@ -65,7 +65,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
         let t0 = std::time::Instant::now();
         let done = run(x, y, w, h).and_then(|img| {
             super::log(&format!("scroll: {} x {} px captured in {:.1} s", img.w, img.h, t0.elapsed().as_secs_f64()));
-            let png = output::encode_png(&img)?;
+            let png = output::encode_png_at(&img, (scale * 100.0).round() as u32)?;
             // (the picture itself only if the clipboard history can keep it: for its thumbnail)
             let keep = (png.len() <= crate::history::MAX_IMAGE_BYTES).then_some(img);
             Some(Done { png, page: keep })
@@ -120,7 +120,7 @@ pub fn finished(ptr: usize) {
         }
         return;
     };
-    let written = std::fs::write(&path, &png).is_ok();
+    let written = crate::config::write_safely(&path, &png);
     super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
     if written {
         // (a page taller than the limit is cut there: say so, or it looks like a fault)
