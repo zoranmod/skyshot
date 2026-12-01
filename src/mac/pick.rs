@@ -43,14 +43,15 @@ pub fn close() {
     }
 }
 
-/// Opens the list under the pointer and to its left, on its screen; `then` is told the row
-/// picked (never, when the list is closed without a pick).
-pub fn open(title: &str, rows: &[String], then: impl FnOnce(usize) + 'static) {
+/// Opens the list under the pointer and to its left, on its screen; `marks` puts a tick beside
+/// the rows done already; `then` is told the row picked (never, when the list is closed
+/// without a pick).
+pub fn open(title: &str, rows: &[String], marks: &[bool], then: impl FnOnce(usize) + 'static) {
     close();
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let s = screen.scale as f32;
-    let view = View::new(title, rows);
+    let view = View::new(title, rows).with_marks(marks);
     let (w, h) = (W as f64, view.height() as f64);
     let (vx, vy, vw, vh) = screen.visible;
     let x = (mx - w + 12.0).clamp(vx, (vx + vw - w).max(vx));

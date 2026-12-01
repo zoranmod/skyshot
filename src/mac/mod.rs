@@ -1150,15 +1150,23 @@ fn tests(args: &[String]) {
             later(at, || {
                 pin::test_send();
                 log(&format!("pin send test: pinned here {}; the note {:?}", pin::count(), toast::test_state()));
+                // (the same picture comes again, as when the other computer sends it twice: it is
+                // not pinned a second time)
+                if let Some(png) = test_env("SKYSHOT_PIN_SEND_TEST").and_then(|p| std::fs::read(p).ok()) {
+                    let before = pin::count();
+                    pin::arrived_elsewhere(png, "TestHost".to_string());
+                    pin::arrived(0);
+                    log(&format!("pin send test: the same picture again: pinned {before} -> {}; the note {:?}", pin::count(), toast::test_state()));
+                }
                 // (the list for several computers: Down, Down, Enter picks the second row)
-                pick::open("Pin on", &["Office PC".to_string(), "MacBook".to_string(), "Laptop".to_string()], |i| log(&format!("pin send test: the list picked row {i}")));
+                pick::open("Pin on", &["Office PC".to_string(), "MacBook".to_string(), "Laptop".to_string()], &[false, true, false], |i| log(&format!("pin send test: the list picked row {i}")));
                 log(&format!("pin send test: the list {:?}", pick::test_state()));
                 pick::test_key(125);
                 pick::test_key(125);
                 log(&format!("pin send test: after Down, Down {:?}", pick::test_state()));
                 pick::test_key(36);
                 log(&format!("pin send test: after Enter, open {}", pick::is_open()));
-                pick::open("Pin on", &["Office PC".to_string()], |_| log("pin send test: picked after Esc (wrong)"));
+                pick::open("Pin on", &["Office PC".to_string()], &[], |_| log("pin send test: picked after Esc (wrong)"));
                 pick::test_key(53);
                 log(&format!("pin send test: after Esc, open {}", pick::is_open()));
             });

@@ -46,6 +46,8 @@ struct Pin {
     resize: Option<(pin::Corner, f64, f64, i32, i32, (f64, f64))>,
     /// Another computer of the group can show it: the button that pins it there shows.
     send: bool,
+    /// The computers it was sent to be pinned on (as `sync::pin_targets` names them).
+    sent: Vec<String>,
 }
 
 enum Act {
@@ -156,7 +158,7 @@ pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
     let (w, h) = (img.w as f64 / k, img.h as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false };
+    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new() };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
@@ -165,10 +167,21 @@ pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
 }
 
 /// Sends the picture to be pinned on that computer (with the density it was taken at), and
-/// says how it went.
-fn send_to(img: Image, k: f64, (id, name): (String, String)) {
+/// says how it went. (Sent there a second time it is not pinned twice: that computer keeps
+/// the one it has, see `arrived`.)
+fn send_to(pin: u32, img: Image, k: f64, (id, name): (String, String)) {
     let sent = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|png| crate::sync::send_pin(&id, png)).unwrap_or(false);
     if sent {
+        // (remembered: the list shows a tick beside this computer from now on)
+        PINS.with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut() {
+                if let Some(x) = p.iter_mut().find(|x| x.id == pin) {
+                    if !x.sent.contains(&id) {
+                        x.sent.push(id.clone());
+                    }
+                }
+            }
+        });
         crate::notify(&format!("Pinned on {name}"), "");
     } else {
         crate::notify("Skyshot", "The picture could not be sent. Is that computer still connected?");
@@ -209,6 +222,13 @@ pub fn arrived(_ptr: usize) {
         let x = (vx + (vw - w) / 2.0).max(vx + 20.0);
         let y = (vy + (vh - h) / 2.0).max(vy + 20.0);
         let name = if from.is_empty() { "another computer".to_string() } else { from };
+        // (the very picture is pinned here already: it is not pinned a second time)
+        let here = PINS.with(|p| p.try_borrow().map(|p| p.iter().any(|x| x.img.w == img.w && x.img.h == img.h && x.img.px == img.px)).unwrap_or(false));
+        if here {
+            super::log(&format!("pin: the picture from {name} is pinned here already"));
+            crate::notify(&format!("Already pinned here, from {name}"), "");
+            continue;
+        }
         super::log(&format!("pin: a picture of {} x {} px came from {name} to be pinned", img.w, img.h));
         if open(img, x, y, k) {
             crate::notify(&format!("Pinned from {name}"), "");
@@ -244,15 +264,18 @@ fn perform(id: u32, act: Act) {
         Act::Send => {
             let Some((img, k)) = copy() else { return };
             let targets = crate::sync::pin_targets();
+            let sent = PINS.with(|p| p.try_borrow().ok().and_then(|p| p.iter().find(|x| x.id == id).map(|x| x.sent.clone()))).unwrap_or_default();
             match targets.len() {
                 0 => crate::notify("No computer to pin on", "Another computer of your group has to be connected, with a Skyshot that knows this."),
-                1 => send_to(img, k, targets[0].clone()),
+                1 => send_to(id, img, k, targets[0].clone()),
                 _ => {
-                    // (more than one: a short list at the pointer, to pick the computer from)
+                    // (more than one: a short list at the pointer, to pick the computer from;
+                    // a tick stands beside each one the picture went to already)
                     let names: Vec<String> = targets.iter().map(|t| t.1.clone()).collect();
-                    super::pick::open("Pin on", &names, move |i| {
+                    let marks: Vec<bool> = targets.iter().map(|t| sent.contains(&t.0)).collect();
+                    super::pick::open("Pin on", &names, &marks, move |i| {
                         if let Some(t) = targets.get(i) {
-                            send_to(img, k, t.clone());
+                            send_to(id, img, k, t.clone());
                         }
                     });
                 }
