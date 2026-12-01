@@ -1229,8 +1229,14 @@ fn tests(args: &[String]) {
             later(9.0, || {
                 let Some((clip, ..)) = trim::test_state() else { return };
                 let stops = clip.stops();
+                // (the end on a picture that is no key frame, where there is one: the middle
+                // of the ends between the start and the last key frame)
+                let ends = trim::test_ends();
+                log(&format!("trim test: {} places to begin, {} to end", stops.len(), ends.len()));
                 if stops.len() >= 4 {
-                    trim::test_set(stops[1], stops[stops.len() - 2]);
+                    let last = stops[stops.len() - 2];
+                    let end = ends.iter().copied().filter(|e| *e > stops[1] && *e < last && !stops.contains(e)).nth(2).unwrap_or(last);
+                    trim::test_set(stops[1], end);
                 } else {
                     log(&format!("trim test: only {} stops", stops.len()));
                 }
@@ -1265,6 +1271,15 @@ fn tests(args: &[String]) {
                         _ => -1,
                     };
                     log(&format!("trim test: its first picture against the recording's at {a} ms: {differ} pixels differ"));
+                    // (and its last picture: the recording's just before the end handle)
+                    let (_, b) = TRIM_SPAN.with(|t| t.get());
+                    let len = trim::test_clip(&p).map(|c| c.len_ms).unwrap_or(0);
+                    let (x, y) = (trim::test_frame(&p, len.saturating_sub(1)), trim::test_frame(&original, b.saturating_sub(1)));
+                    let differ = match (&x, &y) {
+                        (Some(x), Some(y)) if x.px.len() == y.px.len() => x.px.chunks(4).zip(y.px.chunks(4)).filter(|(p, q)| (0..3).any(|c| (p[c] as i32 - q[c] as i32).abs() > 8)).count() as i64,
+                        _ => -1,
+                    };
+                    log(&format!("trim test: its last picture against the recording's before {b} ms: {differ} pixels differ"));
                 }
             });
         }

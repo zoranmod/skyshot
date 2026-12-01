@@ -91,8 +91,9 @@ unsafe fn video_track(a: &AnyObject) -> Option<Retained<AnyObject>> {
     tracks.iter().next()
 }
 
-/// An MP4's length, size and key frames, with the exact moment of each key frame (for the cut).
-fn mp4_clip(path: &Path) -> Option<(Clip, Vec<CMTime>)> {
+/// An MP4's length, size and key frames, with the exact moment of each key frame, and the
+/// exact moment of every picture (a film may end after any of them).
+fn mp4_clip(path: &Path) -> Option<(Clip, Vec<CMTime>, Vec<CMTime>)> {
     unsafe {
         let a = asset(path);
         let len: CMTime = msg_send![&*a, duration];
@@ -116,16 +117,18 @@ fn mp4_clip(path: &Path) -> Option<(Clip, Vec<CMTime>)> {
             }
         };
         let mut keys = Vec::new();
+        let mut frames = Vec::new();
         let can: bool = msg_send![&*track, canProvideSampleCursors];
         if can {
             let c: Option<Retained<AnyObject>> = msg_send![&*track, makeSampleCursorAtFirstSampleInDecodeOrder];
             if let Some(c) = c {
                 loop {
                     let info: SyncInfo = msg_send![&*c, currentSampleSyncInfo];
-                    if info.full {
-                        let t: CMTime = msg_send![&*c, presentationTimeStamp];
-                        let t = shift(t, from, to);
-                        if t.value >= 0 {
+                    let t: CMTime = msg_send![&*c, presentationTimeStamp];
+                    let t = shift(t, from, to);
+                    if t.value >= 0 {
+                        frames.push(t);
+                        if info.full {
                             keys.push(t);
                         }
                     }
@@ -138,6 +141,8 @@ fn mp4_clip(path: &Path) -> Option<(Clip, Vec<CMTime>)> {
         }
         keys.sort_by_key(|t| ms_of(*t));
         keys.dedup_by_key(|t| ms_of(*t));
+        frames.sort_by_key(|t| ms_of(*t));
+        frames.dedup_by_key(|t| ms_of(*t));
         let len_ms = ms_of(len);
         if len_ms == 0 || w == 0 || h == 0 {
             return None;
@@ -147,7 +152,7 @@ fn mp4_clip(path: &Path) -> Option<(Clip, Vec<CMTime>)> {
             keys.push(CMTime::millis(0));
         }
         let clip = Clip { len_ms, w, h, keys: keys.iter().map(|t| ms_of(*t)).collect() };
-        Some((clip, keys))
+        Some((clip, keys, frames))
     }
 }
 
@@ -211,8 +216,10 @@ fn mp4_cut(from: &Path, to: &Path, start: CMTime, end: CMTime) -> bool {
 struct Film {
     path: PathBuf,
     gif: bool,
-    /// The exact moments of an MP4's key frames, in the order of `Clip::keys`.
+    /// The exact moments of an MP4's key frames, in the order of `Clip::keys`, and of all its
+    /// pictures.
     times: Vec<CMTime>,
+    frames: Vec<CMTime>,
     len: CMTime,
 }
 
@@ -232,7 +239,7 @@ impl Film {
         if ms >= clip.len_ms {
             return self.len;
         }
-        clip.keys.iter().position(|k| *k == ms).and_then(|i| self.times.get(i).copied()).unwrap_or(CMTime::millis(ms as i64))
+        clip.keys.iter().position(|k| *k == ms).and_then(|i| self.times.get(i).copied()).or_else(|| self.frames.iter().find(|t| ms_of(**t) == ms).copied()).unwrap_or(CMTime::millis(ms as i64))
     }
 }
 
@@ -270,8 +277,8 @@ pub fn is_open() -> bool {
 pub fn open(path: &Path) {
     close();
     let gif = trim::is_gif(path);
-    let read = if gif { trim::gif_clip(path).map(|c| (c, Vec::new(), CMTime::millis(0))) } else { mp4_clip(path).map(|(c, t)| (c, t, CMTime::millis(0))) };
-    let Some((clip, times, _)) = read else {
+    let read = if gif { trim::gif_clip(path).map(|c| (c, Vec::new(), Vec::new())) } else { mp4_clip(path) };
+    let Some((clip, times, frames)) = read else {
         super::log(&format!("trim: {} could not be read", path.display()));
         crate::notify("The recording could not be opened", "It may have been moved or deleted.");
         return;
@@ -279,7 +286,8 @@ pub fn open(path: &Path) {
     let len = if gif { CMTime::millis(clip.len_ms as i64) } else { unsafe { msg_send![&*asset(path), duration] } };
     super::log(&format!("trim: {} opened, {} ms, {} x {}, {} places to cut", path.display(), clip.len_ms, clip.w, clip.h, clip.keys.len()));
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let view = View::new(&name, clip);
+    // (an MP4 may end after any of its pictures; only its beginning needs a key frame)
+    let view = if gif { View::new(&name, clip) } else { View::new(&name, clip).with_ends(&frames.iter().map(|t| ms_of(*t)).collect::<Vec<_>>()) };
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let s = screen.scale as f32;
@@ -292,7 +300,7 @@ pub fn open(path: &Path) {
         .and_then(|(bw, bh, px)| crate::glass::backdrop(&px, bw as usize, bh as usize, 0, 0, (w as f32 * s) as i32, (h as f32 * s) as i32));
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Trim, x - m, y - m, w + 2.0 * m, h + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
-    let film = Film { path: path.to_path_buf(), gif, times, len };
+    let film = Film { path: path.to_path_buf(), gif, times, frames, len };
     let mut win = Win { surface, view, film, s, bd, pic: None, x, y, moving: None, reading: Arc::new(AtomicBool::new(false)), asked: None, read: Arc::new(Mutex::new(None)), saving: None };
     win.render();
     WIN.with(|c| *c.borrow_mut() = Some(win));
@@ -551,6 +559,11 @@ pub fn event(ev: Ev) {
 
 /// For the tests: the window's state (the clip, the handles, what it says, whether it shows a
 /// picture).
+/// For the tests: the moments the end handle may stand on.
+pub fn test_ends() -> Vec<u64> {
+    WIN.with(|c| c.borrow().as_ref().map(|w| w.view.ends.clone()).unwrap_or_default())
+}
+
 pub fn test_state() -> Option<(Clip, u64, u64, String, bool, State)> {
     WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.clip.clone(), w.view.start_ms, w.view.end_ms, w.view.says(), w.pic.is_some(), w.view.state.clone())))
 }
@@ -619,6 +632,6 @@ pub fn test_clip(path: &Path) -> Option<Clip> {
     if trim::is_gif(path) {
         trim::gif_clip(path)
     } else {
-        mp4_clip(path).map(|(c, _)| c)
+        mp4_clip(path).map(|(c, ..)| c)
     }
 }
