@@ -946,7 +946,10 @@ fn tests(args: &[String]) {
                         overlay::open(false);
                         overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
                         overlay::test_save_pdf();
-                        log(&format!("save test: pdf done; overlay still open: {}", overlay::is_open()));
+                        log(&format!("save test: pdf done; overlay still open: {}; the card {:?}, {:?}", overlay::is_open(), thumb::test_card(), thumb::test_state()));
+                        if let Some(d) = test_env("SKYSHOT_PDF_CARD") {
+                            thumb::test_save(std::path::Path::new(&d));
+                        }
                         overlay::test_close();
                     }
                 }
@@ -1183,8 +1186,11 @@ fn tests(args: &[String]) {
             });
             later(5.5, rec::stop);
             later(8.0, || {
-                log(&format!("trim test: the note {:?}", toast::test_state()));
-                toast::test_click(true);
+                log(&format!("trim test: the card {:?}, {:?}", thumb::test_card(), thumb::test_state()));
+                if let Some(d) = test_env("SKYSHOT_TRIM_CARD") {
+                    thumb::test_save(std::path::Path::new(&d));
+                }
+                thumb::test_click(crate::ui::thumb::Item::Trim);
                 log(&format!("trim test: the window open {}; {:?}", trim::is_open(), trim::test_state().map(|(c, a, b, says, pic, st)| (c.len_ms, c.w, c.h, c.keys, a, b, says, pic, st))));
             });
             later(9.0, || {
@@ -1213,10 +1219,9 @@ fn tests(args: &[String]) {
                 trim::test_key(36);
             });
             later(15.0, || {
-                let note = toast::test_state();
-                log(&format!("trim test: after Enter: window open {}; the note {note:?}", trim::is_open()));
-                if let Some((_, path, _)) = note {
-                    let p = std::path::PathBuf::from(&path);
+                let card = thumb::test_card();
+                log(&format!("trim test: after Enter: window open {}; the card {card:?}, {:?}", trim::is_open(), thumb::test_state()));
+                if let Some((_, Some(p))) = card {
                     log(&format!("trim test: the trimmed film {:?}", trim::test_clip(&p).map(|c| (c.len_ms, c.w, c.h, c.keys.len()))));
                     // (its first picture is the recording's at the start handle)
                     let (a, _) = TRIM_SPAN.with(|t| t.get());

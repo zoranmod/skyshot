@@ -492,8 +492,8 @@ pub fn finished(ok: bool) {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
-                // (with a Trim button on the note: mac/trim.rs)
-                super::toast::show_trim("Recording saved", &path)
+                // (its card in the corner: its first picture, Trim, its folder)
+                super::thumb::show_film("Recording saved", &path)
             }
             None => crate::notify("Recording discarded", ""),
         }

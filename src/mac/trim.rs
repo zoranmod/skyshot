@@ -420,7 +420,8 @@ pub fn tick() {
     if let After::Saved(to) = after {
         super::log(&format!("trim: saved {}", to.display()));
         close();
-        crate::notify("Trimmed recording saved", &to.to_string_lossy());
+        // (its own card: it can be looked at in its folder, or trimmed again)
+        super::thumb::show_film("Trimmed recording saved", &to);
     }
 }
 
@@ -593,6 +594,15 @@ pub fn test_save(path: &Path) {
             let _ = std::fs::write(path, crate::output::encode_png(&img).unwrap_or_default());
         }
     });
+}
+
+/// The first picture of a recording (for its card), or None when it cannot be read.
+pub fn first_frame(path: &Path) -> Option<Image> {
+    if trim::is_gif(path) {
+        trim::gif_frame(path, 0)
+    } else {
+        mp4_frame(path, 0)
+    }
 }
 
 /// For the tests: the picture of an MP4 or a GIF at `ms`, as the window reads it.

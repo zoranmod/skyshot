@@ -2,13 +2,16 @@
 //! corner of the screen the pointer is on, for a few seconds, in place of the text note. It
 //! never takes the keyboard nor brings Skyshot forward, and never shows in a capture. A click
 //! on the picture pins it; its buttons copy it again, save it, and close it. It stays while
-//! the pointer is over it.
+//! the pointer is over it. The same card shows after a PDF (its buttons: the file in its
+//! folder, Close) and after a recording (its first picture; Trim, the folder, Close; a click
+//! on the picture trims it too).
 
 use super::capture;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT, NONACTIVATING};
 use crate::output::{self, Image};
 use crate::ui::note;
-use crate::ui::thumb::{self, Item, View, EDGE, H, HOLD_MS, M, W};
+use crate::ui::thumb::{self, Item, Kind as Card, View, EDGE, H, M, W};
+use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
@@ -26,6 +29,9 @@ struct Thumb {
     x: f64,
     y: f64,
     start: Instant,
+    /// What the card is of, and the file it names (a PDF, a recording).
+    card: Card,
+    file: Option<PathBuf>,
 }
 
 thread_local! {
@@ -37,6 +43,24 @@ thread_local! {
 /// Shows the card for a picture taken at `k` pixels to the point; `label` says what was done
 /// with it ("Copied", "Saved"). A card already there gives way.
 pub fn show(img: Image, k: f64, label: &str) {
+    show_of(img, k, label, Card::Shot, None);
+}
+
+/// The card of a screenshot saved as a PDF at `path`.
+pub fn show_pdf(img: Image, k: f64, path: &Path) {
+    show_of(img, k, "Saved as PDF", Card::Pdf, Some(path.to_path_buf()));
+}
+
+/// The card of a recording at `path` ("Recording saved", "Trimmed recording saved"), with its
+/// first picture. When that cannot be read: the note with the Trim button.
+pub fn show_film(label: &str, path: &Path) {
+    match super::trim::first_frame(path) {
+        Some(img) => show_of(img, 1.0, label, Card::Film, Some(path.to_path_buf())),
+        None => super::toast::show_trim(label, path),
+    }
+}
+
+fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>) {
     close();
     super::toast::close();
     let (mx, my) = capture::mouse();
@@ -53,7 +77,7 @@ pub fn show(img: Image, k: f64, label: &str) {
     let m = M as f64;
     let Some(surface) = Surface::new_styled(Kind::Thumb, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, false, false, NONACTIVATING) else { return };
     surface.hide_from_capture();
-    let mut t = Thumb { surface, img, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now() };
+    let mut t = Thumb { surface, img, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file };
     t.render();
     t.surface.set_alpha(0);
     t.surface.show(false);
@@ -76,7 +100,7 @@ pub fn close() {
 impl Thumb {
     fn render(&mut self) {
         let (lw, lh) = (self.surface.w, self.surface.h);
-        thumb::draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), &self.small);
+        thumb::draw_of(&mut self.surface.buf, lw, lh, self.s, &self.view, self.card, self.bd.as_ref(), &self.small);
         self.surface.invalidate(None);
     }
 
@@ -86,7 +110,7 @@ impl Thumb {
     }
 
     fn item_at(&self, x: i32, y: i32) -> Option<Item> {
-        thumb::item_at(x as f32 / self.s - M, y as f32 / self.s - M)
+        thumb::item_at_of(self.card, x as f32 / self.s - M, y as f32 / self.s - M)
     }
 
     /// Shown fully again, for the whole time (after a click, or while the pointer is over it).
@@ -105,7 +129,7 @@ pub fn tick() {
         if t.pointer_over() {
             t.hold();
         }
-        match note::alpha_at(t.start.elapsed().as_millis(), HOLD_MS) {
+        match note::alpha_at(t.start.elapsed().as_millis(), thumb::hold_ms(t.card)) {
             Some(a) => {
                 t.surface.set_alpha(a);
                 false
@@ -151,8 +175,23 @@ pub fn event(ev: Ev) {
 }
 
 fn perform(item: Item) {
+    let (card, file) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.card, t.file.clone()))).unwrap_or((Card::Shot, None));
     match item {
         Item::Close => close(),
+        // (a recording's picture trims it, as its Trim button does)
+        Item::Picture | Item::Trim if card == Card::Film => {
+            close();
+            if let Some(f) = file {
+                super::trim::open(&f);
+            }
+        }
+        Item::Trim => {}
+        Item::Folder => {
+            close();
+            if let Some(f) = file {
+                super::files::reveal(&f);
+            }
+        }
         Item::Picture => {
             // Pinned where the card is: its bottom right corner at the card's, on the screen.
             let Some((img, x, y, k)) = THUMB.with(|c| {
@@ -208,6 +247,11 @@ fn perform(item: Item) {
             });
         }
     }
+}
+
+/// For the tests: what kind of card shows, and the file it names.
+pub fn test_card() -> Option<(Card, Option<PathBuf>)> {
+    THUMB.with(|c| c.borrow().as_ref().map(|t| (t.card, t.file.clone())))
 }
 
 /// For the tests: how many cards were shown, whether one is open, and what it says.

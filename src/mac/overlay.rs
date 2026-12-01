@@ -518,7 +518,8 @@ fn perform(act: Action) {
                 if config::get().toasts && ext == "png" {
                     super::thumb::show(img, k, "Saved");
                 } else if config::get().toasts {
-                    crate::notify("Screenshot saved", &path.to_string_lossy());
+                    // (a PDF: the same card, its buttons for the file)
+                    super::thumb::show_pdf(img, k, &path);
                 }
             }
         }
