@@ -21,7 +21,7 @@ use crate::config;
 use crate::glass;
 use crate::history::Entry;
 use crate::ui::anim;
-use crate::ui::history::{draw, follow, items, Item, View, H, HEAD, M, ROWS, W};
+use crate::ui::history::{draw, follow, items, Did, Item, View, H, HEAD, M, ROWS, W};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
@@ -54,7 +54,7 @@ struct Win {
     /// The pointer is over the window.
     inside: bool,
     /// The entry that was just pasted (true) or copied, and how far the sign of it has faded.
-    flash: Option<((bool, String), f32, bool)>,
+    flash: Option<((bool, String), f32, Did)>,
     last: Instant,
     ticking: bool,
 }
@@ -371,7 +371,7 @@ fn paste_keys(after: f64, expect: i32, id: (bool, String)) {
                 let Ok(mut g) = c.try_borrow_mut() else { return false };
                 let Some(w) = g.as_mut() else { return false };
                 let Some(f) = w.flash.as_mut().filter(|f| f.0 == id) else { return false };
-                f.2 = false;
+                f.2 = Did::Copied;
                 w.render();
                 super::log("history: the row says Copied");
                 true
@@ -447,7 +447,7 @@ fn put_and(e: Entry, paste: bool) {
         if w.view.pinned {
             w.reload();
             // (the row says "Pasted" only when the keys will be sent)
-            w.flash = Some((e.id(), 0.0, keys));
+            w.flash = Some((e.id(), 0.0, if keys { Did::Pasted } else { Did::Copied }));
             w.last = Instant::now();
             w.render();
         }

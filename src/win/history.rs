@@ -14,7 +14,7 @@
 use crate::glass::{self, Layer};
 use crate::history::Entry;
 use crate::ui::anim;
-use crate::ui::history::{draw, follow, items, Item, View, H, HEAD, M, ROWS, W};
+use crate::ui::history::{draw, follow, items, Did, Item, View, H, HEAD, M, ROWS, W};
 use crate::{capture, config, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -59,7 +59,7 @@ struct Win {
     /// The pointer is over the window.
     inside: bool,
     /// The entry that was just pasted (true) or copied, and how far the sign of it has faded.
-    flash: Option<((bool, String), f32, bool)>,
+    flash: Option<((bool, String), f32, Did)>,
     last: Instant,
     ticking: bool,
 }
@@ -104,6 +104,15 @@ impl Win {
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
         items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+
+    /// Works out again what lies under the pointer (the list changed under it).
+    fn rehover(&mut self) {
+        unsafe {
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
+            self.view.hover = self.item_at(pt.x - self.x, pt.y - self.y);
+        }
     }
 
     fn scroll(&mut self, by: isize) {
@@ -269,11 +278,27 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
             let Some(e) = w.view.entries.get(i).cloned() else { return Act::None };
             let (pic, id) = e.id();
             match crate::history::set_pin(pic, &id, !e.pinned) {
-                // (the other computers of the group hold it pinned, or not, too)
-                Some(now) => crate::sync::pin_changed(&now),
-                None => crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED)),
+                Some(now) => {
+                    // (the other computers of the group hold it pinned, or not, too)
+                    crate::sync::pin_changed(&now);
+                    // The entry goes to its new place in the list: its row says what was
+                    // done, and the list is moved so that it is still in view.
+                    w.reload();
+                    if let Some(row) = w.view.entries.iter().position(|x| x.id() == (pic, id.clone())) {
+                        w.view.selected = row;
+                        follow(&mut w.view);
+                    }
+                    w.flash = Some(((pic, id), 0.0, if now.pinned { Did::Pinned } else { Did::Unpinned }));
+                    w.last = Instant::now();
+                }
+                None => {
+                    crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED));
+                    w.reload();
+                }
             }
-            w.reload();
+            // (another entry lies under the pointer now: the hover is worked out again, so
+            // that the next click is on what is seen there)
+            w.rehover();
             w.render();
             Act::None
         }
@@ -343,18 +368,53 @@ fn perform(act: Act) {
             close(true);
         }
         Act::PinWindow => {
-            // The other kind of window (one takes the keyboard, the other never does): closed
-            // and opened again in the same place.
-            let at = WIN.with(|c| c.borrow().as_ref().map(|w| (w.x, w.y)));
+            // The other kind of window (one takes the keyboard, the other never does), changed
+            // where it stands: nothing is closed, opened or drawn anew.
             let now = !config::get().history_pinned;
+            let Some((hwnd, at, before)) = WIN.with(|c| {
+                let mut g = c.borrow_mut();
+                let w = g.as_mut()?;
+                w.view.pinned = now;
+                w.inside = true;
+                w.last = Instant::now();
+                Some((w.hwnd, (w.x, w.y), w.before))
+            }) else {
+                return;
+            };
             config::update(|c| {
                 c.history_pinned = now;
-                if let (true, Some((x, y))) = (now, at) {
-                    c.history_pos = Some([x, y]);
+                if now {
+                    c.history_pos = Some([at.0, at.1]);
                 }
             });
-            close(true);
-            open_at(at);
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let ex = if now { ex | WS_EX_NOACTIVATE } else { ex & !WS_EX_NOACTIVATE };
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+                if now {
+                    // (pinned, it never has the keyboard: back to the window that had it)
+                    if !before.is_null() && IsWindow(before) != 0 {
+                        SetForegroundWindow(before);
+                    }
+                } else {
+                    // (unpinned, it has the keyboard like a menu; what had it gets it back
+                    // when this window closes)
+                    let had = GetForegroundWindow();
+                    if had != hwnd {
+                        WIN.with(|c| {
+                            if let Some(w) = c.borrow_mut().as_mut() {
+                                w.before = had;
+                            }
+                        });
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            WIN.with(|c| {
+                if let Some(w) = c.borrow_mut().as_mut() {
+                    w.render();
+                }
+            });
         }
         Act::Paste(e) => put_and(e, true),
         Act::Copy(e) => put_and(e, false),
@@ -384,7 +444,7 @@ fn put_and(e: Entry, paste: bool) {
         WIN.with(|c| {
             if let Some(w) = c.borrow_mut().as_mut() {
                 w.reload();
-                w.flash = Some((e.id(), 0.0, pasted));
+                w.flash = Some((e.id(), 0.0, if pasted { Did::Pasted } else { Did::Copied }));
                 w.last = Instant::now();
                 w.render();
             }
@@ -465,6 +525,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut again = false;
                 if crate::history::changes() != w.seen {
                     w.reload();
+                    if w.view.hover.is_some() {
+                        w.rehover();
+                    }
                     again = true;
                 }
                 // (pinned: solid under the pointer, see-through when it is elsewhere)
@@ -550,7 +613,7 @@ pub fn selftest(path: &str) {
         ]
     };
     let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
-    let view = View { entries, scroll: 0, selected: 2, hover: if pinned { None } else { Some(Item::Row(2)) }, this: "This PC", pinned, flash: pinned.then_some((1, 0.2, true)) };
+    let view = View { entries, scroll: 0, selected: 2, hover: if pinned { None } else { Some(Item::Row(2)) }, this: "This PC", pinned, flash: pinned.then_some((1, 0.2, Did::Pasted)) };
     unsafe {
         let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);

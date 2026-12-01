@@ -144,10 +144,22 @@ pub fn close() {
     end_capture();
     panel::closed();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        CLOSED.with(|c| c.set(Some(std::time::Instant::now())));
         unsafe {
             DestroyWindow(f.hwnd);
         }
     }
+}
+
+thread_local! {
+    /// When the panel was last closed.
+    static CLOSED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the panel is open, or was until a moment ago: a click on the tray icon takes the
+/// keyboard from the panel, which closes it before the icon's message comes.
+pub fn open_or_just_closed() -> bool {
+    is_open() || CLOSED.with(|c| c.get()).map(|t| t.elapsed().as_millis() < 250).unwrap_or(false)
 }
 
 /// Draws the panel again, when it is open (an update look has ended).

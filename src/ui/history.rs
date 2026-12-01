@@ -95,7 +95,7 @@ const FOOT_H: f32 = 56.0;
 /// src/win/history.rs, src/mac/history.rs).
 pub const PINS: bool = true;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
     /// The pin at the top right: keeps the window open, above everything.
     Pin,
@@ -122,10 +122,34 @@ pub struct View {
     pub this: &'static str,
     /// The window is pinned: it stays open, above everything.
     pub pinned: bool,
-    /// An entry was just pasted (true) or copied (false): which one, and how far the sign of
-    /// it has faded, 0 to 1.
-    pub flash: Option<(usize, f32, bool)>,
+    /// Something was just done with an entry: which one, how far the sign of it has faded
+    /// (0 to 1), and what.
+    pub flash: Option<(usize, f32, Did)>,
 }
+
+/// What was just done with an entry; its row says so for a moment.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Did {
+    Copied,
+    Pasted,
+    Pinned,
+    Unpinned,
+}
+
+impl Did {
+    pub fn word(self) -> &'static str {
+        match self {
+            Did::Copied => "Copied",
+            Did::Pasted => "Pasted",
+            Did::Pinned => "Pinned",
+            Did::Unpinned => "Unpinned",
+        }
+    }
+}
+
+/// How wide the part of a row is that belongs to its pin (the whole height of the row: a
+/// target that is easy to hit).
+pub const PIN_W: f32 = 38.0;
 
 /// Every clickable part as (item, [x, y, w, h]) in design units.
 pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
@@ -140,7 +164,7 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
         let (x, y, w) = (P + 4.0, CARD_Y + 4.0 + k as f32 * ROW_H, W - 2.0 * P - 8.0);
         // (the pin first: it lies on its row and must win the hit test)
         if PINS {
-            out.push((Item::RowPin(i), [x + w - 30.0, y + 8.0, 24.0, ROW_H - 16.0]));
+            out.push((Item::RowPin(i), [x + w - PIN_W, y, PIN_W, ROW_H]));
         }
         out.push((Item::Row(i), [x, y, w, ROW_H]));
     }
@@ -281,24 +305,25 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             }
             let on_row = v.hover == Some(item) || v.hover == Some(Item::RowPin(i));
             // Just pasted or copied: the row lights up and says so, and both fade.
-            let flash = v.flash.filter(|(row, _, _)| *row == i).map(|(_, p, pasted)| (1.0 - p.clamp(0.0, 1.0), pasted));
+            let flash = v.flash.filter(|(row, _, _)| *row == i).map(|(_, p, did)| (1.0 - p.clamp(0.0, 1.0), did));
             if let Some((a, _)) = flash {
                 fill_rrect(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, ACCENT, (70.0 * a) as u8);
             }
-            // The entry's pin, at the far right: coloured on a pinned entry, faint under the
-            // pointer on the others.
+            // The entry's pin, at the far right, on every row: coloured on a pinned entry,
+            // faint on the others, clearer under the pointer.
             let side = if PINS { 26.0 } else { 0.0 };
-            if PINS && (e.pinned || on_row) {
+            if PINS {
                 let hot = v.hover == Some(Item::RowPin(i));
                 if hot {
-                    fill_rrect(&mut pm, u(x + w - 30.0), u(y + 8.0), 24.0 * s, (h - 16.0) * s, 6.0 * s, layer(), la(26));
+                    fill_rrect(&mut pm, u(x + w - 32.0), u(y + 6.0), 28.0 * s, (h - 12.0) * s, 6.0 * s, layer(), la(30));
                 }
-                draw_icon(&mut pm, Icon::Pin, u(x + w - 18.0), u(y + h / 2.0), 13.0 * s, if e.pinned { ACCENT } else if hot { soft() } else { faint() });
+                let rgb = if e.pinned { ACCENT } else if hot { ink() } else if on_row { soft() } else { faint() };
+                draw_icon(&mut pm, Icon::Pin, u(x + w - 18.0), u(y + h / 2.0), 13.0 * s, rgb);
             }
             // Right: where it came from and how long ago (or what was just done with it);
             // left: the text, up to them.
             let (meta, meta_rgb) = match flash {
-                Some((a, pasted)) if a > 0.25 => (if pasted { "Pasted".to_string() } else { "Copied".to_string() }, ACCENT),
+                Some((a, did)) if a > 0.25 => (did.word().to_string(), ACCENT),
                 _ => (format!("{} · {}", if e.from.is_empty() { v.this } else { e.from.as_str() }, age(e.at)), muted()),
             };
             let meta = crate::ui::panel::fit_end(&meta, 150.0 - side, Font::Small, s);
@@ -374,4 +399,58 @@ pub fn follow(v: &mut View) {
         v.scroll = v.selected + 1 - ROWS;
     }
     v.scroll = v.scroll.min(v.entries.len().saturating_sub(ROWS));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(n: usize) -> View {
+        let entries = (0..n).map(|i| Entry { text: format!("entry {i}"), at: 1000 - i as u64, ..Default::default() }).collect();
+        View { entries, scroll: 0, selected: 0, hover: None, this: "This PC", pinned: false, flash: None }
+    }
+
+    fn at(v: &View, x: f32, y: f32) -> Option<Item> {
+        items(v).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+    }
+
+    #[test]
+    fn every_row_has_a_pin_that_wins_over_its_row() {
+        let v = view(4);
+        for i in 0..4 {
+            let (_, r) = items(&v).into_iter().find(|(it, _)| *it == Item::Row(i)).expect("a row");
+            // (anywhere in the pin's part of the row, top to bottom)
+            for dy in [1.0, r[3] / 2.0, r[3] - 1.0] {
+                assert_eq!(at(&v, r[0] + r[2] - 5.0, r[1] + dy), Some(Item::RowPin(i)));
+                assert_eq!(at(&v, r[0] + r[2] - PIN_W + 1.0, r[1] + dy), Some(Item::RowPin(i)));
+            }
+            assert_eq!(at(&v, r[0] + r[2] - PIN_W - 2.0, r[1] + r[3] / 2.0), Some(Item::Row(i)));
+            assert_eq!(at(&v, r[0] + 5.0, r[1] + r[3] / 2.0), Some(Item::Row(i)));
+        }
+    }
+
+    #[test]
+    fn the_pin_is_wide_enough_to_hit() {
+        assert!(PIN_W >= 32.0);
+        assert!(ROW_H >= 32.0);
+    }
+
+    #[test]
+    fn what_was_done_has_its_word() {
+        assert_eq!(Did::Copied.word(), "Copied");
+        assert_eq!(Did::Pasted.word(), "Pasted");
+        assert_eq!(Did::Pinned.word(), "Pinned");
+        assert_eq!(Did::Unpinned.word(), "Unpinned");
+    }
+
+    #[test]
+    fn the_list_follows_the_chosen_entry() {
+        let mut v = view(ROWS + 6);
+        v.selected = ROWS + 3;
+        follow(&mut v);
+        assert!(v.selected >= v.scroll && v.selected < v.scroll + ROWS);
+        v.selected = 0;
+        follow(&mut v);
+        assert_eq!(v.scroll, 0);
+    }
 }

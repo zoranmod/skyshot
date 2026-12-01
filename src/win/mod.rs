@@ -40,6 +40,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 thread_local! {
     /// Asked to leave while a recording was under way: quit as soon as its file is written.
     static LEAVING: Cell<bool> = const { Cell::new(false) };
+    /// The tray panel was open when the right button went down on the icon.
+    static PANEL_WAS_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 const HK_REGION: i32 = 1;
 const HK_FULL: i32 = 2;
@@ -360,12 +362,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TRAY => {
             let m = (lp as u32) & 0xffff;
+            // A right click on the icon while its panel is open closes the panel (as a second
+            // left click closes the overlay): noted when the button goes down, since by the
+            // time it comes up the panel has already lost the keyboard and gone.
+            if m == WM_RBUTTONDOWN {
+                PANEL_WAS_OPEN.with(|p| p.set(flyout::open_or_just_closed()));
+            }
             if m == WM_LBUTTONUP || m == WM_RBUTTONUP {
+                let was_open = m == WM_RBUTTONUP && PANEL_WAS_OPEN.with(|p| p.replace(false));
                 if rec::active() {
                     rec::stop();
                 } else if m == WM_LBUTTONUP {
                     flyout::close();
                     overlay::open_from_icon();
+                } else if was_open {
+                    flyout::close();
                 } else if !overlay::is_open() {
                     flyout::open();
                 }
