@@ -338,18 +338,53 @@ fn put(e: &Entry) -> bool {
 /// when this window had taken it). That needs Accessibility; without it the entry is only
 /// copied, and that is said once. A test run sends keys only when it asks to
 /// (`SKYSHOT_HISTORY_KEYS=1`): it must not type into the user's apps.
-fn paste_keys(after: f64) {
+/// Whether Cmd+V can be sent at all (without Accessibility it cannot; that is said once).
+fn can_send_keys() -> bool {
     if super::test_mode() && super::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
-        super::log("history: Cmd+V would be sent now (a test sends no keys)");
-        return;
+        return true;
     }
     if !unsafe { AXIsProcessTrusted() } {
         if !TOLD.with(|t| t.replace(true)) {
             crate::notify("Copied: paste it with Cmd+V", "To paste with a click, allow Skyshot under Privacy & Security > Accessibility");
         }
-        return;
+        return false;
     }
-    super::later(after, || unsafe {
+    true
+}
+
+/// The process id of the app in front (0 when none is).
+fn front_pid() -> i32 {
+    unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+        app.map(|a| msg_send![&*a, processIdentifier]).unwrap_or(0)
+    }
+}
+
+/// `expect`: the app the keys are meant for. When another one is in front by then, nothing is
+/// sent (it would paste into the wrong place): the entry stays copied, and that is said.
+fn paste_keys(after: f64, expect: i32, id: (bool, String)) {
+    super::later(after, move || unsafe {
+        if expect != 0 && front_pid() != expect {
+            super::log("history: the app in front changed: nothing pasted, only copied");
+            let shown = WIN.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return false };
+                let Some(w) = g.as_mut() else { return false };
+                let Some(f) = w.flash.as_mut().filter(|f| f.0 == id) else { return false };
+                f.2 = false;
+                w.render();
+                super::log("history: the row says Copied");
+                true
+            });
+            if !shown {
+                crate::notify("Copied: paste it with Cmd+V", "Another app came to the front, so nothing was pasted.");
+            }
+            return;
+        }
+        if super::test_mode() && super::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
+            super::log("history: Cmd+V would be sent now (a test sends no keys)");
+            return;
+        }
         // (V is key 9; the Command flag goes with both its press and its release)
         for down in [true, false] {
             let e = CGEventCreateKeyboardEvent(std::ptr::null(), 9, down);
@@ -392,12 +427,27 @@ fn put_and(e: Entry, paste: bool) {
         crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "That could not be copied. Try again." });
         return;
     }
+    // (the keys go to the app that was in front: the one before this window took the
+    // keyboard, or, beside the pinned window that never takes it, the one in front now)
+    let keys = paste && can_send_keys();
+    let expect = WIN.with(|c| {
+        let g = c.borrow();
+        let w = g.as_ref()?;
+        if w.view.pinned {
+            Some(front_pid())
+        } else {
+            w.before.as_ref().map(|a| unsafe { msg_send![&**a, processIdentifier] })
+        }
+    });
+    // (a test can ask for another app to seem in front by then: `SKYSHOT_HISTORY_OTHER_FRONT=1`)
+    let expect = if super::test_env("SKYSHOT_HISTORY_OTHER_FRONT").is_some() { Some(-1) } else { expect };
     let pinned = WIN.with(|c| {
         let mut g = c.borrow_mut();
         let Some(w) = g.as_mut() else { return false };
         if w.view.pinned {
             w.reload();
-            w.flash = Some((e.id(), 0.0, paste));
+            // (the row says "Pasted" only when the keys will be sent)
+            w.flash = Some((e.id(), 0.0, keys));
             w.last = Instant::now();
             w.render();
         }
@@ -409,9 +459,9 @@ fn put_and(e: Entry, paste: bool) {
             crate::notify("Copied to the clipboard", "");
         }
     }
-    if paste {
+    if keys {
         // (unpinned, the app that had the keyboard needs a moment to have it back)
-        paste_keys(if pinned { 0.03 } else { 0.15 });
+        paste_keys(if pinned { 0.03 } else { 0.15 }, expect.unwrap_or(0), e.id());
     }
 }
 

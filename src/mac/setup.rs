@@ -214,6 +214,11 @@ fn start_work() {
 /// and takes its place.
 fn install() -> bool {
     let Some(from) = bundle() else { return false };
+    // (the copy in Applications is recording: it is not stopped for this, nothing is touched)
+    if super::test_env("SKYSHOT_INSTALL_DIR").is_none() && super::rec::recording_elsewhere() {
+        BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
     let to = installed_copy();
     let fresh = super::update::unique(&apps_dir(), ".Skyshot.app.installing");
     // (ditto copies an app bundle whole: its signature and attributes stay as they are; the
@@ -250,8 +255,12 @@ fn install() -> bool {
     true
 }
 
-/// Asks every other running Skyshot to quit and waits a moment for it. (Not in a test that
-/// installs somewhere else: the copy in Applications is left alone then.)
+/// The installing stopped because the copy in Applications is recording.
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the Skyshot running from Applications to quit and waits a moment for it; a copy
+/// running from anywhere else is left alone. (Not in a test that installs somewhere else: the
+/// copy in Applications is left alone then.)
 fn quit_others() {
     if super::test_env("SKYSHOT_INSTALL_DIR").is_some() {
         return;
@@ -259,12 +268,15 @@ fn quit_others() {
     unsafe {
         let id = NSString::from_str("com.zoranmod.skyshot");
         let me = std::process::id() as i32;
+        let installed = installed_copy();
         let others = || -> Vec<Retained<AnyObject>> {
             let list: Retained<NSArray<AnyObject>> = msg_send![class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: &*id];
             list.iter()
                 .filter(|a| {
                     let pid: i32 = msg_send![&**a, processIdentifier];
-                    pid != me
+                    let url: Option<Retained<AnyObject>> = msg_send![&**a, bundleURL];
+                    let path: Option<Retained<NSString>> = url.and_then(|u| msg_send![&*u, path]);
+                    pid != me && path.map(|p| same(Path::new(&p.to_string()), &installed)).unwrap_or(false)
                 })
                 .collect()
         };
@@ -295,6 +307,9 @@ pub fn finished(ok: bool) {
         }
     });
     super::log(&format!("setup: installed: {ok}"));
+    if BUSY.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        crate::notify("Skyshot is recording", "Stop the recording, then install again.");
+    }
 }
 
 /// The timer of the travelling bar.
