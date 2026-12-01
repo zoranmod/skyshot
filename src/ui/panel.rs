@@ -134,14 +134,25 @@ pub fn fit_end(t: &str, max: f32, font: Font, s: f32) -> String {
     if text::measure(t, font, s).0 as f32 / s <= max {
         return t.to_string();
     }
-    let chars: Vec<char> = t.chars().collect();
-    for end in (1..chars.len()).rev() {
-        let cut: String = chars[..end].iter().collect::<String>().trim_end().to_string() + "…";
-        if text::measure(&cut, font, s).0 as f32 / s <= max {
-            return cut;
+    // (nothing longer than this fits any row; and the longest start that fits is found by
+    // halving, not by trying every length: a copied page of text took half a second)
+    let chars: Vec<char> = t.chars().take(400).collect();
+    let cut = |end: usize| chars[..end].iter().collect::<String>().trim_end().to_string() + "…";
+    let fits = |end: usize| text::measure(&cut(end), font, s).0 as f32 / s <= max;
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    String::new()
+    if lo == 0 {
+        String::new()
+    } else {
+        cut(lo)
+    }
 }
 
 /// The end of the path that fits in `max` design units, with an ellipsis in front.

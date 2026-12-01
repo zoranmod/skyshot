@@ -308,6 +308,73 @@ fn two_spotlights_each_stay_lit() {
 }
 
 #[test]
+fn where_two_spotlights_overlap_the_place_is_lit() {
+    // (it was dark there: the second one undid the first)
+    let dimmed = changed(&canvas(), &spots(&[Mark::Spot { l: 50.0, t: 40.0, r: 220.0, b: 200.0 }, Mark::Spot { l: 140.0, t: 80.0, r: 300.0, b: 180.0 }], 1.0));
+    for p in [(100, 100), (260, 130), (180, 130), (150, 90), (215, 175)] {
+        assert!(!dimmed.contains(&p), "{p:?} is dark");
+    }
+    assert!(dimmed.contains(&(30, 30)) && dimmed.contains(&(260, 60)) && dimmed.contains(&(350, 250)));
+}
+
+#[test]
+fn a_spotlight_partly_off_the_picture_dims_without_a_crash() {
+    for s in [(-50.0, -50.0, 60.0, 60.0), (350.0, 250.0, 900.0, 900.0), (-500.0, 100.0, 5000.0, 120.0), (100.0, 100.0, 100.0, 100.0)] {
+        spots(&[Mark::Spot { l: s.0, t: s.1, r: s.2, b: s.3 }], 1.0);
+    }
+}
+
+#[test]
+fn a_blur_one_pixel_wide_or_high_still_changes_what_is_under_it() {
+    for m in [
+        Mark::Blur { l: 200.0, t: 60.0, r: 201.0, b: 240.0, k: 1.0 },
+        Mark::Blur { l: 60.0, t: 150.0, r: 340.0, b: 151.0, k: 1.0 },
+        Mark::Pixel { l: 200.0, t: 60.0, r: 201.0, b: 240.0, k: 1.0 },
+        Mark::Pixel { l: 60.0, t: 150.0, r: 340.0, b: 151.0, k: 1.0 },
+    ] {
+        let px = changed(&canvas(), &drawn(&m));
+        assert!(px.len() > 100, "only {} pixels of a one-pixel strip changed", px.len());
+    }
+}
+
+#[test]
+fn a_blur_reads_and_changes_only_what_lies_inside_its_clip() {
+    // (the selection, in the overlay: then it gives the pixels of the picture cut out)
+    for m in [Mark::Blur { l: 100.0, t: 80.0, r: 300.0, b: 220.0, k: 2.0 }, Mark::Pixel { l: 100.0, t: 80.0, r: 300.0, b: 220.0, k: 2.0 }, Mark::Lens { l: 150.0, t: 100.0, r: 250.0, b: 200.0, sx: 152.0, sy: 150.0 }] {
+        let clip = (150, 100, 400, 300);
+        let whole_picture = after(|pm| draw_mark_in(pm, &m, 0.0, 0.0, 1.0, Some(clip)));
+        if !matches!(m, Mark::Lens { .. }) {
+            assert!(changed(&canvas(), &whole_picture).iter().all(|(x, y)| *x >= 150 && *y >= 100), "it changed pixels outside its clip");
+        }
+        // The same mark drawn into the part cut out at the clip's corner: the same pixels.
+        let mut part = vec![0u8; (250 * 200 * 4) as usize];
+        let full = canvas();
+        for y in 0..200 {
+            let (a, b) = ((((y + 100) * W + 150) * 4) as usize, (y * 250 * 4) as usize);
+            part[b..b + 1000].copy_from_slice(&full[a..a + 1000]);
+        }
+        {
+            let mut pm = PixmapMut::from_bytes(&mut part, 250, 200).unwrap();
+            draw_mark(&mut pm, &m, 150.0, 100.0);
+        }
+        let mut off = 0;
+        for y in 0..200 {
+            for x in 0..250 {
+                let (a, b) = ((((y + 100) * W + 150 + x) * 4) as usize, ((y * 250 + x) * 4) as usize);
+                // (a lens has a smooth ring, which may differ by a shade from one place to
+                // another; what a blur and pixels give is the same to the last bit)
+                let shade = if matches!(m, Mark::Lens { .. }) { 12 } else { 0 };
+                if (0..3).any(|k| (whole_picture[a + k] as i32 - part[b + k] as i32).abs() > shade) {
+                    off += 1;
+                }
+            }
+        }
+        // (a few pixels of a lens's ring may fall the other way)
+        assert!(off <= if matches!(m, Mark::Lens { .. }) { 24 } else { 0 }, "{off} pixels differ between the screen and the cut-out");
+    }
+}
+
+#[test]
 fn a_spotlight_that_has_not_come_yet_dims_nothing() {
     assert!(changed(&canvas(), &spots(&[Mark::Spot { l: 120.0, t: 90.0, r: 280.0, b: 210.0 }], 0.0)).is_empty());
 }

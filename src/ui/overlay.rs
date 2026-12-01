@@ -133,7 +133,7 @@ impl Tool {
             (Tool::Pen, 1) => (Icon::Marker, "Highlighter"),
             (Tool::Pen, _) => (Icon::Pen, "Pen"),
             (Tool::Text, 1) => (Icon::Callout, "Callout (click, then type)"),
-            (Tool::Text, 2) => (Icon::Label, "Text on a plate (click, then type)"),
+            (Tool::Text, 2) => (Icon::Label, "Text label (click, then type)"),
             (Tool::Text, _) => (Icon::Text, "Text (click, then type)"),
             (Tool::Step, _) => (Icon::Step, "Numbered step (click to place 1, 2, 3...)"),
             (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area"),
@@ -193,7 +193,7 @@ impl Btn {
             Btn::Copy => "Copy (Ctrl+C)",
             Btn::Save => "Save (Ctrl+S)",
             Btn::Pdf => "Save as PDF (Ctrl+P)",
-            Btn::Ocr => "Copy the text in it (Ctrl+T)",
+            Btn::Ocr => "Select text to copy (Ctrl+T)",
             Btn::Pin => "Pin it above the windows (Ctrl+F)",
             Btn::Record => "Record video (Ctrl+R)",
             Btn::Gif => "Record a GIF (Ctrl+G)",
@@ -652,7 +652,8 @@ impl Overlay {
         // press let the release fall through to whatever lay underneath: over the
         // tray icon that opened the overlay again.
         // (a click anywhere else takes the warning about the marks back)
-        if self.warned.is_some() && self.bar_hit(x, y).0 != self.warned {
+        // (not while the menu is open: asked for there a second time, it goes on)
+        if self.warned.is_some() && self.menu.is_none() && self.bar_hit(x, y).0 != self.warned {
             self.warned = None;
         }
         // With words read: inside the selection the mouse picks words; anywhere else the
@@ -1178,7 +1179,7 @@ impl Overlay {
             let old = self.editing.take();
             let bubble = match &old {
                 Some((_, Mark::Callout { dx, dy, .. })) => (*dx, *dy),
-                _ => (0.0, 0.0),
+                _ => self.callout_offset(x as f32, y as f32, &s),
             };
             // (a new text is one change; an edit was remembered when the text was opened)
             let fresh_text = old.is_none();
@@ -1333,6 +1334,40 @@ impl Overlay {
         self.dying = (self.animate && !crate::ui::anim::reduced()).then(|| (m, std::time::Instant::now()));
     }
 
+    /// A mark was selected: the colour and the size in use become its own, so that the
+    /// slider starts from where the mark is (a strong blur, selected while the size stood at
+    /// 1, became a weak one at the first step of the wheel).
+    fn adopt(&mut self, idx: usize) {
+        if let Some(m) = self.marks.get(idx) {
+            if let Some(c) = m.color() {
+                self.color = c;
+            }
+            if let Some(v) = m.size(self.scale) {
+                self.width = v.round().clamp(1.0, SIZE_MAX);
+            }
+        }
+    }
+
+    /// Where a new callout's bubble goes when its own place (above the tip, to the right)
+    /// would leave the selection: to the left of the tip, below it, or pushed back inside.
+    fn callout_offset(&self, x: f32, y: f32, text: &str) -> (f32, f32) {
+        let Some(s) = self.sel else { return (0.0, 0.0) };
+        let px = self.text_px();
+        let (l, t, w, h, _) = callout_box(x, y, text, px);
+        let (sl, st, sr, sb) = (s.l as f32, s.t as f32, s.r as f32, s.b as f32);
+        let mut nl = l;
+        if l + w > sr {
+            nl = x - px * 0.5 - w;
+        }
+        nl = nl.min(sr - w).max(sl);
+        let mut nt = t;
+        if t < st {
+            nt = y + px * 0.9;
+        }
+        nt = nt.min(sb - h).max(st);
+        ((nl - l).round(), (nt - t).round())
+    }
+
     /// Remembers the marks as they are, before something changes them (see `history`).
     fn checkpoint(&mut self) {
         if self.history.last() != Some(&self.marks) {
@@ -1450,7 +1485,7 @@ impl Overlay {
                 let s = self.sel.unwrap_or(self.bounds());
                 let (sl, st, sr_, sb) = (s.l as f32, s.t as f32, s.r as f32, s.b as f32);
                 let fits = |cx: f32, cy: f32| cx - rad >= sl && cx + rad <= sr_ && cy - rad >= st && cy + rad <= sb;
-                let k = d * 0.7071;
+                let k = d * std::f32::consts::FRAC_1_SQRT_2;
                 let (cx, cy) = [(d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d), (k, k), (-k, k), (k, -k), (-k, -k)]
                     .into_iter()
                     .map(|(ax, ay)| (sx + ax, sy + ay))
@@ -1528,6 +1563,10 @@ impl Overlay {
     }
 
     pub fn menu_pick(&mut self, m: Mi) -> Action {
+        // (with words read, Copy copies the words picked, as the toolbar's Copy and Enter do)
+        if m == Mi::Copy && self.words.is_some() {
+            return if self.take_picked() { Action::TextPicked } else { Action::None };
+        }
         self.drop_words();
         match m {
             Mi::Copy => return Action::Copy,
@@ -1700,6 +1739,7 @@ impl Overlay {
                         }
                         self.checkpoint();
                         self.selected = Some(idx);
+                        self.adopt(idx);
                         self.drag_orig = Some(self.marks[idx].clone());
                         self.drag = Drag::Mark { idx, mx: x, my: y };
                         return Action::None;
@@ -1806,9 +1846,21 @@ impl Overlay {
                         let (dx, dy) = (a.x2 - a.x1, a.y2 - a.y1);
                         let step = std::f32::consts::FRAC_PI_4;
                         let ang = (dy.atan2(dx) / step).round() * step;
-                        let len = dx.hypot(dy);
-                        a.x2 = (a.x1 + len * ang.cos()).clamp(s.l as f32, s.r as f32);
-                        a.y2 = (a.y1 + len * ang.sin()).clamp(s.t as f32, s.b as f32);
+                        // (as far that way as the selection lets it: cut at the edge, each of
+                        // its ends for itself, it left the angle)
+                        let (ux, uy) = (ang.cos(), ang.sin());
+                        let room = |u: f32, from: f32, lo: f32, hi: f32| {
+                            if u > 0.001 {
+                                (hi - from) / u
+                            } else if u < -0.001 {
+                                (lo - from) / u
+                            } else {
+                                f32::MAX
+                            }
+                        };
+                        let len = dx.hypot(dy).min(room(ux, a.x1, s.l as f32, s.r as f32)).min(room(uy, a.y1, s.t as f32, s.b as f32)).max(0.0);
+                        a.x2 = a.x1 + len * ux;
+                        a.y2 = a.y1 + len * uy;
                     }
                 }
             }
@@ -1911,12 +1963,17 @@ impl Overlay {
             Drag::New { .. } | Drag::Resize { .. } => {
                 if let Some(s) = self.sel {
                     if s.w() < 3 || s.h() < 3 {
-                        // A plain click: take the window under the mouse, if there is one.
-                        let clicked = matches!(self.drag, Drag::New { .. });
-                        self.sel = if clicked { self.win_at(self.mouse.0, self.mouse.1) } else { None };
-                        self.marks.clear();
-                        self.history.clear();
-                        self.selected = None;
+                        if let Drag::Resize { orig, .. } = self.drag {
+                            // (resized to nothing: the frame is as it was, with everything
+                            // drawn on it. It used to go, and the marks with it, for good.)
+                            self.sel = Some(orig);
+                        } else {
+                            // A plain click: take the window under the mouse, if there is one.
+                            self.sel = self.win_at(self.mouse.0, self.mouse.1);
+                            self.marks.clear();
+                            self.history.clear();
+                            self.selected = None;
+                        }
                     }
                 }
             }
@@ -1980,6 +2037,8 @@ impl Overlay {
             Btn::Tool(t) => {
                 self.tool = if self.tool == t { Tool::None } else { t };
                 self.palette = false;
+                // (the size chosen for the pen must not change the blur drawn before it)
+                self.selected = None;
             }
             // A variant: the tool draws it from now on (and at the next capture). What is
             // already drawn stays as it is, also the mark that is selected.
@@ -2210,9 +2269,12 @@ impl Overlay {
         let hx = ((sel.l + sel.r) / 2 - long / 2).min(m.r - long - edge).max(m.l + edge);
         let vy = ((sel.t + sel.b) / 2 - long / 2).min(m.b - long - edge).max(m.t + edge);
         let fits_upright = long + 2 * edge <= m.b - m.t;
+        // (lying down it must fit across the screen: on a narrow screen at 200 % its last
+        // buttons were off the screen)
+        let fits_lying = long + 2 * edge <= m.r - m.l;
         match side {
-            Side::Below => (sel.b + gap + thick <= m.b - edge).then_some((hx, sel.b + gap, false)),
-            Side::Above => (sel.t - gap - thick >= m.t + edge).then_some((hx, sel.t - gap - thick, false)),
+            Side::Below => (fits_lying && sel.b + gap + thick <= m.b - edge).then_some((hx, sel.b + gap, false)),
+            Side::Above => (fits_lying && sel.t - gap - thick >= m.t + edge).then_some((hx, sel.t - gap - thick, false)),
             Side::Right => (fits_upright && sel.r + gap + thick <= m.r - edge).then_some((sel.r + gap, vy, true)),
             Side::Left => (fits_upright && sel.l - gap - thick >= m.l + edge).then_some((sel.l - gap - thick, vy, true)),
         }
@@ -2313,6 +2375,13 @@ impl Overlay {
         // (kept on its screen: a narrow selection at the right edge pushed it off)
         let m = self.monitor_of(s);
         let x = s.l.min(m.r - pw).max(m.l);
+        // (and clear of a toolbar that stands above the selection: just inside, then)
+        if let Some(bar) = self.layout_target() {
+            let b = bar.rect;
+            if !(x + pw <= b.l || b.r <= x || y + ph <= b.t || b.b <= y) {
+                y = s.t + self.px(9.0);
+            }
+        }
         (R { l: x, t: y, r: x + pw, b: y + ph }, txt)
     }
 
@@ -2535,6 +2604,28 @@ impl Overlay {
         self.prev_ext = self.extent();
     }
 
+    /// Puts the dimmed screen back in the part of `area` that lies outside the selection `s`.
+    fn dim_outside(&self, frame: &mut [u8], area: R, s: R) {
+        let (w, h) = (self.shot.w, self.shot.h);
+        let (l, r) = (area.l.clamp(0, w), area.r.clamp(0, w));
+        let mut dim = |y: i32, x0: i32, x1: i32| {
+            if x1 > x0 {
+                let (a, e) = (((y * w + x0) * 4) as usize, ((y * w + x1) * 4) as usize);
+                for (d, p) in frame[a..e].iter_mut().zip(&self.shot.px[a..e]) {
+                    *d = ((*p as u16 * 140) >> 8) as u8;
+                }
+            }
+        };
+        for y in area.t.clamp(0, h)..area.b.clamp(0, h) {
+            if y < s.t || y >= s.b {
+                dim(y, l, r);
+            } else {
+                dim(y, l, s.l.clamp(l, r));
+                dim(y, s.r.clamp(l, r), r);
+            }
+        }
+    }
+
     /// One button of the toolbar or of its row, `g` of its size (while the toolbar turns its
     /// items shrink away and pop back in).
     #[allow(clippy::too_many_arguments)]
@@ -2662,6 +2753,9 @@ impl Overlay {
         {
             let Some(mut pm) = PixmapMut::from_bytes(frame, w as u32, h as u32) else { return };
             let ease = crate::ui::anim::ease_out;
+            // What a blur, pixels and a lens may read and change: the selection, so that
+            // they give the pixels of the picture that is copied, also at its edge.
+            let within = self.sel.map(|s| (s.l, s.t, s.r, s.b));
             // The box being dragged out, as the mark it will be.
             let live = match (&self.cur_blur, &self.drag) {
                 (Some(_), Drag::Blur { ax, ay }) => {
@@ -2692,13 +2786,26 @@ impl Overlay {
                     Some((bi, t)) if bi == i => crate::ui::anim::spring(t),
                     _ => 1.0,
                 };
-                draw_mark_pop(&mut pm, m, 0.0, 0.0, pop);
+                draw_mark_in(&mut pm, m, 0.0, 0.0, pop, within);
             }
             // The mark that was just removed fades away.
             if let Some((m, since)) = &self.dying {
                 let t = since.elapsed().as_secs_f32() / FADE;
                 if t < 1.0 {
-                    ghost(&mut pm, around(m, 40.0 * sc), 1.0 - ease(t), |pm| draw_mark(pm, m, 0.0, 0.0));
+                    ghost(&mut pm, around(m, 40.0 * sc), 1.0 - ease(t), |pm| draw_mark_in(pm, m, 0.0, 0.0, 1.0, within));
+                }
+            }
+            // Marks show only inside the selection, as in the picture that is copied: where
+            // one reaches out of it (a long text, a mark left behind by a frame made
+            // smaller), the dimmed screen comes back over it.
+            if let Some(s) = self.sel {
+                if !self.marks.is_empty() || self.dying.is_some() {
+                    let mut area = clip;
+                    for m in self.marks.iter().chain(self.dying.as_ref().map(|d| &d.0)) {
+                        let r = around(m, 60.0 * sc);
+                        area = R { l: area.l.min(r.l), t: area.t.min(r.t), r: area.r.max(r.r), b: area.b.max(r.b) };
+                    }
+                    self.dim_outside(pm.data_mut(), area, s);
                 }
             }
             // The words read: a thin line under each (this can be picked); the picked ones on a
@@ -2770,9 +2877,9 @@ impl Overlay {
             // What is being drawn right now: thinner and a little see-through until it is let go.
             if let Some(m) = &live {
                 if m.styled() {
-                    ghost(&mut pm, around(m, 30.0 * sc), 0.8, |pm| draw_mark_pop(pm, m, 0.0, 0.0, 0.0));
+                    ghost(&mut pm, around(m, 30.0 * sc), 0.8, |pm| draw_mark_in(pm, m, 0.0, 0.0, 0.0, within));
                 } else {
-                    draw_mark_pop(&mut pm, m, 0.0, 0.0, 0.0);
+                    draw_mark_in(&mut pm, m, 0.0, 0.0, 0.0, within);
                     if !matches!(m, Mark::Lens { .. }) {
                         let (l, t, r, b) = m.bbox();
                         stroke_rrect(&mut pm, l, t, r - l, b - t, 0.01, 1.0, 0xffffff, 150);
@@ -2792,6 +2899,7 @@ impl Overlay {
                     // (a callout or a plate: as the mark it will be, with the caret in it)
                     let bubble = match &self.editing {
                         Some((_, Mark::Callout { dx, dy, .. })) => (*dx, *dy),
+                        _ if self.text_kind == 1 => self.callout_offset(*tx as f32, *ty as f32, s),
                         _ => (0.0, 0.0),
                     };
                     let m = self.text_mark(*tx as f32, *ty as f32, s.clone(), bubble);

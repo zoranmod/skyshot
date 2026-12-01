@@ -326,7 +326,7 @@ pub fn open(video: bool) {
         let wins = windows_on_screen(hwnd, &shot);
         let t_wins = t0.elapsed();
         let mons = monitors(&shot);
-        let mut ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, 20.0));
+        let mut ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
         if FROM_ICON.with(|f| f.replace(false)) {
             ov.opened_at = Some((at.x - ov.shot.x, at.y - ov.shot.y));
         }

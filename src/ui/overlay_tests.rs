@@ -718,13 +718,6 @@ fn a_drag_on_a_corner_resizes_both_ways() {
 }
 
 #[test]
-fn resized_to_nothing_the_selection_goes() {
-    let mut o = ov();
-    drag(&mut o, (SEL.r, 400), (SEL.l + 1, 400));
-    assert!(o.sel.is_none());
-}
-
-#[test]
 fn a_second_click_on_the_icons_spot_closes_the_overlay() {
     let mut o = overlay_at(1.0);
     o.opened_at = Some((1500, 980));
@@ -2240,4 +2233,356 @@ fn a_blur_half_a_pixel_off_hides_the_same_pixels_wherever_the_picture_is_cut() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- what a review found (1 Dec 2026)
+
+/// The overlay's picture and the copied one, pixel for pixel, in the columns `xs` and rows
+/// `ys` of the selection `s`.
+fn same_inside(o: &Overlay, s: R, xs: std::ops::Range<i32>, ys: std::ops::Range<i32>) -> usize {
+    let shown = frame(o);
+    let copied = output::crop(&o.shot, s.l, s.t, s.r, s.b, &o.marks).unwrap();
+    let mut off = 0;
+    for y in ys {
+        for x in xs.clone() {
+            let a = (((s.t + y) * SW + s.l + x) * 4) as usize;
+            let c = ((y * s.w() + x) * 4) as usize;
+            if shown[a..a + 3] != copied.px[c..c + 3] {
+                off += 1;
+            }
+        }
+    }
+    off
+}
+
+fn quiet(o: &mut Overlay) {
+    o.selected = None;
+    o.mouse = (-1, -1);
+}
+
+#[test]
+fn a_frame_resized_to_nothing_goes_back_to_what_it_was_with_its_marks() {
+    let mut o = ov();
+    take(&mut o, Tool::Step, 0);
+    click(&mut o, 400, 400);
+    click(&mut o, 600, 400);
+    press(&mut o, Btn::Tool(Tool::Step));
+    drag(&mut o, (SEL.r, 500), (SEL.l + 1, 500));
+    assert_eq!(o.sel, Some(SEL));
+    assert_eq!(o.marks.len(), 2);
+    drag(&mut o, (700, SEL.b), (700, SEL.t - 1));
+    assert_eq!(o.sel, Some(SEL));
+    assert_eq!(o.marks.len(), 2);
+}
+
+#[test]
+fn a_hidden_strip_one_pixel_wide_is_hidden_in_the_copied_picture_too() {
+    // (a frame made narrower over a blur left one column of it: the overlay showed it
+    // blurred, the copied picture had the screen as it was)
+    for var in 0..2 {
+        let s = R { l: 200, t: 150, r: 800, b: 500 };
+        let mut o = overlay_at(1.0);
+        select(&mut o, s);
+        o.tool = Tool::Hide;
+        o.vars[Tool::Hide.idx()] = var;
+        o.marks.push(o.box_mark(193.0, 240.0, 201.0, 320.0));
+        quiet(&mut o);
+        let copied = output::crop(&o.shot, s.l, s.t, s.r, s.b, &o.marks).unwrap();
+        let plain = output::crop(&o.shot, s.l, s.t, s.r, s.b, &[]).unwrap();
+        let alike = (95..165).filter(|y| copied.px[(y * s.w() * 4) as usize..(y * s.w() * 4 + 3) as usize] == plain.px[(y * s.w() * 4) as usize..(y * s.w() * 4 + 3) as usize]).count();
+        assert!(alike < 20, "the one column still shows the screen in the copied picture (variant {var})");
+        // (rows clear of the handle in the middle of the frame's left side)
+        assert_eq!(same_inside(&o, s, 0..40, 60..150), 0, "variant {var}");
+    }
+}
+
+#[test]
+fn a_blur_across_every_edge_of_the_selection_is_the_same_in_the_copied_picture() {
+    for var in 0..2 {
+        let s = R { l: 400, t: 300, r: 900, b: 700 };
+        let mut o = overlay_at(1.0);
+        select(&mut o, s);
+        o.tool = Tool::Hide;
+        o.vars[Tool::Hide.idx()] = var;
+        for (l, t, r, b) in [(340.0, 420.0, 470.0, 520.0), (830.0, 420.0, 960.0, 520.0), (560.0, 250.0, 700.0, 360.0), (560.0, 640.0, 700.0, 760.0), (350.0, 250.0, 450.0, 350.0)] {
+            o.marks.push(o.box_mark(l, t, r, b));
+        }
+        quiet(&mut o);
+        // (the whole selection but for the band where the toolbar's and the label's soft
+        // shadows fall, and the frame's handles)
+        // (and clear of the handles in the middle of each side)
+        assert_eq!(same_inside(&o, s, 0..80, 90..180), 0, "left (variant {var})");
+        assert_eq!(same_inside(&o, s, 420..500, 90..180), 0, "right (variant {var})");
+        assert_eq!(same_inside(&o, s, 120..235, 0..70), 0, "top (variant {var})");
+        assert_eq!(same_inside(&o, s, 120..235, 330..360), 0, "bottom (variant {var})");
+    }
+}
+
+#[test]
+fn a_lens_whose_detail_is_at_the_edge_shows_the_same_in_the_copied_picture() {
+    let s = R { l: 200, t: 150, r: 800, b: 500 };
+    for (sx, sy) in [(200.0, 280.0), (203.0, 152.0), (799.0, 400.0), (500.0, 499.0)] {
+        let mut o = overlay_at(1.0);
+        select(&mut o, s);
+        o.marks.push(Mark::Lens { l: 400.0, t: 240.0, r: 480.0, b: 320.0, sx, sy });
+        quiet(&mut o);
+        // (inside the lens, clear of its ring)
+        let off = same_inside(&o, s, 210..270, 100..160);
+        assert!(off <= 4, "{off} pixels of the lens differ for a detail at {sx}, {sy}");
+    }
+}
+
+#[test]
+fn a_mark_that_reaches_out_of_the_selection_shows_only_inside_it() {
+    let mut o = ov();
+    o.marks.push(Mark::Label { x: 1100.0, y: 300.0, text: "A long label that runs far out of the selection".into(), color: 0xff3b30, px: 30.0 });
+    o.marks.push(Mark::Shape { l: 1150.0, t: 500.0, r: 1400.0, b: 800.0, color: 0xff3b30, width: 5.0, kind: ShapeKind::Filled });
+    quiet(&mut o);
+    let f = frame(&o);
+    let at = |x: i32, y: i32| ((y * SW + x) * 4) as usize;
+    let dimmed = |i: usize| (0..3).all(|k| f[i + k] == ((o.shot.px[i + k] as u16 * 140) >> 8) as u8);
+    for (x, y) in [(1210, 310), (1300, 320), (1300, 600), (1180, 700), (1202, 560)] {
+        assert!(dimmed(at(x, y)), "the mark shows outside the selection at {x}, {y}");
+    }
+    assert!(!dimmed(at(1150, 310)) && !dimmed(at(1180, 560)));
+}
+
+#[test]
+fn undo_leaves_no_paint_behind_outside_a_frame_made_smaller() {
+    // (the window is painted in parts: what a mark had painted far outside the frame stayed
+    // on the screen after the mark was gone)
+    let mut o = ov();
+    let mut f = vec![0u8; (SW * SH * 4) as usize];
+    o.update_frame(&mut f);
+    take(&mut o, Tool::Shape, 2);
+    drag(&mut o, (895, 250), (950, 320));
+    o.update_frame(&mut f);
+    press(&mut o, Btn::Tool(Tool::Shape));
+    drag(&mut o, (SEL.r, 500), (450, 500));
+    o.update_frame(&mut f);
+    ctrl(&mut o, b'Z');
+    o.update_frame(&mut f);
+    assert!(o.marks.is_empty());
+    for (x, y) in [(920, 280), (900, 255), (945, 315)] {
+        let i = ((y * SW + x) * 4) as usize;
+        let want: Vec<u8> = o.shot.px[i..i + 3].iter().map(|p| ((*p as u16 * 140) >> 8) as u8).collect();
+        assert_eq!(f[i..i + 3], want[..], "the mark's paint is still on the screen at {x}, {y}");
+    }
+}
+
+#[test]
+fn a_selected_mark_gives_its_own_size_and_colour_to_the_controls() {
+    // (a strong blur, selected while the size stood at 1, became a weak one at the first
+    // step of the wheel)
+    let mut o = ov();
+    take(&mut o, Tool::Hide, 1);
+    for _ in 0..30 {
+        o.wheel(true);
+    }
+    drag(&mut o, (450, 300), (700, 450));
+    assert!(matches!(o.marks[0], Mark::Pixel { k, .. } if k == 6.0));
+    take(&mut o, Tool::Arrow, 0);
+    for _ in 0..40 {
+        o.wheel(false);
+    }
+    assert_eq!(o.width, 1.0);
+    take(&mut o, Tool::Hide, 1);
+    click(&mut o, 575, 375);
+    assert_eq!(o.selected, Some(0));
+    assert_eq!(o.width, 30.0);
+    o.wheel(false);
+    assert!(matches!(o.marks[0], Mark::Pixel { k, .. } if (k - 5.8).abs() < 0.001));
+}
+
+#[test]
+fn a_selected_arrow_gives_its_colour_to_the_next_one() {
+    let mut o = ov();
+    take(&mut o, Tool::Arrow, 0);
+    press(&mut o, Btn::Color(2));
+    drag(&mut o, (450, 300), (700, 450));
+    // (the arrow just drawn is selected: let go of it, or the next colour would be its own)
+    o.selected = None;
+    press(&mut o, Btn::Color(0));
+    drag(&mut o, (850, 500), (1050, 600));
+    let g = grip(&o, 0);
+    click(&mut o, g.0, g.1);
+    assert_eq!(o.color, COLORS[2]);
+    assert!(matches!(o.marks[1], Mark::Arrow(a) if a.color == COLORS[0]));
+}
+
+#[test]
+fn taking_a_tool_lets_go_of_the_selected_mark() {
+    // (the size then chosen for the pen changed the blur drawn before it)
+    let mut o = ov();
+    make(&mut o, Tool::Hide, 0);
+    assert_eq!(o.selected, Some(0));
+    press(&mut o, Btn::Tool(Tool::Pen));
+    assert!(o.selected.is_none());
+    for _ in 0..10 {
+        o.wheel(true);
+    }
+    assert!(matches!(o.marks[0], Mark::Blur { k, .. } if k == 1.0));
+}
+
+#[test]
+fn the_size_of_a_mark_is_the_setting_that_made_it() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for size in [1.0, 5.0, 12.0, 30.0] {
+            let mut marks = vec![
+                Mark::Arrow(Arrow::new(0.0, 0.0, 9.0, 9.0, 0, 1.0)),
+                Mark::Rect { l: 0.0, t: 0.0, r: 9.0, b: 9.0, color: 0, width: 1.0 },
+                Mark::Pen { pts: vec![(0.0, 0.0), (9.0, 9.0)], color: 0, width: 1.0, marker: true },
+                Mark::Text { x: 0.0, y: 0.0, text: "a".into(), color: 0, px: 1.0 },
+                Mark::Step { x: 0.0, y: 0.0, n: 1, color: 0, r: 1.0 },
+                Mark::Blur { l: 0.0, t: 0.0, r: 9.0, b: 9.0, k: 1.0 },
+                Mark::Pixel { l: 0.0, t: 0.0, r: 9.0, b: 9.0, k: 1.0 },
+            ];
+            for m in marks.iter_mut() {
+                m.set_size(size, scale);
+                let back = m.size(scale).unwrap();
+                assert!((back - size).abs() < 0.6, "size {size} at {scale} came back as {back}");
+            }
+        }
+    }
+    assert!(Mark::Spot { l: 0.0, t: 0.0, r: 9.0, b: 9.0 }.size(1.0).is_none());
+    assert!(Mark::Blur { l: 0.0, t: 0.0, r: 9.0, b: 9.0, k: 1.0 }.color().is_none());
+    assert_eq!(Mark::Step { x: 0.0, y: 0.0, n: 1, color: 0x123456, r: 9.0 }.color(), Some(0x123456));
+}
+
+#[test]
+fn the_menus_copy_copies_the_words_when_words_are_read() {
+    let mut o = ov();
+    o.set_words(words());
+    drag(&mut o, (SEL.l + 290, SEL.t + 70), (SEL.l + 330, SEL.t + 72));
+    o.rbutton_up(700, 400);
+    let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == Mi::Copy).unwrap().1;
+    assert!(click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2) == Action::TextPicked);
+    assert_eq!(o.picked, "these");
+}
+
+#[test]
+fn recording_asked_for_twice_from_the_menu_goes_on() {
+    for mi in [Mi::Record, Mi::Gif, Mi::Scroll] {
+        let mut o = ov();
+        make(&mut o, Tool::Step, 0);
+        let pick = |o: &mut Overlay| {
+            o.rbutton_up(700, 300);
+            let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == mi).unwrap().1;
+            click(o, (r.l + r.r) / 2, (r.t + r.b) / 2)
+        };
+        assert!(pick(&mut o) == Action::None);
+        assert!(o.warned.is_some());
+        assert!(pick(&mut o) != Action::None, "asked for a second time it must go on");
+    }
+}
+
+#[test]
+fn with_shift_an_arrow_keeps_its_angle_at_the_edge_of_the_selection() {
+    let s = R { l: 200, t: 150, r: 800, b: 500 };
+    for to in [(800, 455), (1500, 900), (760, 100), (100, 420)] {
+        let mut o = overlay_at(1.0);
+        select(&mut o, s);
+        take(&mut o, Tool::Arrow, 0);
+        o.shift = true;
+        drag(&mut o, (700, 300), to);
+        let Mark::Arrow(a) = o.marks[0] else { panic!() };
+        let (dx, dy) = ((a.x2 - a.x1).abs(), (a.y2 - a.y1).abs());
+        assert!(dx < 0.01 || dy < 0.01 || (dx - dy).abs() < 0.01, "the arrow to {to:?} left its angle: {dx} by {dy}");
+        assert!(a.x2 >= 199.99 && a.x2 <= 800.01 && a.y2 >= 149.99 && a.y2 <= 500.01);
+    }
+}
+
+#[test]
+fn on_a_narrow_screen_at_200_percent_the_whole_toolbar_is_on_the_screen() {
+    let screen = R { l: 0, t: 0, r: 1080, b: 1920 };
+    let shot = Shot { x: 0, y: 0, w: 1080, h: 1920, px: vec![90; 1080 * 1920 * 4] };
+    for sel in [R { l: 200, t: 400, r: 800, b: 900 }, R { l: 0, t: 0, r: 500, b: 400 }, R { l: 600, t: 1500, r: 1080, b: 1920 }] {
+        let mut o = Overlay::new(Shot { x: 0, y: 0, w: 1080, h: 1920, px: shot.px.clone() }, 2.0, false, None, Vec::new(), vec![screen], COLORS[0], 5.0);
+        select(&mut o, sel);
+        let bar = o.layout().unwrap();
+        assert!(inside(bar.rect, screen), "{:?}", bar.rect);
+        assert!(bar.items.iter().all(|(_, r)| inside(*r, screen)), "a button is off the screen");
+        press(&mut o, Btn::Tool(Tool::Shape));
+        assert!(inside(o.row_layout().unwrap().rect, screen));
+    }
+}
+
+#[test]
+fn the_size_label_keeps_clear_of_a_toolbar_above_the_selection() {
+    for scale in [1.0, 1.5, 2.0] {
+        for sel in [R { l: 0, t: 570, r: 720, b: 1000 }, R { l: 880, t: 570, r: 1600, b: 1000 }, R { l: 300, t: 600, r: 1100, b: 1000 }] {
+            let mut o = overlay_at(scale);
+            select(&mut o, sel);
+            let (bar, label) = (o.layout().unwrap().rect, o.label_rect(sel).0);
+            assert!(apart(bar, label), "the toolbar lies over the size label at {scale}");
+            assert!(inside(label, SCREEN));
+        }
+    }
+}
+
+#[test]
+fn a_new_callout_near_the_edge_keeps_its_bubble_in_the_selection() {
+    for at in [(SEL.r - 15, 400), (SEL.r - 15, SEL.t + 10), (500, SEL.t + 10), (SEL.l + 8, SEL.b - 8), (SEL.r - 8, SEL.b - 8)] {
+        for text in ["Check the date", "A longer sentence that needs room to be read in full"] {
+            let mut o = ov();
+            take(&mut o, Tool::Text, 1);
+            click(&mut o, at.0, at.1);
+            type_text(&mut o, text);
+            frame(&o);
+            o.key_down(Key::Enter, false, false);
+            let Mark::Callout { x, y, text, px, dx, dy, .. } = o.marks[0].clone() else { panic!() };
+            let (l, t, w, h, _) = callout_box(x, y, &text, px);
+            let (l, t) = (l + dx, t + dy);
+            assert!(l >= SEL.l as f32 && l + w <= SEL.r as f32 && t >= SEL.t as f32 && t + h <= SEL.b as f32, "the bubble of a callout at {at:?} is out of the selection: {l} {t} {w} {h}");
+            assert_eq!((x, y), (at.0 as f32, at.1 as f32));
+        }
+    }
+}
+
+#[test]
+fn a_callout_in_the_middle_keeps_its_own_place() {
+    let mut o = ov();
+    make(&mut o, Tool::Text, 1);
+    assert!(matches!(o.marks[0], Mark::Callout { dx, dy, .. } if (dx, dy) == (0.0, 0.0)));
+}
+
+#[test]
+fn a_long_line_is_cut_to_fit_quickly_and_ends_with_an_ellipsis() {
+    use crate::text::Font;
+    let long = "A sample shipment is ready for the warehouse. ".repeat(100);
+    let started = std::time::Instant::now();
+    let cut = crate::ui::panel::fit_end(&long, 160.0, Font::Small, 1.0);
+    assert!(started.elapsed().as_millis() < 250, "fitting a long line took {} ms", started.elapsed().as_millis());
+    assert!(cut.ends_with('…') && cut.starts_with("A sample"));
+    assert!(crate::text::measure(&cut, Font::Small, 1.0).0 <= 160);
+    // (and no shorter than it has to be)
+    let more: String = long.chars().take(cut.chars().count() + 2).collect::<String>() + "…";
+    assert!(crate::text::measure(&more, Font::Small, 1.0).0 > 160);
+    assert_eq!(crate::ui::panel::fit_end("short", 160.0, Font::Small, 1.0), "short");
+    assert_eq!(crate::ui::panel::fit_end("", 160.0, Font::Small, 1.0), "");
+    assert_eq!(crate::ui::panel::fit_end(&long, 0.0, Font::Small, 1.0), "");
+}
+
+#[test]
+fn a_path_is_cut_at_its_start_to_fit() {
+    let path = "C:\\Folder\\Another folder\\And one more\\Pictures\\Screenshots";
+    let cut = crate::ui::panel::fit(path, 120.0, 1.0);
+    assert!(cut.starts_with('…') && cut.ends_with("Screenshots"));
+    assert!(crate::text::measure(&cut, crate::text::Font::Small, 1.0).0 <= 120);
+    assert_eq!(crate::ui::panel::fit("C:\\A", 500.0, 1.0), "C:\\A");
+}
+
+#[test]
+fn a_large_blur_is_drawn_fast_enough_to_drag_over_it() {
+    let mut o = overlay_at(1.0);
+    select(&mut o, R { l: 100, t: 100, r: 1500, b: 900 });
+    o.marks.push(Mark::Blur { l: 160.0, t: 140.0, r: 1440.0, b: 860.0, k: 1.0 });
+    quiet(&mut o);
+    frame(&o);
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        frame(&o);
+    }
+    let each = started.elapsed().as_millis() / 5;
+    assert!(each < 120, "a frame with a large blur took {each} ms");
 }

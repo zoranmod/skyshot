@@ -17,11 +17,28 @@ const SH: i32 = 256;
 
 struct Tr {
     dc: HDC,
+    /// The picture the glyphs are drawn into (`bits` are its pixels).
+    dib: HBITMAP,
     bits: *mut u8,
     fonts: [HFONT; 4],
     scale: f32,
     /// Fonts for text typed onto a screenshot, by height in pixels.
     sized: HashMap<i32, HFONT>,
+}
+
+/// A thread that ends gives back what it took from Windows: the fonts, the picture and its
+/// drawing context (4 MB and a dozen handles; a program that draws text on many short-lived
+/// threads ran out of both).
+impl Drop for Tr {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteDC(self.dc);
+            DeleteObject(self.dib);
+            for f in self.fonts.iter().chain(self.sized.values()) {
+                DeleteObject(*f);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -53,7 +70,7 @@ fn make(scale: f32) -> Option<Tr> {
         SetTextColor(dc, 0x00FF_FFFF);
         let mk = |px: f32, weight: i32| make_font((px * scale).round() as i32, weight);
         let fonts = [mk(13.0, 400), mk(13.0, 600), mk(11.5, 400), mk(15.0, 600)];
-        Some(Tr { dc, bits: bits as *mut u8, fonts, scale, sized: HashMap::new() })
+        Some(Tr { dc, dib, bits: bits as *mut u8, fonts, scale, sized: HashMap::new() })
     }
 }
 

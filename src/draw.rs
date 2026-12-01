@@ -496,6 +496,31 @@ impl Mark {
         }
     }
 
+    /// Its colour, when it has one.
+    pub fn color(&self) -> Option<u32> {
+        match self {
+            Mark::Arrow(a) => Some(a.color),
+            Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Label { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => Some(*color),
+            Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => None,
+        }
+    }
+
+    /// The size setting (1 to 30) that gives it the thickness, height or strength it has,
+    /// when it has one (what `set_size` would be given to make it as it is).
+    pub fn size(&self, scale: f32) -> Option<f32> {
+        if !self.sized() {
+            return None;
+        }
+        Some(match self {
+            Mark::Arrow(a) => a.width / scale,
+            Mark::Rect { width, .. } | Mark::Shape { width, .. } | Mark::Pen { width, .. } => width / scale,
+            Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => (px / scale - 10.0) / 2.4,
+            Mark::Step { r, .. } => (r / scale - 9.0) / 0.9,
+            Mark::Blur { k, .. } | Mark::Pixel { k, .. } => k * 5.0 / scale,
+            Mark::Spot { .. } | Mark::Lens { .. } => return None,
+        })
+    }
+
     /// Whether the colour means anything for this mark.
     pub fn styled(&self) -> bool {
         !matches!(self, Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. })
@@ -541,48 +566,80 @@ fn whole(v: f32) -> i32 {
     (v + 0.5).floor() as i32
 }
 
-/// Blurs what is in the box, `radius` pixels wide (three passes of a plain average, which
-/// together come close to a soft blur).
-fn blur_box(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, radius: f32) {
-    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
-    let (l, t, r, b) = (whole(l).clamp(0, pw), whole(t).clamp(0, ph), whole(r).clamp(0, pw), whole(b).clamp(0, ph));
+/// One pass of a plain average, `rad` to each side, along lines of `len` values that lie
+/// `step` apart in the buffers; there are `lines` of them, `line` apart.
+fn average(src: &[u8], dst: &mut [u8], len: i32, lines: i32, step: i32, line: i32, rad: i32) {
+    let n = (2 * rad + 1) as u32;
+    for j in 0..lines {
+        for ch in 0..3 {
+            let at = |i: i32| src[(j * line + i.clamp(0, len - 1) * step + ch) as usize] as u32;
+            let mut sum: u32 = (-rad..=rad).map(at).sum();
+            for i in 0..len {
+                dst[(j * line + i * step + ch) as usize] = (sum / n) as u8;
+                sum = sum + at(i + rad + 1) - at(i - rad);
+            }
+        }
+    }
+}
+
+/// Blurs what is in the box, `radius` pixels wide, reading and changing only what lies inside
+/// `clip` (left, top, right, bottom). The box is made smaller first (a strong blur has no
+/// detail to lose), blurred by three passes of a plain average, which together come close
+/// to a soft blur, and laid back smoothly: many times less work than at full size.
+fn blur_box(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, radius: f32, clip: (i32, i32, i32, i32)) {
+    let pw = pm.width() as i32;
+    let (l, t, r, b) = (whole(l).clamp(clip.0, clip.2), whole(t).clamp(clip.1, clip.3), whole(r).clamp(clip.0, clip.2), whole(b).clamp(clip.1, clip.3));
     let (w, h) = (r - l, b - t);
-    if w < 2 || h < 2 {
+    if w < 1 || h < 1 {
         return;
     }
-    let rad = (radius.round() as i32).clamp(1, 80);
-    let n = (2 * rad + 1) as u32;
+    let d = ((radius / 2.5) as i32).clamp(1, 8);
+    let (sw, sh) = ((w + d - 1) / d, (h + d - 1) / d);
+    let rad = ((radius / d as f32).round() as i32).clamp(1, 80);
     let data = pm.data_mut();
-    let mut a = vec![0u8; (w * h * 3) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let (i, o) = ((((t + y) * pw + l + x) * 4) as usize, ((y * w + x) * 3) as usize);
-            a[o..o + 3].copy_from_slice(&data[i..i + 3]);
+    // The small picture: each of its pixels the average of a square of the box.
+    let mut a = vec![0u8; (sw * sh * 3) as usize];
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let (x1, y1) = (((sx + 1) * d).min(w), ((sy + 1) * d).min(h));
+            let mut sum = [0u32; 3];
+            for y in sy * d..y1 {
+                for x in sx * d..x1 {
+                    let i = (((t + y) * pw + l + x) * 4) as usize;
+                    sum[0] += data[i] as u32;
+                    sum[1] += data[i + 1] as u32;
+                    sum[2] += data[i + 2] as u32;
+                }
+            }
+            let n = ((y1 - sy * d) * (x1 - sx * d)) as u32;
+            let o = ((sy * sw + sx) * 3) as usize;
+            a[o] = (sum[0] / n) as u8;
+            a[o + 1] = (sum[1] / n) as u8;
+            a[o + 2] = (sum[2] / n) as u8;
         }
     }
     let mut c = vec![0u8; a.len()];
     for _ in 0..3 {
         // (along the rows from a to c, then along the columns from c back to a)
-        for (src, dst, len, lines, step, line) in [(&a as *const Vec<u8>, &mut c as *mut Vec<u8>, w, h, 3, w * 3), (&c as *const Vec<u8>, &mut a as *mut Vec<u8>, h, w, w * 3, 3)] {
-            // SAFETY: the two buffers are different vectors of the same length; each pass
-            // reads only from one and writes only to the other.
-            let (src, dst) = unsafe { (&*src, &mut *dst) };
-            for j in 0..lines {
-                for ch in 0..3 {
-                    let at = |i: i32| src[(j * line + i.clamp(0, len - 1) * step + ch) as usize] as u32;
-                    let mut sum: u32 = (-rad..=rad).map(at).sum();
-                    for i in 0..len {
-                        dst[(j * line + i * step + ch) as usize] = (sum / n) as u8;
-                        sum = sum + at(i + rad + 1) - at(i - rad);
-                    }
-                }
-            }
-        }
+        average(&a, &mut c, sw, sh, 3, sw * 3, rad);
+        average(&c, &mut a, sh, sw, sw * 3, 3, rad);
     }
+    // Back at full size, each pixel between the four small ones around it.
     for y in 0..h {
+        let fy = ((y as f32 + 0.5) / d as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let (y0, ty) = (fy.floor() as i32, fy.fract());
+        let y1 = (y0 + 1).min(sh - 1);
         for x in 0..w {
-            let (i, o) = ((((t + y) * pw + l + x) * 4) as usize, ((y * w + x) * 3) as usize);
-            data[i..i + 3].copy_from_slice(&a[o..o + 3]);
+            let fx = ((x as f32 + 0.5) / d as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let (x0, tx) = (fx.floor() as i32, fx.fract());
+            let x1 = (x0 + 1).min(sw - 1);
+            let i = (((t + y) * pw + l + x) * 4) as usize;
+            for ch in 0..3 {
+                let at = |xx: i32, yy: i32| a[((yy * sw + xx) * 3) as usize + ch] as f32;
+                let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+                let bot = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+                data[i + ch] = (top * (1.0 - ty) + bot * ty).round() as u8;
+            }
         }
     }
 }
@@ -598,35 +655,53 @@ pub fn on_color(color: u32) -> u32 {
 }
 
 /// Dims the area (l, t, r, b) of the picture except inside the spotlights among the marks;
-/// `k` (0 to 1) is how far the dimming has come. Before the other marks are drawn.
+/// `k` (0 to 1) is how far the dimming has come. Before the other marks are drawn. Where two
+/// spotlights overlap, the place is lit as in each of them.
 pub fn draw_spots(pm: &mut PixmapMut, marks: &[Mark], area: (f32, f32, f32, f32), ox: f32, oy: f32, k: f32) {
-    let mut pb = PathBuilder::new();
-    let mut any = false;
-    for m in marks {
-        if let Mark::Spot { .. } = m {
+    let holes: Vec<(i32, i32, i32, i32)> = marks
+        .iter()
+        .filter(|m| matches!(m, Mark::Spot { .. }))
+        .map(|m| {
             let (l, t, r, b) = m.bbox();
-            if let Some(p) = rrect(l - ox, t - oy, r - l, b - t, ((r - l).min(b - t) * 0.08).clamp(2.0, 10.0)) {
-                pb.push_path(&p);
-                any = true;
-            }
-        }
-    }
-    if !any {
+            (whole(l - ox), whole(t - oy), whole(r - ox), whole(b - oy))
+        })
+        .collect();
+    let a = (150.0 * k.clamp(0.0, 1.0)) as u32;
+    if holes.is_empty() || a == 0 {
         return;
     }
-    if let Some(r) = Rect::from_ltrb(area.0, area.1, area.2, area.3) {
-        pb.push_rect(r);
-    }
-    if let Some(p) = pb.finish() {
-        pm.fill_path(&p, &paint(0x05070b, (150.0 * k.clamp(0.0, 1.0)) as u8), FillRule::EvenOdd, Transform::identity(), None);
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let (al, at, ar, ab) = (whole(area.0).clamp(0, pw), whole(area.1).clamp(0, ph), whole(area.2).clamp(0, pw), whole(area.3).clamp(0, ph));
+    // (towards a dark blue-black, as much as `a` of 255)
+    let dark = [0x0bu32, 0x07, 0x05];
+    let data = pm.data_mut();
+    let mut dim = |y: i32, x0: i32, x1: i32| {
+        for x in x0..x1 {
+            let i = ((y * pw + x) * 4) as usize;
+            for ch in 0..3 {
+                data[i + ch] = ((data[i + ch] as u32 * (255 - a) + dark[ch] * a) / 255) as u8;
+            }
+        }
+    };
+    for y in at..ab {
+        // The lit stretches of this row, from the left; what lies between them is dimmed.
+        let mut lit: Vec<(i32, i32)> = holes.iter().filter(|h| y >= h.1 && y < h.3).map(|h| (h.0.clamp(al, ar), h.2.clamp(al, ar))).collect();
+        lit.sort();
+        let mut x = al;
+        for (l, r) in lit {
+            dim(y, x, l);
+            x = x.max(r);
+        }
+        dim(y, x, ar);
     }
 }
 
-/// Turns the box into squares of `cell` pixels, each the average of what was in it.
-fn pixelate(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, cell: f32) {
-    let (w, h) = (pm.width() as i32, pm.height() as i32);
-    let (l, t, r, b) = (whole(l).clamp(0, w), whole(t).clamp(0, h), whole(r).clamp(0, w), whole(b).clamp(0, h));
-    if r - l < 2 || b - t < 2 {
+/// Turns the box into squares of `cell` pixels, each the average of what was in it, reading
+/// and changing only what lies inside `clip`.
+fn pixelate(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, cell: f32, clip: (i32, i32, i32, i32)) {
+    let w = pm.width() as i32;
+    let (l, t, r, b) = (whole(l).clamp(clip.0, clip.2), whole(t).clamp(clip.1, clip.3), whole(r).clamp(clip.0, clip.2), whole(b).clamp(clip.1, clip.3));
+    if r - l < 1 || b - t < 1 {
         return;
     }
     let cell = (cell.round() as i32).clamp(3, 80);
@@ -662,7 +737,7 @@ fn pixelate(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, cell: f32) {
 
 /// A round lens around (cx, cy) that shows the place around (sx, sy), `LENS_ZOOM` times
 /// larger; when that place lies outside the lens, a ring marks it and a line ties the two.
-fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, pop: f32) {
+fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, pop: f32, clip: (i32, i32, i32, i32)) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let sr = rad / LENS_ZOOM;
     let ring = (rad * 0.05).clamp(2.0, 4.0);
@@ -675,7 +750,8 @@ fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, p
         let data = pm.data_mut();
         for j in 0..n {
             for i in 0..n {
-                let (x, y) = ((x0 + i).clamp(0, w - 1), (y0 + j).clamp(0, h - 1));
+                // (beyond `clip` there is nothing to show: its edge repeats)
+                let (x, y) = ((x0 + i).clamp(clip.0, (clip.2 - 1).max(clip.0)), (y0 + j).clamp(clip.1, (clip.3 - 1).max(clip.1)));
                 let (a, b) = (((y * w + x) * 4) as usize, ((j * n + i) * 4) as usize);
                 src[b..b + 4].copy_from_slice(&data[a..a + 4]);
             }
@@ -729,17 +805,29 @@ pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
 /// Draws a mark as it is `pop` of the way to its full form: 0 while it is still being
 /// dragged out (thinner, its head small), 1 once it has settled, a little over in between.
 pub fn draw_mark_pop(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32) {
+    draw_mark_in(pm, m, ox, oy, pop, None)
+}
+
+/// As `draw_mark_pop`, with the part of the picture that a blur, pixels and a lens may read
+/// and change (left, top, right, bottom): the selection, when the picture is the whole
+/// screen. Then they give the same pixels as in the picture cut out of it, also at its edge.
+pub fn draw_mark_in(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32, clip: Option<(i32, i32, i32, i32)>) {
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let clip = clip.map(|c| (c.0.clamp(0, pw), c.1.clamp(0, ph), c.2.clamp(0, pw), c.3.clamp(0, ph))).unwrap_or((0, 0, pw, ph));
+    if clip.2 <= clip.0 || clip.3 <= clip.1 {
+        return;
+    }
     let thin = 0.7 + 0.3 * pop;
     match m {
         Mark::Arrow(a) => draw_arrow_pop(pm, a, ox, oy, pop),
         Mark::Pixel { k, .. } => {
             let (l, t, r, b) = m.bbox();
-            pixelate(pm, l - ox, t - oy, r - ox, b - oy, k * 10.0)
+            pixelate(pm, l - ox, t - oy, r - ox, b - oy, k * 10.0, clip)
         }
         Mark::Spot { .. } => {}
         Mark::Lens { l, t, r, b, sx, sy } => {
             let (cx, cy, rad) = lens_circle(*l, *t, *r, *b);
-            draw_lens(pm, cx - ox, cy - oy, rad, sx - ox, sy - oy, pop)
+            draw_lens(pm, cx - ox, cy - oy, rad, sx - ox, sy - oy, pop, clip)
         }
         Mark::Pen { pts, color, width, marker } => {
             if pts.len() < 2 {
@@ -795,7 +883,7 @@ pub fn draw_mark_pop(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32) {
         }
         Mark::Blur { k, .. } => {
             let (l, t, r, b) = m.bbox();
-            blur_box(pm, l - ox, t - oy, r - ox, b - oy, k * 6.0)
+            blur_box(pm, l - ox, t - oy, r - ox, b - oy, k * 6.0, clip)
         }
         Mark::Rect { color, width, .. } => {
             // A plain outline with square corners, centred on the dragged edge.

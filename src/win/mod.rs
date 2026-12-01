@@ -320,7 +320,8 @@ pub fn full_save() {
     let Some(shot) = capture::capture(cfg.capture_cursor) else { return };
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
     let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-    let ok = output::encode_png(&img).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+    // (written whole or not at all: a picture that is replaced survives a full disk)
+    let ok = output::encode_png(&img).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
