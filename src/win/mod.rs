@@ -11,6 +11,7 @@ pub mod flyout;
 pub mod layer;
 pub mod ocr;
 pub mod overlay;
+pub mod pick;
 pub mod pin;
 pub mod quick;
 pub mod rec;
@@ -440,6 +441,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             clip::deliver_picture();
             0
         }
+        clip::WM_SYNC_PIN => {
+            clip::deliver_pins();
+            0
+        }
         update::WM_UPDATE_FOUND => {
             update::found();
             // (a test answers the window by itself)
@@ -662,6 +667,10 @@ pub fn run() {
         // `--selftest-trim film out.png`: the trim window for that film, as a picture
         // (`SKYSHOT_TRIM_STATE`: saving, failed, whole). `--trim film` (test mode): the
         // window itself, until it is closed; `--trim-note film`: the note with its button.
+        if args.len() == 3 && args[1] == "--selftest-pick" {
+            pick::selftest(&args[2]);
+            return;
+        }
         if args.len() == 4 && args[1] == "--selftest-trim" {
             trim::selftest(&args[2], &args[3]);
             return;

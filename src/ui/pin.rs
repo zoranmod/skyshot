@@ -21,6 +21,8 @@ pub enum Item {
     Copy,
     Save,
     Close,
+    /// Pins the picture on another computer of the group too.
+    Send,
 }
 
 pub struct View<'a> {
@@ -31,6 +33,8 @@ pub struct View<'a> {
     /// The pointer is on the picture: its buttons show.
     pub over: bool,
     pub hover: Option<Item>,
+    /// There is another computer the picture can be pinned on: the button for it shows.
+    pub send: bool,
 }
 
 /// The picture ready to be drawn (opaque, whatever the capture left in its fourth byte).
@@ -112,15 +116,21 @@ pub fn size(w: u32, h: u32, zoom: f32) -> (i32, i32) {
 
 /// The buttons and where they are, in pixels from the picture's top-left corner: as many as fit
 /// across it, the close button first.
+#[allow(dead_code)]
 pub fn items(pw: i32, ph: i32, s: f32) -> Vec<(Item, [f32; 4])> {
+    items_with(pw, ph, s, false)
+}
+
+/// The same, with the button that pins the picture on another computer when `send`.
+pub fn items_with(pw: i32, ph: i32, s: f32, send: bool) -> Vec<(Item, [f32; 4])> {
     let (b, gap, pad) = ((26.0 * s).round(), (4.0 * s).round(), (6.0 * s).round());
     let mut out = Vec::new();
     if (ph as f32) < b + 2.0 * pad {
         return out;
     }
     let mut x = pw as f32 - pad - b;
-    for it in [Item::Close, Item::Save, Item::Copy] {
-        if x < pad {
+    for it in [Item::Close, Item::Save, Item::Copy, Item::Send] {
+        if x < pad || (it == Item::Send && !send) {
             break;
         }
         out.push((it, [x, pad, b, b]));
@@ -178,7 +188,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View
             }
         }
     }
-    for (it, [bx, by, bw, bh]) in items(pw, ph, s) {
+    for (it, [bx, by, bw, bh]) in items_with(pw, ph, s, v.send) {
         let (bx, by) = (x + bx, y + by);
         let hot = v.hover == Some(it);
         fill_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, 0x10131a, if hot { 235 } else { 190 });
@@ -187,6 +197,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View
             Item::Copy => Icon::Copy,
             Item::Save => Icon::Save,
             Item::Close => Icon::Close,
+            Item::Send => Icon::Monitor,
         };
         draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { 0xffffff } else { 0xd7dce6 });
     }

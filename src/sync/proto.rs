@@ -176,7 +176,9 @@ pub enum Msg {
     /// The first message each way.
     /// `pictures`: this computer takes screenshots (Picture) too; one that does not say so is
     /// never sent one (its frames are only as large as a clip).
-    Hello { name: String, version: String, pictures: bool },
+    /// `pin`: it shows a picture another computer of the group asks it to pin (Pin); one
+    /// that does not say so is never sent one (a Skyshot before 1.12 does not know it).
+    Hello { name: String, version: String, pictures: bool, pin: bool },
     Ping,
     /// Text that was copied on the sending computer, with LF line ends.
     Clip { text: String },
@@ -202,6 +204,9 @@ pub enum Msg {
     PinnedPicture { at: u64, pin_at: u64, from: String, png: Vec<u8> },
     /// The entry with this name was unpinned at `at`.
     Unpin { picture: bool, id: String, at: u64 },
+    /// A picture pinned on the sending computer's screen, to be pinned on this one's too (the
+    /// user chose this computer for it there). It goes to no clipboard and into no history.
+    Pin { png: Vec<u8> },
 }
 
 /// The largest screenshot that is shared, as a PNG.
@@ -212,9 +217,15 @@ pub const CLIP_MAX: usize = 1 << 20;
 
 pub fn encode(m: &Msg) -> Vec<u8> {
     match m {
-        Msg::Hello { name, version, pictures } => {
+        Msg::Hello { name, version, pictures, pin } => {
             let mut out = vec![1u8];
-            out.extend_from_slice(serde_json::json!({ "name": name, "version": version, "pictures": pictures }).to_string().as_bytes());
+            out.extend_from_slice(serde_json::json!({ "name": name, "version": version, "pictures": pictures, "pin": pin }).to_string().as_bytes());
+            out
+        }
+        Msg::Pin { png } => {
+            let mut out = Vec::with_capacity(png.len() + 1);
+            out.push(11u8);
+            out.extend_from_slice(png);
             out
         }
         Msg::Picture { png } => {
@@ -330,8 +341,10 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
         1 => {
             let v: serde_json::Value = serde_json::from_slice(&b[1..]).ok()?;
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").chars().take(64).collect::<String>();
-            Some(Msg::Hello { name: s("name"), version: s("version"), pictures: v.get("pictures").and_then(|x| x.as_bool()).unwrap_or(false) })
+            let flag = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+            Some(Msg::Hello { name: s("name"), version: s("version"), pictures: flag("pictures"), pin: flag("pin") })
         }
+        11 if b.len() - 1 <= PICTURE_MAX && b[1..].starts_with(b"\x89PNG") => Some(Msg::Pin { png: b[1..].to_vec() }),
         2 => Some(Msg::Ping),
         3 if b.len() - 1 <= CLIP_MAX => Some(Msg::Clip { text: String::from_utf8_lossy(&b[1..]).into_owned() }),
         4 if b.len() - 1 <= PICTURE_MAX && b[1..].starts_with(b"\x89PNG") => Some(Msg::Picture { png: b[1..].to_vec() }),
@@ -375,6 +388,28 @@ mod tests {
         let mut c = a.clone();
         c[23] ^= 1;
         assert!(!read_announce(&c, Some(&g)).unwrap().member);
+    }
+
+    #[test]
+    fn a_picture_to_pin_and_the_word_that_it_is_shown_go_through() {
+        let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[7u8; 40]].concat();
+        match decode(&encode(&Msg::Pin { png: png.clone() })) {
+            Some(Msg::Pin { png: got }) => assert_eq!(got, png),
+            _ => panic!("the picture to pin did not come through"),
+        }
+        // (what is not a PNG is not taken for one)
+        assert!(decode(&[11u8, 1, 2, 3]).is_none());
+        assert!(decode(&[11u8]).is_none());
+        match decode(&encode(&Msg::Hello { name: "PC".into(), version: "1.12.0".into(), pictures: true, pin: true })) {
+            Some(Msg::Hello { name, pictures, pin, .. }) => assert!(name == "PC" && pictures && pin),
+            _ => panic!("no Hello"),
+        }
+        // (a Hello of a Skyshot that does not know pinning says nothing of it: not shown there)
+        let old = [&[1u8][..], br#"{"name":"Old","version":"1.11.0","pictures":true}"#].concat();
+        match decode(&old) {
+            Some(Msg::Hello { pictures, pin, .. }) => assert!(pictures && !pin),
+            _ => panic!("no Hello"),
+        }
     }
 
     #[test]

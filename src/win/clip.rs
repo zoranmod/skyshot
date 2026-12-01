@@ -18,6 +18,34 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 pub const WM_SYNC_CLIP: u32 = WM_APP + 7;
 /// A screenshot came from another computer (to the tray window; it waits in PICTURE).
 pub const WM_SYNC_PICTURE: u32 = WM_APP + 8;
+/// A picture came to be pinned on this screen.
+pub const WM_SYNC_PIN: u32 = WM_APP + 9;
+
+/// The pictures that came to be pinned and wait for the main thread, with where each is from.
+static TO_PIN: std::sync::Mutex<Vec<(Vec<u8>, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// (on a connection's thread) Hands the picture to be pinned to the main thread.
+fn arrived_pin(png: Vec<u8>, from: String) {
+    let mut q = TO_PIN.lock().unwrap_or_else(|e| e.into_inner());
+    // (no more wait than can be pinned)
+    if q.len() < crate::ui::pin::MAX {
+        q.push((png, from));
+    }
+    drop(q);
+    unsafe {
+        PostMessageW(TRAY.load(Ordering::SeqCst) as HWND, WM_SYNC_PIN, 0, 0);
+    }
+}
+
+/// (main thread) The pictures that came to be pinned are pinned.
+pub fn deliver_pins() {
+    let all: Vec<(Vec<u8>, String)> = std::mem::take(&mut *TO_PIN.lock().unwrap_or_else(|e| e.into_inner()));
+    for (png, from) in all {
+        if config::get().share_pictures && sync::active() {
+            super::pin::arrived(&png, &from);
+        }
+    }
+}
 pub const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const CF_UNICODETEXT: u32 = 13;
 
@@ -38,6 +66,7 @@ pub fn start(tray: HWND) {
     }
     sync::on_clip(arrived);
     sync::on_picture(arrived_picture);
+    sync::on_pin(arrived_pin);
     sync::take_pictures(config::get().share_pictures);
     crate::sync::take_text(config::get().share_clip);
 }

@@ -7,6 +7,7 @@ pub mod history;
 pub mod note;
 pub mod overlay;
 pub mod panel;
+pub mod pick;
 pub mod pin;
 pub mod recpill;
 pub mod settings;
