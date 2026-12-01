@@ -734,6 +734,11 @@ impl Host {
                     self.ov.lbutton_down(x, y);
                     (Some(0), Action::None)
                 }
+                // Another window took the mouse in the middle of a drag: its end never comes.
+                WM_CAPTURECHANGED if lp as HWND != self.hwnd => {
+                    self.ov.drag_lost();
+                    (Some(0), Action::None)
+                }
                 // The middle button: the area dragged with it is copied at once.
                 WM_MBUTTONDOWN => {
                     let (x, y) = xy(lp);

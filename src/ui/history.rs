@@ -324,7 +324,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             // left: the text, up to them.
             let (meta, meta_rgb) = match flash {
                 Some((a, did)) if a > 0.25 => (did.word().to_string(), ACCENT),
-                _ => (format!("{} · {}", if e.from.is_empty() { v.this } else { e.from.as_str() }, age(e.at)), muted()),
+                _ => (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), 150.0 - side, s), muted()),
             };
             let meta = crate::ui::panel::fit_end(&meta, 150.0 - side, Font::Small, s);
             let mw = tw(&meta, Font::Small);
@@ -401,6 +401,14 @@ pub fn follow(v: &mut View) {
     v.scroll = v.scroll.min(v.entries.len().saturating_sub(ROWS));
 }
 
+/// Where an entry came from and how long ago, in `room` units: a long name of a computer is
+/// cut short, and how long ago always shows whole.
+fn came(from: &str, ago: &str, room: f32, s: f32) -> String {
+    let tail = format!(" · {ago}");
+    let tail_w = text::measure(&tail, Font::Small, s).0 as f32 / s;
+    format!("{}{tail}", crate::ui::panel::fit_end(from, (room - tail_w).max(0.0), Font::Small, s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +416,20 @@ mod tests {
     fn view(n: usize) -> View {
         let entries = (0..n).map(|i| Entry { text: format!("entry {i}"), at: 1000 - i as u64, ..Default::default() }).collect();
         View { entries, scroll: 0, selected: 0, hover: None, this: "This PC", pinned: false, flash: None }
+    }
+
+    #[test]
+    fn a_long_computer_name_never_hides_how_long_ago() {
+        for s in [1.0, 1.5, 2.0] {
+            for ago in ["now", "5 min", "23 h", "12 d"] {
+                let m = came("Zoran's MacBook Pro of many words", ago, 112.0, s);
+                assert!(m.ends_with(&format!(" · {ago}")), "{m}");
+                assert!(m.contains('…'), "the name was not cut: {m}");
+                assert!(text::measure(&m, Font::Small, s).0 as f32 / s <= 112.0 + 1.0, "{m} is too wide at {s}");
+            }
+            // (a short name stays whole)
+            assert_eq!(came("This PC", "5 min", 112.0, s), "This PC · 5 min");
+        }
     }
 
     fn at(v: &View, x: f32, y: f32) -> Option<Item> {

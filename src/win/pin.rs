@@ -37,7 +37,8 @@ struct Pin {
     drag: Option<(i32, i32)>,
     /// Being resized by this corner; the picture as it was when the drag began (x, y, width,
     /// height), from which the corner across is kept in place.
-    resize: Option<(pin::Corner, i32, i32, i32, i32)>,
+    /// and how far from that corner the pointer took hold of it.
+    resize: Option<(pin::Corner, i32, i32, i32, i32, (i32, i32))>,
 }
 
 enum Act {
@@ -228,7 +229,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEMOVE => {
                 let (cx, cy) = point(lp);
-                if let Some((corner, ox, oy, ow, oh)) = p.resize {
+                if let Some((corner, ox, oy, ow, oh, hold)) = p.resize {
                     // The box from the corner across to the pointer; the picture keeps its
                     // shape and that corner its place.
                     let mut at: POINT = zeroed();
@@ -239,7 +240,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         pin::Corner::TopRight => (ox, oy + oh),
                         pin::Corner::TopLeft => (ox + ow, oy + oh),
                     };
-                    let zoom = pin::zoom_for((at.x - ax).abs() as f32, (at.y - ay).abs() as f32, p.img.w, p.img.h);
+                    // (the corner follows the pointer from where it was taken hold of: taken a
+                    // little inside, the picture does not jump smaller at the first move)
+                    let zoom = pin::zoom_for((at.x - hold.0 - ax).abs() as f32, (at.y - hold.1 - ay).abs() as f32, p.img.w, p.img.h);
                     if zoom != p.zoom {
                         p.zoom = zoom;
                         let (nw, nh) = p.size();
@@ -284,7 +287,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 p.press = p.item_at(cx, cy);
                 if let Some(corner) = p.corner_at(cx, cy) {
                     // (a corner: the picture is resized from the corner across)
-                    p.resize = Some((corner, p.x, p.y, pw, ph));
+                    let mut at: POINT = zeroed();
+                    GetCursorPos(&mut at);
+                    let (gx, gy) = match corner {
+                        pin::Corner::BottomRight => (p.x + pw, p.y + ph),
+                        pin::Corner::BottomLeft => (p.x, p.y + ph),
+                        pin::Corner::TopRight => (p.x + pw, p.y),
+                        pin::Corner::TopLeft => (p.x, p.y),
+                    };
+                    p.resize = Some((corner, p.x, p.y, pw, ph, (at.x - gx, at.y - gy)));
                     SetCapture(hwnd);
                 } else if p.press.is_none() {
                     let mut at: POINT = zeroed();

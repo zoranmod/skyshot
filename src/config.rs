@@ -326,9 +326,21 @@ pub fn update(f: impl FnOnce(&mut Config)) {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(s) = serde_json::to_string_pretty(&*c) {
-            write_safely(&p, s.as_bytes());
+            if !write_safely(&p, s.as_bytes()) {
+                unsaved();
+            }
         }
     })
+}
+
+/// The settings could not be written: said once in a run (the change holds until Skyshot
+/// quits, and would be gone after that with no word).
+fn unsaved() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        #[cfg(not(test))]
+        crate::notify("Settings could not be saved", "Skyshot could not write its settings file. Your changes last until it quits.");
+    }
 }
 
 #[cfg(test)]

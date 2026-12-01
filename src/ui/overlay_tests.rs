@@ -2932,3 +2932,24 @@ fn a_step_up_never_makes_a_mark_just_beyond_the_slider_smaller() {
     o.wheel(false);
     assert!(o.marks[i].size(o.scale).unwrap() < own);
 }
+
+#[test]
+fn a_drag_whose_end_never_arrives_leaves_no_stale_start() {
+    // (an area dragged to be copied: given up, and the next one starts where it starts)
+    let mut o = overlay_at(1.0);
+    o.mbutton_down(100, 100);
+    o.mouse_move(300, 250);
+    o.drag_lost();
+    assert!(o.sel.is_none() && matches!(o.drag, Drag::None));
+    assert!(mdrag(&mut o, (500, 400), (540, 440)) == Action::Copy);
+    assert!(o.sel == Some(R { l: 500, t: 400, r: 540, b: 440 }));
+    // (an arrow being drawn: kept as far as it got)
+    let mut o = ov();
+    o.tool = Tool::Arrow;
+    o.lbutton_down(300, 250);
+    o.mouse_move(500, 400);
+    o.drag_lost();
+    assert!(o.marks.len() == 1 && matches!(o.drag, Drag::None));
+    assert!(o.lbutton_up(700, 500) == Action::None);
+    assert!(o.marks.len() == 1);
+}

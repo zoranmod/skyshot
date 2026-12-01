@@ -714,6 +714,21 @@ impl Overlay {
         a
     }
 
+    /// The window lost the mouse in the middle of a drag (another program took it): the end
+    /// of the drag will never arrive. An area being dragged to be copied is given up, and the
+    /// selection is as it was; anything else is left as far as it got.
+    pub fn drag_lost(&mut self) {
+        if let Some((before, _)) = self.quick.take() {
+            self.drag = Drag::None;
+            self.sel = before;
+        } else if !matches!(self.drag, Drag::None) {
+            self.up();
+        }
+        self.pending = Action::None;
+        self.pick_from = None;
+        self.refresh();
+    }
+
     /// The middle button went down: an area dragged with it is copied at once.
     pub fn mbutton_down(&mut self, x: i32, y: i32) {
         if self.quick.is_some() {
