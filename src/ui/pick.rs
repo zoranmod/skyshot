@@ -22,11 +22,24 @@ pub struct View {
     pub title: String,
     pub rows: Vec<String>,
     pub hover: Option<usize>,
+    /// The rows that carry a tick (the computers the picture is pinned on already); a row
+    /// beyond its end carries none.
+    pub marks: Vec<bool>,
 }
 
 impl View {
     pub fn new(title: &str, rows: &[String]) -> View {
-        View { title: title.to_string(), rows: rows.iter().take(MAX).cloned().collect(), hover: None }
+        View { title: title.to_string(), rows: rows.iter().take(MAX).cloned().collect(), hover: None, marks: Vec::new() }
+    }
+
+    /// Says which rows carry a tick.
+    pub fn with_marks(mut self, marks: &[bool]) -> View {
+        self.marks = marks.iter().take(MAX).copied().collect();
+        self
+    }
+
+    fn marked(&self, i: usize) -> bool {
+        self.marks.get(i).copied().unwrap_or(false)
     }
 
     /// The list's height, in design units.
@@ -75,13 +88,16 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 fill_rrect(&mut pm, u(PAD), u(y + 2.0), (W - 2.0 * PAD) * s, (ROW_H - 4.0) * s, 7.0 * s, layer(), la(30));
             }
             draw_icon(&mut pm, Icon::Monitor, u(PAD + 18.0), u(y + ROW_H / 2.0), 15.0 * s, if v.hover == Some(i) { ACCENT } else { soft() });
+            if v.marked(i) {
+                draw_icon(&mut pm, Icon::Check, u(W - PAD - 16.0), u(y + ROW_H / 2.0), 13.0 * s, 0x7fd9a4);
+            }
         }
     }
     let title = crate::ui::panel::fit_end(&v.title, W - 28.0, Font::Small, s);
     text::draw(buf, lw, lh, (o + 14.0 * s).round() as i32, (o + (HEAD_H - 2.0 - th(Font::Small)) / 2.0 * s).round() as i32, &title, Font::Small, muted(), 255, s);
     for (i, name) in v.rows.iter().enumerate() {
         let y = HEAD_H + i as f32 * ROW_H;
-        let name = crate::ui::panel::fit_end(name, W - PAD - 36.0 - 14.0, Font::Body, s);
+        let name = crate::ui::panel::fit_end(name, W - PAD - 36.0 - 14.0 - if v.marked(i) { 20.0 } else { 0.0 }, Font::Body, s);
         text::draw(buf, lw, lh, (o + (PAD + 36.0) * s).round() as i32, (o + (y + (ROW_H - th(Font::Body)) / 2.0) * s).round() as i32, &name, Font::Body, if v.hover == Some(i) { ink() } else { soft() }, 255, s);
     }
 }
@@ -128,6 +144,25 @@ mod tests {
         let mut none = view(0);
         none.step(true);
         assert_eq!(none.hover, None);
+    }
+
+    #[test]
+    fn a_row_chosen_before_carries_a_tick() {
+        let s = 1.0;
+        let plain = view(3);
+        let ticked = view(3).with_marks(&[false, true]);
+        assert!(!ticked.marked(0) && ticked.marked(1) && !ticked.marked(2) && !plain.marked(1));
+        let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((plain.height() + 2.0 * M) * s).round() as i32);
+        let (mut a, mut b) = (vec![0u8; (lw * lh * 4) as usize], vec![0u8; (lw * lh * 4) as usize]);
+        draw(&mut a, lw, lh, s, &plain, None);
+        draw(&mut b, lw, lh, s, &ticked, None);
+        // (the two differ only in the second row, at its right end)
+        let row = |buf: &[u8], i: usize| {
+            let (y0, y1) = (((M + HEAD_H + i as f32 * ROW_H) * s) as usize, ((M + HEAD_H + (i + 1) as f32 * ROW_H) * s) as usize);
+            buf[y0 * lw as usize * 4..y1 * lw as usize * 4].to_vec()
+        };
+        assert!(row(&a, 0) == row(&b, 0) && row(&a, 2) == row(&b, 2));
+        assert!(row(&a, 1) != row(&b, 1), "no tick was drawn");
     }
 
     #[test]

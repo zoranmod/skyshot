@@ -53,13 +53,13 @@ pub fn close() {
 
 /// Shows the list at the pointer; `then` is called with the row that was picked (not at all
 /// when the list is closed without a pick).
-pub fn open(title: &str, rows: &[String], then: impl FnOnce(usize) + 'static) {
+pub fn open(title: &str, rows: &[String], marks: &[bool], then: impl FnOnce(usize) + 'static) {
     close();
     unsafe {
         let mut at: POINT = zeroed();
         GetCursorPos(&mut at);
         let s = crate::scale_at(at.x, at.y);
-        let view = View::new(title, rows);
+        let view = View::new(title, rows).with_marks(marks);
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((view.height() + 2.0 * M) * s).round() as i32);
         let (pw, ph, m) = ((W * s).round() as i32, (view.height() * s).round() as i32, (M * s).round() as i32);
         let mut mi: MONITORINFO = zeroed();
@@ -170,7 +170,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Renders the list to a PNG without showing it (`skyshot --selftest-pick out.png`).
 pub fn selftest(out: &str) {
     let s = crate::selftest_scale();
-    let mut view = View::new("Pin on", &["Office PC".to_string(), "Zoran's MacBook Pro".to_string(), "Studio".to_string()]);
+    let mut view = View::new("Pin on", &["Office PC".to_string(), "Zoran's MacBook Pro".to_string(), "Studio".to_string()]).with_marks(&[true, false, false]);
     view.hover = Some(1);
     let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((view.height() + 2.0 * M) * s).round() as i32);
     let Some(mut layer) = Layer::new(lw, lh) else { return };
