@@ -176,16 +176,15 @@ fn perform(item: Item) {
         Item::Copy | Item::Save => {
             let Some((img, k)) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.img.clone(), t.k))) else { return };
             // (the PNG says the density the picture was taken at)
-            output::PNG_SCALE.store((k * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
             let said = if item == Item::Copy {
-                if super::overlay::copy_out(img) {
+                if super::overlay::copy_out(img, k) {
                     "Copied"
                 } else {
                     "Could not copy"
                 }
             } else {
                 let path = output::reserve(&output::pictures_dir(), "Screenshot", "png");
-                let ok = output::encode_png(&img).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+                let ok = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
                 if ok {
                     crate::config::count(crate::config::Counted::Shot);
                     "Saved"

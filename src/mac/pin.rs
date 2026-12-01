@@ -142,16 +142,15 @@ fn perform(id: u32, act: Act) {
         PINS.with(|p| {
             let p = p.try_borrow().ok()?;
             let x = p.iter().find(|x| x.id == id)?;
-            output::PNG_SCALE.store((x.density * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
-            Some(Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() })
+            Some((Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() }, x.density))
         })
     };
     match act {
         Act::None => {}
         Act::Close => close(id),
         Act::Copy => {
-            let Some(img) = copy() else { return };
-            if super::overlay::copy_out(img) {
+            let Some((img, k)) = copy() else { return };
+            if super::overlay::copy_out(img, k) {
                 if config::get().toasts {
                     crate::notify("Copied to the clipboard", "");
                 }
@@ -160,9 +159,9 @@ fn perform(id: u32, act: Act) {
             }
         }
         Act::Save => {
-            let Some(img) = copy() else { return };
+            let Some((img, k)) = copy() else { return };
             let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-            let ok = output::encode_as(&img, "png").map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+            let ok = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
             if !ok {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);

@@ -41,6 +41,7 @@ pub fn active_window() {
         return;
     }
     let Some(rc) = front_window() else {
+        super::log("quick: no window of the app in front to capture");
         crate::notify("No window to capture", "Click the window you want, then press the shortcut again.");
         return;
     };
@@ -65,9 +66,8 @@ pub fn active_window() {
 
 /// Copies the picture and shows its thumbnail (nothing else shows that it was taken).
 fn deliver(img: output::Image, k: f64) {
-    output::PNG_SCALE.store((k * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
     let keep = img.clone();
-    if !super::overlay::copy_out(img) {
+    if !super::overlay::copy_out(img, k) {
         crate::notify("Skyshot", "The screenshot could not be copied. Try again.");
         return;
     }
@@ -84,6 +84,7 @@ fn front_window() -> Option<NSRect> {
         msg_send![&*app?, processIdentifier]
     };
     if pid == std::process::id() as i32 {
+        super::log("quick: Skyshot itself is in front");
         return None;
     }
     unsafe {

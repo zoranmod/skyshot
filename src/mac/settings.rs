@@ -158,6 +158,9 @@ pub fn open(tab: Option<usize>) {
 }
 
 pub fn close() {
+    // (closed in the middle of a drag of the history's slider: the number shown is kept, as
+    // if it had been let go)
+    crate::ui::settings::end_slide();
     super::stop_timer(super::Timer::Settings);
     super::stop_timer(super::Timer::SettingsFrame);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
@@ -418,6 +421,11 @@ pub fn test_history_settings() {
     event(Ev::MouseMove(c.0, c.1));
     event(Ev::MouseUp(c.0, c.1));
     super::log(&format!("history settings test: let go past the right end: setting {before} -> {}", config::get().history_max));
+    // (pressed in the middle, and the window closed before the button is let go)
+    event(Ev::MouseDown(b.0, b.1));
+    close();
+    super::log(&format!("history settings test: closed while held in the middle: setting {}, shows {}", config::get().history_max, crate::ui::settings::history_max_shown()));
+    open(Some(0));
     let keep = config::get().history_keep;
     test_click(Item::HistoryKeep);
     let once = config::get().history_keep;

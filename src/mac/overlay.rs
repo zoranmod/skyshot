@@ -367,7 +367,7 @@ fn perform(act: Action) {
             let Some(img) = selected() else { return };
             let k = scale_now();
             let keep = config::get().toasts.then(|| img.clone());
-            if !copy_out(img) {
+            if !copy_out(img, k) {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
@@ -610,8 +610,9 @@ fn selected_at() -> Option<(output::Image, f64, f64, f64)> {
 
 /// Puts a picture on the pasteboard as a PNG, and into the clipboard history (and to the other
 /// computers when sharing is on). False when the pasteboard did not take it.
-pub fn copy_out(img: output::Image) -> bool {
-    let Some(png) = output::encode_png(&img) else { return false };
+pub fn copy_out(img: output::Image, k: f64) -> bool {
+    // (the PNG says the density this picture was taken at, whatever was captured since)
+    let Some(png) = output::encode_png_at(&img, (k * 100.0).round() as u32) else { return false };
     if !output::copy_png(&png) {
         return false;
     }

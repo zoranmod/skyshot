@@ -517,7 +517,7 @@ pub fn full_save() {
         return;
     };
     log(&format!("full screen: saving to {}", path.display()));
-    let ok = output::encode_png(&img).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+    let ok = output::encode_png_at(&img, (screen.scale * 100.0).round() as u32).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
