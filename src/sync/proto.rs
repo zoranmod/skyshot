@@ -177,7 +177,7 @@ pub enum Msg {
     /// `pictures`: this computer takes screenshots (Picture) too; one that does not say so is
     /// never sent one (its frames are only as large as a clip).
     /// `pin`: it shows a picture another computer of the group asks it to pin (Pin); one
-    /// that does not say so is never sent one (a Skyshot before 1.12 does not know it).
+    /// that does not say so is never sent one (a Skyshot before 2.0 does not know it).
     Hello { name: String, version: String, pictures: bool, pin: bool },
     Ping,
     /// Text that was copied on the sending computer, with LF line ends.
@@ -400,7 +400,7 @@ mod tests {
         // (what is not a PNG is not taken for one)
         assert!(decode(&[11u8, 1, 2, 3]).is_none());
         assert!(decode(&[11u8]).is_none());
-        match decode(&encode(&Msg::Hello { name: "PC".into(), version: "1.12.0".into(), pictures: true, pin: true })) {
+        match decode(&encode(&Msg::Hello { name: "PC".into(), version: "2.0.0".into(), pictures: true, pin: true })) {
             Some(Msg::Hello { name, pictures, pin, .. }) => assert!(name == "PC" && pictures && pin),
             _ => panic!("no Hello"),
         }
