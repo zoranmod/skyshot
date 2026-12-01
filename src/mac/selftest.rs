@@ -108,6 +108,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-ocr" => crate::mac::ocr::selftest(path),
         "--selftest-keychain" => keychain(path),
         "--selftest-icon" => icon::selftest(path),
+        "--selftest-png" => png_roundtrip(path),
         "--make-iconset" => iconset(path),
         _ => return false,
     }
@@ -507,4 +508,18 @@ fn history(path: &str, s: f32) {
     }
     over(&mut base, &layer);
     save(path, ww, wh, base);
+}
+
+/// `--selftest-png out.png`: a picture written as a Retina screenshot is (at 200 percent, the
+/// density in the file), then read back; "same" or "differs" is written beside it (out.png.txt).
+fn png_roundtrip(path: &str) {
+    use crate::output::{decode_png, encode_png, Image, PNG_SCALE};
+    let (w, h) = (37u32, 23u32);
+    let px: Vec<u8> = (0..w * h).flat_map(|i| [(i * 7) as u8, (i * 13) as u8, (i * 29) as u8, 255]).collect();
+    PNG_SCALE.store(200, std::sync::atomic::Ordering::Relaxed);
+    let Some(data) = encode_png(&Image { w, h, px: px.clone() }) else { return };
+    let _ = crate::config::write_safely(std::path::Path::new(path), &data);
+    let back = std::fs::read(path).ok().and_then(|d| decode_png(&d));
+    let same = back.map(|b| b.w == w && b.h == h && b.px == px).unwrap_or(false);
+    let _ = std::fs::write(format!("{path}.txt"), if same { "same" } else { "differs" });
 }
