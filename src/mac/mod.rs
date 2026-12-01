@@ -259,6 +259,8 @@ define_class!(
 );
 
 thread_local! {
+    /// For the trim test: the span the handles were put on.
+    static TRIM_SPAN: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static TARGET: RefCell<Option<Retained<Target>>> = const { RefCell::new(None) };
     static STATUS: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static TIMERS: RefCell<HashMap<Timer, Retained<AnyObject>>> = RefCell::new(HashMap::new());
@@ -1195,18 +1197,36 @@ fn tests(args: &[String]) {
                 }
             });
             later(10.0, || {
-                log(&format!("trim test: set {:?}", trim::test_state().map(|(_, a, b, says, pic, _)| (a, b, says, pic))));
+                let set = trim::test_state().map(|(_, a, b, says, pic, _)| (a, b, says, pic));
+                if let Some((a, b, ..)) = set {
+                    TRIM_SPAN.with(|t| t.set((a, b)));
+                }
+                log(&format!("trim test: set {set:?}"));
                 if let Some(p) = test_env("SKYSHOT_TRIM_SHOT") {
                     trim::test_save(std::path::Path::new(&p));
                 }
+                // (Tab: the end handle is the active one, and the picture follows it)
+                trim::test_key(48);
+            });
+            later(11.0, || {
+                log(&format!("trim test: after Tab: the picture at {:?}", trim::test_shown()));
                 trim::test_key(36);
             });
-            later(14.0, || {
+            later(15.0, || {
                 let note = toast::test_state();
                 log(&format!("trim test: after Enter: window open {}; the note {note:?}", trim::is_open()));
                 if let Some((_, path, _)) = note {
                     let p = std::path::PathBuf::from(&path);
                     log(&format!("trim test: the trimmed film {:?}", trim::test_clip(&p).map(|c| (c.len_ms, c.w, c.h, c.keys.len()))));
+                    // (its first picture is the recording's at the start handle)
+                    let (a, _) = TRIM_SPAN.with(|t| t.get());
+                    let original = p.with_file_name(format!("Recording 1.{}", p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()));
+                    let (x, y) = (trim::test_frame(&p, 0), trim::test_frame(&original, a));
+                    let differ = match (&x, &y) {
+                        (Some(x), Some(y)) if x.px.len() == y.px.len() => x.px.chunks(4).zip(y.px.chunks(4)).filter(|(p, q)| (0..3).any(|c| (p[c] as i32 - q[c] as i32).abs() > 8)).count() as i64,
+                        _ => -1,
+                    };
+                    log(&format!("trim test: its first picture against the recording's at {a} ms: {differ} pixels differ"));
                 }
             });
         }

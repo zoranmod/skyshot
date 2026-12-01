@@ -53,6 +53,26 @@ impl Default for CMTime {
     }
 }
 
+/// How a stretch of a track's own time stands in the film's time (AVFoundation's
+/// CMTimeMapping: `source` in the track, `target` in the film).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CMTimeMapping {
+    source: CMTimeRange,
+    target: CMTimeRange,
+}
+
+unsafe impl objc2::Encode for CMTimeMapping {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct("?", &[CMTimeRange::ENCODING, CMTimeRange::ENCODING]);
+}
+
+/// `t - from + to`, in the finest of their time scales.
+fn shift(t: CMTime, from: CMTime, to: CMTime) -> CMTime {
+    let scale = t.timescale.max(from.timescale).max(to.timescale).max(1);
+    let at = |x: CMTime| x.value as i128 * scale as i128 / x.timescale.max(1) as i128;
+    CMTime { value: (at(t) - at(from) + at(to)) as i64, timescale: scale, flags: 1, epoch: 0 }
+}
+
 fn ms_of(t: CMTime) -> u64 {
     if t.timescale <= 0 || t.value <= 0 {
         return 0;
@@ -79,6 +99,22 @@ fn mp4_clip(path: &Path) -> Option<(Clip, Vec<CMTime>)> {
         let track = video_track(&a)?;
         let size: NSSize = msg_send![&*track, naturalSize];
         let (w, h) = (size.width.round() as u32, size.height.round() as u32);
+        // A sample's moment is in the track's own time; the film begins where the track's
+        // first segment says (a recording's first picture comes a little after its start, and
+        // the film is made to begin with it). Each key frame is put into the film's time.
+        let (from, to) = {
+            let segs: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![&*track, segments];
+            match segs.iter().find(|g| {
+                let empty: bool = msg_send![&**g, isEmpty];
+                !empty
+            }) {
+                Some(g) => {
+                    let m: CMTimeMapping = msg_send![&*g, timeMapping];
+                    (m.source.start, m.target.start)
+                }
+                None => (CMTime::millis(0), CMTime::millis(0)),
+            }
+        };
         let mut keys = Vec::new();
         let can: bool = msg_send![&*track, canProvideSampleCursors];
         if can {
@@ -88,7 +124,10 @@ fn mp4_clip(path: &Path) -> Option<(Clip, Vec<CMTime>)> {
                     let info: SyncInfo = msg_send![&*c, currentSampleSyncInfo];
                     if info.full {
                         let t: CMTime = msg_send![&*c, presentationTimeStamp];
-                        keys.push(t);
+                        let t = shift(t, from, to);
+                        if t.value >= 0 {
+                            keys.push(t);
+                        }
                     }
                     let moved: i64 = msg_send![&*c, stepInDecodeOrderByCount: 1i64];
                     if moved == 0 {
@@ -477,6 +516,13 @@ pub fn event(ev: Ev) {
                         Act::None
                     }
                 }
+                // Tab: the other handle is the one the arrow keys move (and the picture shows)
+                48 if w.view.state != State::Saving => {
+                    w.view.active = if w.view.active == Item::End { Item::Start } else { Item::End };
+                    w.want_picture();
+                    w.render();
+                    Act::None
+                }
                 // Left, Right
                 123 | 124 => {
                     if w.view.step(k.code == 124) {
@@ -506,6 +552,12 @@ pub fn event(ev: Ev) {
 /// picture).
 pub fn test_state() -> Option<(Clip, u64, u64, String, bool, State)> {
     WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.clip.clone(), w.view.start_ms, w.view.end_ms, w.view.says(), w.pic.is_some(), w.view.state.clone())))
+}
+
+/// For the tests: which handle is active, the moment the window shows, and the moment of
+/// the picture it has.
+pub fn test_shown() -> Option<(Item, u64, Option<u64>)> {
+    WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.active, w.view.shown_ms(), w.pic.as_ref().map(|(at, _)| *at))))
 }
 
 /// For the tests: the handles put on these stops, as the mouse or the keys would.
@@ -541,6 +593,15 @@ pub fn test_save(path: &Path) {
             let _ = std::fs::write(path, crate::output::encode_png(&img).unwrap_or_default());
         }
     });
+}
+
+/// For the tests: the picture of an MP4 or a GIF at `ms`, as the window reads it.
+pub fn test_frame(path: &Path, ms: u64) -> Option<Image> {
+    if trim::is_gif(path) {
+        trim::gif_frame(path, ms)
+    } else {
+        mp4_frame(path, ms)
+    }
 }
 
 /// For the tests: an MP4 or a GIF read as the window reads it.
