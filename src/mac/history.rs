@@ -294,8 +294,10 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::Close if !right => Act::Close,
         Item::Pin if !right => Act::PinWindow,
         Item::Clear if !right => {
-            // (the pinned entries stay)
-            crate::history::clear();
+            // (the pinned entries stay; a list that could not be written is left as it was)
+            if !crate::history::clear() {
+                crate::notify("Skyshot", "The history could not be cleared. Try again.");
+            }
             w.reload();
             w.view.scroll = 0;
             w.render();
