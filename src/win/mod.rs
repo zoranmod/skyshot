@@ -672,10 +672,10 @@ pub fn run() {
                     return;
                 }
             } else {
-                toast::show_trim("Recording saved", std::path::Path::new(&args[2]));
+                rec::selftest_saved(std::path::Path::new(&args[2]));
             }
             let mut msg: MSG = zeroed();
-            while (trim::is_open() || toast::is_open()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            while (trim::is_open() || toast::is_open() || thumb::is_open()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

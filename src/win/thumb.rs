@@ -6,7 +6,7 @@
 use crate::glass::{self, Layer};
 use crate::output::{self, Image};
 use crate::ui::note;
-use crate::ui::thumb::{self, Item, View, EDGE, H, HOLD_MS, M, W};
+use crate::ui::thumb::{self, Item, Kind, View, EDGE, H, M, W};
 use crate::{capture, config, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -37,6 +37,9 @@ struct Thumb {
     tracking: bool,
     /// The pointer is on the card (anywhere on it, also between its parts): it stays.
     inside: bool,
+    /// What the card is of, and the file it tells of (a PDF, a recording).
+    kind: Kind,
+    file: Option<std::path::PathBuf>,
 }
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -48,17 +51,32 @@ thread_local! {
 impl Thumb {
     fn render(&mut self) {
         let (lw, lh) = (self.layer.w, self.layer.h);
-        thumb::draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), &self.small);
+        thumb::draw_of(self.layer.bytes(), lw, lh, self.s, &self.view, self.kind, self.bd.as_ref(), &self.small);
     }
 
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
-        thumb::item_at(mx as f32 / self.s - M, my as f32 / self.s - M)
+        thumb::item_at_of(self.kind, mx as f32 / self.s - M, my as f32 / self.s - M)
     }
 }
 
 /// Shows the thumbnail of a capture that was just made; `label` says what was done with it
 /// ("Copied", "Saved").
 pub fn show(label: &str, img: Image) {
+    show_of(label, img, Kind::Shot, None)
+}
+
+/// The card of a screenshot saved as a PDF: its buttons show the file in its folder.
+pub fn show_pdf(img: Image, file: &std::path::Path) {
+    show_of("Saved as PDF", img, Kind::Pdf, Some(file.to_path_buf()))
+}
+
+/// The card of a recording that was saved (`img` is its first picture): Trim, and the file in
+/// its folder.
+pub fn show_film(label: &str, img: Image, file: &std::path::Path) {
+    show_of(label, img, Kind::Film, Some(file.to_path_buf()))
+}
+
+fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>) {
     close();
     unsafe {
         let mut at: POINT = zeroed();
@@ -103,7 +121,7 @@ pub fn show(label: &str, img: Image) {
             DestroyWindow(hwnd);
             return;
         };
-        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false };
+        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file };
         t.render();
         t.layer.present(hwnd, x, y, 0);
         THUMB.with(|c| *c.borrow_mut() = Some(t));
@@ -131,11 +149,27 @@ enum Act {
     Copy,
     Save,
     Close,
+    Trim,
+    Folder,
 }
 
 fn perform(act: Act) {
     match act {
         Act::Close => close(),
+        Act::Trim | Act::Folder => {
+            let file = THUMB.with(|t| t.borrow().as_ref().and_then(|t| t.file.clone()));
+            close();
+            let Some(f) = file else { return };
+            if matches!(act, Act::Trim) {
+                if !super::trim::open(&f) {
+                    crate::notify("Skyshot", "That recording could not be opened to trim.");
+                }
+            } else {
+                // Explorer opens the folder with the file selected.
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new(output::windows_dir().join("explorer.exe")).raw_arg(format!("/select,\"{}\"", f.display())).spawn();
+            }
+        }
         Act::Pin => {
             // The picture at its own size, its bottom right corner where the thumbnail's was,
             // kept on the screen.
@@ -195,7 +229,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if t.inside && t.start.elapsed().as_millis() > note::FADE_IN {
                     t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
                 }
-                match note::alpha_at(t.start.elapsed().as_millis(), HOLD_MS) {
+                match note::alpha_at(t.start.elapsed().as_millis(), thumb::hold_ms(t.kind)) {
                     Some(a) => {
                         t.layer.present(t.hwnd, t.pos.0, t.pos.1, a);
                         false
@@ -250,11 +284,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let act = THUMB.with(|c| {
                 let g = c.try_borrow().ok()?;
                 let t = g.as_ref().filter(|t| t.hwnd == hwnd)?;
+                let film = t.kind == Kind::Film;
                 Some(match t.item_at(mx, my)? {
+                    Item::Picture if film => Act::Trim,
                     Item::Picture => Act::Pin,
                     Item::Copy => Act::Copy,
                     Item::Save => Act::Save,
                     Item::Close => Act::Close,
+                    Item::Trim => Act::Trim,
+                    Item::Folder => Act::Folder,
                 })
             });
             if let Some(a) = act {
@@ -281,10 +319,18 @@ pub fn selftest(picture: &str, out: &str) {
         Some("1") => Some(Item::Copy),
         Some("2") => Some(Item::Save),
         Some("3") => Some(Item::Close),
+        Some("4") => Some(Item::Trim),
+        Some("5") => Some(Item::Folder),
         _ => None,
     };
+    // (`SKYSHOT_THUMB_KIND`: pdf or film; a screenshot's card otherwise)
+    let kind = match std::env::var("SKYSHOT_THUMB_KIND").ok().as_deref() {
+        Some("pdf") => Kind::Pdf,
+        Some("film") => Kind::Film,
+        _ => Kind::Shot,
+    };
     let label = std::env::var("SKYSHOT_THUMB_LABEL").unwrap_or_else(|_| "Copied".to_string());
-    thumb::draw(layer.bytes(), lw, lh, s, &View { label, hover }, None, &small);
+    thumb::draw_of(layer.bytes(), lw, lh, s, &View { label, hover }, kind, None, &small);
     let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
     crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
 }

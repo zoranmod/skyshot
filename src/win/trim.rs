@@ -244,7 +244,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if ours {
                     close();
                 }
-                super::toast::show("Trimmed recording saved", &out.to_string_lossy());
+                // (its own card: it can be looked at in its folder, or trimmed again)
+                let first = if trim::is_gif(&out) {
+                    trim::gif_frame(&out, 0)
+                } else {
+                    let p = out.clone();
+                    std::thread::spawn(move || super::film::frame(&p, 0)).join().ok().flatten()
+                };
+                match first {
+                    Some(img) => super::thumb::show_film("Trimmed recording saved", img, &out),
+                    None => super::toast::show("Trimmed recording saved", &out.to_string_lossy()),
+                }
             } else if ours {
                 TRIM.with(|c| {
                     if let Some(t) = c.borrow_mut().as_mut() {

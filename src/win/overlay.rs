@@ -651,7 +651,8 @@ fn perform(hwnd: HWND, act: Action) {
             if notify && ext == "png" {
                 crate::shot_done("Saved", img);
             } else if notify {
-                crate::notify("Screenshot saved", &path.to_string_lossy());
+                // (a PDF: the same card in the corner, its buttons for the file)
+                super::thumb::show_pdf(img, &path);
             }
         }
         _ => {}

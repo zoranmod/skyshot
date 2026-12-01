@@ -227,6 +227,23 @@ pub fn stop() {
     });
 }
 
+/// A recording was saved: its card in the corner, with its first picture, Trim and its
+/// folder (thumb.rs). When no picture of it can be read, the note with the Trim button.
+fn saved(path: &std::path::Path) {
+    let p = path.to_path_buf();
+    // (Media Foundation is used on a thread of its own, not on the one with the windows)
+    let first = if crate::trim::is_gif(path) { crate::trim::gif_frame(path, 0) } else { std::thread::spawn(move || super::film::frame(&p, 0)).join().ok().flatten() };
+    match first {
+        Some(img) => super::thumb::show_film("Recording saved", img, path),
+        None => super::toast::show_trim("Recording saved", path),
+    }
+}
+
+/// For the tests: what shows when this recording was just saved.
+pub fn selftest_saved(path: &std::path::Path) {
+    saved(path)
+}
+
 /// For the tests: records the top left 480 x 320 of the screen for `ms` milliseconds into
 /// `path` (a GIF when it ends in .gif), with no window and no note.
 pub fn selftest_record(path: &std::path::Path, ms: u64) {
@@ -284,7 +301,7 @@ fn finish(ok: bool, quiet: bool) {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
-                super::toast::show_trim("Recording saved", &path)
+                saved(&path)
             }
             None => crate::notify("Recording discarded", ""),
         }
