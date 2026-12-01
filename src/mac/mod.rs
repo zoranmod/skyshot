@@ -1141,7 +1141,19 @@ fn tests(args: &[String]) {
                         _ => usize::MAX,
                     };
                     let n = first.as_ref().map(|a| a.px.len() / 4).unwrap_or(0);
-                    log(&format!("quick corner test: the thumbnail was showing {}; pixels that differ between the two pictures: {differ} of {n}", thumb::is_open()));
+                    // (where they differ: a thumbnail would fill its own place at the bottom right)
+                    let mut bounds = (i32::MAX, i32::MAX, -1, -1);
+                    if let (Some(a), Some(b)) = (&first, &second) {
+                        if a.px.len() == b.px.len() {
+                            for (i, (x, y)) in a.px.chunks(4).zip(b.px.chunks(4)).enumerate() {
+                                if x[..3] != y[..3] {
+                                    let (px, py) = ((i as u32 % a.w) as i32, (i as u32 / a.w) as i32);
+                                    bounds = (bounds.0.min(px), bounds.1.min(py), bounds.2.max(px), bounds.3.max(py));
+                                }
+                            }
+                        }
+                    }
+                    log(&format!("quick corner test: the thumbnail was showing {}; pixels that differ between the two pictures: {differ} of {n}, within {bounds:?}", thumb::is_open()));
                 });
             });
         }
