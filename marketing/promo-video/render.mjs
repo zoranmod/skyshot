@@ -14,6 +14,7 @@ const MAX_BYTES = 15_000_000;
 // --- the files the page may load, and nothing else --------------------------------------------------
 const FILES = {
   '/index.html': [join(HERE, 'index.html'), 'text/html; charset=utf-8'],
+  '/surfaces.mjs': [join(HERE, 'surfaces.mjs'), 'text/javascript; charset=utf-8'],
   '/draw.mjs': [join(HERE, 'draw.mjs'), 'text/javascript; charset=utf-8'],
   '/timeline.mjs': [join(HERE, 'timeline.mjs'), 'text/javascript; charset=utf-8'],
 };
@@ -225,7 +226,18 @@ try {
   for (const format of formats) {
     const {b,outside} = await openPage(format,origin);
     try {
-      if (args.has('--frames')) await controls(b,format);
+      if (args.has('--proofs')) {
+        const {surfaces}=await import('./surfaces.mjs');
+        const dir=join(OUT,'.work','canvas');mkdirSync(dir,{recursive:true});
+        for(const key of Object.keys(surfaces)){
+          writeFileSync(join(dir,key+'.png'),Buffer.from(await b.evaluate('window.proof('+JSON.stringify(key)+')'),'base64'));
+        }
+      } else if (args.has('--fixtures')) {
+        const dir=join(OUT,'.work'); mkdirSync(dir,{recursive:true});
+        for(const key of ['desk','chart']){
+          writeFileSync(join(dir,key+'.png'),Buffer.from(await b.evaluate("window.fixture("+JSON.stringify(key)+")"),'base64'));
+        }
+      } else if (args.has('--frames')) await controls(b,format);
       else await encode(b,format);
       if (outside.length) throw new Error('Unexpected resource or page error: '+outside[0]);
     } finally { await b.close(); }
