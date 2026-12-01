@@ -4,7 +4,6 @@
 
 use crate::text::Font;
 use crate::wide;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -17,8 +16,6 @@ const SH: i32 = 256;
 
 struct Tr {
     dc: HDC,
-    /// The picture the glyphs are drawn into (`bits` are its pixels).
-    dib: HBITMAP,
     bits: *mut u8,
     fonts: [HFONT; 4],
     scale: f32,
@@ -26,24 +23,16 @@ struct Tr {
     sized: HashMap<i32, HFONT>,
 }
 
-/// A thread that ends gives back what it took from Windows: the fonts, the picture and its
-/// drawing context (4 MB and a dozen handles; a program that draws text on many short-lived
-/// threads ran out of both).
-impl Drop for Tr {
-    fn drop(&mut self) {
-        unsafe {
-            DeleteDC(self.dc);
-            DeleteObject(self.dib);
-            for f in self.fonts.iter().chain(self.sized.values()) {
-                DeleteObject(*f);
-            }
-        }
-    }
-}
+// One for the whole program, behind a lock. It used to be one for each thread, never given
+// back: a program that draws text on many short-lived threads (the unit tests do) ran out of
+// Windows' drawing handles, and giving them back as each thread ended crashed now and then.
+// SAFETY: a memory drawing context, its picture and fonts are not tied to the thread that
+// made them; the lock lets one thread at a time use them.
+unsafe impl Send for Tr {}
 
-thread_local! {
-    static TR: RefCell<Option<Tr>> = const { RefCell::new(None) };
-}
+static TR: std::sync::Mutex<Option<Tr>> = std::sync::Mutex::new(None);
+
+
 
 fn make_font(px: i32, weight: i32) -> HFONT {
     let face = wide("Segoe UI Variable Text");
@@ -70,18 +59,21 @@ fn make(scale: f32) -> Option<Tr> {
         SetTextColor(dc, 0x00FF_FFFF);
         let mk = |px: f32, weight: i32| make_font((px * scale).round() as i32, weight);
         let fonts = [mk(13.0, 400), mk(13.0, 600), mk(11.5, 400), mk(15.0, 600)];
-        Some(Tr { dc, dib, bits: bits as *mut u8, fonts, scale, sized: HashMap::new() })
+        Some(Tr { dc, bits: bits as *mut u8, fonts, scale, sized: HashMap::new() })
     }
 }
 
 /// `scale` is given for interface text; text of a fixed pixel height passes None.
 fn with<T>(scale: Option<f32>, f: impl FnOnce(&mut Tr) -> T) -> Option<T> {
-    TR.with(|t| {
-        let mut t = t.borrow_mut();
+    {
+        let mut t = TR.lock().unwrap_or_else(|e| e.into_inner());
         let scale = scale.unwrap_or_else(|| t.as_ref().map(|tr| tr.scale).unwrap_or(1.0));
         // (a new scaling only replaces the interface fonts; the rest is kept)
         match t.as_mut() {
             Some(tr) if (tr.scale - scale).abs() > 0.001 => unsafe {
+                // (one of them is still selected for drawing: a font must not be deleted
+                // while it is, so the system's own takes its place first)
+                SelectObject(tr.dc, GetStockObject(13 /* SYSTEM_FONT */));
                 for f in tr.fonts {
                     DeleteObject(f);
                 }
@@ -93,7 +85,7 @@ fn with<T>(scale: Option<f32>, f: impl FnOnce(&mut Tr) -> T) -> Option<T> {
             None => *t = make(scale),
         }
         t.as_mut().map(f)
-    })
+    }
 }
 
 fn sized(tr: &mut Tr, px: f32) -> HFONT {
