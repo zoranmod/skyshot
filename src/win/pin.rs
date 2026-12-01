@@ -35,6 +35,9 @@ struct Pin {
     press: Option<Item>,
     /// Being dragged: where the mouse holds the picture.
     drag: Option<(i32, i32)>,
+    /// Being resized by this corner; the picture as it was when the drag began (x, y, width,
+    /// height), from which the corner across is kept in place.
+    resize: Option<(pin::Corner, i32, i32, i32, i32)>,
 }
 
 enum Act {
@@ -69,6 +72,15 @@ impl Pin {
         let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover };
         pin::draw(layer.bytes(), lw, lh, self.s, pw, ph, &v);
         layer.present(self.hwnd, self.x - m, self.y - m, 255);
+    }
+
+    /// The corner at a point of the window, when no button lies there.
+    fn corner_at(&self, cx: i32, cy: i32) -> Option<pin::Corner> {
+        if self.item_at(cx, cy).is_some() {
+            return None;
+        }
+        let (pw, ph) = self.size();
+        pin::corner_at((cx - self.m()) as f32, (cy - self.m()) as f32, pw, ph, self.s)
     }
 
     /// The button at a point of the window.
@@ -122,7 +134,7 @@ pub fn open(img: Image, x: i32, y: i32) -> bool {
             return false;
         }
         let s = crate::scale_at(x + img.w as i32 / 2, y + img.h as i32 / 2);
-        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None };
+        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None };
         p.show();
         if p.layer.is_none() {
             DestroyWindow(hwnd);
@@ -200,8 +212,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let inside = sx >= p.x && sx < p.x + pw && sy >= p.y && sy < p.y + ph;
                 Some((if inside { HTCLIENT as isize } else { HTTRANSPARENT as isize }, Act::None))
             }
+            // Over a corner the pointer shows which way it resizes.
+            WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
+                let mut at: POINT = zeroed();
+                GetCursorPos(&mut at);
+                let m = p.m();
+                let corner = p.resize.map(|r| r.0).or_else(|| p.corner_at(at.x - (p.x - m), at.y - (p.y - m)));
+                let id = match corner {
+                    Some(pin::Corner::TopLeft | pin::Corner::BottomRight) => IDC_SIZENWSE,
+                    Some(pin::Corner::TopRight | pin::Corner::BottomLeft) => IDC_SIZENESW,
+                    None => IDC_ARROW,
+                };
+                SetCursor(LoadCursorW(null_mut(), id));
+                Some((1, Act::None))
+            }
             WM_MOUSEMOVE => {
                 let (cx, cy) = point(lp);
+                if let Some((corner, ox, oy, ow, oh)) = p.resize {
+                    // The box from the corner across to the pointer; the picture keeps its
+                    // shape and that corner its place.
+                    let mut at: POINT = zeroed();
+                    GetCursorPos(&mut at);
+                    let (ax, ay) = match corner {
+                        pin::Corner::BottomRight => (ox, oy),
+                        pin::Corner::BottomLeft => (ox + ow, oy),
+                        pin::Corner::TopRight => (ox, oy + oh),
+                        pin::Corner::TopLeft => (ox + ow, oy + oh),
+                    };
+                    let zoom = pin::zoom_for((at.x - ax).abs() as f32, (at.y - ay).abs() as f32, p.img.w, p.img.h);
+                    if zoom != p.zoom {
+                        p.zoom = zoom;
+                        let (nw, nh) = p.size();
+                        (p.x, p.y) = pin::anchored(corner, ox, oy, ow, oh, nw, nh);
+                        p.show();
+                    }
+                    return Some((0, Act::None));
+                }
                 if let Some((dx, dy)) = p.drag {
                     let mut at: POINT = zeroed();
                     GetCursorPos(&mut at);
@@ -225,7 +271,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some((0, Act::None))
             }
             WM_MOUSELEAVE => {
-                if p.drag.is_none() {
+                if p.drag.is_none() && p.resize.is_none() {
                     p.over = false;
                     p.hover = None;
                     p.press = None;
@@ -236,7 +282,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONDOWN => {
                 let (cx, cy) = point(lp);
                 p.press = p.item_at(cx, cy);
-                if p.press.is_none() {
+                if let Some(corner) = p.corner_at(cx, cy) {
+                    // (a corner: the picture is resized from the corner across)
+                    p.resize = Some((corner, p.x, p.y, pw, ph));
+                    SetCapture(hwnd);
+                } else if p.press.is_none() {
                     let mut at: POINT = zeroed();
                     GetCursorPos(&mut at);
                     p.drag = Some((at.x - p.x, at.y - p.y));
@@ -246,7 +296,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONUP => {
                 let (cx, cy) = point(lp);
-                if p.drag.take().is_some() {
+                if p.resize.take().is_some() || p.drag.take().is_some() {
                     ReleaseCapture();
                     // (it may have been dropped on a screen with another scaling)
                     p.s = crate::scale_at(p.x + pw / 2, p.y + ph / 2);
@@ -263,13 +313,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_CAPTURECHANGED => {
                 p.drag = None;
+                p.resize = None;
                 Some((0, Act::None))
             }
             WM_LBUTTONDBLCLK => {
                 let (cx, cy) = point(lp);
                 p.drag = None;
+                p.resize = None;
                 ReleaseCapture();
-                Some((0, if p.item_at(cx, cy).is_none() { Act::Close } else { Act::None }))
+                // (on a button or a corner a second click is not a wish to close)
+                Some((0, if p.item_at(cx, cy).is_none() && p.corner_at(cx, cy).is_none() { Act::Close } else { Act::None }))
             }
             WM_MBUTTONUP => Some((0, Act::Close)),
             WM_MOUSEWHEEL => {
