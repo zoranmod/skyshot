@@ -260,24 +260,30 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             it.push((Item::P(PItem::Toggle(UPDATES)), [cx, up, cw, ABOUT_UP]));
             cards.push([net, ABOUT_NET]);
             cards.push([done, ABOUT_DONE]);
+            // The buttons at the tab's foot, in one row that is as wide as the cards above it:
+            // what room is left over is shared out among them, so the last one ends where
+            // the cards end.
             let y = H - 26.0 - 30.0;
-            let mut x = cx;
+            let mut row: Vec<(Item, f32)> = Vec::new();
             #[cfg(windows)]
             {
                 let (item, label) = if crate::installed() { (PItem::Uninstall, "Uninstall") } else { (PItem::Install, "Install") };
-                let c = chip(label) + 30.0;
-                it.push((Item::P(item), [x, y, c, 30.0]));
-                x += c + 8.0;
+                row.push((Item::P(item), chip(label) + 22.0));
             }
             for (i, (label, _)) in LINKS.iter().enumerate() {
-                let c = chip(label) + 8.0;
-                it.push((Item::Link(i), [x, y, c, 30.0]));
-                x += c + 8.0;
+                row.push((Item::Link(i), chip(label)));
             }
             if crate::ui::welcome::HERE {
-                // (at the top right, beside the name: the row of buttons below is full)
-                let c = chip("Show welcome") + 8.0;
-                it.push((Item::Welcome, [cx + cw - c, TOP + 6.0, c, 28.0]));
+                row.push((Item::Welcome, chip("Show welcome")));
+            }
+            let gaps = 8.0 * row.len().saturating_sub(1) as f32;
+            // (each as wide as its words need at least; should they ever not fit, each gives
+            // up the same, so that the row still ends with the cards)
+            let more = (cw - gaps - row.iter().map(|(_, w)| *w).sum::<f32>()) / row.len().max(1) as f32;
+            let mut x = cx;
+            for (item, w) in row {
+                it.push((item, [x, y, w + more, 30.0]));
+                x += w + more + 8.0;
             }
         }
     }
@@ -703,6 +709,14 @@ mod tests {
         assert!(now[0] + now[2] <= switch[0] + switch[2] - 12.0 - 36.0);
         // (three cards, one under the other, and the buttons under the last, in the window)
         assert_eq!(cards.len(), 3);
+        // (the row of buttons at the foot, Show welcome among them, is as wide as the cards:
+        // it begins where they begin and ends where they end, with even gaps)
+        let (cx, cw) = content();
+        let mut row: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::Link(_) | Item::Welcome | Item::P(PItem::Uninstall) | Item::P(PItem::Install))).map(|(_, r)| *r).collect();
+        row.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert!(its.iter().any(|(i, _)| *i == Item::Welcome) && row.len() >= 4);
+        assert!((row[0][0] - cx).abs() < 0.5 && (row.last().unwrap()[0] + row.last().unwrap()[2] - (cx + cw)).abs() < 0.5, "{row:?}");
+        assert!(row.windows(2).all(|w| (w[1][0] - w[0][0] - w[0][2] - 8.0).abs() < 0.5 && w[0][1] == w[1][1]));
         for w in cards.windows(2) {
             assert!(w[0][0] + w[0][1] <= w[1][0], "{cards:?}");
         }
