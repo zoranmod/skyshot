@@ -2983,3 +2983,29 @@ fn ctrl_p_prints_and_with_shift_it_saves_a_pdf() {
     assert_eq!(mi(Mi::Print), mi(Mi::Save) + 1);
     assert!(Btn::Print.tip().contains("Ctrl+P") && Btn::Pdf.tip().contains("Ctrl+Shift+P"));
 }
+
+#[test]
+fn the_keys_listed_for_a_capture_are_the_keys_that_work() {
+    let keys = capture_keys();
+    // (every letter listed once)
+    let letters: Vec<&str> = keys.iter().map(|(_, k)| *k).collect();
+    assert_eq!(letters.iter().collect::<std::collections::HashSet<_>>().len(), letters.len());
+    for (name, k) in &keys {
+        let Some(c) = k.strip_prefix("Ctrl+Shift+").or_else(|| k.strip_prefix("Ctrl+")).filter(|c| c.len() == 1) else { continue };
+        let want = match *name {
+            "Copy" => Action::Copy,
+            "Save" => Action::Save,
+            "Print" => Action::Print,
+            "PDF" => Action::SavePdf,
+            "Copy text" => Action::Ocr,
+            "Pin" => Action::Pin,
+            "Whole page" => Action::Scroll,
+            "Record video" => Action::Record,
+            "Record GIF" => Action::Gif,
+            _ => continue,
+        };
+        let mut o = ov();
+        assert!(o.key_down(Key::Letter(c.as_bytes()[0]), true, k.contains("Shift")) == want, "{name}: {k}");
+    }
+    assert_eq!(keys.iter().any(|(n, _)| *n == "Print"), crate::ui::print::PRINTS);
+}

@@ -286,6 +286,21 @@ pub const EXTRAS: bool = true;
 const PRINTS: bool = crate::ui::print::PRINTS;
 const PDF_TIP: &str = if PRINTS { "Save as PDF (Ctrl+Shift+P)" } else { "Save as PDF (Ctrl+P)" };
 
+/// The keys that work while a capture is open, as (what it does, the keys): what Settings >
+/// Shortcuts lists under the shortcuts that can be changed. These are fixed. (Written with
+/// Ctrl; `ui::keys` turns them into the Mac's.)
+pub fn capture_keys() -> Vec<(&'static str, &'static str)> {
+    let mut v = vec![("Copy", "Ctrl+C"), ("Save", "Ctrl+S")];
+    if PRINTS {
+        v.push(("Print", "Ctrl+P"));
+        v.push(("PDF", "Ctrl+Shift+P"));
+    } else {
+        v.push(("PDF", "Ctrl+P"));
+    }
+    v.extend([("Copy text", "Ctrl+T"), ("Pin", "Ctrl+F"), ("Whole page", "Ctrl+L"), ("Record video", "Ctrl+R"), ("Record GIF", "Ctrl+G"), ("Full screen", "Ctrl+A"), ("Undo", "Ctrl+Z"), ("Copy at once", "Ctrl+drag")]);
+    v
+}
+
 pub const MENU: [(Mi, &str, &str); 12] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),

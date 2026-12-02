@@ -13,7 +13,7 @@ use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
 
 // Design units (multiplied by the display scaling).
 pub const W: f32 = 640.0;
-pub const H: f32 = 452.0;
+pub const H: f32 = 520.0;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 /// The part at the top by which the window is moved (the × excepted).
@@ -77,6 +77,16 @@ static SLIDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 /// How far the slider's knob stays from the ends of its track (design units).
 const SLIDER_PAD: f32 = 9.0;
+/// A row of the Shortcuts tab's list, and a row of the fixed keys under it.
+const KEY_ROW: f32 = 40.0;
+const FIXED_ROW: f32 = 22.0;
+
+/// The card of the keys that work in an open capture (Shortcuts tab), as [y, height].
+fn fixed_keys() -> [f32; 2] {
+    let n = panel::shortcut_acts().count() as f32;
+    let rows = crate::ui::overlay::capture_keys().len().div_ceil(3) as f32;
+    [TOP + n * KEY_ROW + GAP + 28.0 + 30.0, rows * FIXED_ROW + 16.0]
+}
 
 /// The number of entries the slider shows now.
 pub fn history_max_shown() -> usize {
@@ -188,13 +198,17 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             }
         }
         2 => {
-            cards.push([TOP, panel::shortcut_acts().count() as f32 * 46.0]);
+            let n = panel::shortcut_acts().count() as f32;
+            cards.push([TOP, n * KEY_ROW]);
             for (i, k) in panel::key_labels().iter().enumerate() {
                 let c = chip(k) + 4.0;
-                it.push((Item::P(PItem::Key(i)), [cx + cw - 12.0 - c, TOP + i as f32 * 46.0 + 11.0, c, 24.0]));
+                it.push((Item::P(PItem::Key(i)), [cx + cw - 12.0 - c, TOP + i as f32 * KEY_ROW + (KEY_ROW - 24.0) / 2.0, c, 24.0]));
             }
             let c = chip("Reset to defaults") + 8.0;
-            it.push((Item::ResetKeys, [cx + cw - c, TOP + panel::shortcut_acts().count() as f32 * 46.0 + GAP, c, 28.0]));
+            it.push((Item::ResetKeys, [cx + cw - c, TOP + n * KEY_ROW + GAP, c, 28.0]));
+            // (under them: the keys that work while a capture is open, which do not change)
+            let [y, h] = fixed_keys();
+            cards.push([y, h]);
         }
         3 => {
             let n = crate::sync::view();
@@ -387,15 +401,26 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
         if v.tab == 2 {
             for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
-                let y = TOP + i as f32 * 46.0;
+                let y = TOP + i as f32 * KEY_ROW;
                 line(&mut pm, y);
-                fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + 9.0), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
-                draw_icon(&mut pm, *icon, u(cx + dx + 26.0), u(y + 23.0), 16.0 * s, *tint);
-                labels.push(((*title).into(), cx + dx + 50.0, y + 6.0, Font::Body, soft()));
-                labels.push(((*sub).into(), cx + dx + 50.0, y + 25.0, Font::Small, muted()));
+                fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 28.0) / 2.0), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
+                draw_icon(&mut pm, *icon, u(cx + dx + 26.0), u(y + KEY_ROW / 2.0), 16.0 * s, *tint);
+                labels.push(((*title).into(), cx + dx + 50.0, y + 3.0, Font::Body, soft()));
+                labels.push(((*sub).into(), cx + dx + 50.0, y + 21.0, Font::Small, muted()));
             }
-            let y = TOP + panel::shortcut_acts().count() as f32 * 46.0 + GAP;
+            let y = TOP + panel::shortcut_acts().count() as f32 * KEY_ROW + GAP;
             labels.push(("Click a shortcut, then press the new keys".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
+            // The keys of an open capture: what each does, then its keys, three across.
+            let [fy, _] = fixed_keys();
+            labels.push(("In a capture".into(), cx + dx + 2.0, fy - 20.0, Font::Small, faint()));
+            let col = (cw - 24.0) / 3.0;
+            for (i, (name, k)) in crate::ui::overlay::capture_keys().into_iter().enumerate() {
+                let (x, y) = (cx + dx + 12.0 + (i % 3) as f32 * col, fy + 8.0 + (i / 3) as f32 * FIXED_ROW);
+                let k = crate::ui::keys(k);
+                let kw = tw(&k, Font::Small);
+                labels.push((crate::ui::panel::fit_end(name, col - kw - 22.0, Font::Small, s), x, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, muted()));
+                labels.push((k, x + col - 14.0 - kw, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, soft()));
+            }
         }
         if v.tab == 3 {
             if sync.in_group {

@@ -445,6 +445,17 @@ impl View {
     }
 }
 
+/// How strong the hairline around a field and around the preview is. On the black theme a
+/// white line stands out far more than on glass, so it is fainter there (the owner's eye,
+/// 2 Dec 2026: the frames were too present on OLED).
+fn edge() -> u8 {
+    if theme() == 2 {
+        12
+    } else {
+        la(22)
+    }
+}
+
 /// The picture made small for the preview: at most 640 pixels at scale 1 on its longer side.
 pub fn preview(img: &crate::output::Image, s: f32) -> Option<Pixmap> {
     let full = crate::ui::pin::prepare(img)?;
@@ -492,7 +503,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 
         // The preview: a sunken ground, and on it the sheet with the picture where it prints.
         fill_rrect(&mut pm, u(14.0), u(HEAD + 12.0), (PREV_W - 28.0) * s, (H - HEAD - 24.0) * s, 10.0 * s, 0x000000, if theme() == 1 { 16 } else { 70 });
-        stroke_rrect(&mut pm, u(14.0), u(HEAD + 12.0), (PREV_W - 28.0) * s, (H - HEAD - 24.0) * s, 10.0 * s, 1.0, layer(), la(20));
+        stroke_rrect(&mut pm, u(14.0), u(HEAD + 12.0), (PREV_W - 28.0) * s, (H - HEAD - 24.0) * s, 10.0 * s, 1.0, layer(), edge());
         let [sx, sy, sw, sh] = v.sheet();
         let (px, py, pw, ph) = (u(sx).round(), u(sy).round(), (sw * s).round().max(2.0), (sh * s).round().max(2.0));
         for i in (1..=6).rev() {
@@ -536,7 +547,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         for (k, (y, n)) in [(size, 3usize), (turn, 3), (color, 2)].into_iter().enumerate() {
             let (x, w) = (lx + LW, W - PREV_W - 2.0 * P - LW);
             fill_rrect(&mut pm, u(x), u(y), w * s, ROW * s, 8.0 * s, layer(), la(16));
-            stroke_rrect(&mut pm, u(x), u(y), w * s, ROW * s, 8.0 * s, 1.0, layer(), la(22));
+            stroke_rrect(&mut pm, u(x), u(y), w * s, ROW * s, 8.0 * s, 1.0, layer(), edge());
             let cell = w / n as f32;
             let at = v.pills[k].val().clamp(0.0, (chosen[k] - 1) as f32);
             fill_rrect(&mut pm, u(x + cell * at + 3.0), u(y + 3.0), (cell - 6.0) * s, (ROW - 6.0) * s, 6.0 * s, ACCENT, 255);
@@ -553,7 +564,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Printer => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot { 30 } else { 16 }));
-                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), la(22));
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
                     draw_icon(&mut pm, Icon::Print, u(x + 16.0), u(y + h / 2.0), 15.0 * s, soft());
                     // (a small arrow down at its right end: it opens a list)
                     let (ax, ay) = (u(x + w - 16.0), u(y + h / 2.0));
@@ -599,7 +610,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Fewer | Item::More => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot { 34 } else { 16 }));
-                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), la(22));
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
                     let rgb = if on { ink() } else { faint() };
                     let (cx, cy) = (u(x + w / 2.0).round(), u(y + h / 2.0).round());
                     fill_rect(&mut pm, cx - 5.0 * s, cy - 0.75 * s, 10.0 * s, 1.5 * s, rgb, 255);
@@ -617,7 +628,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Cancel => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot { 36 } else { 18 }));
-                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), la(20));
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
                     labels.push(("Cancel".to_string(), x + (w - tw("Cancel", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { faint() }));
                 }
             }
@@ -893,6 +904,17 @@ mod tests {
             }
         }
         set_theme(before);
+    }
+
+    #[test]
+    fn on_the_black_theme_the_frames_are_fainter_and_still_there() {
+        let before = theme();
+        set_theme(0);
+        let dark = edge();
+        set_theme(2);
+        let oled = edge();
+        set_theme(before);
+        assert!(oled > 0 && (oled as u32) * 3 <= dark as u32 * 2, "{dark} then {oled}");
     }
 
     #[test]
