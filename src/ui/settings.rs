@@ -81,6 +81,35 @@ const SLIDER_PAD: f32 = 9.0;
 const KEY_ROW: f32 = 40.0;
 const FIXED_ROW: f32 = 22.0;
 
+/// The About tab: how high its head and its three cards are, and where the cards begin.
+const ABOUT_HEAD: f32 = 96.0;
+const ABOUT_UP: f32 = 52.0;
+const ABOUT_NET: f32 = 82.0;
+const ABOUT_DONE: f32 = 100.0;
+
+fn about_cards() -> [f32; 3] {
+    let up = TOP + ABOUT_HEAD;
+    let net = up + ABOUT_UP + GAP;
+    [up, net, net + ABOUT_NET + GAP]
+}
+
+/// What was done with Skyshot on this computer, for the About tab's last card: a number and
+/// what it counts, for each kind that was done at least once.
+pub fn stats_tiles(st: &crate::config::Stats) -> Vec<(String, &'static str)> {
+    let n = |v: u64| {
+        let d = v.to_string();
+        let mut out = String::new();
+        for (i, c) in d.chars().enumerate() {
+            if i > 0 && (d.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        out
+    };
+    [(st.shots, "screenshot", "screenshots"), (st.pages, "whole page", "whole pages"), (st.recordings, "recording", "recordings")].into_iter().filter(|(v, _, _)| *v > 0).map(|(v, one, many)| (n(v), if v == 1 { one } else { many })).collect()
+}
+
 /// The card of the keys that work in an open capture (Shortcuts tab), as [y, height].
 fn fixed_keys() -> [f32; 2] {
     let n = panel::shortcut_acts().count() as f32;
@@ -168,18 +197,15 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
     let chip = |label: &str| text::measure(label, Font::Small, s).0 as f32 / s + 16.0;
     match v.tab {
         0 => {
-            // Start with the system, theme, the note, updates.
-            cards.push([TOP, 3.0 * ROW + 48.0]);
+            // Start with the system, theme, the note. (Updates are on the About tab.)
+            cards.push([TOP, 3.0 * ROW]);
             it.push((Item::P(PItem::Toggle(5)), [cx, TOP, cw, ROW]));
             for i in 0..THEMES.len() {
                 it.push((Item::P(PItem::Theme(i)), [cx + cw - 12.0 - (THEMES.len() - i) as f32 * 60.0, TOP + ROW + 8.0, 60.0, ROW - 16.0]));
             }
             it.push((Item::P(PItem::Toggle(1)), [cx, TOP + 2.0 * ROW, cw, ROW]));
-            let c = chip("Check now").max(chip("Checking") + 16.0);
-            it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - 36.0 - 10.0 - c, TOP + 3.0 * ROW + 13.0, c, 22.0]));
-            it.push((Item::P(PItem::Toggle(UPDATES)), [cx, TOP + 3.0 * ROW, cw, 48.0]));
             // The clipboard history: kept or not, and how many entries.
-            let y = TOP + 3.0 * ROW + 48.0 + GAP;
+            let y = TOP + 3.0 * ROW + GAP;
             cards.push([y, 2.0 * ROW]);
             it.push((Item::HistoryKeep, [cx, y, cw, ROW]));
             it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + ROW, 190.0, ROW]));
@@ -225,8 +251,16 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             it.push((Item::OpenDevices, [cx + cw - 132.0, y, 132.0, 32.0]));
         }
         _ => {
-            cards.push([TOP + 92.0, 82.0]);
-            let y = TOP + 92.0 + 82.0 + GAP;
+            // Updates (the switch, when it last looked, and looking now), what goes over the
+            // network, what was done with Skyshot here; the buttons stand at the tab's foot.
+            let [up, net, done] = about_cards();
+            cards.push([up, ABOUT_UP]);
+            let c = chip("Check now").max(chip("Checking") + 16.0);
+            it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - 36.0 - 10.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
+            it.push((Item::P(PItem::Toggle(UPDATES)), [cx, up, cw, ABOUT_UP]));
+            cards.push([net, ABOUT_NET]);
+            cards.push([done, ABOUT_DONE]);
+            let y = H - 26.0 - 30.0;
             let mut x = cx;
             #[cfg(windows)]
             {
@@ -444,18 +478,33 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             }
         }
         if v.tab == 4 {
-            draw_logo(&mut pm, u(cx + dx + 4.0), u(TOP + 6.0), 64.0 * s);
-            big.push(("Skyshot".into(), cx + dx + 86.0, TOP + 8.0, 24.0, ink()));
-            labels.push((concat!("Version ", env!("CARGO_PKG_VERSION"), " · free and open source (GPL-3.0)").into(), cx + dx + 86.0, TOP + 42.0, Font::Small, muted()));
-            labels.push((crate::update::status(), cx + dx + 86.0, TOP + 60.0, Font::Small, faint()));
-            let y = TOP + 92.0;
-            draw_icon(&mut pm, Icon::Info, u(cx + dx + 24.0), u(y + 22.0), 16.0 * s, muted());
-            labels.push(("On the network".into(), cx + dx + 44.0, y + 10.0, Font::Body, soft()));
-            labels.push(("Skyshot asks GitHub for a newer version, and uses your local network".into(), cx + dx + 44.0, y + 32.0, Font::Small, muted()));
-            labels.push(("to find and pair your own computers. No account, no server.".into(), cx + dx + 44.0, y + 50.0, Font::Small, muted()));
-            // What was done with Skyshot on this computer, once there is something to say.
-            if let Some(line) = stats_line(&crate::config::get().stats) {
-                labels.push((fit_end(&line, cw - 4.0, Font::Small, s), cx + dx + 2.0, TOP + 92.0 + 82.0 + GAP + 30.0 + 16.0, Font::Small, faint()));
+            draw_logo(&mut pm, u(cx + dx + 4.0), u(TOP + 4.0), 72.0 * s);
+            big.push(("Skyshot".into(), cx + dx + 94.0, TOP + 12.0, 26.0, ink()));
+            labels.push((concat!("Version ", env!("CARGO_PKG_VERSION"), " · free and open source (GPL-3.0)").into(), cx + dx + 94.0, TOP + 50.0, Font::Small, muted()));
+            let [_, net, done] = about_cards();
+            draw_icon(&mut pm, Icon::Info, u(cx + dx + 24.0), u(net + 22.0), 16.0 * s, muted());
+            labels.push(("On the network".into(), cx + dx + 44.0, net + 10.0, Font::Body, soft()));
+            labels.push(("Skyshot asks GitHub for a newer version, and uses your local network".into(), cx + dx + 44.0, net + 32.0, Font::Small, muted()));
+            labels.push(("to find and pair your own computers. No account, no server.".into(), cx + dx + 44.0, net + 50.0, Font::Small, muted()));
+            // What was done with Skyshot on this computer: a number for each kind, side by
+            // side, and since when; before anything was done, a line that says so.
+            let st = crate::config::get().stats;
+            let tiles = stats_tiles(&st);
+            labels.push(("On this computer".into(), cx + dx + 14.0, done + 10.0, Font::Small, muted()));
+            if let Some(since) = stats_line(&st).and_then(|l| l.rsplit(" · ").next().filter(|p| p.starts_with("since ")).map(|p| p.to_string())) {
+                labels.push((since.clone(), cx + dx + cw - 14.0 - tw(&since, Font::Small), done + 10.0, Font::Small, faint()));
+            }
+            if tiles.is_empty() {
+                labels.push(("What you capture is counted here.".into(), cx + dx + 14.0, done + 48.0, Font::Body, faint()));
+            }
+            let col = (cw - 28.0) / 3.0;
+            for (i, (n, what)) in tiles.iter().enumerate() {
+                let x = cx + dx + 14.0 + i as f32 * col;
+                if i > 0 {
+                    fill_rect(&mut pm, u(x - 8.0), u(done + 38.0), 1.0, 46.0 * s, layer(), la(18));
+                }
+                big.push((n.clone(), x, done + 34.0, 26.0, ink()));
+                labels.push(((*what).into(), x, done + 70.0, Font::Small, muted()));
             }
         }
 
@@ -641,6 +690,41 @@ mod tests {
             let v = View { tab, ..v.clone() };
             assert!(!items(&v, 1.0).iter().any(|(i, _)| matches!(i, Item::HistoryKeep | Item::HistoryMax)));
         }
+    }
+
+    #[test]
+    fn checking_for_updates_is_on_the_about_tab_and_everything_there_is_inside() {
+        let v = View { tab: 4, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0 };
+        let (cards, its) = build(&v, 1.0);
+        let switch = its.iter().find(|(i, _)| *i == Item::P(PItem::Toggle(UPDATES))).expect("the switch").1;
+        let now = its.iter().find(|(i, _)| *i == Item::P(PItem::CheckNow)).expect("Check now").1;
+        // (the button lies in the switch's row, left of the switch itself)
+        assert!(now[1] >= switch[1] && now[1] + now[3] <= switch[1] + switch[3]);
+        assert!(now[0] + now[2] <= switch[0] + switch[2] - 12.0 - 36.0);
+        // (three cards, one under the other, and the buttons under the last, in the window)
+        assert_eq!(cards.len(), 3);
+        for w in cards.windows(2) {
+            assert!(w[0][0] + w[0][1] <= w[1][0], "{cards:?}");
+        }
+        let foot = cards[2][0] + cards[2][1];
+        for (item, r) in &its {
+            assert!(r[1] >= TOP - 0.5 && r[1] + r[3] <= H - 8.0 && r[0] + r[2] <= W, "{r:?}");
+            if matches!(item, Item::Link(_)) {
+                assert!(r[1] >= foot, "a button lies on the last card: {r:?}");
+            }
+        }
+        // (and it is on no other tab)
+        for tab in 0..4 {
+            let v = View { tab, ..v.clone() };
+            assert!(!items(&v, 1.0).iter().any(|(i, _)| matches!(i, Item::P(PItem::CheckNow) | Item::P(PItem::Toggle(UPDATES)))), "tab {tab}");
+        }
+    }
+
+    #[test]
+    fn what_was_done_is_told_in_numbers_only_for_what_was_done() {
+        let st = crate::config::Stats { shots: 1240, pages: 0, recordings: 1, since: 0 };
+        assert_eq!(stats_tiles(&st), vec![("1,240".to_string(), "screenshots"), ("1".to_string(), "recording")]);
+        assert!(stats_tiles(&crate::config::Stats { shots: 0, pages: 0, recordings: 0, since: 5 }).is_empty());
     }
 
     #[test]

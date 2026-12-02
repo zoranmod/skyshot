@@ -445,15 +445,10 @@ impl View {
     }
 }
 
-/// How strong the hairline around a field and around the preview is. On the black theme a
-/// white line stands out far more than on glass, so it is fainter there (the owner's eye,
-/// 2 Dec 2026: the frames were too present on OLED).
+/// How strong the hairline around a field and around the preview is (a shade more on the
+/// black theme, as every layer: `la`).
 fn edge() -> u8 {
-    if theme() == 2 {
-        12
-    } else {
-        la(22)
-    }
+    la(22)
 }
 
 /// The picture made small for the preview: at most 640 pixels at scale 1 on its longer side.
@@ -907,14 +902,17 @@ mod tests {
     }
 
     #[test]
-    fn on_the_black_theme_the_frames_are_fainter_and_still_there() {
+    fn on_the_black_theme_the_frames_are_a_shade_lighter() {
         let before = theme();
         set_theme(0);
         let dark = edge();
         set_theme(2);
         let oled = edge();
+        set_theme(1);
+        let light = edge();
         set_theme(before);
-        assert!(oled > 0 && (oled as u32) * 3 <= dark as u32 * 2, "{dark} then {oled}");
+        assert!(oled > dark && (oled as u32) <= dark as u32 * 3 / 2, "{dark} then {oled}");
+        assert!(light < dark);
     }
 
     #[test]

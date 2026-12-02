@@ -58,12 +58,14 @@ pub fn layer() -> u32 {
     pick(0xffffff, 0x000000, 0xffffff)
 }
 
-/// How strong such a layer is: a dark layer needs less than a light one to show the same.
+/// How strong such a layer is: a dark layer needs less than a light one to show the same,
+/// and on the black theme, where the glass gives no light of its own, a light layer needs a
+/// shade more (the owner's eye, 2 Dec 2026: the lines were too hard to see on OLED).
 pub fn la(a: u8) -> u8 {
-    if theme() == 1 {
-        ((a as u32 * 6 / 10).max(5)) as u8
-    } else {
-        a
+    match theme() {
+        1 => ((a as u32 * 6 / 10).max(5)) as u8,
+        2 => (a as u32 * 14 / 10).min(255) as u8,
+        _ => a,
     }
 }
 
