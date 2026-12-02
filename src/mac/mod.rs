@@ -15,6 +15,7 @@ pub mod scroll;
 pub mod ocr;
 pub mod pick;
 pub mod pin;
+pub mod print;
 pub mod secret;
 pub mod settings;
 pub mod welcome;
@@ -106,6 +107,8 @@ pub enum Timer {
     Thumb,
     /// The trim window: a picture read, a film written.
     Trim,
+    /// The print window's frames while something glides.
+    Print,
 }
 
 define_class!(
@@ -134,6 +137,11 @@ define_class!(
         #[unsafe(method(trimTick:))]
         fn trim_tick(&self, _t: Option<&AnyObject>) {
             trim::tick();
+        }
+
+        #[unsafe(method(printTick:))]
+        fn print_tick(&self, _t: Option<&AnyObject>) {
+            print::tick();
         }
 
         #[unsafe(method(recTick:))]
@@ -451,6 +459,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Thumb => thumb::event(ev),
         Kind::Trim => trim::event(ev),
         Kind::Pick => pick::event(ev),
+        Kind::Print => print::event(ev),
     }
 }
 
@@ -486,6 +495,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::HistoryFrame => sel!(historyFrame:),
         Timer::Thumb => sel!(thumbTick:),
         Timer::Trim => sel!(trimTick:),
+        Timer::Print => sel!(printTick:),
     };
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
@@ -1142,6 +1152,31 @@ fn tests(args: &[String]) {
                 overlay::test_drag_copy();
             });
             later(3.0, overlay::test_close);
+        }
+        // `SKYSHOT_PRINT_TEST=file.png` with `SKYSHOT_PRINT_TO=out.pdf` (and
+        // `SKYSHOT_PRINT_SHOT=window.png`): the print window opened on that picture, the
+        // printers asked, the window saved, Print clicked: the job is written into the PDF file,
+        // never to a printer. `SKYSHOT_PRINT_BW=1` prints in black and white,
+        // `SKYSHOT_PRINT_COPIES=n` that many.
+        if let Some(pic) = test_env("SKYSHOT_PRINT_TEST") {
+            later(1.0, move || {
+                let Some(img) = std::fs::read(&pic).ok().and_then(|d| output::decode_png(&d)) else { return };
+                log(&format!("print test: opened {}", print::open(img)));
+            });
+            later(2.5, || {
+                if test_env("SKYSHOT_PRINT_BW").is_some() {
+                    print::test_click(crate::ui::print::Item::Color(false));
+                }
+                for _ in 1..test_env("SKYSHOT_PRINT_COPIES").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1) {
+                    print::test_click(crate::ui::print::Item::More);
+                }
+                log(&format!("print test: {:?}", print::test_state()));
+                if let Some(p) = test_env("SKYSHOT_PRINT_SHOT") {
+                    print::test_save(std::path::Path::new(&p));
+                }
+                print::test_click(crate::ui::print::Item::Print);
+            });
+            later(6.0, || log(&format!("print test: after Print: open {}; the note {:?}", print::is_open(), toast::test_state())));
         }
         // `SKYSHOT_PIN_SEND_TEST=file.png` (with `SKYSHOT_PIN_SEND_AT=seconds`, once joined to a
         // test group): that picture pinned and pinned on the other computer too (pin.rs).

@@ -376,8 +376,17 @@ fn close() -> Option<Host> {
 fn perform(act: Action) {
     match act {
         Action::None => {}
-        // (never asked for on a Mac until it prints: ui::print::PRINTS)
-        Action::Print => {}
+        Action::Print => {
+            // The selection as it would be copied, with its marks; the overlay goes and
+            // Skyshot's print window opens on it (print.rs).
+            let Some(img) = selected() else { return };
+            remember_shot();
+            close();
+            config::count(config::Counted::Shot);
+            if !super::print::open(img) {
+                crate::notify("Skyshot", "The print window could not be opened.");
+            }
+        }
         Action::Close => {
             close();
         }

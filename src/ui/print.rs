@@ -13,7 +13,7 @@ use tiny_skia::{FillRule, FilterQuality, Paint, Pattern, Pixmap, PixmapMut, Pixm
 /// Whether this system prints (it has the window of this file and a way to the printers).
 /// Where it does not yet, there is no Print button, the menu's Print is greyed out, and
 /// Ctrl+P (Cmd+P) saves a PDF as it did before.
-pub const PRINTS: bool = cfg!(windows);
+pub const PRINTS: bool = true;
 
 /// The window, in design units.
 pub const W: f32 = 720.0;

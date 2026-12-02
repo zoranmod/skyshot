@@ -57,6 +57,8 @@ enum Act {
     Close,
     /// Pinned on another computer of the group too.
     Send,
+    /// Skyshot's print window opens on it; it stays pinned.
+    Print,
 }
 
 /// Where the pointer is (points); a test puts it somewhere of its own instead.
@@ -261,6 +263,12 @@ fn perform(id: u32, act: Act) {
     match act {
         Act::None => {}
         Act::Close => close(id),
+        Act::Print => {
+            let Some((img, _)) = copy() else { return };
+            if !super::print::open(img) {
+                crate::notify("Skyshot", "The print window could not be opened.");
+            }
+        }
         Act::Send => {
             let Some((img, k)) = copy() else { return };
             let targets = crate::sync::pin_targets();
@@ -429,8 +437,7 @@ pub fn event(id: u32, ev: Ev) {
                     Some(Item::Save) => Act::Save,
                     Some(Item::Close) => Act::Close,
                     Some(Item::Send) => Act::Send,
-                    // (not shown on a Mac until it prints: ui::print::PRINTS)
-                    Some(Item::Print) => Act::None,
+                    Some(Item::Print) => Act::Print,
                     None => Act::None,
                 }
             }
