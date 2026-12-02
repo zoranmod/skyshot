@@ -186,6 +186,8 @@ fn perform(item: Item) {
             }
         }
         Item::Trim => {}
+        // (not shown on a Mac until it prints: ui::print::PRINTS)
+        Item::Print => {}
         Item::Folder => {
             close();
             if let Some(f) = file {

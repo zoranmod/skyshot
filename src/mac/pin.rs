@@ -429,6 +429,8 @@ pub fn event(id: u32, ev: Ev) {
                     Some(Item::Save) => Act::Save,
                     Some(Item::Close) => Act::Close,
                     Some(Item::Send) => Act::Send,
+                    // (not shown on a Mac until it prints: ui::print::PRINTS)
+                    Some(Item::Print) => Act::None,
                     None => Act::None,
                 }
             }

@@ -93,11 +93,12 @@ Applications to the Bin.
 | **Copy or save** | Ctrl+C copies, Ctrl+S saves a lossless PNG as `Screenshot 1.png`, `Screenshot 2.png`, ... in your folder. |
 | **Quick captures** | Alt+Shift+Print Screen (Option+Shift+R on a Mac) takes the area of your last capture again, as the screen is now. Alt+Print Screen (Option+Shift+W on a Mac) takes the window in front. Both are copied at once, with no overlay. |
 | **Thumbnail** | After a capture its small picture waits in the corner of the screen for a few seconds: copy it again, save it, or click it to pin it. It follows the switch for the notes in Settings. |
+| **Print** | Ctrl+P on a selection (or the printer on the toolbar, on a pinned picture and on the corner card) opens Skyshot's own print window: the sheet as it will print, the printer, fit to the page, fill the page or actual size, portrait or landscape, copies, colour or black and white. Windows for now; the Mac follows. |
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |
 | **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
 | **Record video** | Ctrl+Print Screen, then drag: recording starts at once. MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. |
 | **Trim a recording** | The note "Recording saved" has a **Trim** button: drag two handles over the part to keep and save it as a new file beside the recording. Nothing is encoded again, so the picture stays exactly as it was recorded; the recording itself stays too. MP4 (to the second) and GIF (to the frame). |
-| **Save as PDF** | Ctrl+P saves the screenshot as a one-page PDF. |
+| **Save as PDF** | Ctrl+Shift+P saves the screenshot as a one-page PDF (Cmd+P on a Mac, until it prints too). |
 | **Copy text** | Ctrl+Shift+Print Screen (Option+Shift+T on a Mac), or Ctrl+T on a selection: drag over an area and the text in it is read; a thin line marks each word read. Drag over the words you want (or take them all), then Copy or Enter. It is read on your computer; nothing is sent. |
 | **Pin a screenshot** | Ctrl+F on a selection: it stays above the other windows where it was taken, with its marks. Drag it to move it, drag a corner or turn the wheel to make it larger or smaller, double-click or middle-click to close it; its buttons copy and save it, and one more pins the same picture on another computer of your group. |
 | **Clipboard history** | Win+Alt+V (Option+Shift+V on a Mac): the last 50 things (1 to 100 in Settings, kept after a restart or not, as you choose): the text you copied and the screenshots Skyshot copied, each with a small picture. A click pastes an entry where you are typing; a right click only copies it. The window can be pinned (it stays open above everything, see-through until the pointer is on it), and so can entries you use often: they stay at the top, through Clear all too. Computers in a group bring each other's list, and its pins, up to date. |
@@ -122,7 +123,8 @@ Applications to the Bin.
 | Ctrl+F | Pin the selection above the windows |
 | Ctrl+C, Enter | Copy |
 | Ctrl+S | Save |
-| Ctrl+P | Save as PDF |
+| Ctrl+P | Print |
+| Ctrl+Shift+P | Save as PDF |
 | Ctrl+R / Ctrl+G | Record MP4 / GIF |
 | Ctrl+L | Scrolling capture of a whole page |
 | Ctrl+A | Select the full screen |

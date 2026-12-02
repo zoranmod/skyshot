@@ -735,7 +735,7 @@ fn opened_to_record_the_recording_starts_when_the_area_is_chosen() {
 
 #[test]
 fn every_shortcut_asks_for_its_action() {
-    for (c, want) in [(b'C', Action::Copy), (b'S', Action::Save), (b'P', Action::SavePdf), (b'T', Action::Ocr), (b'F', Action::Pin), (b'R', Action::Record), (b'L', Action::Scroll), (b'G', Action::Gif)] {
+    for (c, want) in [(b'C', Action::Copy), (b'S', Action::Save), (b'P', if crate::ui::print::PRINTS { Action::Print } else { Action::SavePdf }), (b'T', Action::Ocr), (b'F', Action::Pin), (b'R', Action::Record), (b'L', Action::Scroll), (b'G', Action::Gif)] {
         assert!(ctrl(&mut ov(), c) == want);
     }
 }
@@ -812,7 +812,7 @@ fn the_toolbar_has_seven_tools_undo_the_actions_and_close() {
     let bar = ov().layout().unwrap();
     let tools: Vec<Tool> = bar.items.iter().filter_map(|(b, _)| if let Btn::Tool(t) = b { Some(*t) } else { None }).collect();
     assert_eq!(tools, Tool::ALL.to_vec());
-    assert_eq!(bar.items.len(), 7 + 1 + 8 + 1);
+    assert_eq!(bar.items.len(), 7 + 1 + 8 + crate::ui::print::PRINTS as usize + 1);
     assert_eq!(bar.seps.len(), 3);
     assert!(bar.items.last().unwrap().0 == Btn::Close);
 }
@@ -1642,7 +1642,7 @@ fn words() -> Vec<crate::ui::words::Word> {
 fn no_words_leave_the_overlay_as_it_is() {
     let mut o = ov();
     assert!(!o.set_words(Vec::new()));
-    assert!(o.words.is_none() && o.layout().unwrap().items.len() == 17);
+    assert!(o.words.is_none() && o.layout().unwrap().items.len() == 17 + crate::ui::print::PRINTS as usize);
 }
 
 #[test]
@@ -2952,4 +2952,34 @@ fn a_drag_whose_end_never_arrives_leaves_no_stale_start() {
     assert!(o.marks.len() == 1 && matches!(o.drag, Drag::None));
     assert!(o.lbutton_up(700, 500) == Action::None);
     assert!(o.marks.len() == 1);
+}
+
+#[test]
+fn ctrl_p_prints_and_with_shift_it_saves_a_pdf() {
+    // (where the system does not print yet, Ctrl+P saves a PDF as before and there is no button)
+    if !crate::ui::print::PRINTS {
+        let mut o = ov();
+        assert!(o.key_down(Key::Letter(b'P'), true, false) == Action::SavePdf);
+        assert!(!o.layout().unwrap().items.iter().any(|(b, _)| *b == Btn::Print));
+        assert!(!o.menu_enabled(Mi::Print));
+        return;
+    }
+    let mut o = ov();
+    assert!(o.click(Btn::Print) == Action::Print && o.menu_enabled(Mi::Print));
+    let mut o = ov();
+    assert!(o.key_down(Key::Letter(b'P'), true, false) == Action::Print);
+    let mut o = ov();
+    assert!(o.key_down(Key::Letter(b'P'), true, true) == Action::SavePdf);
+    // (without Ctrl the letter does neither)
+    let mut o = ov();
+    assert!(o.key_down(Key::Letter(b'P'), false, false) == Action::None);
+    // (the toolbar has Print right after Save, and the menu too)
+    let o = ov();
+    let bar = o.layout().unwrap();
+    let at = |b: Btn| bar.items.iter().position(|(x, _)| *x == b).expect("on the toolbar");
+    assert_eq!(at(Btn::Print), at(Btn::Save) + 1);
+    assert_eq!(at(Btn::Pdf), at(Btn::Print) + 1);
+    let mi = |m: Mi| MENU.iter().position(|(x, _, _)| *x == m).unwrap();
+    assert_eq!(mi(Mi::Print), mi(Mi::Save) + 1);
+    assert!(Btn::Print.tip().contains("Ctrl+P") && Btn::Pdf.tip().contains("Ctrl+Shift+P"));
 }

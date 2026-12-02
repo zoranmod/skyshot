@@ -168,6 +168,8 @@ pub enum Btn {
     Undo,
     Copy,
     Save,
+    /// Prints the selection (each system's own print window: ui/print.rs).
+    Print,
     /// Saves as a PDF instead of a PNG.
     Pdf,
     /// Reads the text in the selection and copies it.
@@ -192,7 +194,8 @@ impl Btn {
             Btn::Undo => "Undo (Ctrl+Z)",
             Btn::Copy => "Copy (Ctrl+C)",
             Btn::Save => "Save (Ctrl+S)",
-            Btn::Pdf => "Save as PDF (Ctrl+P)",
+            Btn::Print => "Print (Ctrl+P)",
+            Btn::Pdf => PDF_TIP,
             Btn::Ocr => "Select text to copy (Ctrl+T)",
             Btn::Pin => "Pin it above the windows (Ctrl+F)",
             Btn::Record => "Record video (Ctrl+R)",
@@ -262,6 +265,7 @@ fn ghost(pm: &mut PixmapMut, r: R, alpha: f32, f: impl FnOnce(&mut PixmapMut)) {
 pub enum Mi {
     Copy,
     Save,
+    Print,
     Pdf,
     Ocr,
     Pin,
@@ -277,10 +281,16 @@ pub enum Mi {
 /// src/win/ocr.rs and pin.rs, src/mac/ocr.rs and pin.rs).
 pub const EXTRAS: bool = true;
 
-pub const MENU: [(Mi, &str, &str); 11] = [
+/// Whether this system prints (see ui/print.rs): then Ctrl+P prints and a PDF is saved with
+/// Shift held too.
+const PRINTS: bool = crate::ui::print::PRINTS;
+const PDF_TIP: &str = if PRINTS { "Save as PDF (Ctrl+Shift+P)" } else { "Save as PDF (Ctrl+P)" };
+
+pub const MENU: [(Mi, &str, &str); 12] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),
-    (Mi::Pdf, "Save as PDF", "Ctrl+P"),
+    (Mi::Print, "Print", if PRINTS { "Ctrl+P" } else { "" }),
+    (Mi::Pdf, "Save as PDF", if PRINTS { "Ctrl+Shift+P" } else { "Ctrl+P" }),
     (Mi::Ocr, "Select text to copy", "Ctrl+T"),
     (Mi::Pin, "Pin above the windows", "Ctrl+F"),
     (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
@@ -296,6 +306,7 @@ fn mi_icon(m: Mi) -> Icon {
     match m {
         Mi::Copy => Icon::Copy,
         Mi::Save => Icon::Save,
+        Mi::Print => Icon::Print,
         Mi::Pdf => Icon::Pdf,
         Mi::Ocr => Icon::Ocr,
         Mi::Pin => Icon::Pin,
@@ -382,6 +393,9 @@ pub enum Action {
     Save,
     /// Save as a PDF.
     SavePdf,
+    /// Print the selection, with its marks: the system closes the overlay and opens its print
+    /// window (ui/print.rs) on the picture.
+    Print,
     /// Read the text in the selection: the system reads it (without the marks) and gives the
     /// words to `set_words`; then some of them are picked with the mouse.
     Ocr,
@@ -1070,7 +1084,12 @@ impl Overlay {
         } else if letter(b'S') {
             Action::Save
         } else if letter(b'P') {
-            Action::SavePdf
+            // (Ctrl+P prints, as everywhere; with Shift it saves a PDF)
+            if shift || !PRINTS {
+                Action::SavePdf
+            } else {
+                Action::Print
+            }
         } else if letter(b'T') && EXTRAS {
             Action::Ocr
         } else if letter(b'F') && EXTRAS {
@@ -1695,6 +1714,9 @@ impl Overlay {
         if matches!(m, Mi::Ocr | Mi::Pin) && !EXTRAS {
             return false;
         }
+        if m == Mi::Print && !PRINTS {
+            return false;
+        }
         matches!(m, Mi::Full | Mi::Cancel) || self.sel.is_some()
     }
 
@@ -1707,6 +1729,7 @@ impl Overlay {
         match m {
             Mi::Copy => return Action::Copy,
             Mi::Save => return Action::Save,
+            Mi::Print => return Action::Print,
             Mi::Pdf => return Action::SavePdf,
             Mi::Ocr => return Action::Ocr,
             Mi::Pin => return Action::Pin,
@@ -2208,6 +2231,7 @@ impl Overlay {
             Btn::Copy if self.words.is_some() => return if self.take_picked() { Action::TextPicked } else { Action::None },
             Btn::Copy => return Action::Copy,
             Btn::Save => return Action::Save,
+            Btn::Print => return Action::Print,
             Btn::Pdf => return Action::SavePdf,
             Btn::Ocr => return Action::Ocr,
             Btn::Pin => return Action::Pin,
@@ -2384,11 +2408,14 @@ impl Overlay {
             // With words read: only what there is to do with them.
             return vec![vec![Btn::Copy], vec![Btn::Close]];
         }
-        let out = if EXTRAS {
-            vec![Btn::Copy, Btn::Save, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif]
+        let mut out = if EXTRAS {
+            vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif]
         } else {
-            vec![Btn::Copy, Btn::Save, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif]
+            vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif]
         };
+        if !PRINTS {
+            out.retain(|b| *b != Btn::Print);
+        }
         vec![Tool::ALL.iter().map(|t| Btn::Tool(*t)).collect(), vec![Btn::Undo], out, vec![Btn::Close]]
     }
 
@@ -2823,6 +2850,7 @@ impl Overlay {
             }
             Btn::Copy => draw_icon(pm, Icon::Copy, cx, cy, isz, fg),
             Btn::Save => draw_icon(pm, Icon::Save, cx, cy, isz, fg),
+            Btn::Print => draw_icon(pm, Icon::Print, cx, cy, isz, fg),
             Btn::Pdf => draw_icon(pm, Icon::Pdf, cx, cy, isz, fg),
             Btn::Ocr => draw_icon(pm, Icon::Ocr, cx, cy, isz, fg),
             Btn::Pin => draw_icon(pm, Icon::Pin, cx, cy, isz, fg),

@@ -13,6 +13,8 @@ pub mod ocr;
 pub mod overlay;
 pub mod pick;
 pub mod pin;
+pub mod print;
+pub mod printers;
 pub mod quick;
 pub mod rec;
 pub mod scroll;
@@ -667,6 +669,28 @@ pub fn run() {
         // `--selftest-trim film out.png`: the trim window for that film, as a picture
         // (`SKYSHOT_TRIM_STATE`: saving, failed, whole). `--trim film` (test mode): the
         // window itself, until it is closed; `--trim-note film`: the note with its button.
+        // The print window for a picture, as a picture (`--selftest-print picture.png
+        // out.png`); the picture printed into a PDF file with no window (`--selftest-print-file
+        // picture.png out.pdf`); `--print picture.png` (test mode): the window itself.
+        if args.len() == 4 && args[1] == "--selftest-print" {
+            print::selftest(&args[2], &args[3]);
+            return;
+        }
+        if args.len() == 4 && args[1] == "--selftest-print-file" {
+            std::process::exit(if print::selftest_file(&args[2], &args[3]) { 0 } else { 1 });
+        }
+        if args.len() == 3 && args[1] == "--print" && test_mode() {
+            let Some(img) = std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)) else { return };
+            if !print::open(img) {
+                return;
+            }
+            let mut msg: MSG = zeroed();
+            while (print::is_open() || toast::is_open()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            return;
+        }
         if args.len() == 3 && args[1] == "--selftest-pick" {
             pick::selftest(&args[2]);
             return;

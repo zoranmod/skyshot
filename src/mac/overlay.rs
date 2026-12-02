@@ -376,6 +376,8 @@ fn close() -> Option<Host> {
 fn perform(act: Action) {
     match act {
         Action::None => {}
+        // (never asked for on a Mac until it prints: ui::print::PRINTS)
+        Action::Print => {}
         Action::Close => {
             close();
         }

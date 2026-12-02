@@ -42,6 +42,8 @@ pub enum Item {
     Trim,
     /// Shows the saved file in its folder.
     Folder,
+    /// Prints the picture (where the system prints: ui/print.rs).
+    Print,
 }
 
 /// What the card is of.
@@ -83,10 +85,11 @@ pub fn items() -> Vec<(Item, [f32; 4])> {
 pub fn items_of(kind: Kind) -> Vec<(Item, [f32; 4])> {
     let (b, y) = (28.0, PIC_H + (BAR_H - 28.0) / 2.0);
     let buttons: &[Item] = match kind {
-        Kind::Shot => &[Item::Close, Item::Save, Item::Copy],
-        Kind::Pdf => &[Item::Close, Item::Folder],
+        Kind::Shot => &[Item::Close, Item::Save, Item::Copy, Item::Print],
+        Kind::Pdf => &[Item::Close, Item::Folder, Item::Print],
         Kind::Film => &[Item::Close, Item::Folder, Item::Trim],
     };
+    let buttons: Vec<Item> = buttons.iter().copied().filter(|b| *b != Item::Print || crate::ui::print::PRINTS).collect();
     let mut v: Vec<(Item, [f32; 4])> = buttons.iter().enumerate().map(|(i, item)| (*item, [W - 8.0 - (i as f32 + 1.0) * b - i as f32 * 2.0, y, b, b])).collect();
     v.push((Item::Picture, [0.0, 0.0, W, PIC_H]));
     v
@@ -140,6 +143,7 @@ pub fn says_of(v: &View, kind: Kind) -> &str {
         Some(Item::Close) => "Close",
         Some(Item::Trim) => "Trim",
         Some(Item::Folder) => "Show in folder",
+        Some(Item::Print) => "Print",
         None => &v.label,
     }
 }
@@ -186,6 +190,7 @@ pub fn draw_of(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, b
                 Item::Close => Icon::Close,
                 Item::Trim => Icon::Trim,
                 Item::Folder => Icon::Folder,
+                Item::Print => Icon::Print,
                 Item::Picture => continue,
             };
             let hot = v.hover == Some(item);
@@ -212,7 +217,7 @@ mod tests {
     fn the_buttons_lie_in_the_strip_and_do_not_overlap() {
         let its = items();
         let buttons: Vec<[f32; 4]> = its.iter().filter(|(i, _)| *i != Item::Picture).map(|(_, r)| *r).collect();
-        assert_eq!(buttons.len(), 3);
+        assert_eq!(buttons.len(), 3 + crate::ui::print::PRINTS as usize);
         for r in &buttons {
             assert!(r[0] >= 0.0 && r[0] + r[2] <= W && r[1] >= PIC_H && r[1] + r[3] <= H, "{r:?}");
             assert!(r[2] >= 24.0 && r[3] >= 24.0);
@@ -274,8 +279,9 @@ mod tests {
     #[test]
     fn a_card_of_every_kind_has_its_own_buttons_in_the_strip() {
         let names = |k: Kind| items_of(k).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
-        assert_eq!(names(Kind::Shot), vec![Item::Close, Item::Save, Item::Copy, Item::Picture]);
-        assert_eq!(names(Kind::Pdf), vec![Item::Close, Item::Folder, Item::Picture]);
+        let print: Vec<Item> = if crate::ui::print::PRINTS { vec![Item::Print] } else { Vec::new() };
+        assert_eq!(names(Kind::Shot), [vec![Item::Close, Item::Save, Item::Copy], print.clone(), vec![Item::Picture]].concat());
+        assert_eq!(names(Kind::Pdf), [vec![Item::Close, Item::Folder], print, vec![Item::Picture]].concat());
         assert_eq!(names(Kind::Film), vec![Item::Close, Item::Folder, Item::Trim, Item::Picture]);
         // (the card of a screenshot is as it was)
         assert_eq!(items(), items_of(Kind::Shot));
