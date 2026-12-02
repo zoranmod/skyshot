@@ -53,6 +53,8 @@ enum Act {
     Close,
     /// Pin the picture on another computer of the group too.
     Send,
+    /// Print the picture.
+    Print,
 }
 
 thread_local! {
@@ -172,6 +174,13 @@ fn perform(hwnd: HWND, act: Act) {
     match act {
         Act::None => {}
         Act::Close => close(hwnd),
+        Act::Print => {
+            // (the picture stays pinned; Skyshot's print window opens on it)
+            let Some(img) = copy() else { return };
+            if !super::print::open(img) {
+                crate::notify("Skyshot", "The print window could not be opened.");
+            }
+        }
         Act::Send => {
             let Some(img) = copy() else { return };
             let targets = crate::sync::pin_targets();
@@ -403,6 +412,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(Item::Save) => Act::Save,
                     Some(Item::Close) => Act::Close,
                     Some(Item::Send) => Act::Send,
+                    Some(Item::Print) => Act::Print,
                     None => Act::None,
                 };
                 Some((0, act))

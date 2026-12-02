@@ -23,6 +23,8 @@ pub enum Item {
     Close,
     /// Pins the picture on another computer of the group too.
     Send,
+    /// Prints the picture (where the system prints: ui/print.rs).
+    Print,
 }
 
 pub struct View<'a> {
@@ -129,7 +131,10 @@ pub fn items_with(pw: i32, ph: i32, s: f32, send: bool) -> Vec<(Item, [f32; 4])>
         return out;
     }
     let mut x = pw as f32 - pad - b;
-    for it in [Item::Close, Item::Save, Item::Copy, Item::Send] {
+    for it in [Item::Close, Item::Save, Item::Copy, Item::Print, Item::Send] {
+        if it == Item::Print && !crate::ui::print::PRINTS {
+            continue;
+        }
         if x < pad || (it == Item::Send && !send) {
             break;
         }
@@ -218,6 +223,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View
             Item::Save => Icon::Save,
             Item::Close => Icon::Close,
             Item::Send => Icon::Monitor,
+            Item::Print => Icon::Print,
         };
         draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { 0xffffff } else { 0xd7dce6 });
     }

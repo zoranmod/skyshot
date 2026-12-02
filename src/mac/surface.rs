@@ -32,6 +32,8 @@ pub enum Kind {
     Trim,
     /// A short list to pick from (the computers to pin a picture on).
     Pick,
+    /// Skyshot's print window.
+    Print,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.

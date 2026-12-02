@@ -34,6 +34,10 @@ thread_local! {
 
 /// A look is under way (one at a time).
 static LOOKING: AtomicBool = AtomicBool::new(false);
+/// Whether this copy starts at login, as it was before the new version took its place: the
+/// new copy signs itself up again (macOS lets go of the entry when the app is replaced, and
+/// Skyshot then did not start after the next restart).
+static AUTOSTART: AtomicBool = AtomicBool::new(false);
 
 /// What a look came to, handed from its thread to the main one.
 struct Found {
@@ -259,6 +263,7 @@ fn start_work() {
         Some(w.release.clone())
     });
     let Some(release) = url else { return };
+    AUTOSTART.store(super::autostart_on(), Ordering::SeqCst);
     super::start_timer(super::Timer::Update, 0.03);
     std::thread::spawn(move || {
         let t0 = Instant::now();
@@ -482,11 +487,17 @@ fn restart() {
     let Some(me) = super::setup::bundle() else { return };
     // (a test only says so, unless SKYSHOT_UPDATE_RESTART asks for the real thing)
     if super::test_env("SKYSHOT_UPDATE_TEST").is_some() && super::test_env("SKYSHOT_UPDATE_RESTART").is_none() {
-        super::log(&format!("update: would restart {}", me.display()));
+        super::log(&format!("update: would restart {} (start at login: {})", me.display(), AUTOSTART.load(Ordering::SeqCst)));
         super::later(0.5, super::quit);
         return;
     }
-    super::start_successor(&me, &[]);
+    // (as the installer starts it: the new copy signs itself up to start at login again;
+    // when it did not start at login, nothing about that is touched)
+    if AUTOSTART.load(Ordering::SeqCst) {
+        super::start_successor(&me, &["--after-install", "on"]);
+    } else {
+        super::start_successor(&me, &[]);
+    }
 }
 
 /// The timer of the travelling bar.

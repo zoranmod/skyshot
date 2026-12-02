@@ -608,6 +608,18 @@ fn perform(hwnd: HWND, act: Action) {
             close(hwnd);
             return;
         }
+        Action::Print => {
+            // The selection as it would be copied, with its marks; the overlay goes and
+            // Skyshot's print window opens on it (print.rs).
+            let Some((img, _, _)) = cut(true) else { return };
+            completed();
+            close(hwnd);
+            config::count(config::Counted::Shot);
+            if !super::print::open(img) {
+                crate::notify("Skyshot", "The print window could not be opened.");
+            }
+            return;
+        }
         _ => {}
     }
     let Some((img, _, _)) = cut(true) else { return };

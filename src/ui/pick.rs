@@ -16,7 +16,7 @@ const HEAD_H: f32 = 34.0;
 const ROW_H: f32 = 36.0;
 const PAD: f32 = 6.0;
 /// The most rows it shows.
-pub const MAX: usize = 8;
+pub const MAX: usize = 12;
 
 pub struct View {
     pub title: String,

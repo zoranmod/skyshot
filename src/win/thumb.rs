@@ -151,11 +151,23 @@ enum Act {
     Close,
     Trim,
     Folder,
+    Print,
 }
 
 fn perform(act: Act) {
     match act {
         Act::Close => close(),
+        Act::Print => {
+            // (the card goes; Skyshot's print window opens on the picture)
+            let Some(t) = THUMB.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
+            unsafe {
+                KillTimer(t.hwnd, 1);
+                DestroyWindow(t.hwnd);
+            }
+            if !super::print::open(t.img) {
+                crate::notify("Skyshot", "The print window could not be opened.");
+            }
+        }
         Act::Trim | Act::Folder => {
             let file = THUMB.with(|t| t.borrow().as_ref().and_then(|t| t.file.clone()));
             close();
@@ -293,6 +305,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Item::Close => Act::Close,
                     Item::Trim => Act::Trim,
                     Item::Folder => Act::Folder,
+                    Item::Print => Act::Print,
                 })
             });
             if let Some(a) = act {
@@ -321,6 +334,7 @@ pub fn selftest(picture: &str, out: &str) {
         Some("3") => Some(Item::Close),
         Some("4") => Some(Item::Trim),
         Some("5") => Some(Item::Folder),
+        Some("6") => Some(Item::Print),
         _ => None,
     };
     // (`SKYSHOT_THUMB_KIND`: pdf or film; a screenshot's card otherwise)

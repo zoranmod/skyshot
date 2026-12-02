@@ -186,6 +186,14 @@ fn perform(item: Item) {
             }
         }
         Item::Trim => {}
+        Item::Print => {
+            // (the card goes; Skyshot's print window opens on the picture)
+            let Some(img) = THUMB.with(|c| c.borrow().as_ref().map(|t| t.img.clone())) else { return };
+            close();
+            if !super::print::open(img) {
+                crate::notify("Skyshot", "The print window could not be opened.");
+            }
+        }
         Item::Folder => {
             close();
             if let Some(f) = file {

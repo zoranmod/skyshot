@@ -58,12 +58,14 @@ pub fn layer() -> u32 {
     pick(0xffffff, 0x000000, 0xffffff)
 }
 
-/// How strong such a layer is: a dark layer needs less than a light one to show the same.
+/// How strong such a layer is: a dark layer needs less than a light one to show the same,
+/// and on the black theme, where the glass gives no light of its own, a light layer needs a
+/// shade more (the owner's eye, 2 Dec 2026: the lines were too hard to see on OLED).
 pub fn la(a: u8) -> u8 {
-    if theme() == 1 {
-        ((a as u32 * 6 / 10).max(5)) as u8
-    } else {
-        a
+    match theme() {
+        1 => ((a as u32 * 6 / 10).max(5)) as u8,
+        2 => (a as u32 * 14 / 10).min(255) as u8,
+        _ => a,
     }
 }
 
@@ -1077,6 +1079,8 @@ pub enum Icon {
     Pin,
     /// Scissors: trims a recording.
     Trim,
+    /// A printer: prints the picture.
+    Print,
     /// The other tools and their variants, as the toolbar shows them.
     Ellipse,
     Line,
@@ -1388,6 +1392,28 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
                 pm.fill_path(&p, &paint(rgb, 255), FillRule::Winding, t, None);
             }
             return;
+        }
+        Icon::Print => {
+            // the body, the sheet going in at the top and the one coming out at the bottom
+            pb.move_to(6.0, 7.5);
+            pb.line_to(6.0, 3.5);
+            pb.line_to(14.0, 3.5);
+            pb.line_to(14.0, 7.5);
+            pb.move_to(6.0, 14.0);
+            pb.line_to(4.5, 14.0);
+            pb.cubic_to(3.7, 14.0, 3.0, 13.3, 3.0, 12.5);
+            pb.line_to(3.0, 9.0);
+            pb.cubic_to(3.0, 8.2, 3.7, 7.5, 4.5, 7.5);
+            pb.line_to(15.5, 7.5);
+            pb.cubic_to(16.3, 7.5, 17.0, 8.2, 17.0, 9.0);
+            pb.line_to(17.0, 12.5);
+            pb.cubic_to(17.0, 13.3, 16.3, 14.0, 15.5, 14.0);
+            pb.line_to(14.0, 14.0);
+            pb.move_to(6.0, 11.5);
+            pb.line_to(14.0, 11.5);
+            pb.line_to(14.0, 16.5);
+            pb.line_to(6.0, 16.5);
+            pb.close();
         }
         Icon::Trim => {
             // two blades crossing, a ring at the end of each
