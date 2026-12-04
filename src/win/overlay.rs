@@ -570,7 +570,7 @@ fn perform(hwnd: HWND, act: Action) {
                         unsafe {
                             InvalidateRect(hwnd, null_mut(), 0);
                         }
-                        crate::notify(&if n == 1 { "Hid 1 private detail".to_string() } else { format!("Hid {n} private details") }, "Check them, and undo with Ctrl+Z if one was not private.");
+                        crate::notify(&if n == 1 { "Hid 1 private detail".to_string() } else { format!("Hid {n} private details") }, "Check them. The same button (Ctrl+H) shows them again.");
                     } else {
                         crate::notify("Nothing private found", "No e-mail address, phone number, card number or IBAN was found in the selection.");
                     }

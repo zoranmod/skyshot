@@ -1094,6 +1094,8 @@ pub enum Icon {
     Print,
     /// An eye struck through: hides private details.
     Private,
+    /// An open eye: the private details hidden can be shown again.
+    Eye,
     /// The other tools and their variants, as the toolbar shows them.
     Ellipse,
     Line,
@@ -1417,6 +1419,16 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             arc(&mut pb, 10.0, 10.0, 2.4, 0.0, std::f32::consts::TAU);
             pb.move_to(4.0, 16.0);
             pb.line_to(16.0, 4.0);
+        }
+        Icon::Eye => {
+            // the same eye, open: no stroke through it
+            pb.move_to(2.5, 10.0);
+            pb.cubic_to(4.5, 6.2, 7.0, 4.8, 10.0, 4.8);
+            pb.cubic_to(13.0, 4.8, 15.5, 6.2, 17.5, 10.0);
+            pb.cubic_to(15.5, 13.8, 13.0, 15.2, 10.0, 15.2);
+            pb.cubic_to(7.0, 15.2, 4.5, 13.8, 2.5, 10.0);
+            pb.close();
+            arc(&mut pb, 10.0, 10.0, 2.4, 0.0, std::f32::consts::TAU);
         }
         Icon::Print => {
             // the body, the sheet going in at the top and the one coming out at the bottom

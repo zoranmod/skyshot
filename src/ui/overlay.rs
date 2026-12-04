@@ -503,6 +503,9 @@ pub struct Overlay {
     /// Scrolling capture or a recording was asked for while marks are placed, which it does
     /// not keep: that button now says so, and asked for again it goes on.
     pub warned: Option<Btn>,
+    /// Where `hide_private` laid its blurs: while any of them is there, the same button shows
+    /// the details again (it takes those blurs away) and wears an open eye.
+    pub privates: Vec<(f32, f32, f32, f32)>,
     /// The mark as it was when a move of it began.
     pub drag_orig: Option<Mark>,
     /// The palette with more colours is open.
@@ -662,6 +665,7 @@ impl Overlay {
             selected: None,
             pending: Action::None,
             warned: None,
+            privates: Vec::new(),
             drag_orig: None,
             palette: false,
             vars: {
@@ -877,9 +881,50 @@ impl Overlay {
         for (l, t, r, b) in &boxes {
             self.marks.push(Mark::Blur { l: *l, t: *t, r: *r, b: *b, k });
         }
+        for b in &boxes {
+            if !self.privates.contains(b) {
+                self.privates.push(*b);
+            }
+        }
         self.selected = None;
         self.refresh();
         boxes.len()
+    }
+
+    /// Whether a blur laid by `hide_private` is a mark now (not taken back by undo or removed).
+    fn is_private(&self, m: &Mark) -> bool {
+        matches!(m, Mark::Blur { l, t, r, b, .. } if self.privates.iter().any(|(pl, pt, pr, pb)| (pl - l).abs() < 1.0 && (pt - t).abs() < 1.0 && (pr - r).abs() < 1.0 && (pb - b).abs() < 1.0))
+    }
+
+    /// Whether private details are hidden now: the button then shows them again.
+    pub fn private_hidden(&self) -> bool {
+        self.marks.iter().any(|m| self.is_private(m))
+    }
+
+    /// Shows the hidden private details again: the blurs `hide_private` laid are taken away,
+    /// as one change that undo takes back. False when none is there.
+    pub fn show_private(&mut self) -> bool {
+        if !self.private_hidden() {
+            return false;
+        }
+        self.commit_text();
+        self.checkpoint();
+        let keep: Vec<Mark> = self.marks.iter().filter(|m| !self.is_private(m)).cloned().collect();
+        self.marks = keep;
+        // (the places are kept: undo brings the blurs back, and the button knows them again)
+        self.selected = None;
+        self.refresh();
+        true
+    }
+
+    /// The button for private details (and Ctrl+H, and the menu's row): with details hidden it
+    /// shows them again here; otherwise the system is asked to read the text and hide them.
+    fn private_action(&mut self) -> Action {
+        if self.show_private() {
+            Action::None
+        } else {
+            Action::Private
+        }
     }
 
     /// The words the system read in the selection (in pixels of the selection's picture).
@@ -1150,7 +1195,7 @@ impl Overlay {
                 Action::Print
             }
         } else if letter(b'H') && crate::ui::private::FINDS {
-            Action::Private
+            self.private_action()
         } else if letter(b'T') && EXTRAS {
             Action::Ocr
         } else if letter(b'F') && EXTRAS {
@@ -1270,6 +1315,7 @@ impl Overlay {
             Btn::Tool(t) => t.var(self.vars[t.idx()]).1,
             Btn::Var(v) => self.row_shown.var(v).1,
             Btn::Slider if self.row_style == 2 => "Strength (drag, or use the mouse wheel)",
+            Btn::Private if self.private_hidden() => "Show the hidden private details again (Ctrl+H)",
             _ => b.tip(),
         }
     }
@@ -1794,7 +1840,7 @@ impl Overlay {
             Mi::Copy => return Action::Copy,
             Mi::Save => return Action::Save,
             Mi::Print => return Action::Print,
-            Mi::Private => return Action::Private,
+            Mi::Private => return self.private_action(),
             Mi::Pdf => return Action::SavePdf,
             Mi::Ocr => return Action::Ocr,
             Mi::Pin => return Action::Pin,
@@ -2297,7 +2343,7 @@ impl Overlay {
             Btn::Copy => return Action::Copy,
             Btn::Save => return Action::Save,
             Btn::Print => return Action::Print,
-            Btn::Private => return Action::Private,
+            Btn::Private => return self.private_action(),
             Btn::Pdf => return Action::SavePdf,
             Btn::Ocr => return Action::Ocr,
             Btn::Pin => return Action::Pin,
@@ -2919,7 +2965,7 @@ impl Overlay {
             Btn::Copy => draw_icon(pm, Icon::Copy, cx, cy, isz, fg),
             Btn::Save => draw_icon(pm, Icon::Save, cx, cy, isz, fg),
             Btn::Print => draw_icon(pm, Icon::Print, cx, cy, isz, fg),
-            Btn::Private => draw_icon(pm, Icon::Private, cx, cy, isz, fg),
+            Btn::Private => draw_icon(pm, if self.private_hidden() { Icon::Eye } else { Icon::Private }, cx, cy, isz, fg),
             Btn::Pdf => draw_icon(pm, Icon::Pdf, cx, cy, isz, fg),
             Btn::Ocr => draw_icon(pm, Icon::Ocr, cx, cy, isz, fg),
             Btn::Pin => draw_icon(pm, Icon::Pin, cx, cy, isz, fg),
@@ -3358,6 +3404,7 @@ impl Overlay {
                     let small_h = text::measure("Ag", Font::Small, sc).1;
                     for (i, (mi, ir)) in items.iter().enumerate() {
                         let (_, label, key) = MENU[i];
+                        let label = if *mi == Mi::Private && self.private_hidden() { "Show private details" } else { label };
                         let key = crate::ui::keys(key);
                         let able = self.menu_enabled(*mi);
                         let hot = able && ir.has(self.mouse.0, self.mouse.1);
@@ -3374,7 +3421,8 @@ impl Overlay {
                         } else {
                             ink()
                         };
-                        draw_icon(pm, mi_icon(*mi), (ir.l + self.px(18.0)) as f32, ((ir.t + ir.b) / 2 + dy) as f32, 18.0 * sc, fg);
+                        let icon = if *mi == Mi::Private && self.private_hidden() { Icon::Eye } else { mi_icon(*mi) };
+                        draw_icon(pm, icon, (ir.l + self.px(18.0)) as f32, ((ir.t + ir.b) / 2 + dy) as f32, 18.0 * sc, fg);
                         text::draw(pm.data_mut(), w as i32, h as i32, ir.l + self.px(38.0), ir.t + (ir.h() - body_h) / 2 + dy, label, Font::Body, fg, 255, sc);
                         if !key.is_empty() {
                             let kw = text::measure(&key, Font::Small, sc).0;

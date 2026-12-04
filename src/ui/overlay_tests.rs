@@ -3043,3 +3043,38 @@ fn private_details_are_blurred_as_one_change_that_undo_takes_back() {
     assert!(o.key_down(Key::Letter(b'H'), true, false) == want);
     assert_eq!(o.layout().unwrap().items.iter().any(|(b, _)| *b == Btn::Private), crate::ui::private::FINDS);
 }
+
+#[test]
+fn the_same_button_shows_hidden_private_details_again() {
+    use crate::ui::words::Word;
+    let w = |x: f32, y: f32, t: &str| Word { x, y, w: t.len() as f32 * 9.0, h: 16.0, text: t.to_string() };
+    let words = vec![w(20.0, 30.0, "Mail:"), w(80.0, 30.0, "ana@example.com"), w(20.0, 60.0, "Card"), w(70.0, 60.0, "4111"), w(110.0, 60.0, "1111"), w(150.0, 60.0, "1111"), w(190.0, 60.0, "1111")];
+    let mut o = ov();
+    assert!(!o.private_hidden());
+    assert!(o.tip(Btn::Private).starts_with("Hide"));
+    // (a blur of the user's own stays when the details are shown again)
+    o.marks.push(Mark::Blur { l: 300.0, t: 300.0, r: 340.0, b: 320.0, k: 4.0 });
+    assert_eq!(o.hide_private(&words), 2);
+    assert!(o.private_hidden());
+    assert!(o.tip(Btn::Private).starts_with("Show"));
+    // (with them hidden, Ctrl+H shows them again here: nothing is read again)
+    assert!(o.key_down(Key::Letter(b'H'), true, false) == Action::None);
+    assert!(!o.private_hidden());
+    assert_eq!(o.marks.len(), 1);
+    assert!(matches!(o.marks[0], Mark::Blur { l, .. } if l == 300.0));
+    assert!(o.tip(Btn::Private).starts_with("Hide"));
+    // (showing them is one change: undo hides them again)
+    o.key_down(Key::Letter(b'Z'), true, false);
+    assert!(o.private_hidden() && o.marks.len() == 3);
+    // (the menu's row does the same)
+    assert!(o.menu_pick(Mi::Private) == Action::None);
+    assert!(!o.private_hidden() && o.marks.len() == 1);
+    // (and then it asks for them to be found again)
+    let want = if crate::ui::private::FINDS { Action::Private } else { Action::None };
+    assert!(o.menu_pick(Mi::Private) == want);
+    // (undone back to before the hiding, the button hides again)
+    let mut o = ov();
+    assert_eq!(o.hide_private(&words), 2);
+    o.key_down(Key::Letter(b'Z'), true, false);
+    assert!(!o.private_hidden() && o.marks.is_empty());
+}
