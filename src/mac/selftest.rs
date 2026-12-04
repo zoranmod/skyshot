@@ -110,6 +110,24 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-icon" => icon::selftest(path),
         "--selftest-png" => png_roundtrip(path),
         "--selftest-claim" => { let _ = std::fs::write(path, match crate::mac::rec::claim_busy() { Ok(Some(_)) => "taken", Ok(None) => "unguarded", Err(()) => "held elsewhere" }); }
+        // (`SKYSHOT_OCR_IN=picture.png`: the private details found in it, with their boxes)
+        "--selftest-private" => {
+            let img = std::env::var("SKYSHOT_OCR_IN").ok().and_then(|p| std::fs::read(p).ok()).and_then(|d| crate::output::decode_png(&d));
+            let out = match img.map(crate::mac::ocr::read) {
+                Some(crate::mac::ocr::Read::Words(w)) => {
+                    let found = crate::ui::private::find(&w);
+                    let mut t = format!("{} words, {} found\n", w.len(), found.len());
+                    for f in found {
+                        t += &format!("{:?} {:.0} {:.0} {:.0} {:.0}\n", f.kind, f.rect.0, f.rect.1, f.rect.2, f.rect.3);
+                    }
+                    t
+                }
+                Some(crate::mac::ocr::Read::Nothing) => "nothing read\n".into(),
+                Some(crate::mac::ocr::Read::Unavailable) => "unavailable\n".into(),
+                None => "no picture\n".into(),
+            };
+            let _ = std::fs::write(path, out);
+        }
         "--selftest-autostart" => {
             let _ = std::fs::write(path, format!("{}", crate::mac::login_status()));
         }

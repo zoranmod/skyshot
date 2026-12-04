@@ -1208,6 +1208,19 @@ fn tests(args: &[String]) {
             });
             later(6.0, || log(&format!("print test: after Print: open {}; the note {:?}", print::is_open(), toast::test_state())));
         }
+        // `SKYSHOT_PRIVATE_TEST=picture.png` (with `SKYSHOT_PRIVATE_OUT=out.png`): "Hide
+        // private details" on that picture in the overlay (overlay::test_private).
+        if let Some(pic) = test_env("SKYSHOT_PRIVATE_TEST") {
+            later(1.0, move || {
+                overlay::open(false);
+                overlay::test_private(std::path::Path::new(&pic));
+            });
+            later(5.0, || {
+                let out = test_env("SKYSHOT_PRIVATE_OUT").map(std::path::PathBuf::from);
+                log(&format!("private test: marks {}; the note {:?}", overlay::test_marks(out.as_deref()), toast::test_state()));
+                overlay::test_close();
+            });
+        }
         // `SKYSHOT_PIN_SEND_TEST=file.png` (with `SKYSHOT_PIN_SEND_AT=seconds`, once joined to a
         // test group): that picture pinned and pinned on the other computer too (pin.rs).
         if test_env("SKYSHOT_PIN_SEND_TEST").is_some() {

@@ -8,7 +8,7 @@
 use crate::ui::words::Word;
 
 /// Whether this system has the button yet (its text reading is wired to it).
-pub const FINDS: bool = cfg!(windows);
+pub const FINDS: bool = true;
 
 /// What kind of detail a box hides.
 #[derive(Clone, Copy, PartialEq, Debug)]
