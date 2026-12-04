@@ -110,6 +110,9 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-icon" => icon::selftest(path),
         "--selftest-png" => png_roundtrip(path),
         "--selftest-claim" => { let _ = std::fs::write(path, match crate::mac::rec::claim_busy() { Ok(Some(_)) => "taken", Ok(None) => "unguarded", Err(()) => "held elsewhere" }); }
+        "--selftest-autostart" => {
+            let _ = std::fs::write(path, format!("{}", crate::mac::login_status()));
+        }
         "--selftest-busy" => { let _ = std::fs::write(path, format!("{}", crate::mac::rec::recording_elsewhere())); }
         "--make-iconset" => iconset(path),
         _ => return false,

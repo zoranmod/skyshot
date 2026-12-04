@@ -51,7 +51,9 @@ impl Win {
     /// Moves what is moving by the time since the last frame, draws, and shows. Asks for
     /// frames while anything still moves.
     fn render(&mut self) {
-        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        // (the first frame of a motion is one frame long, not the time since the last drawing:
+        // otherwise what starts to move would jump most of its way at once)
+        let dt = if self.ticking { self.last.elapsed().as_secs_f32().min(0.05) } else { 1.0 / 60.0 };
         self.last = Instant::now();
         let mut moving = false;
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
@@ -61,6 +63,17 @@ impl Win {
         moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
         moving |= anim::approach(&mut self.cross, 1.0, dt, 0.18);
         self.view.slide = 10.0 * (1.0 - anim::ease_out(self.cross));
+        // The panel glides to the tab's own height (fast at first, settling at the end); the
+        // window keeps the highest tab's height, the rest of it see-through.
+        let want = crate::ui::settings::tab_height(&self.view, self.s);
+        if self.view.height <= 0.0 || anim::reduced() {
+            self.view.height = want;
+        } else if (self.view.height - want).abs() > 0.5 {
+            self.view.height += (want - self.view.height) * (dt * 16.0).min(1.0);
+            moving = true;
+        } else {
+            self.view.height = want;
+        }
         moving |= crate::update::checking();
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
@@ -390,6 +403,11 @@ pub fn event(ev: Ev) {
 }
 
 /// For the tests: as if that part of the open window was clicked.
+/// For the tests: the panel's height now and the one its tab needs (design units).
+pub fn test_height() -> Option<(f32, f32)> {
+    WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.height, crate::ui::settings::tab_height(&w.view, w.s))))
+}
+
 pub fn test_click(item: Item) {
     perform(match item {
         Item::Close => Act::Close,

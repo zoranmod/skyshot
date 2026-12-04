@@ -41,6 +41,11 @@ fn apps_dir() -> PathBuf {
     super::test_env("SKYSHOT_INSTALL_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/Applications"))
 }
 
+/// Whether this is the copy in Applications (the one that can start at login).
+pub fn is_installed_copy() -> bool {
+    bundle().map(|b| same(&b, &installed_copy())).unwrap_or(false)
+}
+
 fn installed_copy() -> PathBuf {
     apps_dir().join("Skyshot.app")
 }

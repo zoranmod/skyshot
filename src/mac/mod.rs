@@ -626,6 +626,33 @@ fn login_service() -> Option<Retained<AnyObject>> {
     unsafe { msg_send![class!(SMAppService), mainAppService] }
 }
 
+/// What macOS says of the login entry: 0 not registered, 1 enabled, 2 waiting for the user's
+/// approval, 3 not found; -1 when it cannot be asked.
+pub fn login_status() -> isize {
+    login_service().map(|s| unsafe { msg_send![&*s, status] }).unwrap_or(-1)
+}
+
+/// The first start of a new version in Applications: when it starts at login, its entry is
+/// made again. macOS keeps saying the entry is on after the app was replaced, but then does not
+/// start it at the next login (an update by an older Skyshot, whose Update did not sign the new
+/// copy up again, left it so). The version that did this last is kept in Skyshot's folder.
+fn renew_login_after_update() {
+    if test_mode() || !setup::is_installed_copy() {
+        return;
+    }
+    let file = config::dir().join("login-version");
+    let this = env!("CARGO_PKG_VERSION");
+    if std::fs::read_to_string(&file).map(|v| v.trim() == this).unwrap_or(false) {
+        return;
+    }
+    let st = login_status();
+    if st == 1 {
+        let ok: bool = login_service().map(|s| unsafe { msg_send![&*s, registerAndReturnError: std::ptr::null_mut::<*mut AnyObject>()] }).unwrap_or(false);
+        log(&format!("start at login: made again for {this}: {ok}"));
+    }
+    let _ = std::fs::write(&file, this);
+}
+
 pub fn autostart_on() -> bool {
     // (1 is "enabled")
     login_service().map(|s| unsafe { msg_send![&*s, status] }).map(|st: isize| st == 1).unwrap_or(false)
@@ -878,6 +905,9 @@ pub fn start_in_place() {
     // installed copy can sign itself up for that).
     if args.len() == 3 && args[1] == "--after-install" {
         set_autostart(args[2] == "on");
+        let _ = std::fs::write(config::dir().join("login-version"), env!("CARGO_PKG_VERSION"));
+    } else {
+        renew_login_after_update();
     }
     // The first start after a fresh install: the welcome (it has the permissions as a step of
     // its own). `--welcome N` opens it on step N (after a restart for a permission).
@@ -1425,6 +1455,22 @@ fn tests(args: &[String]) {
         // `SKYSHOT_HISTORY_SETTINGS_TEST=1`: the history's two settings used (settings.rs).
         if test_env("SKYSHOT_HISTORY_SETTINGS_TEST").is_some() {
             later(1.0, settings::test_history_settings);
+        }
+        // `SKYSHOT_SETTINGS_GLIDE=1`: Settings opened on General, then About: the panel's height
+        // glides from the one to the other (the log says it at a few moments).
+        if test_env("SKYSHOT_SETTINGS_GLIDE").is_some() {
+            later(1.0, || {
+                settings::open(Some(0));
+                log(&format!("settings glide: General {:?}", settings::test_height()));
+                settings::test_click(crate::ui::settings::Item::Tab(4));
+                for (i, t) in [0.03, 0.08, 0.15, 0.3, 0.6].into_iter().enumerate() {
+                    later(t, move || log(&format!("settings glide: About after {t} s ({i}) {:?}", settings::test_height())));
+                }
+            });
+            later(2.0, || {
+                settings::test_click(crate::ui::settings::Item::Tab(0));
+                later(0.6, || log(&format!("settings glide: back on General {:?}", settings::test_height())));
+            });
         }
         // `SKYSHOT_SETTINGS_TEST=1`: opens the panel, its Settings button, goes to Capture,
         // turns the guide lines over, and closes (pictures are taken from outside).
