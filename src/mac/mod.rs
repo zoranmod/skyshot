@@ -1340,7 +1340,7 @@ fn tests(args: &[String]) {
             });
             later(5.5, rec::stop);
             later(8.0, || {
-                log(&format!("trim test: the card {:?}, {:?}", thumb::test_card(), thumb::test_state()));
+                log(&format!("trim test: the card {:?}, {:?}; a drag would carry {:?}", thumb::test_card(), thumb::test_state(), thumb::test_drag_file()));
                 if let Some(d) = test_env("SKYSHOT_TRIM_CARD") {
                     thumb::test_save(std::path::Path::new(&d));
                 }
@@ -1485,6 +1485,10 @@ fn tests(args: &[String]) {
                 config::update(|c| c.last_shot_display = id);
                 hotkey(6);
                 log(&format!("quick test: last area: thumbnail {:?}", thumb::test_state()));
+                // (what a drag of the card would carry: a PNG of the picture, whole)
+                let f = thumb::test_drag_file();
+                let back = f.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|d| output::decode_png(&d)).map(|i| (i.w, i.h));
+                log(&format!("quick test: a drag would carry {f:?}, a picture of {back:?}; the card's {:?}", thumb::test_image().map(|i| (i.w, i.h))));
                 if let Some(d) = test_env("SKYSHOT_QUICK_SHOT") {
                     thumb::test_save(std::path::Path::new(&d));
                 }

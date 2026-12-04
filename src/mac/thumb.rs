@@ -32,6 +32,8 @@ struct Thumb {
     /// What the card is of, and the file it names (a PDF, a recording).
     card: Card,
     file: Option<PathBuf>,
+    /// The picture was pressed here (pixels of the window): moved far enough, it is dragged.
+    press: Option<(i32, i32)>,
 }
 
 thread_local! {
@@ -77,7 +79,7 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>) {
     let m = M as f64;
     let Some(surface) = Surface::new_styled(Kind::Thumb, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, false, false, NONACTIVATING) else { return };
     surface.hide_from_capture();
-    let mut t = Thumb { surface, img, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file };
+    let mut t = Thumb { surface, img, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None };
     t.render();
     t.surface.set_alpha(0);
     t.surface.show(false);
@@ -151,7 +153,20 @@ pub fn event(ev: Ev) {
                 t.surface.blit(dirty);
                 None
             }
+            Ev::MouseDown(x, y) => {
+                t.press = (thumb::DRAGS && t.item_at(x, y) == Some(Item::Picture)).then_some((x, y));
+                None
+            }
             Ev::MouseMove(x, y) => {
+                // (the picture held and moved on: it is dragged out, and is no click)
+                if let Some((px, py)) = t.press {
+                    let far = thumb::DRAG_AFTER * t.s;
+                    if ((x - px) as f32).hypot((y - py) as f32) > far {
+                        t.press = None;
+                        DRAG.with(|d| d.set(true));
+                        return None;
+                    }
+                }
                 let h = t.item_at(x, y);
                 if h != t.view.hover {
                     t.view.hover = h;
@@ -165,13 +180,90 @@ pub fn event(ev: Ev) {
                 }
                 None
             }
-            Ev::MouseUp(x, y) => t.item_at(x, y),
+            Ev::MouseUp(x, y) => {
+                t.press = None;
+                t.item_at(x, y)
+            }
             _ => None,
         }
     });
+    if DRAG.with(|d| d.replace(false)) {
+        drag_out();
+    }
     if let Some(item) = act {
         perform(item);
     }
+}
+
+thread_local! {
+    /// A drag of the picture is to begin (asked while the card was held).
+    static DRAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The file a drag of the card carries: the one the card names (a PDF, a recording), or, for a
+/// screenshot, a PNG written for it into Skyshot's own temporary folder (anything there older
+/// than a day goes).
+fn drag_file(file: Option<PathBuf>, img: &Image, k: f64) -> Option<PathBuf> {
+    if let Some(f) = file.filter(|f| f.exists()) {
+        return Some(f);
+    }
+    let dir = std::env::temp_dir().join("Skyshot drag");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(list) = std::fs::read_dir(&dir) {
+        for e in list.flatten() {
+            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 86_400).unwrap_or(false);
+            if old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let path = dir.join(format!("Screenshot {stamp}.png"));
+    let png = output::encode_png_at(img, (k * 100.0).round() as u32)?;
+    super::overlay::write_beside(&path, &png).then_some(path)
+}
+
+/// The card's picture dragged into another program, as its file (macOS runs the drag from
+/// the mouse event under way; the card stays, and its time starts again).
+fn drag_out() {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    let Some((file, img, k)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone(), t.k)))) else { return };
+    let Some(path) = drag_file(file, &img, k) else { return };
+    super::log(&format!("thumb: dragging {}", path.display()));
+    THUMB.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(t) = g.as_mut() else { return };
+        t.hold();
+        unsafe {
+            let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+            let ev: Option<Retained<AnyObject>> = msg_send![&*app, currentEvent];
+            let Some(ev) = ev else { return };
+            let url: Retained<AnyObject> = msg_send![class!(NSURL), fileURLWithPath: &*NSString::from_str(&path.to_string_lossy())];
+            let item: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSDraggingItem), alloc];
+            let item: Retained<AnyObject> = msg_send![item, initWithPasteboardWriter: &*url];
+            // (the picture itself is what follows the pointer, as large as on the card)
+            let png = output::encode_png(&img).unwrap_or_default();
+            let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
+            let image: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSImage), alloc];
+            let image: Option<Retained<AnyObject>> = msg_send![image, initWithData: &*data];
+            let (pw, ph) = thumb::fit(img.w, img.h, 1.0);
+            let m = M as f64;
+            let frame = NSRect::new(NSPoint::new(m + (W as f64 - pw as f64) / 2.0, m + (thumb::PIC_H as f64 - ph as f64) / 2.0), NSSize::new(pw as f64, ph as f64));
+            let _: () = msg_send![&*item, setDraggingFrame: frame, contents: image.as_deref()];
+            let items: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*item];
+            let view = &t.surface.view;
+            let _: Option<Retained<AnyObject>> = msg_send![&**view, beginDraggingSessionWithItems: &*items, event: &*ev, source: &**view];
+        }
+    });
+}
+
+/// For the tests: the file a drag of the card would carry now.
+pub fn test_drag_file() -> Option<PathBuf> {
+    let (file, img, k) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.file.clone(), t.img.clone(), t.k)))?;
+    drag_file(file, &img, k)
 }
 
 fn perform(item: Item) {

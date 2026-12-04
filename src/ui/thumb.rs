@@ -30,7 +30,7 @@ pub const HOLD_MS: u128 = 5000;
 
 /// Whether this system lets the picture be dragged from the card into other programs (as
 /// a file: a mail, a chat, a folder).
-pub const DRAGS: bool = cfg!(windows);
+pub const DRAGS: bool = true;
 
 /// How far the pointer moves with the button down before it is a drag and not a click, in
 /// design units.

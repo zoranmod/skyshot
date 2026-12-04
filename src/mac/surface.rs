@@ -108,6 +108,13 @@ define_class!(
             true
         }
 
+        // (a drag that begins in a window, as of the corner card's picture: what it allows)
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn drag_mask(&self, _session: &AnyObject, _context: isize) -> usize {
+            // NSDragOperationCopy
+            1
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.send(Ev::Draw(dirty));
