@@ -671,6 +671,10 @@ pub fn run() {
             let ok = if crate::trim::is_gif(p) { crate::trim::gif_cut(p, to, a, b) } else { film::cut(p, to, a, b) };
             std::process::exit(if ok { 0 } else { 1 });
         }
+        if args.len() == 4 && args[1] == "--selftest-drag" {
+            thumb::selftest_drag(&args[2], &args[3]);
+            return;
+        }
         if args.len() == 4 && args[1] == "--selftest-thumb" {
             thumb::selftest(&args[2], &args[3]);
             return;

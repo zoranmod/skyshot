@@ -40,6 +40,8 @@ struct Thumb {
     /// What the card is of, and the file it tells of (a PDF, a recording).
     kind: Kind,
     file: Option<std::path::PathBuf>,
+    /// The button went down on the picture, here: a move far enough from it is a drag.
+    press: Option<(i32, i32)>,
 }
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -121,7 +123,7 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
             DestroyWindow(hwnd);
             return;
         };
-        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file };
+        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None };
         t.render();
         t.layer.present(hwnd, x, y, 0);
         THUMB.with(|c| *c.borrow_mut() = Some(t));
@@ -216,6 +218,82 @@ fn perform(act: Act) {
     }
 }
 
+/// Drags the card's picture out into another program, as a file: the recording or the PDF it
+/// tells of, or, for a screenshot, a PNG written for it into Skyshot's own temporary folder.
+/// Windows runs the drag (`SHDoDragDrop`) until the button is let go; the card stays.
+fn drag_out(hwnd: HWND) {
+    let Some((file, img)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone())))) else { return };
+    let path = match file {
+        Some(f) if f.exists() => f,
+        _ => {
+            let Some(p) = drag_file(&img) else { return };
+            p
+        }
+    };
+    unsafe {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Com::IDataObject;
+        use windows::Win32::System::Ole::{OleInitialize, DROPEFFECT_COPY};
+        use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SHDoDragDrop, BHID_DataObject};
+        let _ = OleInitialize(None);
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path.as_os_str()), None) else { return };
+        let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return };
+        // (the card stays while it is dragged: its time starts again afterwards)
+        let _ = SHDoDragDrop(windows::Win32::Foundation::HWND(hwnd as *mut _), &data, None, DROPEFFECT_COPY);
+    }
+    THUMB.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(t) = g.as_mut() {
+                t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
+            }
+        }
+    });
+}
+
+/// For the tests (`--selftest-drag picture.png out.txt`): what a drag of a card with this
+/// picture would carry, read back from the data Windows makes of it (the file dropped), with
+/// no drag made.
+pub fn selftest_drag(picture: &str, out: &str) {
+    let Some(img) = std::fs::read(picture).ok().and_then(|d| output::decode_png(&d)) else { return };
+    let said = (|| unsafe {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::OleInitialize;
+        use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, BHID_DataObject};
+        let _ = OleInitialize(None);
+        let path = drag_file(&img)?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).ok()?;
+        let fmt = FORMATETC { cfFormat: 15 /* CF_HDROP */, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        // (it carries the file as a dropped file, CF_HDROP, which every program that takes
+        // files takes)
+        let carries = data.QueryGetData(&fmt).is_ok();
+        Some(format!("{}
+carries a dropped file: {carries}
+{} bytes", path.display(), std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)))
+    })();
+    let _ = std::fs::write(out, said.unwrap_or_else(|| "(none)".into()));
+}
+
+/// A PNG of the picture in Skyshot's temporary folder, named as a screenshot is, for a drag;
+/// the ones of earlier drags older than a day are taken away first.
+fn drag_file(img: &Image) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("Skyshot drag");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(list) = std::fs::read_dir(&dir) {
+        for e in list.flatten() {
+            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 86_400).unwrap_or(false);
+            if old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let path = dir.join(format!("Screenshot {stamp}.png"));
+    let png = output::encode_png(img)?;
+    crate::config::write_safely(&path, &png).then_some(path)
+}
+
 /// The card says what was just done, and stays a few seconds more.
 fn said(what: &str) {
     THUMB.with(|c| {
@@ -254,7 +332,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return 0;
         }
+        WM_LBUTTONDOWN => {
+            THUMB.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return };
+                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
+                t.press = (thumb::DRAGS && t.item_at(mx, my) == Some(Item::Picture)).then_some((mx, my));
+            });
+            return 0;
+        }
         WM_MOUSEMOVE => {
+            // The button is down on the picture and the pointer has moved off: the picture is
+            // dragged out of the card, as a file, into whatever takes it.
+            let dragging = THUMB.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return None };
+                let t = g.as_mut().filter(|t| t.hwnd == hwnd)?;
+                let (px, py) = t.press?;
+                let far = (thumb::DRAG_AFTER * t.s) as i32;
+                if wp & 0x0001 == 0 {
+                    t.press = None;
+                    return None;
+                }
+                if (mx - px).abs() < far && (my - py).abs() < far {
+                    return None;
+                }
+                t.press = None;
+                Some(())
+            });
+            if dragging.is_some() {
+                drag_out(hwnd);
+                return 0;
+            }
             THUMB.with(|c| {
                 let Ok(mut g) = c.try_borrow_mut() else { return };
                 let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
@@ -294,8 +401,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP => {
             let act = THUMB.with(|c| {
-                let g = c.try_borrow().ok()?;
-                let t = g.as_ref().filter(|t| t.hwnd == hwnd)?;
+                let mut g = c.try_borrow_mut().ok()?;
+                let t = g.as_mut().filter(|t| t.hwnd == hwnd)?;
+                t.press = None;
                 let film = t.kind == Kind::Film;
                 Some(match t.item_at(mx, my)? {
                     Item::Picture if film => Act::Trim,
