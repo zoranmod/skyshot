@@ -147,7 +147,7 @@ pub fn open(tab: Option<usize>) {
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Settings, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
-    let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0 };
+    let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0 };
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
     let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, old: None, cross: 1.0, ticking: false, drag: None, sliding: false };
     w.render();

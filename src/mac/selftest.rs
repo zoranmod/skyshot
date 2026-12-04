@@ -331,7 +331,7 @@ fn devices(path: &str, s: f32) {
 fn settings(path: &str, s: f32) {
     use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0 };
+    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0, height: 0.0 };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);

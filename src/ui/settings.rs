@@ -13,7 +13,9 @@ use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
 
 // Design units (multiplied by the display scaling).
 pub const W: f32 = 640.0;
-pub const H: f32 = 520.0;
+/// The tallest the window is (its own window is this tall; a shorter tab leaves the rest
+/// see-through, and the panel glides to each tab's own height: `tab_height`).
+pub const H: f32 = 548.0;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 /// The part at the top by which the window is moved (the × excepted).
@@ -175,6 +177,27 @@ pub struct View {
     pub knobs: [f32; SWITCHES],
     /// How far the tab's content is still shifted to the side (design units): it slides in.
     pub slide: f32,
+    /// How high the panel is drawn at this moment (design units): it glides to the tab's own
+    /// height when the tab changes. 0: the tab's own height at once.
+    pub height: f32,
+}
+
+/// The height a tab needs: down to its lowest card or part, with room under it, and never
+/// less than the column of tabs with the version under it needs.
+pub fn tab_height(v: &View, s: f32) -> f32 {
+    let (cards, its) = build(v, s);
+    let low = cards.iter().map(|c| c[0] + c[1]).chain(its.iter().map(|(_, r)| r[1] + r[3])).fold(0.0f32, f32::max);
+    let least = TOP + TABS.len() as f32 * 40.0 + 74.0;
+    (low + 26.0).max(least).min(H).round()
+}
+
+/// How high the panel is drawn now.
+pub fn shown_height(v: &View, s: f32) -> f32 {
+    if v.height > 0.0 {
+        v.height.min(H)
+    } else {
+        tab_height(v, s)
+    }
 }
 
 /// How the switches stand now: the panel's six, guide lines, then the two of sharing.
@@ -263,7 +286,7 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             // The buttons at the tab's foot, in one row that is as wide as the cards above it:
             // what room is left over is shared out among them, so the last one ends where
             // the cards end.
-            let y = H - 26.0 - 30.0;
+            let y = done + ABOUT_DONE + 46.0;
             let mut row: Vec<(Item, f32)> = Vec::new();
             #[cfg(windows)]
             {
@@ -360,7 +383,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
         let o = M * s;
         let u = |x: f32| o + x * s;
-        let bottom = u(H).round();
+        let hh = shown_height(v, s);
+        let bottom = u(hh).round();
         glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 14.0 * s, s, 132);
 
         // The column of tabs: a darker strip that follows the window's left corners.
@@ -379,12 +403,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             if let Some(p) = pb.finish() {
                 pm.fill_path(&p, &paint(0x000000, la(30)), FillRule::Winding, Transform::identity(), None);
             }
-            fill_rect(&mut pm, u(SIDE).round(), u(0.0) + 1.0, 1.0, H * s - 2.0, layer(), la(20));
+            fill_rect(&mut pm, u(SIDE).round(), u(0.0) + 1.0, 1.0, hh * s - 2.0, layer(), la(20));
         }
         draw_logo(&mut pm, u(18.0), u(16.0), 30.0 * s);
         labels.push(("Skyshot".into(), 56.0, 16.0, Font::Title, ink()));
         labels.push(("Settings".into(), 56.0, 35.0, Font::Small, muted()));
-        labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, H - 30.0, Font::Small, faint()));
+        labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, hh - 30.0, Font::Small, faint()));
         for (i, (name, icon)) in TABS.iter().enumerate() {
             let [x, y, w, h] = [12.0, TOP + i as f32 * 40.0, SIDE - 24.0, 36.0];
             let chosen = v.tab == i;
@@ -683,7 +707,7 @@ mod tests {
 
     #[test]
     fn the_general_tab_has_the_history_rows() {
-        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0 };
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
         let its = items(&v, 1.0);
         let keep = its.iter().find(|(i, _)| *i == Item::HistoryKeep).expect("the switch").1;
         let max = its.iter().find(|(i, _)| *i == Item::HistoryMax).expect("the slider").1;
@@ -700,7 +724,7 @@ mod tests {
 
     #[test]
     fn checking_for_updates_is_on_the_about_tab_and_everything_there_is_inside() {
-        let v = View { tab: 4, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0 };
+        let v = View { tab: 4, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
         let (cards, its) = build(&v, 1.0);
         let switch = its.iter().find(|(i, _)| *i == Item::P(PItem::Toggle(UPDATES))).expect("the switch").1;
         let now = its.iter().find(|(i, _)| *i == Item::P(PItem::CheckNow)).expect("Check now").1;
@@ -735,6 +759,32 @@ mod tests {
     }
 
     #[test]
+    fn every_tab_is_as_high_as_it_needs_and_nothing_lies_below_its_foot() {
+        let mut heights = Vec::new();
+        for tab in 0..TABS.len() {
+            let v = View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+            let h = tab_height(&v, 1.0);
+            assert!(h <= H, "tab {tab}: {h}");
+            let (cards, its) = build(&v, 1.0);
+            for c in &cards {
+                assert!(c[0] + c[1] <= h - 8.0, "tab {tab}: a card below the foot: {c:?} in {h}");
+            }
+            for (item, r) in &its {
+                let _ = item;
+                assert!(r[1] + r[3] <= h - 8.0, "tab {tab}: a part below the foot: {r:?} in {h}");
+            }
+            heights.push(h);
+        }
+        // (General no longer stands half empty: it is clearly lower than the tallest)
+        let most = heights.iter().copied().fold(0.0f32, f32::max);
+        assert!(heights[0] < most - 120.0, "{heights:?}");
+        // (a height being glided to is drawn as it is; none drawn taller than the window)
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 400.0 };
+        assert_eq!(shown_height(&v, 1.0), 400.0);
+        assert_eq!(shown_height(&View { height: 9_000.0, ..v.clone() }, 1.0), H);
+    }
+
+    #[test]
     fn what_was_done_is_told_in_numbers_only_for_what_was_done() {
         let st = crate::config::Stats { shots: 1240, pages: 0, recordings: 1, since: 0 };
         assert_eq!(stats_tiles(&st), vec![("1,240".to_string(), "screenshots"), ("1".to_string(), "recording")]);
@@ -743,7 +793,7 @@ mod tests {
 
     #[test]
     fn the_shortcuts_tab_lists_every_shortcut_inside_the_window() {
-        let v = View { tab: 2, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0 };
+        let v = View { tab: 2, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
         let its = items(&v, 1.0);
         let keys: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::P(PItem::Key(_)))).map(|(_, r)| *r).collect();
         assert_eq!(keys.len(), crate::config::HOTKEYS);

@@ -72,6 +72,16 @@ impl Win {
         moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
         moving |= anim::approach(&mut self.cross, 1.0, dt, 0.18);
         self.view.slide = 10.0 * (1.0 - anim::ease_out(self.cross));
+        // The panel glides to the tab's own height (fast at first, settling at the end).
+        let want = crate::ui::settings::tab_height(&self.view, self.s);
+        if self.view.height <= 0.0 || anim::reduced() {
+            self.view.height = want;
+        } else if (self.view.height - want).abs() > 0.5 {
+            self.view.height += (want - self.view.height) * (dt * 16.0).min(1.0);
+            moving = true;
+        } else {
+            self.view.height = want;
+        }
         moving |= crate::update::checking();
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
@@ -173,7 +183,7 @@ pub fn open(tab: Option<usize>) {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Settings").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
-        let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0 };
+        let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0 };
         let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, ticking: false, sliding: false };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -438,7 +448,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0 };
+    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0 };
     unsafe {
         let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
