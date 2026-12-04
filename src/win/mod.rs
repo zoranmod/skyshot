@@ -79,6 +79,23 @@ pub fn scale_at(x: i32, y: i32) -> f32 {
     }
 }
 
+/// Whether the Skyshot that is running already answers: its tray window is there (it may be
+/// starting: looked for a few seconds) and takes a message within two seconds.
+fn other_answers() -> bool {
+    unsafe {
+        let class = wide("SkyshotTray");
+        for _ in 0..30 {
+            let w = FindWindowW(class.as_ptr(), std::ptr::null());
+            if !w.is_null() {
+                let mut r = 0usize;
+                return SendMessageTimeoutW(w, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 2000, &mut r) != 0;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
+}
+
 /// (Re)registers the global shortcuts from the settings. False when one is taken.
 pub fn register_hotkeys() -> bool {
     unsafe {
@@ -756,6 +773,14 @@ pub fn run() {
         if !oneshot {
             let m = CreateMutexW(std::ptr::null(), 0, wide("Skyshot_SingleInstance").as_ptr());
             if GetLastError() == ERROR_ALREADY_EXISTS {
+                // Another Skyshot runs: this one goes. But a copy that hangs (one run from
+                // another folder, say) would leave no Skyshot that works and no word of why:
+                // that is said.
+                if !other_answers() {
+                    MessageBoxW(null_mut(), wide("Another Skyshot is running but does not answer.
+
+End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Skyshot").as_ptr(), MB_OK | MB_ICONWARNING);
+                }
                 return;
             }
             MUTEX.with(|c| c.set(m));
