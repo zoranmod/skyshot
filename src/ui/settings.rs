@@ -38,7 +38,9 @@ pub const SHARE_PICTURES: usize = 8;
 /// How many switches the window has (`View::knobs`, `switches()`).
 /// Which of the switches "Keep the clipboard history" is.
 pub const HISTORY_KEEP: usize = 9;
-pub const SWITCHES: usize = 10;
+/// "Show pictures pinned from my other computers", on the Devices tab while in a group.
+pub const SHARE_PINS: usize = 10;
+pub const SWITCHES: usize = 11;
 pub const LINKS: [(&str, &str); 3] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
@@ -67,6 +69,8 @@ pub enum Item {
     ShareClip,
     /// "Share copied screenshots" on the Devices tab.
     SharePictures,
+    /// "Show pictures pinned from my other computers" on the Devices tab.
+    SharePins,
     /// "Keep the clipboard history after a restart".
     HistoryKeep,
     /// The slider for how many entries the clipboard history keeps (its track).
@@ -204,7 +208,7 @@ pub fn shown_height(v: &View, s: f32) -> f32 {
 pub fn switches() -> [bool; SWITCHES] {
     let t = panel::toggles();
     let c = crate::config::get();
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins]
 }
 
 /// The content's left edge and width.
@@ -264,12 +268,13 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             let rows = if n.in_group { (1 + n.peers.len()).min(5) } else { 2 };
             cards.push([TOP, rows as f32 * 38.0 + 8.0]);
             let mut y = TOP + rows as f32 * 38.0 + 8.0 + GAP;
-            // (in a group: what is shared, two switches)
+            // (in a group: what is shared, three switches)
             if n.in_group {
-                cards.push([y, 2.0 * 44.0]);
+                cards.push([y, 3.0 * 44.0]);
                 it.push((Item::ShareClip, [cx, y, cw, 44.0]));
                 it.push((Item::SharePictures, [cx, y + 44.0, cw, 44.0]));
-                y += 2.0 * 44.0 + GAP;
+                it.push((Item::SharePins, [cx, y + 88.0, cw, 44.0]));
+                y += 3.0 * 44.0 + GAP;
             }
             it.push((Item::OpenDevices, [cx + cw - 132.0, y, 132.0, 32.0]));
         }
@@ -577,13 +582,13 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     fill_rrect(&mut pm, u(x0), u(cy - 2.0), (at - x0).max(0.0) * s, 4.0 * s, 2.0 * s, ACCENT, 255);
                     fill_circle(&mut pm, u(at), u(cy), (7.0 + 1.5 * hot) * s, 0xffffff, 255);
                 }
-                Item::ShareClip | Item::SharePictures => {
+                Item::ShareClip | Item::SharePictures | Item::SharePins => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    let (title, sub, k) = if *item == Item::ShareClip {
-                        ("Share copied text", "What you copy here can be pasted on the others", v.knobs[SHARE_CLIP])
-                    } else {
-                        ("Share copied screenshots", "Screenshots you copy go to the others too", v.knobs[SHARE_PICTURES])
+                    let (title, sub, k) = match item {
+                        Item::ShareClip => ("Share copied text", "What you copy here can be pasted on the others", v.knobs[SHARE_CLIP]),
+                        Item::SharePictures => ("Share copied screenshots", "Screenshots you copy go to the others too", v.knobs[SHARE_PICTURES]),
+                        _ => ("Show pictures pinned from my other computers", "They can pin a picture on this screen", v.knobs[SHARE_PINS]),
                     };
                     labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, soft()));
                     labels.push((sub.into(), x + 12.0, y + 24.0, Font::Small, muted()));
@@ -809,6 +814,6 @@ mod tests {
     #[test]
     fn there_is_a_knob_for_every_switch() {
         assert_eq!(switches().len(), SWITCHES);
-        assert_eq!(HISTORY_KEEP, SWITCHES - 1);
+        assert!(HISTORY_KEEP < SWITCHES && SHARE_PINS < SWITCHES && HISTORY_KEEP != SHARE_PINS);
     }
 }

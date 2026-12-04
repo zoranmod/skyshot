@@ -149,6 +149,32 @@ pub fn take_pictures(on: bool) {
 /// PNG and that computer's name over to its main thread). Such a picture is shown when
 /// "Share copied screenshots" is on here, as a copied screenshot is taken.
 static DELIVER_PIN: OnceLock<fn(Vec<u8>, String)> = OnceLock::new();
+/// Whether a picture another computer pins on this one is shown ("Show pictures pinned from
+/// my other computers"; the system says).
+static TAKE_PINS: AtomicBool = AtomicBool::new(true);
+
+/// The system tells whether pictures pinned from the other computers are shown (at the start
+/// and when it changes). The computers connected now are told at once, so that they no longer
+/// offer this one (or offer it again).
+pub fn take_pins(on: bool) {
+    if TAKE_PINS.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    let (name, conns): (String, Vec<Arc<Mutex<Conn>>>) = {
+        let i = lock();
+        (i.name.clone(), i.conns.values().cloned().collect())
+    };
+    let hello = Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true, pin: shows_pins() };
+    for c in &conns {
+        let _ = send_to(c, &hello);
+    }
+}
+
+/// Whether this computer shows a picture it is asked to pin.
+fn shows_pins() -> bool {
+    TAKE_PINS.load(Ordering::SeqCst) && DELIVER_PIN.get().is_some()
+}
+
 /// Gives the function that pins a picture that came to be pinned.
 pub fn on_pin(f: fn(Vec<u8>, String)) {
     let _ = DELIVER_PIN.set(f);
@@ -185,9 +211,8 @@ pub fn send_pin(to: &str, png: Vec<u8>) -> bool {
 
 /// (on a connection's thread) A picture came to be pinned on this screen.
 fn received_pin(png: Vec<u8>, from: &Id) {
-    // (pictures from the other computers are taken, or they are not: one switch for both)
-    if !TAKE_PICTURES.load(Ordering::SeqCst) {
-        log("a picture came to be pinned, and is not shown (Share copied screenshots is off)");
+    if !TAKE_PINS.load(Ordering::SeqCst) {
+        log("a picture came to be pinned, and is not shown (that is switched off here)");
         return;
     }
     // (its size is read first: a small file can describe a picture too large to unpack)
@@ -693,7 +718,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
 
     let conn = Arc::new(Mutex::new(Conn { stream: s.try_clone().map_err(e)?, sealer: Sealer::new(&send) }));
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true, pin: DELIVER_PIN.get().is_some() });
+    let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true, pin: shows_pins() });
 
     // The other side's Hello, sealed with this connection's own keys, has to come first, soon
     // and small. Only a computer that holds the group's key now can make it: a greeting heard
@@ -759,7 +784,12 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         let Some(plain) = opener.open(&frame) else { break "a frame that was not sealed with the group's key".into() };
         match decode(&plain) {
             // (a second Hello says nothing new)
-            Some(Msg::Hello { .. }) => {}
+            // (a second Hello says whether it shows pinned pictures now: told when that changes)
+            Some(Msg::Hello { pin, .. }) => {
+                if let Some(p) = lock().peers.get_mut(&them) {
+                    p.pin = pin;
+                }
+            }
             Some(Msg::Have { text, pictures, since, pins, items, unpinned }) => {
                 // (once for each connection, on a thread of its own: pictures take a while)
                 if !caught_up {
@@ -1394,6 +1424,17 @@ pub fn test_main() {
                 log(&format!("sending a picture to be pinned: {}", send_pin(id, to_pin.take().unwrap())));
                 log(&format!("to a computer that is none: {}", send_pin("00000000000000000000000000000000", b"\x89PNG".to_vec())));
             }
+        }
+        // (`SKYSHOT_SYNC_PINS_OFF_AT=s`: this computer stops showing pinned pictures after s
+        // seconds; `SKYSHOT_SYNC_WATCH_PINS=1`: say each round whom a picture can be pinned on)
+        if let Some(at) = crate::test_env("SKYSHOT_SYNC_PINS_OFF_AT").and_then(|v| v.parse::<u64>().ok()) {
+            if t0.elapsed() >= Duration::from_secs(at) && TAKE_PINS.load(Ordering::SeqCst) {
+                take_pins(false);
+                log("pinned pictures switched off here");
+            }
+        }
+        if crate::test_env("SKYSHOT_SYNC_WATCH_PINS").is_some() {
+            log(&format!("can pin on: {:?}", pin_targets().iter().map(|t| &t.1).collect::<Vec<_>>()));
         }
         if role == "host" && lock().pairing.is_none() {
             if let Some(c) = codes.pop() {

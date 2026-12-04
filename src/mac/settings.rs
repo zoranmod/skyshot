@@ -263,6 +263,10 @@ fn perform(act: Act) {
                     // (off: screenshots from the others are refused here too)
                     crate::sync::take_pictures(config::get().share_pictures);
                 }
+                Item::SharePins => {
+                    config::update(|c| c.share_pins = !c.share_pins);
+                    crate::sync::take_pins(config::get().share_pins);
+                }
                 Item::OpenDevices => super::devices::open(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::Welcome => {

@@ -41,7 +41,7 @@ fn arrived_pin(png: Vec<u8>, from: String) {
 pub fn deliver_pins() {
     let all: Vec<(Vec<u8>, String)> = std::mem::take(&mut *TO_PIN.lock().unwrap_or_else(|e| e.into_inner()));
     for (png, from) in all {
-        if config::get().share_pictures && sync::active() {
+        if config::get().share_pins && sync::active() {
             super::pin::arrived(&png, &from);
         }
     }
@@ -68,6 +68,7 @@ pub fn start(tray: HWND) {
     sync::on_picture(arrived_picture);
     sync::on_pin(arrived_pin);
     sync::take_pictures(config::get().share_pictures);
+    sync::take_pins(config::get().share_pins);
     crate::sync::take_text(config::get().share_clip);
 }
 
