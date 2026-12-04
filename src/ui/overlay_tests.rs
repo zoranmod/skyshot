@@ -812,7 +812,7 @@ fn the_toolbar_has_seven_tools_undo_the_actions_and_close() {
     let bar = ov().layout().unwrap();
     let tools: Vec<Tool> = bar.items.iter().filter_map(|(b, _)| if let Btn::Tool(t) = b { Some(*t) } else { None }).collect();
     assert_eq!(tools, Tool::ALL.to_vec());
-    assert_eq!(bar.items.len(), 7 + 1 + 8 + crate::ui::print::PRINTS as usize + 1);
+    assert_eq!(bar.items.len(), 7 + 1 + crate::ui::private::FINDS as usize + 8 + crate::ui::print::PRINTS as usize + 1);
     assert_eq!(bar.seps.len(), 3);
     assert!(bar.items.last().unwrap().0 == Btn::Close);
 }
@@ -1642,7 +1642,7 @@ fn words() -> Vec<crate::ui::words::Word> {
 fn no_words_leave_the_overlay_as_it_is() {
     let mut o = ov();
     assert!(!o.set_words(Vec::new()));
-    assert!(o.words.is_none() && o.layout().unwrap().items.len() == 17 + crate::ui::print::PRINTS as usize);
+    assert!(o.words.is_none() && o.layout().unwrap().items.len() == 17 + crate::ui::print::PRINTS as usize + crate::ui::private::FINDS as usize);
 }
 
 #[test]
@@ -3008,4 +3008,38 @@ fn the_keys_listed_for_a_capture_are_the_keys_that_work() {
         assert!(o.key_down(Key::Letter(c.as_bytes()[0]), true, k.contains("Shift")) == want, "{name}: {k}");
     }
     assert_eq!(keys.iter().any(|(n, _)| *n == "Print"), crate::ui::print::PRINTS);
+}
+
+#[test]
+fn private_details_are_blurred_as_one_change_that_undo_takes_back() {
+    use crate::ui::words::Word;
+    let mut o = ov();
+    let w = |x: f32, y: f32, t: &str| Word { x, y, w: t.len() as f32 * 9.0, h: 16.0, text: t.to_string() };
+    let words = vec![w(20.0, 30.0, "Mail:"), w(80.0, 30.0, "ana@primjer.ba"), w(20.0, 60.0, "Tel"), w(60.0, 60.0, "+387"), w(110.0, 60.0, "61"), w(140.0, 60.0, "123"), w(180.0, 60.0, "456"), w(20.0, 90.0, "Nothing")];
+    assert_eq!(o.hide_private(&words), 2);
+    assert_eq!(o.marks.len(), 2);
+    // (where the words are on the screen: the selection's corner plus their place, a little wider)
+    match &o.marks[0] {
+        Mark::Blur { l, t, r, b, .. } => {
+            assert!(*l < (SEL.l + 80) as f32 && *l > (SEL.l + 70) as f32, "{l}");
+            assert!(*t < (SEL.t + 30) as f32 && *b > (SEL.t + 46) as f32);
+            assert!(*r > (SEL.l + 80) as f32 + 14.0 * 9.0);
+        }
+        _ => panic!("not a blur"),
+    }
+    // (asked again, nothing is laid twice)
+    assert_eq!(o.hide_private(&words), 0);
+    assert_eq!(o.marks.len(), 2);
+    // (one undo takes both away)
+    o.key_down(Key::Letter(b'Z'), true, false);
+    assert!(o.marks.is_empty());
+    // (nothing private: nothing changes, and undo has nothing new)
+    let mut o = ov();
+    assert_eq!(o.hide_private(&[w(10.0, 10.0, "hello")]), 0);
+    assert!(o.marks.is_empty() && !o.can_undo());
+    // (the key and the button ask for it where the system has it)
+    let mut o = ov();
+    let want = if crate::ui::private::FINDS { Action::Private } else { Action::None };
+    assert!(o.key_down(Key::Letter(b'H'), true, false) == want);
+    assert_eq!(o.layout().unwrap().items.iter().any(|(b, _)| *b == Btn::Private), crate::ui::private::FINDS);
 }

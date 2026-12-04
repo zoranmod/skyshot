@@ -615,6 +615,19 @@ pub fn run() {
         // `--selftest-ocr picture.png text.txt`: the text read from a picture, into a file
         // (the clipboard is not touched). `--selftest-pin picture.png out.png`: the picture as
         // it looks pinned, with the pointer on it.
+        // `--selftest-private picture.png out.txt`: the private details found in a picture's
+        // text, one a line (kind and box), with nothing shown and nothing copied.
+        if args.len() == 4 && args[1] == "--selftest-private" {
+            let out = match std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)).map(ocr::read) {
+                Some(ocr::Read::Words(w)) => crate::ui::private::find(&w).iter().map(|f| format!("{:?} {:?}", f.kind, f.rect)).collect::<Vec<_>>().join("
+"),
+                Some(ocr::Read::Nothing) => "(nothing read)".into(),
+                Some(ocr::Read::Unavailable) => "(unavailable)".into(),
+                None => "(no picture)".into(),
+            };
+            let _ = std::fs::write(&args[3], out);
+            return;
+        }
         if args.len() == 4 && args[1] == "--selftest-ocr" {
             let out = match std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)).map(ocr::read) {
                 Some(ocr::Read::Words(w)) => crate::ui::words::Words::arrange(w).all(),

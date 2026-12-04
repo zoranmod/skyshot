@@ -376,6 +376,8 @@ fn close() -> Option<Host> {
 fn perform(act: Action) {
     match act {
         Action::None => {}
+        // (never asked for on a Mac until its text reading is wired to it: ui::private::FINDS)
+        Action::Private => {}
         Action::Print => {
             // The selection as it would be copied, with its marks; the overlay goes and
             // Skyshot's print window opens on it (print.rs).
