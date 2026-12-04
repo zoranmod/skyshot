@@ -1305,7 +1305,33 @@ fn tests(args: &[String]) {
         // middle of the screen recorded; the Trim button of "Recording saved" clicked; the
         // handles put on the second stop and the one before the end; Enter; the trimmed film
         // read again. The log says each step.
-        if let Some(kind) = test_env("SKYSHOT_TRIM_TEST") {
+        // (`SKYSHOT_TRIM_TEST=play-mp4|play-gif`: the window opened on the recording plays it
+        // with Space, and the log follows where it is until it has played to its end)
+        if let Some(kind) = test_env("SKYSHOT_TRIM_TEST").filter(|k| k.starts_with("play-")) {
+            let gif = kind.ends_with("gif");
+            later(1.0, move || {
+                let Some(s) = capture::screens().first().cloned() else { return };
+                rec::start(s.x + s.w / 2.0 - 200.0, s.y + s.h / 2.0 - 150.0, 400.0, 300.0, s.scale, gif);
+            });
+            later(5.5, rec::stop);
+            later(8.0, || {
+                thumb::test_click(crate::ui::thumb::Item::Trim);
+                log(&format!("trim play test: window {}; {:?}", trim::is_open(), trim::test_state().map(|(c, ..)| c.len_ms)));
+                trim::test_key(49);
+                log(&format!("trim play test: Space: playing {:?}", trim::test_playing()));
+            });
+            for t in [8.5, 9.5, 10.5, 11.5, 13.5] {
+                later(t, move || log(&format!("trim play test: at {t} s playing {:?}; the picture at {:?}", trim::test_playing(), trim::test_shown().map(|s| s.2))));
+            }
+            later(14.0, || {
+                trim::test_key(49);
+                log(&format!("trim play test: Space again: playing {:?}", trim::test_playing()));
+                trim::test_key(49);
+                trim::test_key(124);
+                log(&format!("trim play test: Space, then Right: playing {:?}", trim::test_playing()));
+            });
+        }
+        if let Some(kind) = test_env("SKYSHOT_TRIM_TEST").filter(|k| !k.starts_with("play-")) {
             let gif = kind == "gif";
             later(1.0, move || {
                 let Some(s) = capture::screens().first().cloned() else { return };
