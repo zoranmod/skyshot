@@ -1215,6 +1215,15 @@ fn tests(args: &[String]) {
             later(at, || {
                 pin::test_send();
                 log(&format!("pin send test: pinned here {}; the note {:?}", pin::count(), toast::test_state()));
+                // (`SKYSHOT_PIN_SEND_ALL=1`, with two computers to pin on: the list that opened
+                // has "All computers" first; Down, Return picks it)
+                if test_env("SKYSHOT_PIN_SEND_ALL").is_some() {
+                    log(&format!("pin send test: the list {:?}", pick::test_state()));
+                    pick::test_key(125);
+                    pick::test_key(36);
+                    log(&format!("pin send test: All computers picked; the note {:?}", toast::test_state()));
+                    return;
+                }
                 // (the same picture comes again, as when the other computer sends it twice: it is
                 // not pinned a second time)
                 if let Some(png) = test_env("SKYSHOT_PIN_SEND_TEST").and_then(|p| std::fs::read(p).ok()) {
