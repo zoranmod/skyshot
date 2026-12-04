@@ -25,6 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const WM_FRAME: u32 = WM_APP + 41;
 /// The trimmed film has been written (wparam 1) or could not be (0): lparam is its boxed path.
 const WM_SAVED: u32 = WM_APP + 42;
+/// The film has played to its end (or was stopped).
+const WM_PLAYED: u32 = WM_APP + 43;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 struct Trim {
@@ -43,6 +45,8 @@ struct Trim {
     /// The window is being moved by its title: where the pointer holds it.
     moving: Option<(i32, i32)>,
     tracking: bool,
+    /// While the film plays: what stops it.
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 thread_local! {
@@ -59,6 +63,48 @@ impl Trim {
     /// A point of the window in the design units of ui/trim.rs.
     fn units(&self, mx: i32, my: i32) -> (f32, f32) {
         (mx as f32 / self.s - M, my as f32 / self.s - M)
+    }
+
+    /// Starts the film playing from the start handle to the end one, or stops it.
+    fn toggle_play(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if !self.view.toggle_play() {
+            self.render();
+            self.ask();
+            return;
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.stop = Some(stop.clone());
+        let (film, to, a, b) = (self.path.clone(), self.hwnd as isize, self.view.start_ms, self.view.end_ms);
+        std::thread::spawn(move || unsafe {
+            let post = |ms: u64, img: Image| {
+                let bx = Box::into_raw(Box::new((ms, img)));
+                if PostMessageW(to as HWND, WM_FRAME, 1, bx as LPARAM) == 0 {
+                    drop(Box::from_raw(bx));
+                    return false;
+                }
+                true
+            };
+            if trim::is_gif(&film) {
+                trim::gif_play(&film, a, b, &stop, post);
+            } else {
+                super::film::play(&film, a, b, &stop, post);
+            }
+            if !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                PostMessageW(to as HWND, WM_PLAYED, 0, 0);
+            }
+        });
+        self.render();
+    }
+
+    /// Stops the film if it plays (a handle moved, the film is saved, the window closes).
+    fn stop_playing(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.view.playing = None;
+        }
     }
 
     /// Asks for the picture at the moment the window now shows.
@@ -167,7 +213,7 @@ pub fn open(path: &Path) -> bool {
                 }
             }
         });
-        let mut t = Trim { hwnd, layer, bd, s, pos: (x, y), view, path: path.to_path_buf(), pic: None, shown: None, want, moving: None, tracking: false };
+        let mut t = Trim { hwnd, layer, bd, s, pos: (x, y), view, path: path.to_path_buf(), pic: None, shown: None, want, moving: None, tracking: false, stop: None };
         t.render();
         t.ask();
         TRIM.with(|c| *c.borrow_mut() = Some(t));
@@ -179,7 +225,8 @@ pub fn open(path: &Path) -> bool {
 }
 
 pub fn close() {
-    if let Some(t) = TRIM.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+    if let Some(mut t) = TRIM.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        t.stop_playing();
         unsafe {
             DestroyWindow(t.hwnd);
         }
@@ -239,10 +286,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (ms, img) = *Box::from_raw(lp as *mut (u64, Image));
             TRIM.with(|c| {
                 if let Some(t) = c.borrow_mut().as_mut().filter(|t| t.hwnd == hwnd) {
+                    // (a picture of the film playing, which was stopped since, is not shown)
+                    if wp == 1 && t.stop.is_none() {
+                        return;
+                    }
+                    if wp == 1 {
+                        t.view.played_to(ms);
+                    }
                     // (a picture of a moment the handle has left since is still nearer than
                     // the one shown; the one asked for last follows it)
                     t.pic = ui::small(&t.view, &img, t.s);
                     t.shown = Some(ms);
+                    t.render();
+                }
+            });
+            return 0;
+        }
+        WM_PLAYED => {
+            TRIM.with(|c| {
+                if let Some(t) = c.borrow_mut().as_mut().filter(|t| t.hwnd == hwnd) {
+                    // (it stays on its last picture, with the button ready to play again)
+                    t.stop = None;
+                    t.view.playing = None;
                     t.render();
                 }
             });
@@ -328,6 +393,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = t.units(mx, my);
                 match t.view.item_at(x, y) {
                     Some(item @ (Item::Start | Item::End | Item::Track)) => {
+                        t.stop_playing();
                         if t.view.press(item, x) {
                             SetCapture(hwnd);
                             t.render();
@@ -358,7 +424,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 let (x, y) = t.units(mx, my);
                 match t.view.item_at(x, y) {
-                    Some(Item::Save) => Some(Act::Save),
+                    Some(Item::Play) => {
+                        t.toggle_play();
+                        None
+                    }
+                    Some(Item::Save) => {
+                        t.stop_playing();
+                        Some(Act::Save)
+                    }
                     Some(Item::Cancel | Item::Close) if t.view.state != State::Saving => Some(Act::Close),
                     _ => None,
                 }
@@ -387,8 +460,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let t = g.as_mut().filter(|t| t.hwnd == hwnd)?;
                 match wp as u16 {
                     VK_ESCAPE if t.view.state != State::Saving => Some(Act::Close),
-                    VK_RETURN => Some(Act::Save),
+                    VK_RETURN => {
+                        t.stop_playing();
+                        Some(Act::Save)
+                    }
+                    VK_SPACE => {
+                        t.toggle_play();
+                        None
+                    }
                     VK_LEFT | VK_RIGHT => {
+                        t.stop_playing();
                         if t.view.step(wp as u16 == VK_RIGHT) {
                             t.render();
                             t.ask();

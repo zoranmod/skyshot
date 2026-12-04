@@ -130,6 +130,46 @@ pub fn gif_frame(path: &Path, ms: u64) -> Option<Image> {
     any.then_some(Image { w: w as u32, h: h as u32, px })
 }
 
+/// Plays a GIF from `start_ms` to `end_ms`: each of its pictures in that part, as it is shown
+/// (each laid over the ones before it), with the moment it begins, at its own time. Stops when
+/// `stop` is set, or when `each` says false.
+pub fn gif_play(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::atomic::AtomicBool, mut each: impl FnMut(u64, Image) -> bool) {
+    use std::sync::atomic::Ordering;
+    let Some(mut d) = gif_reader(path, gif::ColorOutput::RGBA, false) else { return };
+    let (w, h) = (d.width() as usize, d.height() as usize);
+    let mut px = vec![0u8; w * h * 4];
+    let t0 = std::time::Instant::now();
+    let mut at = 0u64;
+    while let Ok(Some(f)) = d.read_next_frame() {
+        if stop.load(Ordering::SeqCst) || at >= end_ms {
+            return;
+        }
+        let (fw, fh, l, t) = (f.width as usize, f.height as usize, f.left as usize, f.top as usize);
+        for y in 0..fh.min(h.saturating_sub(t)) {
+            for x in 0..fw.min(w.saturating_sub(l)) {
+                let s = &f.buffer[(y * fw + x) * 4..(y * fw + x) * 4 + 4];
+                if s[3] != 0 {
+                    let i = ((t + y) * w + l + x) * 4;
+                    px[i..i + 4].copy_from_slice(&[s[2], s[1], s[0], 255]);
+                }
+            }
+        }
+        let begins = at;
+        at += shows(f.delay);
+        if at <= start_ms {
+            continue;
+        }
+        // (at its own time, counted from where the part begins)
+        let due = std::time::Duration::from_millis(begins.max(start_ms) - start_ms);
+        if let Some(wait) = due.checked_sub(t0.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        if !each(begins.max(start_ms), Image { w: w as u32, h: h as u32, px: px.clone() }) {
+            return;
+        }
+    }
+}
+
 /// Writes the frames of a GIF that begin in [start_ms, end_ms) into a new GIF, as they are:
 /// their data is copied, not read and made again, so not a pixel and not a colour changes.
 /// The first frame kept must cover the whole picture (every frame of a Skyshot recording
@@ -271,6 +311,34 @@ mod tests {
         assert_eq!(at(1_500), at(60_000));
         let i = gif_frame(&p, 0).unwrap();
         assert_eq!((i.w, i.h, i.px.len()), (8, 6, 8 * 6 * 4));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_gif_plays_its_part_in_order_and_on_time() {
+        let d = folder("play");
+        let p = d.join("a.gif");
+        film(&p, 8, 6, 4, 5);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let t0 = std::time::Instant::now();
+        let mut seen = Vec::new();
+        gif_play(&p, 100, 300, &stop, |ms, img| {
+            seen.push((ms, img.w, t0.elapsed().as_millis()));
+            true
+        });
+        assert_eq!(seen.iter().map(|s| s.0).collect::<Vec<_>>(), vec![100, 150, 200, 250]);
+        assert!(seen.iter().all(|s| s.1 == 6));
+        // (the last is shown about 150 ms after the first)
+        assert!(seen[3].2 >= 120, "{seen:?}");
+        // (stopped: nothing more)
+        let mut n = 0;
+        gif_play(&p, 0, 400, &stop, |_, _| {
+            n += 1;
+            n < 2
+        });
+        assert_eq!(n, 2);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        gif_play(&p, 0, 400, &stop, |_, _| panic!("played while stopped"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
