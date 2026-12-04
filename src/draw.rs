@@ -626,21 +626,32 @@ fn blur_box(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, radius: f32, cli
         average(&a, &mut c, sw, sh, 3, sw * 3, rad);
         average(&c, &mut a, sh, sw, sw * 3, 3, rad);
     }
-    // Back at full size, each pixel between the four small ones around it.
+    // Back at full size, each pixel between the four small ones around it. (In whole numbers:
+    // where each column falls between two small ones is worked out once, and each row first
+    // mixes its two rows of small ones; with no fractions per pixel this is several times
+    // faster on a large screen, and the result is the same to within one step.)
+    let cols: Vec<(usize, usize, u32)> = (0..w)
+        .map(|x| {
+            let fx = ((x as f32 + 0.5) / d as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as i32;
+            ((x0 * 3) as usize, ((x0 + 1).min(sw - 1) * 3) as usize, (fx.fract() * 256.0) as u32)
+        })
+        .collect();
+    let mut row = vec![0u32; (sw * 3) as usize];
     for y in 0..h {
         let fy = ((y as f32 + 0.5) / d as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
-        let (y0, ty) = (fy.floor() as i32, fy.fract());
+        let (y0, ty) = (fy.floor() as i32, (fy.fract() * 256.0) as u32);
         let y1 = (y0 + 1).min(sh - 1);
-        for x in 0..w {
-            let fx = ((x as f32 + 0.5) / d as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
-            let (x0, tx) = (fx.floor() as i32, fx.fract());
-            let x1 = (x0 + 1).min(sw - 1);
-            let i = (((t + y) * pw + l + x) * 4) as usize;
+        let (r0, r1) = (&a[(y0 * sw * 3) as usize..((y0 + 1) * sw * 3) as usize], &a[(y1 * sw * 3) as usize..((y1 + 1) * sw * 3) as usize]);
+        for ((o, p), q) in row.iter_mut().zip(r0).zip(r1) {
+            *o = *p as u32 * (256 - ty) + *q as u32 * ty;
+        }
+        let base = (((t + y) * pw + l) * 4) as usize;
+        let out = &mut data[base..base + (w * 4) as usize];
+        for (px, (c0, c1, tx)) in out.chunks_exact_mut(4).zip(&cols) {
             for ch in 0..3 {
-                let at = |xx: i32, yy: i32| a[((yy * sw + xx) * 3) as usize + ch] as f32;
-                let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
-                let bot = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
-                data[i + ch] = (top * (1.0 - ty) + bot * ty).round() as u8;
+                let v = row[c0 + ch] * (256 - tx) + row[c1 + ch] * tx;
+                px[ch] = ((v + (1 << 15)) >> 16) as u8;
             }
         }
     }

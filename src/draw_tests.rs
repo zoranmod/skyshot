@@ -771,3 +771,18 @@ fn every_theme_has_its_own_colours() {
     set_theme(before);
     assert!(seen[0] != seen[1] && seen[1] != seen[2]);
 }
+
+#[test]
+fn a_blur_over_a_whole_4k_screen_is_drawn_quickly_enough() {
+    let (w, h) = (3840u32, 2160u32);
+    let mut px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect();
+    let m = Mark::Blur { l: 0.0, t: 0.0, r: w as f32, b: h as f32, k: strength(20.0, 1.0) };
+    let mut pm = PixmapMut::from_bytes(&mut px, w, h).unwrap();
+    let t = std::time::Instant::now();
+    for _ in 0..3 {
+        draw_mark_in(&mut pm, &m, 0.0, 0.0, 1.0, None);
+    }
+    let ms = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
+    println!("a blur over a whole 4K screen: {ms:.1} ms");
+    assert!(ms < 150.0, "{ms:.1} ms");
+}
