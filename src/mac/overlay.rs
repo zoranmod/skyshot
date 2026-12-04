@@ -589,7 +589,7 @@ fn hid_private(read: super::ocr::Read) {
             });
             super::log(&format!("private: {} words read, {n} hidden", words.len()));
             if n > 0 {
-                crate::notify(&if n == 1 { "Hid 1 private detail".to_string() } else { format!("Hid {n} private details") }, "Check them, and undo with Cmd+Z if one was not private.");
+                crate::notify(&if n == 1 { "Hid 1 private detail".to_string() } else { format!("Hid {n} private details") }, "Check them. The same button (Cmd+H) shows them again.");
             } else {
                 crate::notify("Nothing private found", "No e-mail address, phone number, card number or IBAN was found in the selection.");
             }
@@ -800,6 +800,18 @@ pub fn test_private(pic: &std::path::Path) {
         h.invalidate();
     });
     perform(Action::Private);
+}
+
+/// For the tests: Cmd+H pressed in the overlay, as the keyboard would.
+pub fn test_cmd_h() {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        let a = h.ov.key_down(Key::Letter(b'H'), true, false);
+        h.invalidate();
+        a
+    });
+    perform(act);
 }
 
 /// For the tests: how many marks the picture has, and the selection as it would be copied

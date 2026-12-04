@@ -1218,6 +1218,15 @@ fn tests(args: &[String]) {
             later(5.0, || {
                 let out = test_env("SKYSHOT_PRIVATE_OUT").map(std::path::PathBuf::from);
                 log(&format!("private test: marks {}; the note {:?}", overlay::test_marks(out.as_deref()), toast::test_state()));
+                // (Cmd+H again: the details show again, nothing is read; once more: hidden again)
+                overlay::test_cmd_h();
+                log(&format!("private test: Cmd+H: marks {}", overlay::test_marks(None)));
+            });
+            later(6.0, || {
+                overlay::test_cmd_h();
+            });
+            later(9.0, || {
+                log(&format!("private test: Cmd+H once more: marks {}; the note {:?}", overlay::test_marks(None), toast::test_state()));
                 overlay::test_close();
             });
         }
