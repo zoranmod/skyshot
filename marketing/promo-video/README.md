@@ -1,25 +1,22 @@
-# Skyshot 1.11.0 promo
+# Skyshot · second website edit
 
-The feather, the Lowwater Sound atlas and all the windows are painted by `draw(t)` on a local HTML canvas. Frame zero is the first displayed frame. The selected feature edit runs 52 seconds in landscape and 36 seconds in portrait.
+The selected edit runs 57 seconds in landscape and 40 seconds in portrait. Each frame is drawn on a local HTML canvas at 30 fps. The fictional Lowwater Sound survey, motion, pointers and file transfers are functions of the frame number.
 
-## Watching the edit
-
-Open `out/skyshot-16x9.mp4` or `out/skyshot-9x16.mp4` for the picture with music. The matching `-silent.mp4` files are the picture masters. The JPG contact sheets give one frame per scene, with the frame number printed under it. The PNGs in `out/frames-wide` and `out/frames-tall` include the scene openings, holds, exits and the action on each cue.
-
-| Scene | Landscape | Portrait | Picture |
+| Scene | Wide | Tall | Picture |
 |---|---|---|---|
-| Drag and copy | 0–5 s | 0–4 s | PrtSc brings up the guides. A Ctrl-drag copies the chart on release, and the corner thumbnail appears. The first copy lands at 2.0 s wide and 1.5 s tall. |
-| Quick captures | 5–11 s | 4–8 s | A new tide reading appears. Alt+Shift+PrtSc copies that same region with its updated pixels. Alt+PrtSc copies the front window, including its title and frame. |
-| Pin and resize | 11–17 s | 8–12 s | Hover the corner thumbnail, click to pin, then drag the top-left corner while the bottom-right corner stays anchored. A different document comes forward beneath it. |
-| Markup | 17–29 s | 12–20 s | Trace the route with a bent arrow, circle the bank, highlight a line, place a callout and step, pixelate text, spotlight the route and magnify a sounding. A context menu glides into view. |
-| Clipboard history | 29–35 s | 20–24 s | The tray opens on Clipboard history. The first row’s own pin turns blue and the row says “Pinned”. |
-| Scrolling capture | 35–40 s | 24–27 s | The chart, tide levels and depth profile join into one continuous field guide. |
-| Devices | 40–47 s | 27–32 s | Pair a Windows PC and a Mac using a six-digit code. Paste text, then copy a marked screenshot in Skyshot on Windows and paste the same image on the Mac. |
-| End | 47–52 s | 32–36 s | Feather, project name, supported platforms and repository. |
+| Drag and copy | 0–5 s | 0–4 s | Ctrl-drag a region and release to copy. |
+| Hide private details | 5–15 s | 4–11 s | Mark the fictional survey, then activate the crossed-eye button beside Undo. Four fields blur together. |
+| Print | 15–24 s | 11–17 s | Ctrl+P opens the same redacted survey in the print window. Choose Portrait, switch to Black and white, then Print. |
+| Drag a PDF | 24–28 s | 17–20 s | The saved PDF travels from the corner card into a draft attachment. |
+| Trim a recording | 28–37 s | 20–26 s | Open Trim on the recording card. Move both handles on Lowwater.gif, play the part kept and choose Save trimmed. |
+| Clipboard history | 37–40 s | 26–28 s | Pin an individual clipboard entry. |
+| Scrolling capture | 40–43 s | 28–30 s | The field guide stitches into a single picture. |
+| Pin on another computer | 43–53 s | 30–36 s | Open the pinned picture's computer picker. Select Atlas Mac. Its document stays visible behind the floating picture. |
+| End | 53–57 s | 36–40 s | Project feather, platforms and address. |
 
-## Rebuild on Windows 11
+## Picture and sound
 
-Use Node 22 or newer, local Segoe UI Variable and Cascadia Mono fonts, Chromium or Edge, FFmpeg with libx264 and FFprobe. The player and renderer use Node built-ins and their own files. Set `PROMO_CHROMIUM`, `PROMO_FFMPEG` or `PROMO_FFPROBE` to absolute executable paths to override discovery. Run in this folder.
+Run these commands in this folder using Node 22+, installed Segoe UI Variable and Cascadia Mono fonts, Chromium or Edge, FFmpeg and FFprobe. No npm dependencies are needed. The player serves its own files. The comparison images are for review only.
 
 ```powershell
 node --test timeline.test.mjs
@@ -30,40 +27,27 @@ node music.mjs --mix
 node proof/delivery.mjs
 ```
 
-`node render.mjs --preview` prints the local player URL. The aspect-ratio selector and seek bar work in the player. To redraw individual controls use, for example, `node render.mjs --frames --wide --at=60,825,1350,1380`. The master render uses a headless DevTools pipe, rejects unexpected requests, and encodes progressive H.264, 30 fps, 4:2:0, BT.709 with faststart. The check fully decodes each silent file, checks the single video stream, resolution, duration and frame count, and enforces the 15,000,000-byte ceiling.
+`out/skyshot-16x9.mp4` and `out/skyshot-9x16.mp4` include music. Files ending in `-silent.mp4` are the picture masters. `node render.mjs --preview` serves the seekable local player. Executable overrides are `PROMO_CHROMIUM`, `PROMO_FFMPEG` and `PROMO_FFPROBE`.
 
-## Score and frame numbers
+At 120 BPM each beat is exactly 15 frames and each bar is 60 frames. `timeline.mjs` exports the scene starts, cuts, EVENTS and zero-based eventFrames. `CUES.csv` gives every sound event for both cuts. The score uses the original instruments and sound effects. Section entry and ending cues now follow the new scene count. The final mux copies the encoded video payload.
 
-At 120 BPM, a beat is 15 frames and a four-beat bar is 60 frames. The selected edits are 26 and 18 bars. `timeline.mjs` exports `BPM`, `FPS`, `BEAT`, `BAR`, `EVENTS`, `cuts` and `eventFrames(cut)`. `cuts.wide.starts` and `cuts.tall.starts` give absolute scene-cut frames. `CUES.csv` lists all 34 picture and sound events in order, with both absolute frame numbers. The Devices screenshot copy/paste land at **1350/1380 wide** and **915/945 tall** in this edit.
+`PLAN.md` gives both options. For the alternative set `SELECTED_EDIT='retain'` in timeline.mjs. It retains quick captures and runs 58 s / 39 s. Render to a fresh output folder to keep control sets separate. Tests cover both presets.
 
-The original `music.mjs` is included byte for byte from v1.11.0. Its instruments already cover the new shutter, click, press, brush, switch, pair and confirmation events. It derives the score sections and effects from the revised timeline. `--mix` copies the H.264 picture and adds stereo AAC. `proof/delivery.mjs` fully decodes each mix and compares the encoded video payload with its silent master.
+## Reading the proofs
 
-To produce the 48 s / 32 s alternative from `PLAN.md`, set `SELECTED_EDIT` in `timeline.mjs` to `compact` and rerun the rebuild commands. The tests validate both presets. Use fresh output folders for new control sets if you want the exact file count for another edit.
+`compare/` pairs each native Windows test render with its canvas redraw. In particular, compare surveyBefore/surveyAfter, printAuto/printBW, filmTrim/trim8, and pin/pick. The release selftests take the fixture pictures and an empty settings directory. Four fixed OCR bounding boxes exercise the actual private-detail matching and hiding code; the movie illustrates its result. The GIF fixture contains a moving sounding marker. Time, controls, geometry, labels and glyph paths come from the drawing code; browser and Win32 font rasterization and simulated glass may differ.
 
-## Poster proposals
-
-| Site destination | Master frame | Time | What is visible |
-|---|---:|---:|---|
-| site/assets/video-wide.webp | 825 | 27.50 s | The magnifier has settled over the annotated chart. The tool families, callout and feather are visible. |
-| site/assets/video-tall.webp | 60 | 2.00 s | The first drag has finished. The corner thumbnail shows the copy, below the large “Drag. Copied.” headline. |
-
-The proposals are in `posters/` at native resolution. Both come from their encoded masters.
-
-## UI references and reproducibility
-
-`compare/` contains 17 side-by-side PNGs. The left image in each pair is the Windows v1.11.0 selftest. The right is the independent Canvas paint of the same state. The eight family sheets repeat the two toolbar rows below the full capture for closer inspection. Windows rasterizes its own glyphs and glass. The Canvas version uses its font engine and a simulated glass backdrop.
-
-The source tag is `v1.11.0`, commit `d376bb8c36cfdd6b798773500c70e31d98fd3637`. `surfaces.mjs` contains vector drawing commands, UI strings and icon paths obtained from the tagged drawing code. It is required by the page. It contains no screenshot pixels. The same drawing functions build the proofs and the footage. `draw.mjs` generates the map, windows, text, cursor, pinned image and magnification. All phone and desktop stages are separately composed in design pixels.
-
-For the optional proof rebuild, also install Python with Pillow and the Windows Rust toolchain used for Skyshot. Run the following in this folder with access to a read-only checkout containing the tag.
+The reference is the macos branch at `41ec538b83baab856a6bff43a4516a439b7af884`. The privacy button was present on that branch after the v2.1.0 tag. The version label follows the application's manifest. Build the references from a checkout containing that commit. Python with Pillow, Cargo and locally available Rust dependencies are needed only for the optional proof rebuild.
 
 ```powershell
 node render.mjs --fixtures --wide
 python proof/prepare.py 'C:\path\to\Skyshot'
-cargo build --release --offline --manifest-path out/.work/native/Cargo.toml
+cargo build --offline --release --manifest-path out/.work/native/Cargo.toml
 python proof/native.py
 node render.mjs --proofs --wide
 python proof/sheets.py --compare --contact
 ```
 
-`prepare.py` reads the tagged sources into a disposable directory under `out`. In that copy, the screen input supplies the fictional chart or a flat backdrop, the overlay selftest composes into memory, and the selftest inputs provide the sample clipboard entries and pairing code. The geometry, native icons and UI renderers still execute. Each native run uses `SKYSHOT_TESTS=1`, a separate initially empty `SKYSHOT_CONFIG_DIR`, the dark theme and scale 1. The build and proof capture are optional for playing or rendering the delivered video.
+The fixture harness runs in its own copy under out/.work. Desktop and clipboard content are synthetic. Native test windows render into memory. All supplied surfaces.mjs assets are vector commands or literal UI text. The movie reconstructs picture slots from canvas art.
+
+The opening retains the drag but shows the updated version, card controls and chapter timing. The replacement posters in posters/ are frames from the new silent masters. Copy video-wide.webp and video-tall.webp to site/assets/ when publishing.

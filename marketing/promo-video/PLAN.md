@@ -1,18 +1,19 @@
-# Skyshot 1.11.0 picture plan
+# Skyshot 2.1 picture plan
 
-At 120 BPM one bar of four beats lasts two seconds. Half bars are two beats. Both edits open on the drag that copies on release. Each column pair below is in bars.
+One bar lasts two seconds. Columns give bars for landscape / portrait.
 
-| Scene | Feature wide | Feature tall | Compact wide | Compact tall | Picture |
-|---|---:|---:|---:|---:|---|
-| Drag and copy | 2.5 | 2 | 2 | 1.5 | PrtSc, Ctrl-drag the coast chart, release directly to the clipboard. |
-| Quick captures | 3 | 2 | 2.5 | 2 | The tide changes inside the remembered area. Repeat it, then capture the whole front window. |
-| Pin | 3 | 2 | 3 | 2 | The corner thumbnail reveals its pin on hover. Click and pull a corner while the chart stays above the document. |
-| Markup | 6 | 4 | 5.5 | 3.5 | Open the family toolbar. Follow a bent arrow, annotate with a callout, switch to pixels, then magnify a chart detail. |
-| History | 3 | 2 | 3 | 2 | The tray leads to clipboard history. Pin an individual entry. |
-| Scroll | 2.5 | 1.5 | 2.5 | 1.5 | Stitch the field guide into a single long picture. |
-| Devices | 3.5 | 2.5 | 3.5 | 2 | Pair the PC and Mac. Paste text, then a screenshot copied by Skyshot. |
-| End | 2.5 | 2 | 2 | 1.5 | The feather, project name, platforms and repository. |
-| **Total bars** | **26** | **18** | **24** | **16** | |
-| **Total seconds** | **52** | **36** | **48** | **32** | |
+| Scene | A · Retain the tour | B · Replace quick captures | Picture |
+|---|---|---|---|
+| Drag and copy | 2.5 / 2 | 2.5 / 2 | Release the chart onto the clipboard. |
+| Quick captures | 1.5 / 1 | — | Repeat the region, then capture the front window. |
+| Markup and private details | 4 / 3 | 5 / 3.5 | Select a fictional survey, then strike the eye to blur four sample fields. |
+| Print | 4 / 2.5 | 4.5 / 3 | Open Print, rotate the sheet, switch to black and white and confirm. |
+| PDF and drag | 2 / 1.5 | 2 / 1.5 | Drag the PDF card into a draft. |
+| Recording and trim | 4 / 2.5 | 4.5 / 3 | Open Trim from the recording card, pull the handles, preview and save. |
+| History | 1.5 / 1 | 1.5 / 1 | Pin an entry. |
+| Scroll | 1.5 / 1 | 1.5 / 1 | Stitch the field guide. |
+| Devices and remote pin | 6 / 3.5 | 5 / 3 | Pin the chart and send it to the Mac using the computer picker. |
+| End | 2 / 1.5 | 2 / 2 | Feather, platforms and project address. |
+| Total | 29 / 19.5 bars · 58 / 39 s | 28.5 / 20 bars · 57 / 40 s | |
 
-**Recommended — Feature edit.** The extra four seconds in each format buy a readable pause on the family controls, the pinned entry and the pasted screenshot. The first capture still completes within two seconds. Both edits retire the recording, PDF and theme walkthroughs. Compact trims holds and the approach to the same actions. The timing preset selects the edit without changing the drawings.
+**Recommended: B.** Replacing the quick-shortcut demonstration gives the privacy and print actions a readable before-and-after. Both cuts shorten the old tool tour, clipboard history and scrolling demonstration. A retains the two shortcuts the website also explains. Both use the same scene drawings.

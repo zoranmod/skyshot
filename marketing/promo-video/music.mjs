@@ -95,7 +95,8 @@ export function composeScore(cut) {
   const rand = rng(1506);
   const at = (b) => Math.round(b * SPB);
   const beats = cut.starts.map((f) => f / BEAT);
-  const [, drumsFrom, arpFrom, hatsFrom, , liftFrom, calmFrom, endFrom] = beats;
+  const [drumsFrom, arpFrom, hatsFrom] = beats.slice(1,4);
+  const [liftFrom, calmFrom, endFrom] = beats.slice(-3);
   const add = (buf, i, v) => { if (i >= 0 && i < n) buf[i] += v; };
   const both = (i, l, r, send = 0) => {
     add(L, i, l);

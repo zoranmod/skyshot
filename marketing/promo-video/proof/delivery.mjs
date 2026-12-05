@@ -25,7 +25,7 @@ for(const [format,cut] of Object.entries(cuts)){
   assert.ok(bytes.length<15e6);assert.ok(bytes.indexOf(Buffer.from('moov'))>=0 && bytes.indexOf(Buffer.from('moov'))<bytes.indexOf(Buffer.from('mdat')));
   run(ff,['-v','error','-xerror','-i',mixed,'-map','0','-f','null','-']);
   assert.equal(videoHash(mixed),videoHash(silent));
-  const cue=format==='wide'?'lens':'drag-copy';
+  const cue=format==='wide'?'monochrome':'drag-copy';
   const frame=eventFrames(cut).find(e=>e.id===cue).frame+15;
   const file=join(root,'posters','video-'+format+'.webp');
   run(ff,['-v','error','-y','-i',silent,'-vf','select=eq(n\\,'+frame+')','-frames:v','1','-c:v','libwebp','-quality','92',file]);
