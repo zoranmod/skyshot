@@ -1208,6 +1208,14 @@ fn tests(args: &[String]) {
             });
             later(6.0, || log(&format!("print test: after Print: open {}; the note {:?}", print::is_open(), toast::test_state())));
         }
+        // `SKYSHOT_THUMB_SWIPE=1`: a card shown, then swiped (thumb::test_swipe).
+        if test_env("SKYSHOT_THUMB_SWIPE").is_some() {
+            later(1.0, || {
+                let img = output::Image { w: 400, h: 300, px: vec![200; 400 * 300 * 4] };
+                thumb::show(img, 2.0, "Copied");
+                thumb::test_swipe();
+            });
+        }
         // `SKYSHOT_PRIVATE_TEST=picture.png` (with `SKYSHOT_PRIVATE_OUT=out.png`): "Hide
         // private details" on that picture in the overlay (overlay::test_private).
         if let Some(pic) = test_env("SKYSHOT_PRIVATE_TEST") {

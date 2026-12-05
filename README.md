@@ -92,7 +92,7 @@ Applications to the Bin.
 | **Mark it up** | Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur. A slider (or the mouse wheel) sets the size, a palette the colour. Anything already placed can be selected, moved, reshaped, recoloured or deleted, and it all travels with the frame when you move it. |
 | **Copy or save** | Ctrl+C copies, Ctrl+S saves a lossless PNG as `Screenshot 1.png`, `Screenshot 2.png`, ... in your folder. |
 | **Quick captures** | Alt+Shift+Print Screen (Option+Shift+R on a Mac) takes the area of your last capture again, as the screen is now. Alt+Print Screen (Option+Shift+W on a Mac) takes the window in front. Both are copied at once, with no overlay. |
-| **Thumbnail** | After a capture its small picture waits in the corner of the screen for a few seconds: copy it again, save it, or click it to pin it. It follows the switch for the notes in Settings. |
+| **Thumbnail** | After a capture its small picture waits in the corner of the screen for a few seconds: copy it again, save it, or click it to pin it. Swipe it to the right to send it away. It follows the switch for the notes in Settings. |
 | **Print** | Ctrl+P on a selection (or the printer on the toolbar, on a pinned picture and on the corner card) opens Skyshot's own print window: the sheet as it will print, the printer, fit to the page, fill the page or actual size, portrait or landscape, copies, colour or black and white. |
 | **Full screen** | Shift+Print Screen saves the whole screen straight to your folder. |
 | **Whole page** | Scrolling capture (Ctrl+L): select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture. Esc stops early. |
