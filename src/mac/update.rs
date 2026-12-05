@@ -9,7 +9,7 @@
 use super::capture;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
 use crate::glass;
-use crate::ui::update::{draw, items, Item, Page, View, H, M, W};
+use crate::ui::update::{draw_with, height, items_in, lay_out, scroll_max, Item, NewsLine, Page, View, M, W};
 use crate::update::{self as upd, Release};
 use crate::config;
 use std::cell::RefCell;
@@ -26,6 +26,12 @@ struct Win {
     view: View,
     release: Release,
     started: Instant,
+    /// What is new, laid out for this window's scale (empty when the notes do not say), and
+    /// the first line of it shown.
+    news: Vec<NewsLine>,
+    scroll: usize,
+    /// The wheel's fine movement not yet a whole line (a trackpad's).
+    wheel: f64,
 }
 
 thread_local! {
@@ -68,25 +74,37 @@ pub fn check(manual: bool) {
     });
 }
 
-/// One plain request for a public page: nothing about the user or this Mac goes with it.
-/// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer.)
+/// Plain requests for public pages: nothing about the user or this Mac goes with them. The
+/// latest release; when it is newer than this program, also the list of releases, for what is
+/// new in every version since this one (without it, the latest one's notes are shown).
+/// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer, `SKYSHOT_RELEASES_URL` at a
+/// made-up list.)
 fn ask() -> Option<Release> {
     let url = super::test_env("SKYSHOT_UPDATE_URL").ok_or(()).unwrap_or_else(|_| upd::LATEST.to_string());
-    // (at most 2 MB of answer; https all the way, redirects included, unless a test points at
-    // its own made-up answer)
+    let mut release = upd::parse(&get(&url)?, "Skyshot-mac.zip")?;
+    if upd::newer(&release.version, upd::current()) {
+        let list = super::test_env("SKYSHOT_RELEASES_URL").unwrap_or_else(|| upd::RELEASES.to_string());
+        let news = get(&list).map(|j| upd::news_since(&j, upd::current(), &release.version, upd::SYSTEM)).unwrap_or_default();
+        if !news.is_empty() {
+            release.news = news;
+        }
+    }
+    Some(release)
+}
+
+/// GitHub's answer at `url` as text; None when it could not be had. (At most 2 MB; https all
+/// the way, redirects included, unless a test points at its own made-up answer.)
+fn get(url: &str) -> Option<String> {
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.args(["-fsSL", "--max-time", "15", "--max-filesize", "2000000", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]);
     if url.starts_with("https://") {
         cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
     }
-    let out = cmd.arg(&url).output().ok()?;
-    if out.stdout.len() > 2_000_000 {
+    let out = cmd.arg(url).output().ok()?;
+    if out.stdout.len() > 2_000_000 || !out.status.success() {
         return None;
     }
-    if !out.status.success() {
-        return None;
-    }
-    upd::parse(&String::from_utf8_lossy(&out.stdout), "Skyshot-mac.zip")
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The look is over (on the main thread).
@@ -140,17 +158,20 @@ fn open(release: Release) {
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let (vx, vy, vw, vh) = screen.visible;
-    let (x, y) = (vx + (vw - W as f64) / 2.0, vy + (vh - H as f64) / 2.0);
     let s = screen.scale as f32;
-    let (pw, ph) = ((W * s) as i32, (H * s) as i32);
+    // (taller when the release says what is new)
+    let news = lay_out(&release.news, s);
+    let h = height(!news.is_empty());
+    let (x, y) = (vx + (vw - W as f64) / 2.0, (vy + (vh - h as f64) / 2.0).max(vy));
+    let (pw, ph) = ((W * s) as i32, (h * s) as i32);
     let bd = capture::allowed()
-        .then(|| capture::capture_points(x, y, W as f64, H as f64))
+        .then(|| capture::capture_points(x, y, W as f64, h as f64))
         .flatten()
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
     let m = M as f64;
-    let Some(surface) = Surface::new(Kind::Update, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    let Some(surface) = Surface::new(Kind::Update, x - m, y - m, W as f64 + 2.0 * m, h as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let view = View { page: Page::Offer, hover: None, phase: 0.0 };
-    let mut w = Win { surface, bd, s, view, release, started: Instant::now() };
+    let mut w = Win { surface, bd, s, view, release, started: Instant::now(), news, scroll: 0, wheel: 0.0 };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -164,14 +185,24 @@ fn open(release: Release) {
 impl Win {
     fn render(&mut self) {
         let (lw, lh) = (self.surface.w, self.surface.h);
-        draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), &self.release.version);
+        let news = (!self.news.is_empty()).then_some((&self.news[..], self.scroll));
+        draw_with(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), &self.release.version, news);
         self.surface.invalidate(None);
+    }
+
+    /// Scrolls what is new by `lines` (up when below zero), within its lines.
+    fn scroll_by(&mut self, lines: i32) {
+        let to = (self.scroll as i32 + lines).clamp(0, scroll_max(&self.news) as i32) as usize;
+        if to != self.scroll {
+            self.scroll = to;
+            self.render();
+        }
     }
 
     /// The item under a point of the window, in pixels.
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
-        items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+        items_in(&self.view, !self.news.is_empty()).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
     }
 }
 
@@ -222,8 +253,44 @@ pub fn event(ev: Ev) {
             Ev::Key(k) if w.view.page != Page::Working => match k.code {
                 36 | 76 => click(w, Item::Primary),
                 53 => click(w, Item::Secondary),
+                // (the arrows, Page Up and Down, Home and End scroll what is new)
+                126 => {
+                    w.scroll_by(-1);
+                    Act::None
+                }
+                125 => {
+                    w.scroll_by(1);
+                    Act::None
+                }
+                116 => {
+                    w.scroll_by(-6);
+                    Act::None
+                }
+                121 => {
+                    w.scroll_by(6);
+                    Act::None
+                }
+                115 => {
+                    w.scroll_by(-10_000);
+                    Act::None
+                }
+                119 => {
+                    w.scroll_by(10_000);
+                    Act::None
+                }
                 _ => Act::None,
             },
+            // The wheel scrolls what is new, anywhere on the window (two lines a notch; a
+            // trackpad's fine movement adds up to lines). Up is positive.
+            Ev::Wheel(dy, precise) => {
+                w.wheel += if precise { -dy / 16.0 } else { -2.0 * dy.signum() };
+                let whole = w.wheel.trunc();
+                if whole != 0.0 {
+                    w.wheel -= whole;
+                    w.scroll_by(whole as i32);
+                }
+                Act::None
+            }
             _ => Act::None,
         }
     });
@@ -515,6 +582,32 @@ pub fn tick() {
 /// For the tests: `SKYSHOT_UPDATE_TEST=folder` answers the window by itself (Update, or Later
 /// with `SKYSHOT_UPDATE_ANSWER=later`) and saves a picture of the screen at each page.
 fn test_drive() {
+    // (`SKYSHOT_UPDATE_NEWS=1`: what is new, scrolled by the wheel and the keys, then closed)
+    if super::test_env("SKYSHOT_UPDATE_NEWS").is_some() {
+        let say = |what: &str| {
+            let st = WIN.with(|c| c.borrow().as_ref().map(|w| (w.release.news.len(), w.news.len(), scroll_max(&w.news), w.scroll, w.surface.h)));
+            super::log(&format!("update news test: {what}: (versions, lines, last first line, scrolled, window px) {st:?}"));
+        };
+        say("opened");
+        let key = |code: u16| event(Ev::Key(super::surface::KeyEv { code, chars: String::new(), plain: String::new(), cmd: false, shift: false, ctrl: false, opt: false }));
+        event(Ev::Wheel(-1.0, false));
+        say("a notch of the wheel down");
+        for _ in 0..8 {
+            event(Ev::Wheel(-3.0, true));
+        }
+        say("a trackpad down");
+        key(119);
+        say("End");
+        key(126);
+        say("Up");
+        key(115);
+        say("Home");
+        super::later(0.5, || {
+            close();
+            super::log(&format!("update news test: closed {}", WIN.with(|c| c.borrow().is_none())));
+        });
+        return;
+    }
     let Some(dir) = super::test_env("SKYSHOT_UPDATE_TEST").map(PathBuf::from) else { return };
     let _ = std::fs::create_dir_all(&dir);
     let snap = move |name: &str| {
