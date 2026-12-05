@@ -75,6 +75,26 @@ pub fn news_since(json: &str, have: &str, upto: &str, system: &str) -> Vec<(Stri
     out
 }
 
+/// A point without the asides only a Mac needs, for the other system: "Ctrl+H (Cmd+H on a
+/// Mac)" says "Ctrl+H", "(on a Mac, the page setup)" goes. An aside that also says something
+/// for this system ("(**Ctrl+…**, **Option+…** on a Mac)") stays.
+fn without_mac_asides(point: &str) -> String {
+    let mut out = String::new();
+    let mut rest = point;
+    while let Some(open) = rest.find(" (") {
+        let Some(len) = rest[open + 2..].find(')') else { break };
+        let inner = &rest[open + 2..open + 2 + len];
+        let mac_only = !inner.contains('(') && !inner.contains("Ctrl") && ((inner.ends_with(" on a Mac") && !inner.contains(',')) || inner.starts_with("on a Mac,"));
+        out.push_str(&rest[..open]);
+        if !mac_only {
+            out.push_str(&rest[open..open + 3 + len]);
+        }
+        rest = &rest[open + 3 + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What is new in a release, from its notes (Markdown, as `docs/releases/*.md`): the points
 /// under the line "New in …", each as pieces of (text, bold). A point for the other system
 /// ("**Mac:** …" on Windows) is left out; this system's name in front of its own is taken away.
@@ -104,6 +124,9 @@ pub fn news(body: &str, system: &str) -> Vec<Point> {
     let mut out = Vec::new();
     for point in points {
         let mut p: String = point.replace('`', "");
+        if system != "Mac" {
+            p = without_mac_asides(&p);
+        }
         for other in ["Windows", "Mac"] {
             let tag = format!("**{other}:**");
             if let Some(rest) = p.strip_prefix(&tag) {
@@ -298,6 +321,15 @@ mod tests {
         assert!(win[7][0].0.starts_with("If a Skyshot that is already running"), "{:?}", win[7]);
         assert!(mac[7][0].0.starts_with("The first start of a new version"), "{:?}", mac[7]);
         assert!(!win.iter().flatten().any(|(t, _)| t.contains("login item")));
+        // the asides only a Mac needs are left out on Windows, and kept on a Mac
+        let hide: String = win[0].iter().map(|p| p.0.as_str()).collect();
+        assert!(hide.contains("Ctrl+H") && !hide.contains("on a Mac"), "{hide}");
+        let hide_mac: String = mac[0].iter().map(|p| p.0.as_str()).collect();
+        assert!(hide_mac.contains("(Cmd+H on a Mac)"), "{hide_mac}");
+        assert_eq!(without_mac_asides("Settings (on a Mac, the page setup) and quality"), "Settings and quality");
+        assert_eq!(without_mac_asides("its own shortcut (**Ctrl+Shift+Print Screen**, **Option+Shift+T** on a Mac)."), "its own shortcut (**Ctrl+Shift+Print Screen**, **Option+Shift+T** on a Mac).");
+        assert_eq!(without_mac_asides("the screen (in points on a Mac, as macOS's own tools say it)"), "the screen (in points on a Mac, as macOS's own tools say it)");
+        assert_eq!(without_mac_asides("hold Ctrl (Cmd on a Mac) or (unclosed"), "hold Ctrl or (unclosed");
         // nothing from before the list or after it
         assert!(!win.iter().flatten().any(|(t, _)| t.contains("Run anyway") || t.contains("Setup.exe")));
         // 2.1.2's notes, written the same way, and through GitHub's answer (with CR LF)
