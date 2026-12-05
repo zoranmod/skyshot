@@ -32,11 +32,25 @@ struct Thumb {
     /// What the card is of, and the file it names (a PDF, a recording).
     card: Card,
     file: Option<PathBuf>,
-    /// The picture was pressed here (pixels of the window): moved far enough, it is dragged.
-    press: Option<(i32, i32)>,
+    /// The card was pressed: where the pointer was on the screen (points), and whether on the
+    /// picture; what the move since has turned into (None while it is still a click).
+    press: Option<(f64, f64, bool)>,
+    gesture: Option<thumb::Gesture>,
+    /// How far the card follows the pointer to the right (points), and the last two moments of
+    /// it (for its speed when let go).
+    dx: f32,
+    track: (Instant, f32, f32),
+    /// Let go: sliding off the screen (true) or back into place, from `dx`, since then.
+    settle: Option<(f32, bool, Instant)>,
+}
+
+/// Where the pointer is (points); a test puts it somewhere of its own instead.
+fn pointer() -> (f64, f64) {
+    TEST_POINTER.with(|t| t.get()).unwrap_or_else(capture::mouse)
 }
 
 thread_local! {
+    static TEST_POINTER: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
     static THUMB: RefCell<Option<Thumb>> = const { RefCell::new(None) };
     /// How many times a card was shown (for the tests).
     static SHOWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -79,7 +93,7 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>) {
     let m = M as f64;
     let Some(surface) = Surface::new_styled(Kind::Thumb, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, false, false, NONACTIVATING) else { return };
     surface.hide_from_capture();
-    let mut t = Thumb { surface, img, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None };
+    let mut t = Thumb { surface, img, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None };
     t.render();
     t.surface.set_alpha(0);
     t.surface.show(false);
@@ -115,6 +129,13 @@ impl Thumb {
         thumb::item_at_of(self.card, x as f32 / self.s - M, y as f32 / self.s - M)
     }
 
+    /// The card `dx` points to the right of its place, fainter the further it is.
+    fn slide(&mut self, dx: f32) {
+        self.dx = dx;
+        let m = M as f64;
+        self.surface.resize(self.x - m + dx as f64, self.y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m);
+    }
+
     /// Shown fully again, for the whole time (after a click, or while the pointer is over it).
     fn hold(&mut self) {
         if self.start.elapsed().as_millis() > note::FADE_IN {
@@ -128,12 +149,24 @@ pub fn tick() {
     let over = THUMB.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return false };
         let Some(t) = g.as_mut() else { return false };
-        if t.pointer_over() {
+        // (let go after a swipe: it slides off the screen, or back into place)
+        if let Some((from, gone, at)) = t.settle {
+            match thumb::settle_at(from, gone, at.elapsed().as_millis()) {
+                Some(dx) => t.slide(dx),
+                None if gone => return true,
+                None => {
+                    t.settle = None;
+                    t.slide(0.0);
+                }
+            }
+            t.hold();
+        }
+        if t.pointer_over() || t.press.is_some() {
             t.hold();
         }
         match note::alpha_at(t.start.elapsed().as_millis(), thumb::hold_ms(t.card)) {
             Some(a) => {
-                t.surface.set_alpha(a);
+                t.surface.set_alpha((a as f32 * thumb::swipe_alpha(t.dx)).round() as u8);
                 false
             }
             None => true,
@@ -154,17 +187,40 @@ pub fn event(ev: Ev) {
                 None
             }
             Ev::MouseDown(x, y) => {
-                t.press = (thumb::DRAGS && t.item_at(x, y) == Some(Item::Picture)).then_some((x, y));
+                if t.settle.is_some() {
+                    return None;
+                }
+                let (mx, my) = pointer();
+                t.press = Some((mx, my, t.item_at(x, y) == Some(Item::Picture)));
+                t.gesture = None;
+                t.track = (Instant::now(), 0.0, 0.0);
                 None
             }
             Ev::MouseMove(x, y) => {
-                // (the picture held and moved on: it is dragged out, and is no click)
-                if let Some((px, py)) = t.press {
-                    let far = thumb::DRAG_AFTER * t.s;
-                    if ((x - px) as f32).hypot((y - py) as f32) > far {
-                        t.press = None;
-                        DRAG.with(|d| d.set(true));
-                        return None;
+                // The card held and moved on: to the right it follows the pointer (a swipe,
+                // from anywhere on it); any other way from the picture, the picture is dragged
+                // out as a file. Neither is a click any more.
+                if let Some((px, py, on_picture)) = t.press {
+                    let (mx, my) = pointer();
+                    let (dx, dy) = ((mx - px) as f32, (my - py) as f32);
+                    if t.gesture.is_none() {
+                        t.gesture = thumb::gesture(dx, dy, on_picture);
+                    }
+                    match t.gesture {
+                        Some(thumb::Gesture::Swipe) => {
+                            let (_, _, last) = t.track;
+                            t.track = (Instant::now(), last, dx.max(0.0));
+                            t.slide(dx.max(0.0));
+                            t.hold();
+                            return None;
+                        }
+                        Some(thumb::Gesture::Drag) => {
+                            t.press = None;
+                            t.gesture = None;
+                            DRAG.with(|d| d.set(true));
+                            return None;
+                        }
+                        _ => {}
                     }
                 }
                 let h = t.item_at(x, y);
@@ -182,6 +238,15 @@ pub fn event(ev: Ev) {
             }
             Ev::MouseUp(x, y) => {
                 t.press = None;
+                // (let go after a swipe: it goes when far or fast enough, else back; never a click)
+                if t.gesture.take() == Some(thumb::Gesture::Swipe) {
+                    let (at, before, now) = t.track;
+                    let ms = at.elapsed().as_secs_f32() * 1000.0 + 16.0;
+                    let speed = (now - before).max(0.0) / ms;
+                    let gone = thumb::swipe_away(t.dx, speed);
+                    t.settle = Some((t.dx, gone, Instant::now()));
+                    return None;
+                }
                 t.item_at(x, y)
             }
             _ => None,
@@ -386,6 +451,58 @@ pub fn test_save(path: &std::path::Path) {
 /// For the tests: where the card is on the screen (points, without the shadow's room).
 pub fn test_rect() -> Option<(f64, f64, f64, f64)> {
     THUMB.with(|c| c.borrow().as_ref().map(|t| (t.x, t.y, W as f64, H as f64)))
+}
+
+/// For the tests (`SKYSHOT_THUMB_SWIPE=1`): the card pressed and moved with a pointer of the
+/// test's own, as a hand would: a short slow swipe (it comes back), a move to the left from the
+/// strip (nothing), a far swipe from the picture (it goes, and pins nothing). Each step is
+/// logged.
+pub fn test_swipe() {
+    let Some((x, y, s)) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.x, t.y, t.s))) else {
+        super::log("thumb swipe test: no card");
+        return;
+    };
+    let px = move |ux: f32, uy: f32| (((M + ux) * s) as i32, ((M + uy) * s) as i32);
+    let at = move |dx: f64, dy: f64| TEST_POINTER.with(|t| t.set(Some((x + W as f64 / 2.0 + dx, y + 40.0 + dy))));
+    let state = || THUMB.with(|c| c.borrow().as_ref().map(|t| (t.dx, t.settle.is_some())));
+    // 1: a short slow swipe from the picture
+    at(0.0, 0.0);
+    event(Ev::MouseDown(px(W / 2.0, 40.0).0, px(W / 2.0, 40.0).1));
+    for i in 1..=6 {
+        at(i as f64 * 6.0, 1.0);
+        event(Ev::MouseMove(0, 0));
+    }
+    super::log(&format!("thumb swipe test: a short swipe: {:?}", state()));
+    super::later(0.3, move || {
+        event(Ev::MouseUp(px(W / 2.0, 40.0).0, px(W / 2.0, 40.0).1));
+        super::later(0.4, move || {
+            super::log(&format!("thumb swipe test: let go slowly at 36: back {:?}; open {}", state(), is_open()));
+            // 2: from the strip to the left
+            let strip = px(30.0, thumb::PIC_H + 20.0);
+            TEST_POINTER.with(|t| t.set(Some((x + 30.0, y + thumb::PIC_H as f64 + 20.0))));
+            event(Ev::MouseDown(strip.0, strip.1));
+            TEST_POINTER.with(|t| t.set(Some((x - 10.0, y + thumb::PIC_H as f64 + 22.0))));
+            event(Ev::MouseMove(0, 0));
+            super::log(&format!("thumb swipe test: to the left from the strip: {:?}", state()));
+            event(Ev::MouseUp(strip.0, strip.1));
+            // 3: far, from the picture
+            super::later(0.3, move || {
+                let pins = super::pin::count();
+                at(0.0, 0.0);
+                event(Ev::MouseDown(px(W / 2.0, 40.0).0, px(W / 2.0, 40.0).1));
+                for i in 1..=5 {
+                    at(i as f64 * 24.0, 0.0);
+                    event(Ev::MouseMove(0, 0));
+                }
+                event(Ev::MouseUp(px(W / 2.0, 40.0).0, px(W / 2.0, 40.0).1));
+                super::log(&format!("thumb swipe test: a far swipe let go: {:?}", state()));
+                super::later(0.5, move || {
+                    TEST_POINTER.with(|t| t.set(None));
+                    super::log(&format!("thumb swipe test: after it: open {}; pinned {} -> {}", is_open(), pins, super::pin::count()));
+                });
+            });
+        });
+    });
 }
 
 /// For the tests: the picture the card shows.
