@@ -26,7 +26,7 @@ pub const EDGE: f32 = 18.0;
 const INSET: f32 = 8.0;
 /// How long the card stays, in milliseconds, once it is fully shown (it stays for as long as
 /// the pointer is over it).
-pub const HOLD_MS: u128 = 5000;
+pub const HOLD_MS: u128 = 3000;
 
 /// Whether this system lets the picture be dragged from the card into other programs (as
 /// a file: a mail, a chat, a folder).
@@ -37,7 +37,64 @@ pub const DRAGS: bool = true;
 pub const DRAG_AFTER: f32 = 6.0;
 
 /// How long the card of a recording stays: long enough to reach Trim.
-pub const FILM_HOLD_MS: u128 = 7000;
+pub const FILM_HOLD_MS: u128 = 5000;
+
+/// What a move with the button down on the card is, once it has gone `DRAG_AFTER`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Gesture {
+    /// Mostly to the right, from anywhere on the card: the card follows the pointer and, let go
+    /// far or fast enough, slides off the screen and is gone.
+    Swipe,
+    /// Any other way, from the picture: the picture is dragged out as a file.
+    Drag,
+    /// Any other way, from the strip: nothing (a click still counts where it is let go).
+    Nothing,
+}
+
+/// What a move of (dx, dy) design units from where the button went down is; None while it is
+/// still a click.
+pub fn gesture(dx: f32, dy: f32, on_picture: bool) -> Option<Gesture> {
+    if dx.abs() < DRAG_AFTER && dy.abs() < DRAG_AFTER {
+        return None;
+    }
+    Some(if dx > 0.0 && dx >= dy.abs() {
+        Gesture::Swipe
+    } else if on_picture && DRAGS {
+        Gesture::Drag
+    } else {
+        Gesture::Nothing
+    })
+}
+
+/// How far to the right a card is let go to be gone, in design units.
+pub const SWIPE_GONE: f32 = 70.0;
+/// How fast a short swipe to the right must be at the end to be gone, in design units a
+/// millisecond (a flick).
+pub const FLICK: f32 = 0.45;
+/// How long the card takes to slide off the screen, or back, once it is let go.
+pub const SETTLE_MS: u128 = 180;
+
+/// Whether a card swiped `dx` design units to the right, moving at `speed` when let go, goes.
+pub fn swipe_away(dx: f32, speed: f32) -> bool {
+    dx >= SWIPE_GONE || (dx >= 2.0 * DRAG_AFTER && speed >= FLICK)
+}
+
+/// How much of the card shows while it is `dx` design units to the right (1 in place, 0 gone).
+pub fn swipe_alpha(dx: f32) -> f32 {
+    (1.0 - dx.max(0.0) / (W + EDGE + M)).clamp(0.0, 1.0)
+}
+
+/// Where a card let go `from` design units to the right is `e` milliseconds later: off the
+/// screen when it goes, back in place when not, eased; None once it is there.
+pub fn settle_at(from: f32, gone: bool, e: u128) -> Option<f32> {
+    if e >= SETTLE_MS {
+        return None;
+    }
+    let to = if gone { W + EDGE + M } else { 0.0 };
+    let t = e as f32 / SETTLE_MS as f32;
+    let k = 1.0 - (1.0 - t).powi(3);
+    Some(from + (to - from) * k)
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
@@ -310,6 +367,39 @@ mod tests {
         }
         assert_eq!(hold_ms(Kind::Shot), HOLD_MS);
         assert!(hold_ms(Kind::Film) > HOLD_MS);
+    }
+
+    #[test]
+    fn a_card_swiped_to_the_right_goes_and_the_picture_still_drags_any_other_way() {
+        // (a small move is still a click)
+        assert_eq!(gesture(3.0, 2.0, true), None);
+        // to the right, from the picture or the strip: a swipe
+        assert_eq!(gesture(20.0, 5.0, true), Some(Gesture::Swipe));
+        assert_eq!(gesture(20.0, -12.0, false), Some(Gesture::Swipe));
+        // any other way from the picture: the file is dragged out, as before
+        let other = if DRAGS { Gesture::Drag } else { Gesture::Nothing };
+        assert_eq!(gesture(-20.0, 0.0, true), Some(other));
+        assert_eq!(gesture(5.0, -20.0, true), Some(other));
+        assert_eq!(gesture(-20.0, 3.0, false), Some(Gesture::Nothing));
+        // let go far enough, or short but fast: gone; short and slow: back
+        assert!(swipe_away(SWIPE_GONE, 0.0));
+        assert!(swipe_away(20.0, 1.0));
+        assert!(!swipe_away(20.0, 0.1));
+        assert!(!swipe_away(8.0, 2.0));
+        // it fades as it goes, and is see-through once off the screen
+        assert_eq!(swipe_alpha(0.0), 1.0);
+        assert_eq!(swipe_alpha(-10.0), 1.0);
+        assert!(swipe_alpha(60.0) < 1.0 && swipe_alpha(60.0) > 0.5);
+        assert_eq!(swipe_alpha(W + EDGE + M), 0.0);
+        // let go, it slides off the screen or back into place, and is then done
+        assert_eq!(settle_at(40.0, true, 0), Some(40.0));
+        let mid = settle_at(40.0, true, SETTLE_MS / 2).unwrap();
+        assert!(mid > 40.0 && mid < W + EDGE + M);
+        let back = settle_at(40.0, false, SETTLE_MS / 2).unwrap();
+        assert!(back < 40.0 && back > 0.0);
+        assert_eq!(settle_at(40.0, false, SETTLE_MS), None);
+        // (and it stays a short while: a few seconds, a recording's a little longer)
+        assert!(HOLD_MS <= 3000 && FILM_HOLD_MS <= 5000);
     }
 
     #[test]

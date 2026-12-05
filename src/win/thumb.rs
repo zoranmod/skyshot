@@ -1,12 +1,13 @@
 //! The window of the capture's thumbnail (how it is drawn: ui/thumb.rs). One at a time, in
 //! the bottom right corner of the screen the mouse is on; it fades in, stays a few seconds
-//! (for as long as the pointer is over it) and fades out. It never takes the keyboard and is
-//! never in a screenshot or a recording.
+//! (for as long as the pointer is over it) and fades out. Swiped to the right with the mouse,
+//! it slides off the screen and is gone. It never takes the keyboard and is never in a
+//! screenshot or a recording.
 
 use crate::glass::{self, Layer};
 use crate::output::{self, Image};
 use crate::ui::note;
-use crate::ui::thumb::{self, Item, Kind, View, EDGE, H, M, W};
+use crate::ui::thumb::{self, Gesture, Item, Kind, View, EDGE, H, M, W};
 use crate::{capture, config, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -17,7 +18,7 @@ use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 struct Thumb {
@@ -40,8 +41,25 @@ struct Thumb {
     /// What the card is of, and the file it tells of (a PDF, a recording).
     kind: Kind,
     file: Option<std::path::PathBuf>,
-    /// The button went down on the picture, here: a move far enough from it is a drag.
-    press: Option<(i32, i32)>,
+    /// The button went down here (on the screen), and whether on the picture: a move far
+    /// enough from it is a swipe or a drag (`thumb::gesture`).
+    press: Option<((i32, i32), bool)>,
+    /// The card is being swiped to the right.
+    swipe: Option<Swipe>,
+    /// Let go after a swipe: when, from how far to the right (pixels), and whether it goes.
+    settle: Option<(Instant, f32, bool)>,
+    /// How far to the right of its place the window is now, in pixels.
+    shown: i32,
+}
+
+struct Swipe {
+    /// Where on the screen the button went down (x).
+    from: i32,
+    /// How far to the right the card is, in pixels.
+    dx: f32,
+    /// The last move, and how fast the card went then (pixels a millisecond).
+    at: Instant,
+    speed: f32,
 }
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -58,6 +76,36 @@ impl Thumb {
 
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         thumb::item_at_of(self.kind, mx as f32 / self.s - M, my as f32 / self.s - M)
+    }
+
+    /// The pointer at (mx, my) in the window, on the screen.
+    fn on_screen(&self, mx: i32, my: i32) -> (i32, i32) {
+        (mx + self.pos.0 + self.shown, my + self.pos.1)
+    }
+
+    /// Shows the card where it is now and as see-through as it is now; false once it is over
+    /// (faded out, or swiped off the screen).
+    fn place(&mut self) -> bool {
+        // (under the pointer, or while it is swiped, it stays: its time starts again later)
+        if (self.inside || self.swipe.is_some() || self.settle.is_some()) && self.start.elapsed().as_millis() > note::FADE_IN {
+            self.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
+        }
+        let mut off = self.swipe.as_ref().map(|w| w.dx).unwrap_or(0.0);
+        if let Some((at, from, gone)) = self.settle {
+            match thumb::settle_at(from / self.s, gone, at.elapsed().as_millis()) {
+                Some(d) => off = d * self.s,
+                None if gone => return false,
+                None => {
+                    self.settle = None;
+                    off = 0.0;
+                }
+            }
+        }
+        let Some(a) = note::alpha_at(self.start.elapsed().as_millis(), thumb::hold_ms(self.kind)) else { return false };
+        let a = (a as f32 * thumb::swipe_alpha(off / self.s)).round() as u8;
+        self.shown = off.round() as i32;
+        self.layer.present(self.hwnd, self.pos.0 + self.shown, self.pos.1, a);
+        true
     }
 }
 
@@ -123,7 +171,7 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
             DestroyWindow(hwnd);
             return;
         };
-        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None };
+        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0 };
         t.render();
         t.layer.present(hwnd, x, y, 0);
         THUMB.with(|c| *c.borrow_mut() = Some(t));
@@ -275,6 +323,76 @@ carries a dropped file: {carries}
     let _ = std::fs::write(out, said.unwrap_or_else(|| "(none)".into()));
 }
 
+/// For the tests (`--selftest-swipe out.txt`): a card of a made-up picture is shown and
+/// swiped with mouse messages sent to its own window (the pointer itself does not move): a
+/// short slow move to the right, then up, then far to the right. Writes what became of it.
+pub fn selftest_swipe(out: &str) {
+    let img = Image { w: 320, h: 200, px: [0x60, 0x90, 0xd0, 0xff].repeat(320 * 200) };
+    let mut said = Vec::new();
+    unsafe {
+        let pump = |ms: u64| {
+            let end = Instant::now() + std::time::Duration::from_millis(ms);
+            while Instant::now() < end {
+                let mut m: MSG = zeroed();
+                while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let at = |x: i32, y: i32| ((y as u32 as isize) << 16 | (x as u16 as isize)) as LPARAM;
+        // (from (x, y) in design units on the card: the picture, or the strip left of its buttons)
+        let gesture = |hwnd: HWND, from: (f32, f32), moves: &[(i32, i32)], wait: u64| {
+            let k = THUMB.with(|c| c.borrow().as_ref().map(|t| t.s).unwrap_or(1.0));
+            let (x0, y0) = (((M + from.0) * k) as i32, ((M + from.1) * k) as i32);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, at(x0, y0));
+            for (dx, dy) in moves {
+                // (the window moves with the swipe: the place is told in its own pixels)
+                let shown = THUMB.with(|c| c.borrow().as_ref().map(|t| t.shown).unwrap_or(0));
+                SendMessageW(hwnd, WM_MOUSEMOVE, 1, at(x0 + dx - shown, y0 + dy));
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            let shown = THUMB.with(|c| c.borrow().as_ref().map(|t| t.shown).unwrap_or(0));
+            let (dx, dy) = moves.last().copied().unwrap_or((0, 0));
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, at(x0 + dx - shown, y0 + dy));
+        };
+        let hwnd_now = || THUMB.with(|c| c.borrow().as_ref().map(|t| t.hwnd));
+        show_of("Saved", img, Kind::Shot, None);
+        pump(200);
+        let Some(h) = hwnd_now() else {
+            let _ = std::fs::write(out, "no card");
+            return;
+        };
+        let s = THUMB.with(|c| c.borrow().as_ref().map(|t| t.s).unwrap_or(1.0));
+        let (strip, picture) = ((30.0, thumb::PIC_H + thumb::BAR_H / 2.0), (60.0, thumb::PIC_H / 2.0));
+        let px = |d: f32| (d * s) as i32;
+        // a short, slow move to the right: the card follows, then goes back
+        let steps: Vec<(i32, i32)> = (1..=6).map(|i| (px(5.0 * i as f32), 0)).collect();
+        gesture(h, strip, &steps, 40);
+        let followed = THUMB.with(|c| c.borrow().as_ref().map(|t| t.shown).unwrap_or(0));
+        said.push(format!("short slow swipe: card followed {followed} px"));
+        pump(thumb::SETTLE_MS as u64 + 120);
+        let back = THUMB.with(|c| c.borrow().as_ref().map(|t| t.shown));
+        said.push(format!("short slow swipe: open {}, back in place {}", is_open() && hwnd_now() == Some(h), back == Some(0)));
+        // to the left along the strip: not a swipe, and the card stays where it is
+        let left: Vec<(i32, i32)> = vec![(-px(14.0), 0)];
+        gesture(h, strip, &left, 10);
+        pump(60);
+        let still = THUMB.with(|c| c.borrow().as_ref().map(|t| t.shown));
+        said.push(format!("move to the left: open {}, in place {}", is_open(), still == Some(0)));
+        // far to the right, from the picture: the card slides off and is gone (no pin)
+        let far: Vec<(i32, i32)> = (1..=8).map(|i| (px(12.0 * i as f32), px(2.0))).collect();
+        gesture(h, picture, &far, 15);
+        let moved = THUMB.with(|c| c.borrow().as_ref().map(|t| t.shown).unwrap_or(0));
+        said.push(format!("far swipe: card followed {} px", moved));
+        pump(thumb::SETTLE_MS as u64 + 150);
+        said.push(format!("far swipe: gone {}, nothing pinned {}", !is_open(), super::pin::count() == 0));
+        close();
+    }
+    let _ = std::fs::write(out, said.join("\n"));
+}
+
 /// A PNG of the picture in Skyshot's temporary folder, named as a screenshot is, for a drag;
 /// the ones of earlier drags older than a day are taken away first.
 fn drag_file(img: &Image) -> Option<std::path::PathBuf> {
@@ -315,17 +433,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let over = THUMB.with(|c| {
                 let Ok(mut g) = c.try_borrow_mut() else { return false };
                 let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return false };
-                // (under the pointer it stays: its time starts again when the pointer leaves)
-                if t.inside && t.start.elapsed().as_millis() > note::FADE_IN {
-                    t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
-                }
-                match note::alpha_at(t.start.elapsed().as_millis(), thumb::hold_ms(t.kind)) {
-                    Some(a) => {
-                        t.layer.present(t.hwnd, t.pos.0, t.pos.1, a);
-                        false
-                    }
-                    None => true,
-                }
+                !t.place()
             });
             if over {
                 close();
@@ -336,30 +444,66 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             THUMB.with(|c| {
                 let Ok(mut g) = c.try_borrow_mut() else { return };
                 let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
-                t.press = (thumb::DRAGS && t.item_at(mx, my) == Some(Item::Picture)).then_some((mx, my));
+                if t.settle.is_some() {
+                    return;
+                }
+                t.press = Some((t.on_screen(mx, my), t.item_at(mx, my) == Some(Item::Picture)));
+                // (moves off the card still reach it while the button is down)
+                SetCapture(hwnd);
             });
             return 0;
         }
         WM_MOUSEMOVE => {
-            // The button is down on the picture and the pointer has moved off: the picture is
-            // dragged out of the card, as a file, into whatever takes it.
-            let dragging = THUMB.with(|c| {
-                let Ok(mut g) = c.try_borrow_mut() else { return None };
-                let t = g.as_mut().filter(|t| t.hwnd == hwnd)?;
-                let (px, py) = t.press?;
-                let far = (thumb::DRAG_AFTER * t.s) as i32;
+            // The button is down and the pointer has moved off: to the right the card follows
+            // it (a swipe); any other way from the picture, the picture is dragged out of the
+            // card, as a file, into whatever takes it.
+            let (dragging, swiping) = THUMB.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return (false, false) };
+                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return (false, false) };
+                let (sx, sy) = t.on_screen(mx, my);
+                if let Some(w) = t.swipe.as_mut() {
+                    let dx = (sx - w.from).max(0) as f32;
+                    let ms = w.at.elapsed().as_secs_f32() * 1000.0;
+                    if ms >= 1.0 {
+                        w.speed = 0.5 * w.speed + 0.5 * (dx - w.dx) / ms;
+                        w.at = Instant::now();
+                    }
+                    w.dx = dx;
+                    t.place();
+                    return (false, true);
+                }
+                let Some(((px, py), pic)) = t.press else { return (false, false) };
                 if wp & 0x0001 == 0 {
                     t.press = None;
-                    return None;
+                    return (false, false);
                 }
-                if (mx - px).abs() < far && (my - py).abs() < far {
-                    return None;
+                match thumb::gesture((sx - px) as f32 / t.s, (sy - py) as f32 / t.s, pic) {
+                    None => (false, false),
+                    Some(Gesture::Swipe) => {
+                        t.press = None;
+                        t.swipe = Some(Swipe { from: px, dx: (sx - px).max(0) as f32, at: Instant::now(), speed: 0.0 });
+                        if t.view.hover.take().is_some() {
+                            t.render();
+                        }
+                        t.place();
+                        (false, true)
+                    }
+                    Some(Gesture::Drag) => {
+                        t.press = None;
+                        (true, false)
+                    }
+                    Some(Gesture::Nothing) => {
+                        t.press = None;
+                        (false, false)
+                    }
                 }
-                t.press = None;
-                Some(())
             });
-            if dragging.is_some() {
+            if dragging {
+                ReleaseCapture();
                 drag_out(hwnd);
+                return 0;
+            }
+            if swiping {
                 return 0;
             }
             THUMB.with(|c| {
@@ -404,6 +548,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut g = c.try_borrow_mut().ok()?;
                 let t = g.as_mut().filter(|t| t.hwnd == hwnd)?;
                 t.press = None;
+                // Let go after a swipe: far or fast enough, the card slides off the screen and
+                // is gone; else it slides back. (no click)
+                if let Some(w) = t.swipe.take() {
+                    let speed = if w.at.elapsed().as_millis() > 80 { 0.0 } else { w.speed };
+                    t.settle = Some((Instant::now(), w.dx, thumb::swipe_away(w.dx / t.s, speed / t.s)));
+                    return None;
+                }
+                if t.settle.is_some() {
+                    return None;
+                }
                 let film = t.kind == Kind::Film;
                 Some(match t.item_at(mx, my)? {
                     Item::Picture if film => Act::Trim,
@@ -416,9 +570,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Item::Print => Act::Print,
                 })
             });
+            ReleaseCapture();
             if let Some(a) = act {
                 perform(a);
             }
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            // (the mouse was taken away mid-swipe: the card goes back to its place)
+            THUMB.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return };
+                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
+                t.press = None;
+                if let Some(w) = t.swipe.take() {
+                    t.settle = Some((Instant::now(), w.dx, false));
+                }
+            });
             return 0;
         }
         _ => {}
