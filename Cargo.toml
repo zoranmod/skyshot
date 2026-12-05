@@ -1,6 +1,6 @@
 [package]
 name = "skyshot"
-version = "2.1.1"
+version = "2.1.2"
 edition = "2021"
 description = "Fast screenshots and screen recording"
 license = "GPL-3.0-or-later"
