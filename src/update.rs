@@ -7,6 +7,13 @@
 /// Where GitHub says what the latest release is.
 pub const LATEST: &str = "https://api.github.com/repos/zoranmod/skyshot/releases/latest";
 
+/// Where GitHub lists the releases, newest first, with their notes: asked once a newer one was
+/// found, so that one who skipped versions is told what came in each of them.
+pub const RELEASES: &str = "https://api.github.com/repos/zoranmod/skyshot/releases?per_page=40";
+
+/// One point of what is new, as pieces of (text, bold).
+pub type Point = Vec<(String, bool)>;
+
 /// A release found on GitHub.
 #[derive(Clone)]
 pub struct Release {
@@ -17,6 +24,112 @@ pub struct Release {
     /// The SHA-256 of that file as GitHub gives it (hexadecimal, lower case); None when the
     /// answer has none.
     pub digest: Option<String>,
+    /// What is new, by version, newest first, from the notes (`news`): this release's own, or
+    /// every one since this program's version (`news_since`); empty when they do not say.
+    pub news: Vec<(String, Vec<Point>)>,
+}
+
+/// This system's name as the release notes write it in front of a point that is its own.
+pub const SYSTEM: &str = if cfg!(target_os = "macos") { "Mac" } else { "Windows" };
+
+/// At most this many points of what is new, each at most this long (the notes are the
+/// project's own, but an answer is never trusted to be small).
+const NEWS_POINTS: usize = 16;
+const NEWS_CHARS: usize = 600;
+
+/// At most this many points in all, over every version told of.
+const NEWS_ALL: usize = 90;
+
+/// What is new in every release after version `have` up to version `upto`, newest first, from
+/// GitHub's list of releases (`RELEASES`): drafts and pre-releases left out, and versions
+/// whose notes say nothing new.
+pub fn news_since(json: &str, have: &str, upto: &str, system: &str) -> Vec<(String, Vec<Point>)> {
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+    let mut found: Vec<(Vec<u32>, String, Vec<Point>)> = Vec::new();
+    for r in &list {
+        let flag = |k: &str| r.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        if flag("draft") || flag("prerelease") {
+            continue;
+        }
+        let Some(version) = r.get("tag_name").and_then(|t| t.as_str()).map(|t| t.trim_start_matches('v').to_string()) else { continue };
+        let Some(n) = numbers(&version) else { continue };
+        if !newer(&version, have) || newer(&version, upto) || found.iter().any(|f| f.1 == version) {
+            continue;
+        }
+        let points = r.get("body").and_then(|b| b.as_str()).map(|b| news(b, system)).unwrap_or_default();
+        if !points.is_empty() {
+            found.push((n, version, points));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut left = NEWS_ALL;
+    let mut out = Vec::new();
+    for (_, v, mut points) in found {
+        if left == 0 {
+            break;
+        }
+        points.truncate(left);
+        left -= points.len();
+        out.push((v, points));
+    }
+    out
+}
+
+/// What is new in a release, from its notes (Markdown, as `docs/releases/*.md`): the points
+/// under the line "New in …", each as pieces of (text, bold). A point for the other system
+/// ("**Mac:** …" on Windows) is left out; this system's name in front of its own is taken away.
+pub fn news(body: &str, system: &str) -> Vec<Point> {
+    let mut points: Vec<String> = Vec::new();
+    let mut inside = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if !inside {
+            inside = t.starts_with("New in ") && t.ends_with(':');
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            points.push(rest.trim().to_string());
+        } else if t.is_empty() {
+            // (empty lines may stand between the points; the first other line ends them)
+            continue;
+        } else if line.starts_with(' ') && !points.is_empty() {
+            // (a point written on more than one line)
+            let last = points.last_mut().unwrap();
+            last.push(' ');
+            last.push_str(t);
+        } else if !points.is_empty() {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for point in points {
+        let mut p: String = point.replace('`', "");
+        for other in ["Windows", "Mac"] {
+            let tag = format!("**{other}:**");
+            if let Some(rest) = p.strip_prefix(&tag) {
+                if other != system {
+                    p.clear();
+                } else {
+                    let rest = rest.trim_start();
+                    let mut c = rest.chars();
+                    p = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
+                }
+            }
+        }
+        if p.is_empty() {
+            continue;
+        }
+        let p: String = p.chars().take(NEWS_CHARS).collect();
+        // ("**bold** plain **bold**": every other piece between the stars is bold)
+        let pieces: Vec<(String, bool)> = p.split("**").enumerate().filter(|(_, t)| !t.is_empty()).map(|(i, t)| (t.to_string(), i % 2 == 1)).collect();
+        if !pieces.is_empty() {
+            out.push(pieces);
+        }
+        if out.len() == NEWS_POINTS {
+            break;
+        }
+    }
+    out
 }
 
 /// A look is under way (the panel shows a turning mark).
@@ -102,7 +215,9 @@ pub fn parse(json: &str, asset: &str) -> Option<Release> {
     // (exactly that release's file: the tag and the file's name, nothing else on the way)
     let own = numbers(&version).is_some() && url == format!("https://github.com/zoranmod/skyshot/releases/download/v{version}/{asset}");
     let test = crate::test_env("SKYSHOT_UPDATE_URL").is_some() && url.starts_with("file://");
-    (own || test).then_some(Release { version, url, digest })
+    let points = v.get("body").and_then(|b| b.as_str()).map(|b| news(b, SYSTEM)).unwrap_or_default();
+    let news = if points.is_empty() { Vec::new() } else { vec![(version.clone(), points)] };
+    (own || test).then_some(Release { version, url, digest, news })
 }
 
 /// Whether a downloaded file is the one GitHub described: `sha256` is the file's SHA-256 as
@@ -165,6 +280,70 @@ mod tests {
         done(true);
         assert!(status().starts_with("Up to date"), "{}", status());
         crate::config::update(|c| c.update_available = String::new());
+    }
+
+    #[test]
+    fn what_is_new_is_read_from_the_release_notes() {
+        let notes = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases/2.1.1.md")).unwrap();
+        let win = news(&notes, "Windows");
+        let mac = news(&notes, "Mac");
+        // the nine points of 2.1.1, less the one for the other system
+        assert_eq!(win.len(), 8);
+        assert_eq!(mac.len(), 8);
+        assert_eq!(win[0][0], ("Hide private details.".to_string(), true));
+        assert!(win[0][1].0.starts_with(" One button") && !win[0][1].1);
+        // (bold in the middle of a point stays bold)
+        assert!(win[0].iter().any(|(t, b)| *b && t == "Ctrl+H"));
+        // this system's name is taken away from its own point, which starts with a capital
+        assert!(win[7][0].0.starts_with("If a Skyshot that is already running"), "{:?}", win[7]);
+        assert!(mac[7][0].0.starts_with("The first start of a new version"), "{:?}", mac[7]);
+        assert!(!win.iter().flatten().any(|(t, _)| t.contains("login item")));
+        // nothing from before the list or after it
+        assert!(!win.iter().flatten().any(|(t, _)| t.contains("Run anyway") || t.contains("Setup.exe")));
+        // 2.1.2's notes, written the same way, and through GitHub's answer (with CR LF)
+        let notes = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases/2.1.2.md")).unwrap();
+        let json = serde_json::json!({"tag_name": "v2.1.2", "body": notes.replace("\r\n", "\n").replace('\n', "\r\n"), "assets": [{"name": "Skyshot-Setup.exe", "browser_download_url": "https://github.com/zoranmod/skyshot/releases/download/v2.1.2/Skyshot-Setup.exe"}]});
+        let r = parse(&json.to_string(), "Skyshot-Setup.exe").unwrap();
+        assert_eq!(r.news.len(), 1);
+        assert_eq!(r.news[0].0, "2.1.2");
+        assert_eq!(r.news[0].1.len(), 2);
+        assert_eq!(r.news[0].1[0][0].0, "Swipe the card in the corner away.");
+        // notes with no such list, or none at all: nothing is said
+        assert!(news("Just a fix.", "Windows").is_empty());
+        let json = serde_json::json!({"tag_name": "v2.1.2", "assets": [{"name": "Skyshot-Setup.exe", "browser_download_url": "https://github.com/zoranmod/skyshot/releases/download/v2.1.2/Skyshot-Setup.exe"}]});
+        assert!(parse(&json.to_string(), "Skyshot-Setup.exe").unwrap().news.is_empty());
+        // a list that goes on and on is cut
+        let long = format!("New in 9.0:\n\n{}", "- **A.** b\n".repeat(100));
+        assert_eq!(news(&long, "Windows").len(), NEWS_POINTS);
+    }
+
+    #[test]
+    fn one_who_skipped_versions_is_told_what_came_in_each() {
+        let rel = |v: &str, body: &str| serde_json::json!({"tag_name": format!("v{v}"), "draft": false, "prerelease": false, "body": body});
+        let notes = |v: &str| std::fs::read_to_string(format!("{}/docs/releases/{v}.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut draft = rel("2.2.0", "New in 2.2.0:\n\n- **Not yet.**\n");
+        draft["draft"] = serde_json::json!(true);
+        let list = serde_json::json!([draft, rel("2.1.2", &notes("2.1.2")), rel("2.1.1", &notes("2.1.1")), rel("2.1.0", &notes("2.1.0")), rel("2.0.0", &notes("2.0.0")), rel("1.9.0", "Fixes only.")]).to_string();
+        // from 2.0.0 to 2.1.2: the three after it, newest first; the draft and older ones not
+        let got = news_since(&list, "2.0.0", "2.1.2", "Windows");
+        let versions: Vec<&str> = got.iter().map(|g| g.0.as_str()).collect();
+        assert_eq!(versions, ["2.1.2", "2.1.1", "2.1.0"]);
+        assert_eq!(got[0].1[0][0].0, "Swipe the card in the corner away.");
+        assert_eq!(got[1].1.len(), 8);
+        // from the one before the latest: only the latest
+        assert_eq!(news_since(&list, "2.1.1", "2.1.2", "Mac").len(), 1);
+        // notes with nothing new are left out; nothing is said for a broken answer
+        assert!(news_since(&list, "1.8.0", "1.9.0", "Windows").is_empty());
+        assert!(news_since("{}", "1.0.0", "9.0.0", "Windows").is_empty());
+        // every release's notes so far say what is new on both systems
+        for v in ["1.6.0", "1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.11.0", "2.0.0", "2.1.0", "2.1.1", "2.1.2"] {
+            assert!(!news(&notes(v), "Windows").is_empty() && !news(&notes(v), "Mac").is_empty(), "{v}");
+        }
+        // many versions at once are cut at the limit
+        let many: Vec<serde_json::Value> = (0..40).map(|i| rel(&format!("3.{i}.0"), &format!("New in 3.{i}.0:\n\n{}", "- **A.** b\n".repeat(5)))).collect();
+        let got = news_since(&serde_json::Value::Array(many).to_string(), "2.0.0", "9.0.0", "Windows");
+        assert_eq!(got.iter().map(|g| g.1.len()).sum::<usize>(), NEWS_ALL);
+        assert_eq!(got[0].0, "3.39.0");
     }
 
     #[test]
