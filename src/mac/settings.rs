@@ -51,7 +51,9 @@ impl Win {
     /// Moves what is moving by the time since the last frame, draws, and shows. Asks for
     /// frames while anything still moves.
     fn render(&mut self) {
-        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        // (the first frame of a motion is one frame long, not the time since the last drawing:
+        // otherwise what starts to move would jump most of its way at once)
+        let dt = if self.ticking { self.last.elapsed().as_secs_f32().min(0.05) } else { 1.0 / 60.0 };
         self.last = Instant::now();
         let mut moving = false;
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
@@ -61,6 +63,17 @@ impl Win {
         moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
         moving |= anim::approach(&mut self.cross, 1.0, dt, 0.18);
         self.view.slide = 10.0 * (1.0 - anim::ease_out(self.cross));
+        // The panel glides to the tab's own height (fast at first, settling at the end); the
+        // window keeps the highest tab's height, the rest of it see-through.
+        let want = crate::ui::settings::tab_height(&self.view, self.s);
+        if self.view.height <= 0.0 || anim::reduced() {
+            self.view.height = want;
+        } else if (self.view.height - want).abs() > 0.5 {
+            self.view.height += (want - self.view.height) * (dt * 16.0).min(1.0);
+            moving = true;
+        } else {
+            self.view.height = want;
+        }
         moving |= crate::update::checking();
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
@@ -147,7 +160,7 @@ pub fn open(tab: Option<usize>) {
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Settings, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
-    let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0 };
+    let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0 };
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
     let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, old: None, cross: 1.0, ticking: false, drag: None, sliding: false };
     w.render();
@@ -262,6 +275,10 @@ fn perform(act: Act) {
                     config::update(|c| c.share_pictures = !c.share_pictures);
                     // (off: screenshots from the others are refused here too)
                     crate::sync::take_pictures(config::get().share_pictures);
+                }
+                Item::SharePins => {
+                    config::update(|c| c.share_pins = !c.share_pins);
+                    crate::sync::take_pins(config::get().share_pins);
                 }
                 Item::OpenDevices => super::devices::open(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
@@ -386,6 +403,11 @@ pub fn event(ev: Ev) {
 }
 
 /// For the tests: as if that part of the open window was clicked.
+/// For the tests: the panel's height now and the one its tab needs (design units).
+pub fn test_height() -> Option<(f32, f32)> {
+    WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.height, crate::ui::settings::tab_height(&w.view, w.s))))
+}
+
 pub fn test_click(item: Item) {
     perform(match item {
         Item::Close => Act::Close,

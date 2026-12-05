@@ -626,6 +626,33 @@ fn login_service() -> Option<Retained<AnyObject>> {
     unsafe { msg_send![class!(SMAppService), mainAppService] }
 }
 
+/// What macOS says of the login entry: 0 not registered, 1 enabled, 2 waiting for the user's
+/// approval, 3 not found; -1 when it cannot be asked.
+pub fn login_status() -> isize {
+    login_service().map(|s| unsafe { msg_send![&*s, status] }).unwrap_or(-1)
+}
+
+/// The first start of a new version in Applications: when it starts at login, its entry is
+/// made again. macOS keeps saying the entry is on after the app was replaced, but then does not
+/// start it at the next login (an update by an older Skyshot, whose Update did not sign the new
+/// copy up again, left it so). The version that did this last is kept in Skyshot's folder.
+fn renew_login_after_update() {
+    if test_mode() || !setup::is_installed_copy() {
+        return;
+    }
+    let file = config::dir().join("login-version");
+    let this = env!("CARGO_PKG_VERSION");
+    if std::fs::read_to_string(&file).map(|v| v.trim() == this).unwrap_or(false) {
+        return;
+    }
+    let st = login_status();
+    if st == 1 {
+        let ok: bool = login_service().map(|s| unsafe { msg_send![&*s, registerAndReturnError: std::ptr::null_mut::<*mut AnyObject>()] }).unwrap_or(false);
+        log(&format!("start at login: made again for {this}: {ok}"));
+    }
+    let _ = std::fs::write(&file, this);
+}
+
 pub fn autostart_on() -> bool {
     // (1 is "enabled")
     login_service().map(|s| unsafe { msg_send![&*s, status] }).map(|st: isize| st == 1).unwrap_or(false)
@@ -878,6 +905,9 @@ pub fn start_in_place() {
     // installed copy can sign itself up for that).
     if args.len() == 3 && args[1] == "--after-install" {
         set_autostart(args[2] == "on");
+        let _ = std::fs::write(config::dir().join("login-version"), env!("CARGO_PKG_VERSION"));
+    } else {
+        renew_login_after_update();
     }
     // The first start after a fresh install: the welcome (it has the permissions as a step of
     // its own). `--welcome N` opens it on step N (after a restart for a permission).
@@ -1178,6 +1208,28 @@ fn tests(args: &[String]) {
             });
             later(6.0, || log(&format!("print test: after Print: open {}; the note {:?}", print::is_open(), toast::test_state())));
         }
+        // `SKYSHOT_PRIVATE_TEST=picture.png` (with `SKYSHOT_PRIVATE_OUT=out.png`): "Hide
+        // private details" on that picture in the overlay (overlay::test_private).
+        if let Some(pic) = test_env("SKYSHOT_PRIVATE_TEST") {
+            later(1.0, move || {
+                overlay::open(false);
+                overlay::test_private(std::path::Path::new(&pic));
+            });
+            later(5.0, || {
+                let out = test_env("SKYSHOT_PRIVATE_OUT").map(std::path::PathBuf::from);
+                log(&format!("private test: marks {}; the note {:?}", overlay::test_marks(out.as_deref()), toast::test_state()));
+                // (Cmd+H again: the details show again, nothing is read; once more: hidden again)
+                overlay::test_cmd_h();
+                log(&format!("private test: Cmd+H: marks {}", overlay::test_marks(None)));
+            });
+            later(6.0, || {
+                overlay::test_cmd_h();
+            });
+            later(9.0, || {
+                log(&format!("private test: Cmd+H once more: marks {}; the note {:?}", overlay::test_marks(None), toast::test_state()));
+                overlay::test_close();
+            });
+        }
         // `SKYSHOT_PIN_SEND_TEST=file.png` (with `SKYSHOT_PIN_SEND_AT=seconds`, once joined to a
         // test group): that picture pinned and pinned on the other computer too (pin.rs).
         if test_env("SKYSHOT_PIN_SEND_TEST").is_some() {
@@ -1185,6 +1237,15 @@ fn tests(args: &[String]) {
             later(at, || {
                 pin::test_send();
                 log(&format!("pin send test: pinned here {}; the note {:?}", pin::count(), toast::test_state()));
+                // (`SKYSHOT_PIN_SEND_ALL=1`, with two computers to pin on: the list that opened
+                // has "All computers" first; Down, Return picks it)
+                if test_env("SKYSHOT_PIN_SEND_ALL").is_some() {
+                    log(&format!("pin send test: the list {:?}", pick::test_state()));
+                    pick::test_key(125);
+                    pick::test_key(36);
+                    log(&format!("pin send test: All computers picked; the note {:?}", toast::test_state()));
+                    return;
+                }
                 // (the same picture comes again, as when the other computer sends it twice: it is
                 // not pinned a second time)
                 if let Some(png) = test_env("SKYSHOT_PIN_SEND_TEST").and_then(|p| std::fs::read(p).ok()) {
@@ -1253,7 +1314,33 @@ fn tests(args: &[String]) {
         // middle of the screen recorded; the Trim button of "Recording saved" clicked; the
         // handles put on the second stop and the one before the end; Enter; the trimmed film
         // read again. The log says each step.
-        if let Some(kind) = test_env("SKYSHOT_TRIM_TEST") {
+        // (`SKYSHOT_TRIM_TEST=play-mp4|play-gif`: the window opened on the recording plays it
+        // with Space, and the log follows where it is until it has played to its end)
+        if let Some(kind) = test_env("SKYSHOT_TRIM_TEST").filter(|k| k.starts_with("play-")) {
+            let gif = kind.ends_with("gif");
+            later(1.0, move || {
+                let Some(s) = capture::screens().first().cloned() else { return };
+                rec::start(s.x + s.w / 2.0 - 200.0, s.y + s.h / 2.0 - 150.0, 400.0, 300.0, s.scale, gif);
+            });
+            later(5.5, rec::stop);
+            later(8.0, || {
+                thumb::test_click(crate::ui::thumb::Item::Trim);
+                log(&format!("trim play test: window {}; {:?}", trim::is_open(), trim::test_state().map(|(c, ..)| c.len_ms)));
+                trim::test_key(49);
+                log(&format!("trim play test: Space: playing {:?}", trim::test_playing()));
+            });
+            for t in [8.5, 9.5, 10.5, 11.5, 13.5] {
+                later(t, move || log(&format!("trim play test: at {t} s playing {:?}; the picture at {:?}", trim::test_playing(), trim::test_shown().map(|s| s.2))));
+            }
+            later(14.0, || {
+                trim::test_key(49);
+                log(&format!("trim play test: Space again: playing {:?}", trim::test_playing()));
+                trim::test_key(49);
+                trim::test_key(124);
+                log(&format!("trim play test: Space, then Right: playing {:?}", trim::test_playing()));
+            });
+        }
+        if let Some(kind) = test_env("SKYSHOT_TRIM_TEST").filter(|k| !k.starts_with("play-")) {
             let gif = kind == "gif";
             later(1.0, move || {
                 let Some(s) = capture::screens().first().cloned() else { return };
@@ -1262,7 +1349,7 @@ fn tests(args: &[String]) {
             });
             later(5.5, rec::stop);
             later(8.0, || {
-                log(&format!("trim test: the card {:?}, {:?}", thumb::test_card(), thumb::test_state()));
+                log(&format!("trim test: the card {:?}, {:?}; a drag would carry {:?}", thumb::test_card(), thumb::test_state(), thumb::test_drag_file()));
                 if let Some(d) = test_env("SKYSHOT_TRIM_CARD") {
                     thumb::test_save(std::path::Path::new(&d));
                 }
@@ -1407,6 +1494,10 @@ fn tests(args: &[String]) {
                 config::update(|c| c.last_shot_display = id);
                 hotkey(6);
                 log(&format!("quick test: last area: thumbnail {:?}", thumb::test_state()));
+                // (what a drag of the card would carry: a PNG of the picture, whole)
+                let f = thumb::test_drag_file();
+                let back = f.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|d| output::decode_png(&d)).map(|i| (i.w, i.h));
+                log(&format!("quick test: a drag would carry {f:?}, a picture of {back:?}; the card's {:?}", thumb::test_image().map(|i| (i.w, i.h))));
                 if let Some(d) = test_env("SKYSHOT_QUICK_SHOT") {
                     thumb::test_save(std::path::Path::new(&d));
                 }
@@ -1425,6 +1516,22 @@ fn tests(args: &[String]) {
         // `SKYSHOT_HISTORY_SETTINGS_TEST=1`: the history's two settings used (settings.rs).
         if test_env("SKYSHOT_HISTORY_SETTINGS_TEST").is_some() {
             later(1.0, settings::test_history_settings);
+        }
+        // `SKYSHOT_SETTINGS_GLIDE=1`: Settings opened on General, then About: the panel's height
+        // glides from the one to the other (the log says it at a few moments).
+        if test_env("SKYSHOT_SETTINGS_GLIDE").is_some() {
+            later(1.0, || {
+                settings::open(Some(0));
+                log(&format!("settings glide: General {:?}", settings::test_height()));
+                settings::test_click(crate::ui::settings::Item::Tab(4));
+                for (i, t) in [0.03, 0.08, 0.15, 0.3, 0.6].into_iter().enumerate() {
+                    later(t, move || log(&format!("settings glide: About after {t} s ({i}) {:?}", settings::test_height())));
+                }
+            });
+            later(2.0, || {
+                settings::test_click(crate::ui::settings::Item::Tab(0));
+                later(0.6, || log(&format!("settings glide: back on General {:?}", settings::test_height())));
+            });
         }
         // `SKYSHOT_SETTINGS_TEST=1`: opens the panel, its Settings button, goes to Capture,
         // turns the guide lines over, and closes (pictures are taken from outside).

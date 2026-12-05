@@ -34,6 +34,8 @@ pub enum Item {
     Save,
     Cancel,
     Close,
+    /// Plays the part that is kept, from the start handle to the end one (and stops it).
+    Play,
 }
 
 /// What the window is doing.
@@ -64,6 +66,9 @@ pub struct View {
     /// The handle the mouse holds.
     pub drag: Option<Item>,
     pub state: State,
+    /// The film is playing: the moment shown now (the picture follows, and a line on the
+    /// track shows where it is).
+    pub playing: Option<u64>,
 }
 
 impl View {
@@ -71,7 +76,7 @@ impl View {
         let stops = clip.stops();
         let end_ms = clip.len_ms;
         let ends = stops.clone();
-        View { name: name.to_string(), clip, stops, ends, start_ms: 0, end_ms, active: Item::Start, hover: None, drag: None, state: State::Ready }
+        View { name: name.to_string(), clip, stops, ends, start_ms: 0, end_ms, active: Item::Start, hover: None, drag: None, state: State::Ready, playing: None }
     }
 
     /// Says where the film may end: the start of each of its pictures, in milliseconds (the
@@ -89,6 +94,9 @@ impl View {
     /// The moment the picture shows: where the active handle stands. (At the end handle, the
     /// last picture that is kept: the one just before it.)
     pub fn shown_ms(&self) -> u64 {
+        if let Some(at) = self.playing {
+            return at;
+        }
         match self.active {
             Item::End => self.end_ms.saturating_sub(1),
             _ => self.start_ms,
@@ -138,6 +146,7 @@ impl View {
             (Item::Close, [W - P - 26.0, (HEAD_H - 26.0) / 2.0, 26.0, 26.0]),
             (Item::Save, [W - P - 116.0, by, 116.0, 32.0]),
             (Item::Cancel, [W - P - 116.0 - 8.0 - 84.0, by, 84.0, 32.0]),
+            (Item::Play, [P, by, 32.0, 32.0]),
             (Item::Start, [sx - REACH, ty - 4.0, (REACH + (mid - sx).min(REACH)).max(REACH), th + 8.0]),
             (Item::End, [ex - (ex - mid).min(REACH), ty - 4.0, (REACH + (ex - mid).min(REACH)).max(REACH), th + 8.0]),
             (Item::Track, [tx - GRIP, ty - 4.0, tw + 2.0 * GRIP, th + 8.0]),
@@ -204,6 +213,24 @@ impl View {
         match self.drag {
             Some(which) => self.set(which, self.ms_at(x)),
             None => false,
+        }
+    }
+
+    /// Play pressed (or Space): plays the part kept from its beginning, or stops it. True when
+    /// it plays now. (Nothing plays while the trimmed film is written.)
+    pub fn toggle_play(&mut self) -> bool {
+        if self.playing.is_some() || self.state == State::Saving {
+            self.playing = None;
+            return false;
+        }
+        self.playing = Some(self.start_ms);
+        true
+    }
+
+    /// The film has come to `ms` while playing.
+    pub fn played_to(&mut self, ms: u64) {
+        if self.playing.is_some() {
+            self.playing = Some(ms.clamp(self.start_ms, self.end_ms));
         }
     }
 
@@ -308,6 +335,11 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             }
             fill_rrect(&mut pm, u(x + GRIP / 2.0 - 1.0), u(ty + t_h / 2.0 - 6.0), 2.0 * s, 12.0 * s, 1.0 * s, 0xffffff, 230);
         }
+        // (while it plays: where it is, a white line across the track)
+        if let Some(at) = v.playing {
+            let x = v.x_at(at);
+            fill_rrect(&mut pm, u(x - 1.0), u(ty - 3.0), 2.0 * s, (t_h + 6.0) * s, 1.0 * s, 0xffffff, 240);
+        }
 
         // The foot: what will be kept, and the buttons.
         fill_rect(&mut pm, u(0.0) + 1.0, u(h - FOOT_H + 8.0).round(), W * s - 2.0, 1.0, layer(), la(18));
@@ -329,6 +361,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (bh - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }
+                Item::Play => {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, 1.0, layer(), la(20));
+                    let icon = if v.playing.is_some() { Icon::Pause } else { Icon::Play };
+                    draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + bh / 2.0), 14.0 * s, ink());
+                }
                 Item::Cancel => {
                     let t = "Cancel";
                     fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
@@ -339,10 +377,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             }
         }
         let says = v.says();
-        let room = W - 2.0 * P - 116.0 - 8.0 - 84.0 - 14.0;
+        let room = W - 2.0 * P - 116.0 - 8.0 - 84.0 - 14.0 - 42.0;
         let says = crate::ui::panel::fit_end(&says, room, Font::Small, s);
         let by = h - FOOT_H + (FOOT_H - 32.0) / 2.0 + 4.0;
-        labels.push((says, P, by + (32.0 - th(Font::Small)) / 2.0, Font::Small, if v.state == State::Failed { 0xf2c078 } else { soft() }));
+        labels.push((says, P + 42.0, by + (32.0 - th(Font::Small)) / 2.0, Font::Small, if v.state == State::Failed { 0xf2c078 } else { soft() }));
     }
     for (t, x, y, font, rgb) in labels {
         text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, &t, font, rgb, 255, s);
@@ -501,6 +539,33 @@ mod tests {
         // (while it is saved nothing moves)
         v.state = State::Saving;
         assert!(!v.step(false) && !v.press(Item::Start, 0.0));
+    }
+
+    #[test]
+    fn play_plays_the_part_kept_and_stops_again() {
+        let mut v = view();
+        v.set(Item::Start, 2_000);
+        v.set(Item::End, 6_000);
+        assert!(v.toggle_play());
+        assert_eq!(v.shown_ms(), 2_000);
+        v.played_to(4_500);
+        assert_eq!(v.shown_ms(), 4_500);
+        // (never shown beyond the part kept)
+        v.played_to(9_000);
+        assert_eq!(v.playing, Some(6_000));
+        assert!(!v.toggle_play());
+        assert_eq!(v.shown_ms(), 6_000 - 1);
+        // (when it is not playing, a moment told changes nothing)
+        v.played_to(3_000);
+        assert_eq!(v.playing, None);
+        // (nothing plays while the film is written)
+        v.state = State::Saving;
+        assert!(!v.toggle_play());
+        // (the button is in the foot, at its left, clear of the others)
+        let v = view();
+        let r = v.items().into_iter().find(|(i, _)| *i == Item::Play).unwrap().1;
+        assert_eq!(v.item_at(r[0] + 16.0, r[1] + 16.0), Some(Item::Play));
+        assert!(r[1] > v.track()[1] + v.track()[3]);
     }
 
     #[test]

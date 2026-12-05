@@ -1,59 +1,46 @@
-SKYSHOT 1.11.0  /  WEBSITE PROMO
+SKYSHOT 2.1  |  WEBSITE PROMO
 
-Open out/skyshot-16x9.mp4 first. The clipboard receives the first chart on
-frame 60, two seconds into the cut. At 11 seconds the corner thumbnail becomes
-a floating picture. At 17 seconds the seven-family toolbar opens. At 33 seconds
-watch the pin on the clipboard entry itself. Then view out/skyshot-9x16.mp4
-at phone size. Its first copy is on frame 45.
+Start with out/skyshot-16x9.mp4 (57 s). At 9 s, the crossed eye hides four
+fictional details on the marked survey. At 15 s, watch that same survey move
+into Skyshot's print preview. At 33 s the trimmed clip plays, and at 49 s the
+chart arrives as a floating pin on Atlas Mac. The portrait film is 40 s. Its
+matching moments are 7 s, 11 s, 23.5 s and 34 s.
 
-Delivery
-  Landscape    1920 x 1080    30 fps    1,560 frames    52 s
-  Portrait     1080 x 1920    30 fps    1,080 frames    36 s
-  The four MP4s are in out/. Files ending in -silent.mp4 are picture masters.
-  Files without that suffix include the stereo music and sound.
-  Each of the four decodes fully and is smaller than 6.5 MB.
-  CUES.csv contains all 34 zero-based cue frames for both formats.
-  PLAN.md describes both timing options. The owner selected the 52 s / 36 s cut.
+Files
+  out/skyshot-16x9.mp4         1920 x 1080, stereo, 1710 frames
+  out/skyshot-9x16.mp4         1080 x 1920, stereo, 1200 frames
+  out/*-silent.mp4             Matching silent picture masters, both at 30 fps
+  compare/                    32 side-by-side native / canvas comparisons
+  out/frames-wide/            58 full-size landscape PNGs
+  out/frames-tall/            58 full-size portrait PNGs
+  out/contact-*.jpg           All nine scenes at a glance
+  posters/                    Landscape and portrait WebP proposals
+  CUES.csv                    All 31 sound moments with both frame numbers
+  README.md                   Scene timings, render and proof commands
+  PLAN.md                     Both edit options, with timings in musical bars
 
-Picture review
-  out/contact-wide.jpg and out/contact-tall.jpg show all eight scenes.
-  out/frames-wide/ and out/frames-tall/ each contain 58 full-resolution PNGs.
-  compare/ contains 17 native/Canvas pairs. Start with lens.png, thumbHot.png
-  and pinned.png. Both images in each pair use the same fictional input.
-  posters/video-wide.webp is frame 825 (27.50 s), with the magnifier open.
-  posters/video-tall.webp is frame 60 (2.00 s), just after the first quick copy.
-  See README.md for the proposed site destinations and rebuild instructions.
+The rendered edit replaces the quick-captures chapter to give privacy and
+printing more time. The alternative retains the shortcuts (58 s / 39 s).
+Every movie frame is drawn on canvas from deterministic inputs. Native images
+are included in the comparison sheets only. The existing music follows the
+new cuts at 120 BPM.
 
-What ran
-  node --test timeline.test.mjs       All four tests passed for both presets.
-  node render.mjs --frames           116 PNGs. All scene seek checks passed.
-  node render.mjs                    Both complete silent masters rendered.
-  node check.mjs                     Both files passed full decode, stream,
-                                     dimensions, frame count, length,
-                                     faststart and size checks.
-  node music.mjs --mix               Both stereo mixes rendered.
-  node proof/delivery.mjs            Both mixes decoded. H.264 video payloads
-                                     matched their respective silent masters.
-                                     Exported CUES.csv and both WebP posters.
-  Native selftests, Canvas proofs and proof/sheets.py also ran on Windows.
-  README.md lists the commands to recreate the comparison boards.
+Validation on Windows
+  node --test timeline.test.mjs  -- four tests passed, covering both edits.
+  node render.mjs --frames      -- both sets exported and repeat seeks checked.
+  node render.mjs               -- both silent masters rendered.
+  node check.mjs                -- full decode, format, duration, faststart,
+                                   file size and absence of audio passed.
+  node music.mjs --mix          -- both stereo mixes generated.
+  node proof/delivery.mjs       -- both mixes decoded. Video payloads match
+                                   the silent masters. All four are under 6 MB.
 
-The music generator is the release version, byte for byte. The timing,
-scene boundaries and action cues are in timeline.mjs. New effects use its
-existing sound kinds. In Devices, Skyshot copies the marked screenshot on
-frame 1350 wide / 915 tall. The Mac pastes it on frame 1380 wide / 945 tall.
+Native references use macos branch commit
+41ec538b83baab856a6bff43a4516a439b7af884, which includes the privacy button.
+The fixtures exercise the redaction code with four prescribed OCR boxes.
+Live OCR accuracy, physical printing, clipboard sharing across real computers,
+macOS playback and website deployment were outside this rendering pass.
 
-What was read
-  The original promo README and renderer, the 1.11.0 release notes, FEATURES,
-  Rust drawing, glass, icon and animation code, the overlay, panel, clipboard
-  history, Devices, thumbnail and pin surfaces, and their Windows test hosts.
-  The release tag supplied the design reference. The checkout was read only.
-  All new files and the temporary Rust build were made in a separate copy.
-
-What was simulated
-  Every frame is painted by time on a local canvas. The chart, office documents,
-  pairing code and clipboard contents are fixtures. The native comparison tool
-  also takes fictional pixels in memory. The tests used isolated, initially
-  empty configuration directories. No global hotkeys, clipboard operations,
-  desktop capture or live pairing were used. The Mac is illustrated; native
-  macOS execution and a deployment to the website were not tested.
+Read-only references: the previous promo README and PLAN, docs/FEATURES.md,
+docs/releases/2.0.0.md and 2.1.0.md, and UI drawing and layout sources.
+The checkout and website were used only as references.

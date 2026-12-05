@@ -102,6 +102,79 @@ pub fn clip_frames(path: &Path) -> Option<(Clip, Vec<u64>)> {
     })
 }
 
+/// A sample of pictures turned into an Image (RGB32 rows, `stride` bytes apart, bottom row
+/// first when it is below nothing).
+unsafe fn image_of(sample: &IMFSample, w: usize, h: usize, stride: i32) -> Result<Image> {
+    let buf = sample.ConvertToContiguousBuffer()?;
+    let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+    buf.Lock(&mut p, None, Some(&mut len))?;
+    let row = stride.unsigned_abs() as usize;
+    let ok = !p.is_null() && w > 0 && h > 0 && row >= w * 4 && len as usize >= row * h;
+    let mut px = vec![0u8; w * h * 4];
+    if ok {
+        let src = std::slice::from_raw_parts(p, len as usize);
+        for y in 0..h {
+            let from = if stride < 0 { h - 1 - y } else { y } * row;
+            px[y * w * 4..(y + 1) * w * 4].copy_from_slice(&src[from..from + w * 4]);
+        }
+        for a in px.iter_mut().skip(3).step_by(4) {
+            *a = 255;
+        }
+    }
+    let _ = buf.Unlock();
+    if !ok {
+        return Err(windows::core::Error::from_win32());
+    }
+    Ok(Image { w: w as u32, h: h as u32, px })
+}
+
+/// Plays the film from `start_ms` to `end_ms`: each of its pictures in that part with the
+/// moment it begins, at its own time. Stops when `stop` is set, or when `each` says false.
+pub fn play(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::atomic::AtomicBool, mut each: impl FnMut(u64, Image) -> bool) {
+    use std::sync::atomic::Ordering;
+    let _ = with_mf(|| unsafe {
+        let base = match next(&reader(path, false)?)? {
+            Some((ts, _)) => ts,
+            None => return Ok(()),
+        };
+        let r = reader(path, true)?;
+        let want = MFCreateMediaType()?;
+        want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        r.SetCurrentMediaType(VIDEO, None, &want)?;
+        let got = r.GetCurrentMediaType(VIDEO)?;
+        let size = got.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (w, h) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
+        let stride = got.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or((w * 4) as i32);
+        seek(&r, base + start_ms as i64 * MS)?;
+        let t0 = std::time::Instant::now();
+        while let Some((ts, sample)) = next(&r)? {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let at = ((ts - base) / MS).max(0) as u64;
+            if at < start_ms {
+                continue;
+            }
+            if at >= end_ms {
+                break;
+            }
+            let due = std::time::Duration::from_millis(at - start_ms);
+            if let Some(wait) = due.checked_sub(t0.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            // (a picture the window would show too late is skipped, so that it keeps time)
+            if t0.elapsed() > due + std::time::Duration::from_millis(120) {
+                continue;
+            }
+            if !each(at, image_of(&sample, w, h, stride)?) {
+                break;
+            }
+        }
+        Ok(())
+    });
+}
+
 /// The film's picture at `ms` from its beginning.
 pub fn frame(path: &Path, ms: u64) -> Option<Image> {
     with_mf(|| unsafe {
@@ -135,27 +208,7 @@ pub fn frame(path: &Path, ms: u64) -> Option<Image> {
             }
         }
         let sample = shown.ok_or_else(windows::core::Error::from_win32)?;
-        let buf = sample.ConvertToContiguousBuffer()?;
-        let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
-        buf.Lock(&mut p, None, Some(&mut len))?;
-        let row = stride.unsigned_abs() as usize;
-        let ok = !p.is_null() && w > 0 && h > 0 && row >= w * 4 && len as usize >= row * h;
-        let mut px = vec![0u8; w * h * 4];
-        if ok {
-            let src = std::slice::from_raw_parts(p, len as usize);
-            for y in 0..h {
-                let from = if stride < 0 { h - 1 - y } else { y } * row;
-                px[y * w * 4..(y + 1) * w * 4].copy_from_slice(&src[from..from + w * 4]);
-            }
-            for a in px.iter_mut().skip(3).step_by(4) {
-                *a = 255;
-            }
-        }
-        let _ = buf.Unlock();
-        if !ok {
-            return Err(windows::core::Error::from_win32());
-        }
-        Ok(Image { w: w as u32, h: h as u32, px })
+        image_of(&sample, w, h, stride)
     })
 }
 

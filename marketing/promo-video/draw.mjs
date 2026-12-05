@@ -210,7 +210,7 @@ function selection(x,y,w,h,handles=true,color=blue) {
 // The release fixtures supply vector geometry. All pixels (including picture slots) are drawn here.
 const nativePaths=glyphs.map(d=>new Path2D(d));
 const rgb=(n,a=255)=>'#'+Math.round(n).toString(16).padStart(6,'0')+Math.round(a).toString(16).padStart(2,'0');
-const overlayStates=['arrow','shape','pen','callout','step','pixel','spot','lens','menu'];
+const overlayStates=['surveyBefore','surveyAfter','arrow','shape','pen','callout','step','pixel','spot','lens','menu'];
 function paintCommand(c,overlay) {
   const [op,x,y,a,b,d,f,h,j]=c;
   switch(op){
@@ -249,7 +249,15 @@ function surfaceImage(key) {
       if(key==='join' && cmd[0]==='text' && /^\d$/.test(cmd[3]))continue;
       if((key==='history'||key==='pinned') && cmd[0]==='stroke_rrect' && cmd[3]===46 && cmd[4]===30)
         captured(cmd[1],cmd[2]+3.5,46,23,false);
-      paintCommand(cmd,overlay);
+      if(['film','filmTrim','pdf','pdfDrag'].includes(key) && cmd[0]==='stroke_rrect' && cmd[1]===37.5)captured(38,49,220,110,false);
+      if(cmd[0]==='paperPic'){
+        const [,x,y,w,h,cx,cy,cw,ch,color]=cmd;
+        const chart=cache('sheet-file',SW,SH,()=>surveySheet(1),1);
+        saved(()=>{if(!color)g.filter='grayscale(1)';g.drawImage(chart,cx,cy,cw,ch,x,y,w,h);});
+      }else if(cmd[0]==='filmPic'){
+        const [,x,y,w,h,ms]=cmd;captured(x,y,w,h,false);
+        dot(x+(118+8*Math.floor(ms/100))*w/SW,y+136*h/SH,6*w/SW,'#ffc759','#123944',1.6);
+      }else paintCommand(cmd,overlay);
     }
   });
 }
@@ -286,7 +294,7 @@ function pinnedPicture(x,y,w,picture,hover=true,copyHot=false){
     if(!hover)return;
     for(const n of [8,12])for(const [c,sw] of [['#0007',2.6],['#fffd',1.2]])path([[w-n,h-3],[w-3,h-n]],c,sw);
     move(w-588,-34,1,()=>{
-      for(const c of surfaces.pin.commands.filter(c=>c[1]>=490)){
+      for(const c of surfaces.pin.commands.filter(c=>c[1]>=430)){
         if(!copyHot && c[1]===496 && c[0]==='fill_rrect'){box(c[1],c[2],26,26,7,'#10131abe');}
         else paintCommand(c,false);
       }
@@ -606,13 +614,108 @@ function deviceScene(sc,e){
     if(image){captured(330,431,140,70);}else{label('“'+transferText+'”',400,465,29,'#e1f4e9',590,DISPLAY,'center');}
   }
 }
-const chapters=['Drag and copy','Quick capture','Pinned screenshot','Markup','Clipboard history','Scrolling capture','Devices','Skyshot'];
-const renderers=[hook,quick,pinScene,markup,historyScene,scrollScene,deviceScene];
+const fieldRows=[
+ ['E-mail','survey@example.org'],
+ ['Phone','+1 202 555 0147'],
+ ['Test card','4111 1111 1111 1111'],
+ ['Sample IBAN','DE89 3704 0044 0532 0130 00']
+];
+function surveySheet(hidden,mark=1){
+  box(0,0,SW,SH,0,paper);
+  label('LOWWATER SOUND    /    TEST DATA',18,25,12,'#476456',650,MONO);
+  label('Survey handoff',17,57,29,'#223c34',650,DISPLAY);
+  chart(16,76,180,181);
+  const end=mix(44,138,mark);
+  if(mark>0){path([[44,212],[end,mix(212,153,mark)]],GOLD,3);if(mark>.9)path([[126,156],[139,152],[135,165]],GOLD,3);}
+  fieldRows.forEach(([name,value],i)=>{
+    const y=86+46*i;label(name,210,y,12,'#4d685c',550);
+    const strip=cache('field-'+i,340,27,()=>label(value,2,21,17,'#203d36',540,MONO));
+    g.drawImage(strip,208,y+1,340,27);
+    if(hidden>0)fade(hidden,()=>crop(208,y+1,340,27,0,()=>{
+      box(208,y+1,340,27,0,paper);
+      saved(()=>{g.filter='blur(5px)';g.drawImage(strip,208,y+1,340,27);});
+    }));
+  });
+}
+function privateScene(sc,e){
+  const t=sc.beat,hidden=ramp(t,e['hide-details']-.04,.52);
+  desktop();move(SX,SY,1,()=>surveySheet(hidden,ramp(t,e['mark-survey'],.8)));
+  dimArea(SX,SY,SW,SH,1);nativeOverlay(t>=e['hide-details']?'surveyAfter':'surveyBefore',ease(t/e['select-survey']));
+  const mouse=point([[0,630,332],[e['mark-survey'],184,351],[e['mark-survey']+.8,279,291],
+    [e['hide-details']-.3,356,447],[e['hide-details']+.9,356,447],[e['hide-details']+2,576,331]],t);
+  pointer(...mouse,{hit:t-e['hide-details']});
+}
+function showSurface(key,x,y,scale,fn){
+  move(x,y,scale,()=>{ui(key);if(fn)fn();});
+}
+function printScene(sc,e){
+  const t=sc.beat,open=e['open-print'],p=ease((t-open+.05)/.55);
+  if(p<1){privateScene({...sc,beat:15},{'hide-details':6,'select-survey':1,'mark-survey':3});}
+  const state=t>=e['print-sheet']?'printing':t>=e.monochrome?'printBW':t>=e.portrait?'printPortrait':'printAuto';
+  fade(p,()=>move(8,6+(1-p)*18,1,()=>{
+    ui(state);
+    pointer(...point([[open,483,411],[e.portrait,603,241],[e.monochrome,650,332],[e['print-sheet'],682,450]],t),{hit:t-[open,e.portrait,e.monochrome,e['print-sheet']].filter(a=>a<=t).at(-1)});
+  }));
+}
+function pdfScene(sc,e){
+  const t=sc.beat,start=e['pdf-drag'],drop=e['pdf-drop'],p=ramp(t,start,drop-start);
+  desktop();shadowBox(62,46,473,382,12,'#e9ecdF');
+  box(62,46,473,40,10,'#32484a');label('Field notes',81,73,17,ink,560);
+  label('Field report',86,139,33,'#293e37',650,DISPLAY);
+  label('Lowwater Sound  /  Survey 07',88,167,14,'#526c61');
+  box(87,200,418,173,7,'#dbe2d6',p>0?sea:'#a9b9ad');
+  if(p<1)label('Attachments',106,233,17,'#4a6559',550);
+  if(p===1){captured(108,224,170,85,false);label('Lowwater.pdf',108,338,20,'#2d483c',580);}
+  fade(ease((t-e['pdf-saved']+.04)/.4)*(1-ramp(t,start+.2,.6)),()=>ui(t>=start-.45?'pdfDrag':'pdf',516,260));
+  const [x,y]=point([[0,342,303],[start,656,356],[drop,267,280]],t);
+  if(p>0 && p<1){shadowBox(x-65,y-37,130,74,5,'#fff');captured(x-61,y-33,122,61,false);}
+  pointer(x,y,{hit:t-drop});
+}
+function trimScene(sc,e){
+  const t=sc.beat,open=e['open-trim'];
+  const a=ramp(t,e['trim-start'],1.35),b=ramp(t,e['trim-end'],1.25);
+  let key=a===0?'trimWhole':'trim'+Math.max(1,Math.round(4*a+4*b));
+  if(t>=e['play-trim'])key='play'+Math.min(7,Math.floor((t-e['play-trim'])*2.5));
+  if(t>=e['save-trim'])key='trimSave';
+  const p=ease((t-open+.08)/.52);
+  if(p<1){desktop();fade(ease((t-e['film-saved']+.1)/.35),()=>ui(t>=open-.55?'filmTrim':'film',516,260));pointer(...point([[0,523,311],[open,700,459]],t));}
+  fade(p,()=>move(84,12+(1-p)*22,1,()=>{
+    ui(key);const x=54+128*a,X=574-128*b;
+    const loc=point([[open,460,343],[e['trim-start'],54,374],[e['trim-start']+1.35,182,374],[e['trim-end'],574,374],[e['trim-end']+1.25,446,374],[e['play-trim'],65,424],[e['save-trim'],521,424]],t);
+    pointer(...(t>=e['trim-start']&&a<1?[x,374]:t>=e['trim-end']&&b<1?[X,374]:loc),{hit:t-e['save-trim']});
+  }));
+}
+function remoteScene(sc,e){
+  const t=sc.beat,pin=e['pin-picture'],menu=e['pin-menu'],send=e['select-mac'],arrive=e['pin-arrives'];
+  const sendP=ramp(t,send,arrive-send);
+  const machines=[[21,106,false],[437,106,true]];
+  for(const [x,y,mac] of machines){
+    label(mac?'Atlas Mac':'Windows PC',x+166,y-18,22,ink,600,DISPLAY,'center');
+    monitorShell(x,y,332,240,mac);
+    crop(x+8,y+8,316,218,5,()=>move(x+8,y+8,.395,()=>{
+      if(mac){reportPart(1,0,0,800,550);if(t>=arrive)pinnedPicture(146,147,514,'clean',false);}
+      else{desktop();if(t<pin)thumbnail(546,290,t>=pin-.6,'clean');else pinnedPicture(120,119,554,'clean',true);}
+    }));
+  }
+  if(t>=menu && t<send+.55)fade(ease((t-menu+.05)/.3)*(1-ramp(t,send,.5)),()=>move(220,231,1,()=>{
+    ui('pick');pointer(...point([[menu,124,58],[send,105,117]],t),{hit:t-send});
+  }));
+  if(t>=send && t<arrive){const x=mix(190,600,sendP),y=206-62*Math.sin(sendP*Math.PI);shadowBox(x-65,y-32,130,65,3,'#26343a');captured(x-65,y-32,130,65,false);}
+  if(t>=arrive)label('Pinned on Atlas Mac',400,439,27,ink,590,DISPLAY,'center');
+  if(t<menu){const x=t<pin?289:237,y=t<pin?254:169;pointer(x,y,{hit:t-pin});}
+}
+
+const chapters={hook:'Drag and copy',quick:'Quick capture',private:'Hide private details',print:'Print',pdf:'PDF',trim:'Trim recording',history:'Clipboard history',scroll:'Scrolling capture',devices:'Pin on another computer'};
+const renderers={hook,quick,private:privateScene,print:printScene,pdf:pdfScene,trim:trimScene,history:historyScene,scroll:scrollScene,devices:remoteScene};
 function actionLine(sc,e){
   const t=sc.beat;
   switch(sc.id){
     case 'hook':return t<e['drag-start']?['PrtSc','Capture area',e['print-screen']]:['Ctrl + drag','Release to copy',e['drag-copy']];
     case 'quick':return t<e['front-window']?['Alt+Shift+PrtSc','Last area',e['repeat-area']]:['Alt+PrtSc','Front window',e['front-window']];
+    case 'private':return ['Ctrl+H','Hide private details',e['hide-details']];
+    case 'print':return ['Ctrl+P',t<e.monochrome?'Print preview':'Black and white',e['open-print']];
+    case 'pdf':return ['move','Drag the saved file',e['pdf-drag']];
+    case 'trim':return ['video',t<e['play-trim']?'Choose the part to keep':t<e['save-trim']?'Play':'Save trimmed',e['save-trim']];
     case 'pin':return t<e['thumb-pin']?['area','Click to pin',e['thumb-hover']]:['move','Drag a corner',e['corner-grab']];
     case 'markup':{
       if(t>=e['capture-menu'])return ['keys','Capture menu',e['capture-menu']];
@@ -620,11 +723,7 @@ function actionLine(sc,e){
     }
     case 'history':return t<e['history-open']?['Alt+Win+V','Clipboard history',e['history-open']]:['copy',t<e['entry-pin']?'Pin an entry':'Pinned',e['entry-pin']];
     case 'scroll':return ['Ctrl+L','Scrolling capture',e['scroll-start']];
-    case 'devices':
-      if(t<e['copy-text'])return ['monitor','Pair computers',e.paired];
-      if(t>=e['copy-image']-1.4 && t<e['paste-image'])return ['Ctrl+C','Copy screenshot in Skyshot',e['copy-image']];
-      if(t>=e['paste-text'])return ['⌘V','Paste on Mac',t>=e['paste-image']?e['paste-image']:e['paste-text']];
-      return ['Ctrl+C','Copy on Windows',e['copy-text']];
+    case 'devices':return ['monitor',t<e['pin-menu']?'Pin the screenshot':t<e['pin-arrives']?'Pin on':'Pinned on Atlas Mac',e['select-mac']];
   }
 }
 
@@ -649,20 +748,20 @@ function footer(sc){
     box(left,y,width,2.5,1,'#91b0b64a');
     const p=clamp((sc.frame-st)/(next-st));if(p>0)box(left,y,width*p,2.5,1,'#83e4d4');
   });
-  label(chapters[sc.index],x,y-13,format==='tall'?16:12,'#9cb5b9',500,MONO);
+  label(chapters[sc.id],x,y-13,format==='tall'?16:12,'#9cb5b9',500,MONO);
   label('00:'+String(Math.floor(sc.frame/FPS)).padStart(2,'0')+' / 00:'+duration(),end,y-13,format==='tall'?16:12,'#9cb5b9',500,MONO,'right');
 }
 function stage(sc,e){
-  const tall=format==='tall',framed=['hook','quick','pin','markup'].includes(sc.id);
+  const tall=format==='tall',framed=['hook','quick','private','print','pdf','trim'].includes(sc.id);
   let x=tall?22:426,y=tall?421:95,k=tall?.845:1.015;
   if(tall && sc.id==='devices'){x=3;y=387;k=.894;}
   const enter=ease(sc.local/.32);
   move(x,y+(1-enter)*12,k,()=>{
     if(framed){
       shadowBox(0,0,800,540,14,'#243941');
-      crop(0,0,800,540,14,()=>renderers[sc.index](sc,e));
+      crop(0,0,800,540,14,()=>renderers[sc.id](sc,e));
       box(.5,.5,799,539,14,null,'#a3ccce55',1.1);
-    }else renderers[sc.index](sc,e);
+    }else renderers[sc.id](sc,e);
   });
 }
 
@@ -680,6 +779,17 @@ function heading(sc,e){
     sub.forEach((str,i)=>label(str,x,sy+i*(tall?34:29)+a*8,tall?26:21,'#b9cccc',450));
   });
   actionCaption(sc,e,x,tall?1040:490);
+  if(tall && sc.id==='private'){
+    label('Survey handoff',x,922,16,muted,500);
+    const p=ramp(sc.beat,e['hide-details']-.04,.52);
+    crop(x,939,614,76,9,()=>move(x-210*1.65,939-72*1.65,1.65,()=>surveySheet(p)));
+  }
+  if(tall && sc.id==='print' && sc.beat>=e['open-print']){
+    const bw=sc.beat>=e.monochrome, state=bw?'printBW':sc.beat>=e.portrait?'printPortrait':'printAuto';
+    const im=surfaceImage(state),k=im.width/surfaces[state].size[0], y=bw?307:220;
+    label(bw?'Print in':'Orientation',x,922,16,muted,500);
+    g.drawImage(im,453*k,y*k,285*k,44*k,x,940,480,74);
+  }
   if(tall && sc.id==='markup' && sc.beat>=e['tool-open'] && sc.beat<e['capture-menu']){
     const [,active]=currentFamily(sc.beat,e);
     const row=surfaces[active].commands.filter(c=>c[0]==='glass').at(-1);
@@ -698,7 +808,7 @@ function heading(sc,e){
 function masthead(){
   const tall=format==='tall',x=tall?43:58,y=tall?66:44;
   logo(x,y-20,39);label('Skyshot',x+45,y+9,23,'#e4efed',620,DISPLAY);
-  label('1.11.0',x+134,y+8,14,'#95afaf',500,MONO);
+  label('2.1.0',x+134,y+8,14,'#95afaf',500,MONO);
 }
 function ending(sc,e){
   const tall=format==='tall',cx=W/2,cy=tall?498:262,t=sc.local;
@@ -732,6 +842,8 @@ window.fontsOk=()=>{
 document.fonts.ready.then(()=>{draw(0);window.promoReady=true;window.dispatchEvent(new Event('promo-ready'));});
 
 window.fixture = key => {
+  if(key==='surveyDesk')return cache('survey-desk',800,540,()=>{desktop();move(SX,SY,1,()=>surveySheet(0));},1).toDataURL('image/png').split(',')[1];
+  if(key==='surveyPrint')return cache('sheet-file',SW,SH,()=>surveySheet(1),1).toDataURL('image/png').split(',')[1];
   const desk=key==='desk', w=desk?800:SW, h=desk?540:SH;
   return cache('reference-'+key,w,h,()=>desk?desktop():captured(0,0,w,h,false),1).toDataURL('image/png').split(',')[1];
 };
@@ -740,7 +852,7 @@ window.proof=key=>{
   const [w,h]=surfaces[key].size;
   return cache('proof-'+key,w,h,()=>{
     box(0,0,w,h,0,'#2e343a');
-    if(overlayStates.includes(key))move(-80,-69,1,()=>{desktop();dimArea(SX,SY,SW,SH,1);ui(key);});
+    if(overlayStates.includes(key))move(-80,-69,1,()=>{desktop();if(key.startsWith('survey'))move(SX,SY,1,()=>surveySheet(key==='surveyAfter'?1:0));dimArea(SX,SY,SW,SH,1);ui(key);});
     else if(key==='thumb'||key==='thumbHot')thumbnail(30,30,key==='thumbHot','clean');
     else if(key==='pin')pinnedPicture(34,34,554,'clean',true,true);
     else if(key==='join')move(24,24,1,()=>deviceWindow(true,4.4,{code:1,paired:5}));

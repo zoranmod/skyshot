@@ -376,6 +376,26 @@ fn close() -> Option<Host> {
 fn perform(act: Action) {
     match act {
         Action::None => {}
+        // (never asked for on a Mac until its text reading is wired to it: ui::private::FINDS)
+        Action::Private => {
+            // The text is read from the screen as it was (as for copying text), on the same
+            // reading's way; the private details found get a blur each, and the overlay stays
+            // open to be checked (`ocr_wait`, with this reading's number in PRIVATE).
+            let Some(img) = selected_plain() else { return };
+            let sel = selection();
+            let gen = OCR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            PRIVATE.store(gen, std::sync::atomic::Ordering::SeqCst);
+            super::log(&format!("private: reading {} x {} px", img.w, img.h));
+            std::thread::spawn(move || {
+                let read = super::ocr::read(img);
+                let mut slot = READ.lock().unwrap_or_else(|e| e.into_inner());
+                if OCR_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                    *slot = Some((gen, sel, read));
+                }
+            });
+            READING.store(gen, std::sync::atomic::Ordering::SeqCst);
+            super::later(0.05, move || ocr_wait(gen));
+        }
         Action::Print => {
             // The selection as it would be copied, with its marks; the overlay goes and
             // Skyshot's print window opens on it (print.rs).
@@ -553,6 +573,32 @@ fn selection() -> Option<[i32; 4]> {
 
 /// Waits on the main thread for the text reading; then copies the text and closes the overlay,
 /// or says that nothing was found (the overlay stays then).
+/// The number of the reading asked for by "Hide private details" (0: none).
+static PRIVATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The private details among the words read get a blur each; the note says how it went.
+fn hid_private(read: super::ocr::Read) {
+    match read {
+        super::ocr::Read::Words(words) => {
+            let n = OV.with(|o| {
+                let Ok(mut g) = o.try_borrow_mut() else { return 0 };
+                let Some(h) = g.as_mut() else { return 0 };
+                let n = h.ov.hide_private(&words);
+                h.invalidate();
+                n
+            });
+            super::log(&format!("private: {} words read, {n} hidden", words.len()));
+            if n > 0 {
+                crate::notify(&if n == 1 { "Hid 1 private detail".to_string() } else { format!("Hid {n} private details") }, "Check them. The same button (Cmd+H) shows them again.");
+            } else {
+                crate::notify("Nothing private found", "No e-mail address, phone number, card number or IBAN was found in the selection.");
+            }
+        }
+        super::ocr::Read::Nothing => crate::notify("Nothing private found", "No text could be read in the selection."),
+        super::ocr::Read::Unavailable => crate::notify("Text cannot be read here", "The text recognition of macOS did not answer. Try again."),
+    }
+}
+
 fn ocr_wait(gen: u64) {
     WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let taken = {
@@ -582,6 +628,11 @@ fn ocr_wait(gen: u64) {
     let _ = READING.compare_exchange(gen, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     if sel != selection() {
         super::log("ocr: the selection changed while reading: thrown away");
+        return;
+    }
+    // A reading for "Hide private details": a blur over each private detail found.
+    if PRIVATE.load(std::sync::atomic::Ordering::SeqCst) == gen {
+        hid_private(read);
         return;
     }
     super::log(&format!("ocr: read: {}", match &read {
@@ -724,6 +775,59 @@ pub fn write_beside(path: &std::path::Path, data: &[u8]) -> bool {
 
 /// For the live test: selects the middle of the screen, draws an arrow in it, and saves what
 /// would be copied as a PNG.
+/// For the tests (`SKYSHOT_PRIVATE_TEST=picture.png`): that picture laid into the screen's
+/// picture at its top left corner and selected, then "Hide private details" (as the button):
+/// the log says what was read and hidden; `SKYSHOT_PRIVATE_OUT` gets the selection as it
+/// would be copied.
+pub fn test_private(pic: &std::path::Path) {
+    let Some(img) = std::fs::read(pic).ok().and_then(|d| output::decode_png(&d)) else { return };
+    OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return };
+        let Some(h) = g.as_mut() else { return };
+        h.ov.animate = false;
+        let (sw, iw, ih) = (h.ov.shot.w as usize, img.w as usize, img.h as usize);
+        for y in 0..ih.min(h.ov.shot.h as usize) {
+            for x in 0..iw.min(sw) {
+                let (d, s) = ((y * sw + x) * 4, (y * iw + x) * 4);
+                h.ov.shot.px[d..d + 4].copy_from_slice(&img.px[s..s + 4]);
+            }
+        }
+        let (r, b) = (iw.min(sw) as i32, ih.min(h.ov.shot.h as usize) as i32);
+        h.ov.mouse_move(0, 0);
+        h.ov.lbutton_down(0, 0);
+        h.ov.mouse_move(r - 1, b - 1);
+        h.ov.lbutton_up(r - 1, b - 1);
+        h.invalidate();
+    });
+    perform(Action::Private);
+}
+
+/// For the tests: Cmd+H pressed in the overlay, as the keyboard would.
+pub fn test_cmd_h() {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        let a = h.ov.key_down(Key::Letter(b'H'), true, false);
+        h.invalidate();
+        a
+    });
+    perform(act);
+}
+
+/// For the tests: how many marks the picture has, and the selection as it would be copied
+/// written to `out`.
+pub fn test_marks(out: Option<&std::path::Path>) -> usize {
+    OV.with(|o| {
+        let Ok(g) = o.try_borrow() else { return 0 };
+        let Some(h) = g.as_ref() else { return 0 };
+        let img = h.ov.sel.and_then(|s| output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks));
+        if let (Some(out), Some(img)) = (out, img) {
+            let _ = std::fs::write(out, output::encode_png(&img).unwrap_or_default());
+        }
+        h.ov.marks.len()
+    })
+}
+
 pub fn test_select(crop_to: &std::path::Path) {
     OV.with(|o| {
         let Ok(mut g) = o.try_borrow_mut() else { return };

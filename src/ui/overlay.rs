@@ -170,6 +170,8 @@ pub enum Btn {
     Save,
     /// Prints the selection (each system's own print window: ui/print.rs).
     Print,
+    /// Finds private details in the selection and lays a blur over each (ui/private.rs).
+    Private,
     /// Saves as a PDF instead of a PNG.
     Pdf,
     /// Reads the text in the selection and copies it.
@@ -195,6 +197,7 @@ impl Btn {
             Btn::Copy => "Copy (Ctrl+C)",
             Btn::Save => "Save (Ctrl+S)",
             Btn::Print => "Print (Ctrl+P)",
+            Btn::Private => "Hide private details: e-mails, phone and card numbers, IBANs (Ctrl+H)",
             Btn::Pdf => PDF_TIP,
             Btn::Ocr => "Select text to copy (Ctrl+T)",
             Btn::Pin => "Pin it above the windows (Ctrl+F)",
@@ -266,6 +269,7 @@ pub enum Mi {
     Copy,
     Save,
     Print,
+    Private,
     Pdf,
     Ocr,
     Pin,
@@ -297,15 +301,19 @@ pub fn capture_keys() -> Vec<(&'static str, &'static str)> {
     } else {
         v.push(("PDF", "Ctrl+P"));
     }
+    if crate::ui::private::FINDS {
+        v.push(("Hide private", "Ctrl+H"));
+    }
     v.extend([("Copy text", "Ctrl+T"), ("Pin", "Ctrl+F"), ("Whole page", "Ctrl+L"), ("Record video", "Ctrl+R"), ("Record GIF", "Ctrl+G"), ("Full screen", "Ctrl+A"), ("Undo", "Ctrl+Z"), ("Copy at once", "Ctrl+drag")]);
     v
 }
 
-pub const MENU: [(Mi, &str, &str); 12] = [
+pub const MENU: [(Mi, &str, &str); 13] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),
     (Mi::Print, "Print", if PRINTS { "Ctrl+P" } else { "" }),
     (Mi::Pdf, "Save as PDF", if PRINTS { "Ctrl+Shift+P" } else { "Ctrl+P" }),
+    (Mi::Private, "Hide private details", "Ctrl+H"),
     (Mi::Ocr, "Select text to copy", "Ctrl+T"),
     (Mi::Pin, "Pin above the windows", "Ctrl+F"),
     (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
@@ -322,6 +330,7 @@ fn mi_icon(m: Mi) -> Icon {
         Mi::Copy => Icon::Copy,
         Mi::Save => Icon::Save,
         Mi::Print => Icon::Print,
+        Mi::Private => Icon::Private,
         Mi::Pdf => Icon::Pdf,
         Mi::Ocr => Icon::Ocr,
         Mi::Pin => Icon::Pin,
@@ -411,6 +420,9 @@ pub enum Action {
     /// Print the selection, with its marks: the system closes the overlay and opens its print
     /// window (ui/print.rs) on the picture.
     Print,
+    /// Hide the private details in the selection: the system reads its text (as for `Ocr`)
+    /// and gives the words to `hide_private`.
+    Private,
     /// Read the text in the selection: the system reads it (without the marks) and gives the
     /// words to `set_words`; then some of them are picked with the mouse.
     Ocr,
@@ -491,6 +503,9 @@ pub struct Overlay {
     /// Scrolling capture or a recording was asked for while marks are placed, which it does
     /// not keep: that button now says so, and asked for again it goes on.
     pub warned: Option<Btn>,
+    /// Where `hide_private` laid its blurs: while any of them is there, the same button shows
+    /// the details again (it takes those blurs away) and wears an open eye.
+    pub privates: Vec<(f32, f32, f32, f32)>,
     /// The mark as it was when a move of it began.
     pub drag_orig: Option<Mark>,
     /// The palette with more colours is open.
@@ -650,6 +665,7 @@ impl Overlay {
             selected: None,
             pending: Action::None,
             warned: None,
+            privates: Vec::new(),
             drag_orig: None,
             palette: false,
             vars: {
@@ -836,6 +852,79 @@ impl Overlay {
         }
         self.pending = self.down(x, y);
         self.refresh();
+    }
+
+    /// The words the system read in the selection (in pixels of the selection's picture), to
+    /// hide the private details among them: a strong blur over each, as one change that undo
+    /// takes back at once. How many were hidden (0: none found, nothing changes).
+    pub fn hide_private(&mut self, words: &[crate::ui::words::Word]) -> usize {
+        let Some(s) = self.sel else { return 0 };
+        let (ox, oy) = (s.l.max(0) as f32, s.t.max(0) as f32);
+        let pad = 3.0 * self.scale;
+        let found = crate::ui::private::find(words);
+        let boxes: Vec<(f32, f32, f32, f32)> = found
+            .iter()
+            .map(|f| {
+                let (l, t, r, b) = f.rect;
+                ((ox + l - pad).max(s.l as f32), (oy + t - pad).max(s.t as f32), (ox + r + pad).min(s.r as f32), (oy + b + pad).min(s.b as f32))
+            })
+            .filter(|(l, t, r, b)| r - l >= 2.0 && b - t >= 2.0)
+            // (a box that is hidden already, by an earlier search, is not hidden twice)
+            .filter(|(l, t, r, b)| !self.marks.iter().any(|m| matches!(m, Mark::Blur { l: ml, t: mt, r: mr, b: mb, .. } if (ml - l).abs() < 1.0 && (mt - t).abs() < 1.0 && (mr - r).abs() < 1.0 && (mb - b).abs() < 1.0)))
+            .collect();
+        if boxes.is_empty() {
+            return 0;
+        }
+        self.commit_text();
+        self.checkpoint();
+        let k = strength(SIZE_MAX * 0.7, self.scale);
+        for (l, t, r, b) in &boxes {
+            self.marks.push(Mark::Blur { l: *l, t: *t, r: *r, b: *b, k });
+        }
+        for b in &boxes {
+            if !self.privates.contains(b) {
+                self.privates.push(*b);
+            }
+        }
+        self.selected = None;
+        self.refresh();
+        boxes.len()
+    }
+
+    /// Whether a blur laid by `hide_private` is a mark now (not taken back by undo or removed).
+    fn is_private(&self, m: &Mark) -> bool {
+        matches!(m, Mark::Blur { l, t, r, b, .. } if self.privates.iter().any(|(pl, pt, pr, pb)| (pl - l).abs() < 1.0 && (pt - t).abs() < 1.0 && (pr - r).abs() < 1.0 && (pb - b).abs() < 1.0))
+    }
+
+    /// Whether private details are hidden now: the button then shows them again.
+    pub fn private_hidden(&self) -> bool {
+        self.marks.iter().any(|m| self.is_private(m))
+    }
+
+    /// Shows the hidden private details again: the blurs `hide_private` laid are taken away,
+    /// as one change that undo takes back. False when none is there.
+    pub fn show_private(&mut self) -> bool {
+        if !self.private_hidden() {
+            return false;
+        }
+        self.commit_text();
+        self.checkpoint();
+        let keep: Vec<Mark> = self.marks.iter().filter(|m| !self.is_private(m)).cloned().collect();
+        self.marks = keep;
+        // (the places are kept: undo brings the blurs back, and the button knows them again)
+        self.selected = None;
+        self.refresh();
+        true
+    }
+
+    /// The button for private details (and Ctrl+H, and the menu's row): with details hidden it
+    /// shows them again here; otherwise the system is asked to read the text and hide them.
+    fn private_action(&mut self) -> Action {
+        if self.show_private() {
+            Action::None
+        } else {
+            Action::Private
+        }
     }
 
     /// The words the system read in the selection (in pixels of the selection's picture).
@@ -1105,6 +1194,8 @@ impl Overlay {
             } else {
                 Action::Print
             }
+        } else if letter(b'H') && crate::ui::private::FINDS {
+            self.private_action()
         } else if letter(b'T') && EXTRAS {
             Action::Ocr
         } else if letter(b'F') && EXTRAS {
@@ -1224,6 +1315,7 @@ impl Overlay {
             Btn::Tool(t) => t.var(self.vars[t.idx()]).1,
             Btn::Var(v) => self.row_shown.var(v).1,
             Btn::Slider if self.row_style == 2 => "Strength (drag, or use the mouse wheel)",
+            Btn::Private if self.private_hidden() => "Show the hidden private details again (Ctrl+H)",
             _ => b.tip(),
         }
     }
@@ -1732,6 +1824,9 @@ impl Overlay {
         if m == Mi::Print && !PRINTS {
             return false;
         }
+        if m == Mi::Private && !crate::ui::private::FINDS {
+            return false;
+        }
         matches!(m, Mi::Full | Mi::Cancel) || self.sel.is_some()
     }
 
@@ -1745,6 +1840,7 @@ impl Overlay {
             Mi::Copy => return Action::Copy,
             Mi::Save => return Action::Save,
             Mi::Print => return Action::Print,
+            Mi::Private => return self.private_action(),
             Mi::Pdf => return Action::SavePdf,
             Mi::Ocr => return Action::Ocr,
             Mi::Pin => return Action::Pin,
@@ -2247,6 +2343,7 @@ impl Overlay {
             Btn::Copy => return Action::Copy,
             Btn::Save => return Action::Save,
             Btn::Print => return Action::Print,
+            Btn::Private => return self.private_action(),
             Btn::Pdf => return Action::SavePdf,
             Btn::Ocr => return Action::Ocr,
             Btn::Pin => return Action::Pin,
@@ -2431,7 +2528,9 @@ impl Overlay {
         if !PRINTS {
             out.retain(|b| *b != Btn::Print);
         }
-        vec![Tool::ALL.iter().map(|t| Btn::Tool(*t)).collect(), vec![Btn::Undo], out, vec![Btn::Close]]
+        // (hiding private details sits with the tools: it lays blurs, as the blur tool does)
+        let edit = if crate::ui::private::FINDS { vec![Btn::Private, Btn::Undo] } else { vec![Btn::Undo] };
+        vec![Tool::ALL.iter().map(|t| Btn::Tool(*t)).collect(), edit, out, vec![Btn::Close]]
     }
 
     /// How long and how thick the toolbar is.
@@ -2866,6 +2965,7 @@ impl Overlay {
             Btn::Copy => draw_icon(pm, Icon::Copy, cx, cy, isz, fg),
             Btn::Save => draw_icon(pm, Icon::Save, cx, cy, isz, fg),
             Btn::Print => draw_icon(pm, Icon::Print, cx, cy, isz, fg),
+            Btn::Private => draw_icon(pm, if self.private_hidden() { Icon::Eye } else { Icon::Private }, cx, cy, isz, fg),
             Btn::Pdf => draw_icon(pm, Icon::Pdf, cx, cy, isz, fg),
             Btn::Ocr => draw_icon(pm, Icon::Ocr, cx, cy, isz, fg),
             Btn::Pin => draw_icon(pm, Icon::Pin, cx, cy, isz, fg),
@@ -3304,6 +3404,7 @@ impl Overlay {
                     let small_h = text::measure("Ag", Font::Small, sc).1;
                     for (i, (mi, ir)) in items.iter().enumerate() {
                         let (_, label, key) = MENU[i];
+                        let label = if *mi == Mi::Private && self.private_hidden() { "Show private details" } else { label };
                         let key = crate::ui::keys(key);
                         let able = self.menu_enabled(*mi);
                         let hot = able && ir.has(self.mouse.0, self.mouse.1);
@@ -3320,7 +3421,8 @@ impl Overlay {
                         } else {
                             ink()
                         };
-                        draw_icon(pm, mi_icon(*mi), (ir.l + self.px(18.0)) as f32, ((ir.t + ir.b) / 2 + dy) as f32, 18.0 * sc, fg);
+                        let icon = if *mi == Mi::Private && self.private_hidden() { Icon::Eye } else { mi_icon(*mi) };
+                        draw_icon(pm, icon, (ir.l + self.px(18.0)) as f32, ((ir.t + ir.b) / 2 + dy) as f32, 18.0 * sc, fg);
                         text::draw(pm.data_mut(), w as i32, h as i32, ir.l + self.px(38.0), ir.t + (ir.h() - body_h) / 2 + dy, label, Font::Body, fg, 255, sc);
                         if !key.is_empty() {
                             let kw = text::measure(&key, Font::Small, sc).0;

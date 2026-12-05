@@ -110,6 +110,27 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-icon" => icon::selftest(path),
         "--selftest-png" => png_roundtrip(path),
         "--selftest-claim" => { let _ = std::fs::write(path, match crate::mac::rec::claim_busy() { Ok(Some(_)) => "taken", Ok(None) => "unguarded", Err(()) => "held elsewhere" }); }
+        // (`SKYSHOT_OCR_IN=picture.png`: the private details found in it, with their boxes)
+        "--selftest-private" => {
+            let img = std::env::var("SKYSHOT_OCR_IN").ok().and_then(|p| std::fs::read(p).ok()).and_then(|d| crate::output::decode_png(&d));
+            let out = match img.map(crate::mac::ocr::read) {
+                Some(crate::mac::ocr::Read::Words(w)) => {
+                    let found = crate::ui::private::find(&w);
+                    let mut t = format!("{} words, {} found\n", w.len(), found.len());
+                    for f in found {
+                        t += &format!("{:?} {:.0} {:.0} {:.0} {:.0}\n", f.kind, f.rect.0, f.rect.1, f.rect.2, f.rect.3);
+                    }
+                    t
+                }
+                Some(crate::mac::ocr::Read::Nothing) => "nothing read\n".into(),
+                Some(crate::mac::ocr::Read::Unavailable) => "unavailable\n".into(),
+                None => "no picture\n".into(),
+            };
+            let _ = std::fs::write(path, out);
+        }
+        "--selftest-autostart" => {
+            let _ = std::fs::write(path, format!("{}", crate::mac::login_status()));
+        }
         "--selftest-busy" => { let _ = std::fs::write(path, format!("{}", crate::mac::rec::recording_elsewhere())); }
         "--make-iconset" => iconset(path),
         _ => return false,
@@ -331,7 +352,7 @@ fn devices(path: &str, s: f32) {
 fn settings(path: &str, s: f32) {
     use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0 };
+    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0, height: 0.0 };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);

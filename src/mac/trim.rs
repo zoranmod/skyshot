@@ -211,6 +211,88 @@ fn mp4_cut(from: &Path, to: &Path, start: CMTime, end: CMTime) -> bool {
     ok
 }
 
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    fn CMSampleBufferGetImageBuffer(buf: *mut CMSampleBuffer) -> *mut CVBuffer;
+    fn CMSampleBufferGetPresentationTimeStamp(buf: *mut CMSampleBuffer) -> CMTime;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    fn CVPixelBufferLockBaseAddress(b: *mut CVBuffer, flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(b: *mut CVBuffer, flags: u64) -> i32;
+    fn CVPixelBufferGetBaseAddress(b: *mut CVBuffer) -> *const u8;
+    fn CVPixelBufferGetBytesPerRow(b: *mut CVBuffer) -> usize;
+    fn CVPixelBufferGetWidth(b: *mut CVBuffer) -> usize;
+    fn CVPixelBufferGetHeight(b: *mut CVBuffer) -> usize;
+}
+
+/// Plays [start, end) of an MP4: its pictures in order, each at its own time counted from the
+/// start, handed to `each` (which says whether to go on). A picture that would come more than
+/// 120 ms late is passed over.
+fn mp4_play(film: &Film, start: u64, end: u64, stop: &AtomicBool, mut each: impl FnMut(u64, Image) -> bool) {
+    unsafe {
+        let a = asset(&film.path);
+        let Some(track) = video_track(&a) else { return };
+        let reader: Option<Retained<AnyObject>> = msg_send![class!(AVAssetReader), assetReaderWithAsset: &*a, error: std::ptr::null_mut::<*mut AnyObject>()];
+        let Some(reader) = reader else { return };
+        let settings: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
+        let bgra: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithUnsignedInt: u32::from_be_bytes(*b"BGRA")];
+        let _: () = msg_send![&*settings, setObject: &*bgra, forKey: &*NSString::from_str("PixelFormatType")];
+        let out: Retained<AnyObject> = msg_send![class!(AVAssetReaderTrackOutput), assetReaderTrackOutputWithTrack: &*track, outputSettings: &*settings];
+        let _: () = msg_send![&*out, setAlwaysCopiesSampleData: false];
+        let can: bool = msg_send![&*reader, canAddOutput: &*out];
+        if !can {
+            return;
+        }
+        let _: () = msg_send![&*reader, addOutput: &*out];
+        let range = CMTimeRange { start: CMTime::millis(start as i64), duration: CMTime::millis(end.saturating_sub(start) as i64) };
+        let _: () = msg_send![&*reader, setTimeRange: range];
+        let ok: bool = msg_send![&*reader, startReading];
+        if !ok {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        while !stop.load(Ordering::SeqCst) {
+            let sb: *mut CMSampleBuffer = msg_send![&*out, copyNextSampleBuffer];
+            if sb.is_null() {
+                break;
+            }
+            let ms = ms_of(CMSampleBufferGetPresentationTimeStamp(sb)).max(start);
+            let pb = CMSampleBufferGetImageBuffer(sb);
+            let due = std::time::Duration::from_millis(ms.saturating_sub(start));
+            let late = t0.elapsed().saturating_sub(due);
+            let img = if pb.is_null() || ms >= end || late > std::time::Duration::from_millis(120) {
+                None
+            } else {
+                CVPixelBufferLockBaseAddress(pb, 1);
+                let (w, h, row) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetBytesPerRow(pb));
+                let base = CVPixelBufferGetBaseAddress(pb);
+                let mut px = Vec::with_capacity(w * h * 4);
+                if !base.is_null() {
+                    for y in 0..h {
+                        px.extend_from_slice(std::slice::from_raw_parts(base.add(y * row), w * 4));
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pb, 1);
+                (px.len() == w * h * 4 && w > 0).then(|| Image { w: w as u32, h: h as u32, px })
+            };
+            CFRelease(sb as Ref);
+            if ms >= end {
+                break;
+            }
+            let Some(img) = img else { continue };
+            if let Some(wait) = due.checked_sub(t0.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            if !each(ms, img) {
+                break;
+            }
+        }
+        let _: () = msg_send![&*reader, cancelReading];
+    }
+}
+
 /// What is known of the film being trimmed.
 #[derive(Clone)]
 struct Film {
@@ -262,6 +344,11 @@ struct Win {
     read: Arc<Mutex<Option<(u64, Option<Image>)>>>,
     /// The trimmed film being written: where, and how it went once it is over.
     saving: Option<(PathBuf, Arc<Mutex<Option<bool>>>)>,
+    /// The film playing: its stop, the newest picture played (the moment and the picture),
+    /// and whether it played to its end.
+    stop: Option<Arc<AtomicBool>>,
+    frame: Arc<Mutex<Option<(u64, Image)>>>,
+    played: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -301,7 +388,7 @@ pub fn open(path: &Path) {
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Trim, x - m, y - m, w + 2.0 * m, h + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let film = Film { path: path.to_path_buf(), gif, times, frames, len };
-    let mut win = Win { surface, view, film, s, bd, pic: None, x, y, moving: None, reading: Arc::new(AtomicBool::new(false)), asked: None, read: Arc::new(Mutex::new(None)), saving: None };
+    let mut win = Win { surface, view, film, s, bd, pic: None, x, y, moving: None, reading: Arc::new(AtomicBool::new(false)), asked: None, read: Arc::new(Mutex::new(None)), saving: None, stop: None, frame: Arc::new(Mutex::new(None)), played: Arc::new(AtomicBool::new(false)) };
     win.render();
     WIN.with(|c| *c.borrow_mut() = Some(win));
     WIN.with(|c| {
@@ -313,13 +400,58 @@ pub fn open(path: &Path) {
 }
 
 pub fn close() {
-    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+    if let Some(mut w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        w.stop_playing();
         super::stop_timer(super::Timer::Trim);
         w.surface.close();
     }
 }
 
 impl Win {
+    /// Starts the film playing from the start handle to the end one, or stops it.
+    fn toggle_play(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if !self.view.toggle_play() {
+            self.want_picture();
+            self.render();
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = Some(stop.clone());
+        self.played.store(false, Ordering::SeqCst);
+        let (film, a, b) = (self.film.clone(), self.view.start_ms, self.view.end_ms);
+        let (frame, played) = (self.frame.clone(), self.played.clone());
+        std::thread::spawn(move || {
+            // (the newest picture waits for the window's next frame; one it did not take yet
+            // gives way to a newer one)
+            let put = |ms: u64, img: Image| {
+                if let Ok(mut f) = frame.lock() {
+                    *f = Some((ms, img));
+                }
+                !stop.load(Ordering::SeqCst)
+            };
+            if film.gif {
+                trim::gif_play(&film.path, a, b, &stop, put);
+            } else {
+                mp4_play(&film, a, b, &stop, put);
+            }
+            if !stop.load(Ordering::SeqCst) {
+                played.store(true, Ordering::SeqCst);
+            }
+        });
+        self.render();
+    }
+
+    /// Stops the film if it plays (a handle moved, the film is saved, the window closes).
+    fn stop_playing(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::SeqCst);
+            self.view.playing = None;
+        }
+    }
+
     fn render(&mut self) {
         let (lw, lh) = (self.surface.w, self.surface.h);
         ui::draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), self.pic.as_ref().map(|(_, p)| p));
@@ -401,6 +533,24 @@ pub fn tick() {
     let after = WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return After::None };
         let Some(w) = g.as_mut() else { return After::None };
+        // The film playing: its newest picture, and its end.
+        if w.view.playing.is_some() {
+            let f = w.frame.lock().ok().and_then(|mut f| f.take());
+            if let Some((ms, img)) = f {
+                w.view.played_to(ms);
+                if let Some(p) = ui::small(&w.view, &img, w.s) {
+                    w.pic = Some((ms, p));
+                }
+                w.render();
+            }
+            if w.played.swap(false, Ordering::SeqCst) {
+                w.stop = None;
+                w.view.playing = None;
+                w.want_picture();
+                w.render();
+            }
+            return After::None;
+        }
         let got = w.read.lock().ok().and_then(|mut r| r.take());
         if let Some((ms, img)) = got {
             if let Some(p) = img.and_then(|i| ui::small(&w.view, &i, w.s)) {
@@ -451,6 +601,7 @@ pub fn event(ev: Ev) {
                 let (dx, dy) = w.at(x, y);
                 match w.view.item_at(dx, dy) {
                     Some(it @ (Item::Start | Item::End | Item::Track)) => {
+                        w.stop_playing();
                         if w.view.press(it, dx) {
                             w.want_picture();
                             w.render();
@@ -504,7 +655,12 @@ pub fn event(ev: Ev) {
                 let (dx, dy) = w.at(x, y);
                 match w.view.item_at(dx, dy) {
                     Some(Item::Close | Item::Cancel) if w.view.state != State::Saving => Act::Close,
+                    Some(Item::Play) => {
+                        w.toggle_play();
+                        Act::None
+                    }
                     Some(Item::Save) => {
+                        w.stop_playing();
                         if w.save() {
                             Act::Saved
                         } else {
@@ -517,8 +673,14 @@ pub fn event(ev: Ev) {
             Ev::Key(k) => match k.code {
                 // Escape
                 53 if w.view.state != State::Saving => Act::Close,
+                // Space: plays the part kept, or stops it
+                49 if w.view.state != State::Saving => {
+                    w.toggle_play();
+                    Act::None
+                }
                 // Return, Enter
                 36 | 76 => {
+                    w.stop_playing();
                     if w.save() {
                         Act::Saved
                     } else {
@@ -534,6 +696,7 @@ pub fn event(ev: Ev) {
                 }
                 // Left, Right
                 123 | 124 => {
+                    w.stop_playing();
                     if w.view.step(k.code == 124) {
                         w.want_picture();
                         w.render();
@@ -555,6 +718,11 @@ pub fn event(ev: Ev) {
         Act::None => {}
         Act::Close | Act::Saved => close(),
     }
+}
+
+/// For the tests: whether the film plays, and where it is.
+pub fn test_playing() -> Option<u64> {
+    WIN.with(|c| c.borrow().as_ref().and_then(|w| w.view.playing))
 }
 
 /// For the tests: the window's state (the clip, the handles, what it says, whether it shows a

@@ -1,8 +1,8 @@
-"""Prepare a disposable copy of v1.11.0's Windows selftests. Run from promo-video."""
+"""Prepare a disposable copy of v2.1.0's Windows selftests. Run from promo-video."""
 from pathlib import Path
 import io, subprocess, sys, zipfile
 
-tag = 'v1.11.0'
+tag = '41ec538b83baab856a6bff43a4516a439b7af884'
 root = Path('out/.work/native')
 root.mkdir(exist_ok=True, parents=True)
 archive = subprocess.check_output(['git', '-C', sys.argv[1], 'archive', '--format=zip', tag, 'src', 'Cargo.toml', 'Cargo.lock', 'build.rs', 'assets'])
@@ -15,7 +15,7 @@ def inject(s, name, code):
     i = s.index('{', s.index('pub fn '+name+'('))+1
     return s[:i]+'\n    '+code+s[i:]
 # Log coordinates and paths, never pixels. Drawing still proceeds through tiny-skia.
-change('main.rs', lambda s: s.replace('mod config;', 'mod promo;\nmod config;').replace('    run();','    assert!(test_mode() && std::env::var_os("SKYSHOT_CONFIG_DIR").is_some());\n    assert!(matches!(std::env::args().nth(1).as_deref(), Some("--selftest"|"--selftest-thumb"|"--selftest-pin"|"--selftest-devices"|"--selftest-menu"|"--selftest-history")));\n    run();'))
+change('main.rs', lambda s: s.replace('mod config;', 'mod promo;\nmod config;').replace('    run();','    assert!(test_mode() && std::env::var_os("SKYSHOT_CONFIG_DIR").is_some());\n    assert!(matches!(std::env::args().nth(1).as_deref(), Some("--selftest"|"--selftest-thumb"|"--selftest-pin"|"--selftest-devices"|"--selftest-menu"|"--selftest-history"|"--selftest-print"|"--selftest-pick"|"--selftest-trim")));\n    run();'))
 (src/'promo.rs').write_text(r'''
 use std::io::Write;
 use tiny_skia::{Path,PathSegment};
@@ -79,3 +79,15 @@ change('win/overlay.rs',lambda s:s.replace('ov.compose(frame, ov.bounds());\n   
 
 change('win/history.rs',lambda s:s.replace('text: "North channel survey".into()', 'image: "lowwater".into(), size: (554,277)'))
 change('history.rs',lambda s:inject(s,'thumb','if e.image == "lowwater" { let img=crate::output::decode_png(&std::fs::read(std::env::var("PROMO_CHART").ok()?).ok()?)?; let img=crate::output::shrink(&img,92,60); return Some((img.w,img.h,img.px)); }'))
+
+change('win/pick.rs',lambda s:s.replace('"Office PC".to_string(), "Zoran\'s MacBook Pro".to_string(), "Studio".to_string()', '"All computers".to_string(), "Atlas Mac".to_string(), "Chart desk".to_string()').replace('with_marks(&[true, false, false])','with_marks(&[false, false, false])'))
+change('ui/print.rs',lambda s:s.replace('p.shader = Pattern::new(pic.as_ref()', 'crate::promo::emit(serde_json::json!(["paperPic",l,t,r-l,b-t,cx,cy,cw,ch,v.in_color()])); p.shader = Pattern::new(pic.as_ref()'))
+change('ui/trim.rs',lambda s:s.replace('pm.draw_pixmap(x as i32, y as i32, pic.as_ref()', 'crate::promo::emit(serde_json::json!(["filmPic",x,y,pw,ph,v.shown_ms()])); pm.draw_pixmap(x as i32, y as i32, pic.as_ref()'))
+change('win/trim.rs',lambda s:s.replace('let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((view.height()', 'if let Ok(spec)=std::env::var("PROMO_HANDLES") { let q:Vec<u64>=spec.split_ascii_whitespace().filter_map(|n|n.parse().ok()).collect(); view.set(Item::Start,q[0]);view.set(Item::End,q[1]); } if let Ok(at)=std::env::var("PROMO_PLAY") {view.playing=at.parse().ok();} let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((view.height()'))
+
+change('win/overlay.rs',lambda s:s.replace('let s = ov.sel?;', '''if std::env::var_os("PROMO_PRIVATE").is_some() {
+                let values=["survey@example.org","+1 202 555 0147","4111 1111 1111 1111","DE89 3704 0044 0532 0130 00"];
+                let words:Vec<crate::ui::words::Word>=values.iter().enumerate().map(|(i,v)|crate::ui::words::Word{x:210.0,y:89.0+i as f32*46.0,w:v.len() as f32*10.0,h:23.0,text:v.to_string()}).collect();
+                assert_eq!(ov.hide_private(&words),4);
+            }
+            let s = ov.sel?;''',1))

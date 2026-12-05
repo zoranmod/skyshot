@@ -28,6 +28,14 @@ const INSET: f32 = 8.0;
 /// the pointer is over it).
 pub const HOLD_MS: u128 = 5000;
 
+/// Whether this system lets the picture be dragged from the card into other programs (as
+/// a file: a mail, a chat, a folder).
+pub const DRAGS: bool = true;
+
+/// How far the pointer moves with the button down before it is a drag and not a click, in
+/// design units.
+pub const DRAG_AFTER: f32 = 6.0;
+
 /// How long the card of a recording stays: long enough to reach Trim.
 pub const FILM_HOLD_MS: u128 = 7000;
 
@@ -136,7 +144,9 @@ pub fn says(v: &View) -> &str {
 
 pub fn says_of(v: &View, kind: Kind) -> &str {
     match v.hover {
+        Some(Item::Picture) if kind == Kind::Film && DRAGS => "Click to trim, or drag",
         Some(Item::Picture) if kind == Kind::Film => "Click to trim",
+        Some(Item::Picture) if DRAGS => "Click to pin, or drag",
         Some(Item::Picture) => "Click to pin",
         Some(Item::Copy) => "Copy",
         Some(Item::Save) => "Save",
@@ -267,7 +277,7 @@ mod tests {
         let mut v = View { label: "Copied".into(), hover: None };
         assert_eq!(says(&v), "Copied");
         v.hover = Some(Item::Picture);
-        assert_eq!(says(&v), "Click to pin");
+        assert_eq!(says(&v), if DRAGS { "Click to pin, or drag" } else { "Click to pin" });
         v.hover = Some(Item::Save);
         assert_eq!(says(&v), "Save");
         v.hover = Some(Item::Copy);
@@ -305,8 +315,8 @@ mod tests {
     #[test]
     fn a_recordings_card_says_trim_and_a_long_label_is_cut_before_the_buttons() {
         let mut v = View { label: "Recording saved".into(), hover: Some(Item::Picture) };
-        assert_eq!(says_of(&v, Kind::Film), "Click to trim");
-        assert_eq!(says_of(&v, Kind::Pdf), "Click to pin");
+        assert_eq!(says_of(&v, Kind::Film), if DRAGS { "Click to trim, or drag" } else { "Click to trim" });
+        assert!(says_of(&v, Kind::Pdf).starts_with("Click to pin"));
         v.hover = Some(Item::Trim);
         assert_eq!(says_of(&v, Kind::Film), "Trim");
         v.hover = Some(Item::Folder);

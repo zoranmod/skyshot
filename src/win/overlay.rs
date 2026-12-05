@@ -556,6 +556,32 @@ fn perform(hwnd: HWND, act: Action) {
             }
             return;
         }
+        Action::Private => {
+            // The text is read from the screen as it was (as for copying text); the private
+            // details found get a blur each, and the overlay stays open to be checked.
+            let Some((img, _, _)) = cut(false) else { return };
+            unsafe {
+                SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
+            }
+            match crate::ocr::read(img) {
+                crate::ocr::Read::Words(words) => {
+                    let n = OV.with(|o| o.borrow_mut().as_mut().map(|h| h.ov.hide_private(&words)).unwrap_or(0));
+                    if n > 0 {
+                        unsafe {
+                            InvalidateRect(hwnd, null_mut(), 0);
+                        }
+                        crate::notify(&if n == 1 { "Hid 1 private detail".to_string() } else { format!("Hid {n} private details") }, "Check them. The same button (Ctrl+H) shows them again.");
+                    } else {
+                        crate::notify("Nothing private found", "No e-mail address, phone number, card number or IBAN was found in the selection.");
+                    }
+                }
+                crate::ocr::Read::Nothing => crate::notify("Nothing private found", "No text could be read in the selection."),
+                crate::ocr::Read::Unavailable => {
+                    crate::notify("Text cannot be read here", "Windows has no text recognition installed for your languages (Settings, Time & language, Language).");
+                }
+            }
+            return;
+        }
         Action::CopyColor => {
             let Some(hex) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
             // (a test writes the colour to a file and leaves the clipboard alone)

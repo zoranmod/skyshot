@@ -234,7 +234,7 @@ try {
         }
       } else if (args.has('--fixtures')) {
         const dir=join(OUT,'.work'); mkdirSync(dir,{recursive:true});
-        for(const key of ['desk','chart']){
+        for(const key of ['desk','chart','surveyDesk','surveyPrint']){
           writeFileSync(join(dir,key+'.png'),Buffer.from(await b.evaluate("window.fixture("+JSON.stringify(key)+")"),'base64'));
         }
       } else if (args.has('--frames')) await controls(b,format);

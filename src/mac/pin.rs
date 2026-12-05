@@ -168,6 +168,28 @@ pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
     true
 }
 
+/// Sends the picture to be pinned on every computer it can be pinned on, and says how it went.
+fn send_all(pin: u32, img: Image, k: f64, targets: Vec<(String, String)>) {
+    let Some(png) = output::encode_png_at(&img, (k * 100.0).round() as u32) else { return };
+    let went: Vec<String> = targets.iter().filter(|(id, _)| crate::sync::send_pin(id, png.clone())).map(|(id, _)| id.clone()).collect();
+    PINS.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if let Some(x) = p.iter_mut().find(|x| x.id == pin) {
+                for id in &went {
+                    if !x.sent.contains(id) {
+                        x.sent.push(id.clone());
+                    }
+                }
+            }
+        }
+    });
+    match went.len() {
+        0 => crate::notify("Skyshot", "The picture could not be sent. Are the other computers still connected?"),
+        n if n == targets.len() => crate::notify(&format!("Pinned on {n} computers"), ""),
+        n => crate::notify(&format!("Pinned on {n} of {} computers", targets.len()), "Not every computer could be reached."),
+    }
+}
+
 /// Sends the picture to be pinned on that computer (with the density it was taken at), and
 /// says how it went. (Sent there a second time it is not pinned twice: that computer keeps
 /// the one it has, see `arrived`.)
@@ -212,7 +234,8 @@ pub fn arrived(_ptr: usize) {
     let came: Vec<(Vec<u8>, String)> = ARRIVED.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
     for (png, from) in came {
         // (the switch may have been turned off while it was on its way)
-        if !config::get().share_pictures || !crate::sync::active() {
+        // (also when "Show pictures pinned from my other computers" was turned off meanwhile)
+        if !config::get().share_pins || !crate::sync::active() {
             continue;
         }
         let Some(img) = output::decode_png(&png) else { continue };
@@ -278,11 +301,15 @@ fn perform(id: u32, act: Act) {
                 1 => send_to(id, img, k, targets[0].clone()),
                 _ => {
                     // (more than one: a short list at the pointer, to pick the computer from;
-                    // a tick stands beside each one the picture went to already)
-                    let names: Vec<String> = targets.iter().map(|t| t.1.clone()).collect();
-                    let marks: Vec<bool> = targets.iter().map(|t| sent.contains(&t.0)).collect();
+                    // a tick stands beside each one the picture went to already; "All
+                    // computers" first: one click pins it on every one)
+                    let names: Vec<String> = std::iter::once("All computers".to_string()).chain(targets.iter().map(|t| t.1.clone())).collect();
+                    let all = targets.iter().all(|t| sent.contains(&t.0));
+                    let marks: Vec<bool> = std::iter::once(all).chain(targets.iter().map(|t| sent.contains(&t.0))).collect();
                     super::pick::open("Pin on", &names, &marks, move |i| {
-                        if let Some(t) = targets.get(i) {
+                        if i == 0 {
+                            send_all(id, img, k, targets);
+                        } else if let Some(t) = targets.get(i - 1) {
                             send_to(id, img, k, t.clone());
                         }
                     });
