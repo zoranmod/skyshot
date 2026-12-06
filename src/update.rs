@@ -224,6 +224,45 @@ pub fn current() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// The release notes of every version, newest first, carried in the program itself: what is
+/// new is shown once after an update with no need to ask GitHub. (A new version's notes are
+/// added here as they are written; a test makes sure none is missing.)
+pub const NOTES: &[(&str, &str)] = &[
+    ("2.2.0", include_str!("../docs/releases/2.2.0.md")),
+    ("2.1.3", include_str!("../docs/releases/2.1.3.md")),
+    ("2.1.2", include_str!("../docs/releases/2.1.2.md")),
+    ("2.1.1", include_str!("../docs/releases/2.1.1.md")),
+    ("2.1.0", include_str!("../docs/releases/2.1.0.md")),
+    ("2.0.0", include_str!("../docs/releases/2.0.0.md")),
+    ("1.11.0", include_str!("../docs/releases/1.11.0.md")),
+    ("1.10.0", include_str!("../docs/releases/1.10.0.md")),
+    ("1.9.0", include_str!("../docs/releases/1.9.0.md")),
+    ("1.8.0", include_str!("../docs/releases/1.8.0.md")),
+    ("1.7.0", include_str!("../docs/releases/1.7.0.md")),
+    ("1.6.0", include_str!("../docs/releases/1.6.0.md")),
+];
+
+/// What is new to show once, at the first start of this version after an update: every
+/// version after `seen` (the last one that started here, or whose notes the update window
+/// showed) up to this one, newest first, from `NOTES`. Nothing for a fresh install, nor when
+/// this version was seen already; with no version known (settings from before 2.2.0), this
+/// version's own.
+pub fn after_update(fresh: bool, seen: &str, system: &str) -> Vec<(String, Vec<Point>)> {
+    after_update_of(current(), fresh, seen, system)
+}
+
+pub fn after_update_of(this: &str, fresh: bool, seen: &str, system: &str) -> Vec<(String, Vec<Point>)> {
+    if fresh || seen == this || newer(seen, this) {
+        return Vec::new();
+    }
+    let have = if numbers(seen).is_some() { seen.to_string() } else {
+        // (the one before this: only this version's own)
+        NOTES.iter().map(|n| n.0).find(|v| newer(this, v)).unwrap_or("0.0.0").to_string()
+    };
+    let json = serde_json::Value::Array(NOTES.iter().map(|(v, body)| serde_json::json!({ "tag_name": format!("v{v}"), "body": body })).collect()).to_string();
+    news_since(&json, &have, this, system)
+}
+
 /// Reads GitHub's answer: the release's version (its tag without the "v") and the download
 /// address of the file called `asset` ("Skyshot-mac.zip", "Skyshot-Setup.exe").
 pub fn parse(json: &str, asset: &str) -> Option<Release> {
@@ -347,7 +386,7 @@ mod tests {
         // 2.2.0's notes: every point shows; the Mac's own only on a Mac, the asides gone on Windows
         let notes = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases/2.2.0.md")).unwrap();
         let (win, mac) = (news(&notes, "Windows"), news(&notes, "Mac"));
-        assert_eq!((win.len(), mac.len()), (11, 12));
+        assert_eq!((win.len(), mac.len()), (12, 13));
         let text = |v: &Vec<Point>| v.iter().map(|p| p.iter().map(|t| t.0.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
         assert!(!text(&win).contains("on a Mac") && text(&mac).contains("Option+Shift+F"), "{}", text(&win));
         assert!(text(&win).starts_with("Freeform area.") && text(&win).contains("Ctrl+Alt+Print Screen"));
@@ -395,5 +434,28 @@ mod tests {
         assert!(!newer("1.10.0", "1.10.0"));
         assert!(!newer("latest", "1.0.0"));
         assert!(!newer("", "1.0.0"));
+    }
+
+    #[test]
+    fn what_is_new_is_shown_once_after_an_update_from_the_notes_in_the_program() {
+        // every version's notes are in the program, newest first
+        let mut files: Vec<String> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases")).unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".md").map(String::from)).collect();
+        files.sort_by(|a, b| numbers(b).cmp(&numbers(a)));
+        assert_eq!(NOTES.iter().map(|n| n.0.to_string()).collect::<Vec<_>>(), files, "a release's notes are missing from NOTES");
+        assert_eq!(NOTES[0].0, current(), "this version's notes come first");
+        // from 2.1.1 to 2.2.0: the three since, newest first
+        let got = after_update_of("2.2.0", false, "2.1.1", "Windows");
+        assert_eq!(got.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["2.2.0", "2.1.3", "2.1.2"]);
+        // the Mac's own point only on a Mac
+        assert_eq!(got[0].1.len() + 1, after_update_of("2.2.0", false, "2.1.1", "Mac")[0].1.len());
+        // nothing on a fresh install, once seen, or when a newer one was seen (its notes were
+        // shown by the update window before it failed)
+        assert!(after_update_of("2.2.0", true, "", "Windows").is_empty());
+        assert!(after_update_of("2.2.0", false, "2.2.0", "Windows").is_empty());
+        assert!(after_update_of("2.2.0", false, "2.3.0", "Windows").is_empty());
+        // settings from before 2.2.0 know no version: this one's own
+        let own = after_update_of("2.2.0", false, "", "Windows");
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].0, "2.2.0");
     }
 }
