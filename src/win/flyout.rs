@@ -123,7 +123,21 @@ pub fn selftest(path: &str) {
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((ph + 2.0 * M) * s).round() as i32);
         let (pw, php, m) = ((W * s) as i32, (ph * s) as i32, (M * s).round() as i32);
         let (x, y) = (300, 200);
-        let Some(shot) = capture::capture_rect(x, y, ww, wh, false) else { return };
+        // (`SKYSHOT_SELFTEST_BEHIND=file.png`, a made-up picture of ww x wh pixels, stands
+        // behind it instead of the screen: for pictures that are published)
+        let shot = match std::env::var("SKYSHOT_SELFTEST_BEHIND").ok() {
+            Some(f) => match std::fs::read(&f).ok().and_then(|d| crate::output::decode_png(&d)) {
+                Some(img) if img.w as i32 == ww && img.h as i32 == wh => crate::output::Shot { x: 0, y: 0, w: ww, h: wh, px: img.px },
+                _ => {
+                    eprintln!("SKYSHOT_SELFTEST_BEHIND must be a PNG of {ww} x {wh}");
+                    return;
+                }
+            },
+            None => match capture::capture_rect(x, y, ww, wh, false) {
+                Some(s) => s,
+                None => return,
+            },
+        };
         let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, php);
         let Some(layer) = Layer::new(ww, wh) else { return };
         let mut f = Flyout { hwnd: null_mut(), layer, bd, scale: s, hover: Some(Item::Act(0)), x, y, tracking: false, fade: super::fade::Fade::done() };
