@@ -7,7 +7,7 @@
 //! (setup.rs) does the rest, with its own window and Windows' permission prompt.
 
 use crate::glass::{self, Layer};
-use crate::ui::update::{draw, items, Item, Page, View, H, M, W};
+use crate::ui::update::{draw_with, height, items_in, lay_out, scroll_max, Item, NewsLine, Page, View, M, W};
 use crate::update::{self as upd, Release};
 use crate::{capture, config, wide};
 use std::cell::RefCell;
@@ -54,6 +54,10 @@ struct Win {
     started: Instant,
     tracking: bool,
     fade: super::fade::Fade,
+    /// What is new, laid out for this window's scale (empty when the notes do not say), and
+    /// the first line of it shown.
+    news: Vec<NewsLine>,
+    scroll: usize,
 }
 
 thread_local! {
@@ -156,18 +160,62 @@ pub fn check(manual: bool) {
     });
 }
 
-/// One plain request for a public page: nothing about the user or this PC goes with it.
-/// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer.)
+/// Plain requests for public pages: nothing about the user or this PC goes with them. The
+/// latest release; when it is newer than this program, also the list of releases, for what is
+/// new in every version since this one (without it, the latest one's notes are shown).
+/// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer, `SKYSHOT_RELEASES_URL` at a
+/// made-up list.)
 fn ask() -> Option<Release> {
     let url = crate::test_env("SKYSHOT_UPDATE_URL").unwrap_or_else(|| upd::LATEST.to_string());
-    let out = curl().args(["-fsSL", "--max-time", "15", "--max-filesize", "2000000", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).args(https_only(&url)).arg(&url).output().ok()?;
-    if out.stdout.len() > 2_000_000 {
+    let mut release = upd::parse(&get(&url)?, "Skyshot-Setup.exe")?;
+    if upd::newer(&release.version, upd::current()) {
+        let list = crate::test_env("SKYSHOT_RELEASES_URL").unwrap_or_else(|| upd::RELEASES.to_string());
+        let news = get(&list).map(|j| upd::news_since(&j, upd::current(), &release.version, upd::SYSTEM)).unwrap_or_default();
+        if !news.is_empty() {
+            release.news = news;
+        }
+    }
+    Some(release)
+}
+
+/// Renders the window to a PNG without showing it (`skyshot --selftest-update releases.json
+/// out.png`): what is new from a list of releases as GitHub gives it, since the version
+/// `SKYSHOT_UPDATE_HAVE` (the one before the newest when not set) up to the newest;
+/// `SKYSHOT_UPDATE_PAGE` (offer, working, failed) and `SKYSHOT_UPDATE_SCROLL` (lines).
+pub fn selftest(releases: &str, out: &str) {
+    let json = std::fs::read_to_string(releases).unwrap_or_default();
+    let list: Vec<String> = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v.as_array().map(|a| a.iter().filter_map(|r| r.get("tag_name")?.as_str().map(|t| t.trim_start_matches('v').to_string())).collect())).unwrap_or_default();
+    let newest = list.first().cloned().unwrap_or_else(|| "9.9.9".into());
+    let have = std::env::var("SKYSHOT_UPDATE_HAVE").unwrap_or_else(|_| list.get(1).cloned().unwrap_or_else(|| "0.0.0".into()));
+    let s = crate::selftest_scale();
+    let news = lay_out(&upd::news_since(&json, &have, &newest, upd::SYSTEM), s);
+    let page = std::env::var("SKYSHOT_UPDATE_PAGE").unwrap_or_default();
+    let view = View {
+        page: match page.as_str() {
+            "working" => Page::Working,
+            "failed" => Page::Failed,
+            _ => Page::Offer,
+        },
+        hover: None,
+        phase: 0.3,
+    };
+    let scroll = std::env::var("SKYSHOT_UPDATE_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(scroll_max(&news));
+    let h = height(!news.is_empty());
+    let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((h + 2.0 * M) * s).round() as i32);
+    let Some(mut layer) = Layer::new(lw, lh) else { return };
+    let shown = (!news.is_empty()).then_some((&news[..], scroll));
+    draw_with(layer.bytes(), lw, lh, s, &view, None, &newest, shown);
+    let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
+    crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
+}
+
+/// GitHub's answer at `url` as text; None when it could not be had.
+fn get(url: &str) -> Option<String> {
+    let out = curl().args(["-fsSL", "--max-time", "15", "--max-filesize", "2000000", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).args(https_only(url)).arg(url).output().ok()?;
+    if out.stdout.len() > 2_000_000 || !out.status.success() {
         return None;
     }
-    if !out.status.success() {
-        return None;
-    }
-    upd::parse(&String::from_utf8_lossy(&out.stdout), "Skyshot-Setup.exe")
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The look is over (on the main thread).
@@ -204,15 +252,26 @@ pub fn found() {
 impl Win {
     fn render(&mut self) {
         let (lw, lh) = (self.layer.w, self.layer.h);
-        draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), &self.release.version);
+        let news = (!self.news.is_empty()).then_some((&self.news[..], self.scroll));
+        draw_with(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), &self.release.version, news);
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         self.layer.present(self.hwnd, self.x, self.y + dy, a);
+    }
+
+    /// Scrolls what is new by `lines` (up when below zero), within its lines.
+    fn scroll_by(&mut self, lines: i32) -> Option<Act> {
+        let to = (self.scroll as i32 + lines).clamp(0, scroll_max(&self.news) as i32) as usize;
+        if to != self.scroll {
+            self.scroll = to;
+            self.render();
+        }
+        Some(Act::None)
     }
 
     /// The item under a point of the window, in pixels.
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
-        items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+        items_in(&self.view, !self.news.is_empty()).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
     }
 }
 
@@ -226,8 +285,11 @@ fn open(release: Release) {
         GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
         let wa = mi.rcWork;
         let s = crate::scale_at((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
-        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
-        let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+        // (taller when the release says what is new)
+        let news = lay_out(&release.news, s);
+        let h = height(!news.is_empty());
+        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((h + 2.0 * M) * s).round() as i32);
+        let (pw, ph, m) = ((W * s) as i32, (h * s) as i32, (M * s).round() as i32);
         let (x, y) = ((wa.left + wa.right - ww) / 2, (wa.top + wa.bottom - wh) / 2);
         let bd = capture::capture_rect(x + m, y + m, pw, ph, false)
             .and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
@@ -247,7 +309,7 @@ fn open(release: Release) {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Update").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { page: Page::Offer, hover: None, phase: 0.0 };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, release, started: Instant::now(), tracking: false, fade: super::fade::Fade::new() };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, release, started: Instant::now(), tracking: false, fade: super::fade::Fade::new(), news, scroll: 0 };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         ShowWindow(hwnd, SW_SHOW);
@@ -334,8 +396,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_KEYDOWN if w.view.page != Page::Working => match wp as u16 {
                 VK_RETURN => Some(click(w, Item::Primary)),
                 VK_ESCAPE => Some(click(w, Item::Secondary)),
+                // (the arrows, Page Up and Down, Home and End scroll what is new)
+                VK_UP => w.scroll_by(-1),
+                VK_DOWN => w.scroll_by(1),
+                VK_PRIOR => w.scroll_by(-6),
+                VK_NEXT => w.scroll_by(6),
+                VK_HOME => w.scroll_by(-10_000),
+                VK_END => w.scroll_by(10_000),
                 _ => Some(Act::None),
             },
+            // The wheel scrolls what is new, anywhere on the window (two lines a notch).
+            WM_MOUSEWHEEL => {
+                let notches = ((wp >> 16) & 0xffff) as u16 as i16 as i32 / 120;
+                w.scroll_by(-2 * notches)
+            }
             // The window can be moved by its header.
             WM_MOVE => {
                 (w.x, w.y) = (mx, my);

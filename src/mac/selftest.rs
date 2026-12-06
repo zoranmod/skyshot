@@ -295,7 +295,7 @@ fn setup(path: &str, s: f32) {
 /// The window that offers a newer version, on the page SKYSHOT_UPDATE_PAGE names (offer,
 /// working, failed), over the made-up desktop.
 fn update(path: &str, s: f32) {
-    use crate::ui::update::{draw, Item, Page, View, H, M, W};
+    use crate::ui::update::{draw_with, height, lay_out, scroll_max, Item, Page, View, M, W};
     let page = std::env::var("SKYSHOT_UPDATE_PAGE").unwrap_or_default();
     let view = View {
         page: match page.as_str() {
@@ -306,12 +306,23 @@ fn update(path: &str, s: f32) {
         hover: (page == "offer" || page.is_empty()).then_some(Item::Primary),
         phase: 0.3,
     };
-    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
-    let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+    // (`SKYSHOT_UPDATE_RELEASES=releases.json`, GitHub's list: what is new since the version
+    // `SKYSHOT_UPDATE_HAVE` (the one before the newest when not set) up to the newest, scrolled
+    // by `SKYSHOT_UPDATE_SCROLL` lines)
+    let json = std::env::var("SKYSHOT_UPDATE_RELEASES").ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let tags: Vec<String> = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v.as_array().map(|a| a.iter().filter_map(|r| r.get("tag_name")?.as_str().map(|t| t.trim_start_matches('v').to_string())).collect())).unwrap_or_default();
+    let newest = tags.first().cloned().unwrap_or_else(|| "1.4.0".into());
+    let have = std::env::var("SKYSHOT_UPDATE_HAVE").unwrap_or_else(|_| tags.get(1).cloned().unwrap_or_else(|| "0.0.0".into()));
+    let news = lay_out(&crate::update::news_since(&json, &have, &newest, crate::update::SYSTEM), s);
+    let scroll = std::env::var("SKYSHOT_UPDATE_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(scroll_max(&news));
+    let h = height(!news.is_empty());
+    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((h + 2.0 * M) * s).round() as i32);
+    let (pw, ph, m) = ((W * s) as i32, (h * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
-    draw(&mut layer, ww, wh, s, &view, bd.as_ref(), "1.4.0");
+    let shown = (!news.is_empty()).then_some((&news[..], scroll));
+    draw_with(&mut layer, ww, wh, s, &view, bd.as_ref(), &newest, shown);
     over(&mut base, &layer);
     save(path, ww, wh, base);
 }

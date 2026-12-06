@@ -37,7 +37,7 @@ want, mark it up, and copy or save.
 
 Free and open source (GPL-3.0). No account, no upload: your pictures and recordings stay on your
 computer. On the network Skyshot asks GitHub, when it starts and once a day, whether there is a
-newer version (nothing about you is sent, and Settings has a switch for it). Only if you put
+newer version, and when there is, what is new in it (nothing about you is sent, and Settings has a switch for it). Only if you put
 your computers in a group under Devices does it also talk to them, directly and sealed, on your
 local network: then the text you copy and the screenshots you copy with Skyshot go to them (each
 has its own switch). Saved files and recordings are never sent.
