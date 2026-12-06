@@ -247,6 +247,8 @@ impl Host {
         // (Cmd held as the left button goes down: the area dragged is copied at once)
         if matches!(ev, Ev::MouseDown(..)) {
             self.ov.cmd = cmd_held();
+            // (Option held: a new area is drawn by hand around what is wanted)
+            self.ov.alt = opt_held();
         }
         match ev {
             Ev::MouseDown(..) | Ev::MiddleDown(..) => self.held = true,
@@ -318,6 +320,12 @@ impl Host {
 fn shift_held() -> bool {
     let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
     flags & (1 << 17) != 0
+}
+
+/// Whether Option is held now.
+fn opt_held() -> bool {
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    flags & (1 << 19) != 0
 }
 
 /// Whether Cmd is held now.
@@ -433,9 +441,14 @@ fn perform(act: Action) {
         Action::Copy => {
             // (the overlay stays, with the selection and its marks, until the copy is done)
             let Some(img) = selected() else { return };
+            let clear = selected_clear();
             let k = scale_now();
             let keep = config::get().toasts.then(|| img.clone());
-            if !copy_out(img, k) {
+            let copied = match clear {
+                Some(c) => copy_clear(&c, k),
+                None => copy_out(img, k),
+            };
+            if !copied {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
@@ -534,8 +547,15 @@ fn perform(act: Action) {
             };
             // (the overlay stays, with the selection and its marks, until the file is written)
             let Some(img) = selected() else { return };
-            // (with this picture's own density, whatever was captured since it was opened)
-            let ok = output::encode_as_at(&img, ext, (scale_now() * 100.0).round() as u32).map(|d| write_beside(&path, &d)).unwrap_or(false);
+            // (with this picture's own density, whatever was captured since it was opened; a
+            // freeform area keeps its see-through pixels in a PNG, and is on white in a PDF)
+            let pct = (scale_now() * 100.0).round() as u32;
+            let ok = match selected_clear() {
+                Some(c) => output::encode_cut_at(&c, ext, true, pct),
+                None => output::encode_as_at(&img, ext, pct),
+            }
+            .map(|d| write_beside(&path, &d))
+            .unwrap_or(false);
             if !ok {
                 // (a numbered name reserved for it stays empty: it goes)
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -695,8 +715,7 @@ fn selected_plain() -> Option<output::Image> {
     OV.with(|o| {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
-        let s = h.ov.sel?;
-        output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &[])
+        flat(&h.ov, false)
     })
 }
 
@@ -707,7 +726,7 @@ fn selected_at() -> Option<(output::Image, f64, f64, f64)> {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
         let s = h.ov.sel?;
-        let img = output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks)?;
+        let img = flat(&h.ov, true)?;
         let k = h.screen.scale;
         Some((img, h.screen.x + s.l as f64 / k, h.screen.y + s.t as f64 / k, k))
     })
@@ -732,7 +751,25 @@ pub fn copy_out(img: output::Image, k: f64) -> bool {
     true
 }
 
-/// What is selected, with its marks, as a picture (the overlay stays as it is).
+/// Puts a freeform area on the pasteboard as a PNG with its see-through pixels; the same PNG
+/// goes into the clipboard history (its thumbnail on white) and to the other computers when
+/// sharing is on. False when the pasteboard did not take it.
+pub fn copy_clear(img: &output::Image, k: f64) -> bool {
+    let Some(png) = output::encode_png_clear_at(img, (k * 100.0).round() as u32) else { return false };
+    if !output::copy_png(&png) {
+        return false;
+    }
+    let flat = output::on_white(img);
+    let share = super::clip::sharing_pictures();
+    std::thread::spawn(move || {
+        crate::history::add_image(&flat, &png, None);
+        if share {
+            crate::sync::send_picture(png);
+        }
+    });
+    true
+}
+
 /// A capture was completed (copied, saved, pinned, its text copied): its area and screen are
 /// what "Repeat last area" takes again. (A selection closed unused changes nothing.)
 fn remember_shot() {
@@ -759,8 +796,24 @@ fn selected() -> Option<output::Image> {
     OV.with(|o| {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
-        let s = h.ov.sel?;
-        output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks)
+        flat(&h.ov, true)
+    })
+}
+
+/// The selection as a picture, with its marks or without them; a freeform area laid on white
+/// (reading its text, pinning and printing it have no use for see-through pixels).
+fn flat(ov: &crate::ui::overlay::Overlay, marks: bool) -> Option<output::Image> {
+    let img = ov.picture(marks)?;
+    Some(if ov.shaped() { output::on_white(&img) } else { img })
+}
+
+/// A freeform area with its see-through pixels and its marks, for copying and saving; None for
+/// a rectangle.
+fn selected_clear() -> Option<output::Image> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        h.ov.shaped().then(|| h.ov.picture(true)).flatten()
     })
 }
 
@@ -1083,6 +1136,55 @@ pub fn test_drag_copy() {
     perform(act);
     let size = super::clip::test_png().and_then(|d| crate::output::decode_png(&d)).map(|i| (i.w, i.h));
     super::log(&format!("drag copy test: on the pasteboard {size:?}; overlay open {}", is_open()));
+}
+
+/// For the tests (`SKYSHOT_LASSO_TEST=copy|png|pdf`): the overlay opened for a freeform
+/// area, a rough circle drawn with the left button through the overlay's own events, then
+/// copied (to the test pasteboard) or saved. `SKYSHOT_LASSO_OUT` gets what was copied, and
+/// `SKYSHOT_LASSO_FLAT` the picture as printing and pinning take it (on white).
+pub fn test_lasso(how: &str) {
+    open_free();
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return None };
+        let h = g.as_mut()?;
+        h.ov.animate = false;
+        let (w, hh) = (h.ov.shot.w as f32, h.ov.shot.h as f32);
+        let (cx, cy, r) = (w / 2.0, hh / 2.0, hh / 5.0);
+        let at = |i: i32| {
+            let a = i as f32 / 40.0 * std::f32::consts::TAU;
+            ((cx + r * a.cos()) as i32, (cy + r * a.sin()) as i32)
+        };
+        let p0 = at(0);
+        h.handle(Ev::MouseMove(p0.0, p0.1));
+        h.handle(Ev::MouseDown(p0.0, p0.1));
+        for i in 1..=40 {
+            let p = at(i);
+            h.handle(Ev::MouseMove(p.0, p.1));
+        }
+        let act = h.handle(Ev::MouseUp(p0.0, p0.1));
+        super::log(&format!("lasso test: free {}, shaped {}, sel {:?}, outline points {}, let go asked for nothing {}", h.ov.free, h.ov.shaped(), h.ov.sel.map(|s| (s.l, s.t, s.r, s.b)), h.ov.outline().map(|o| o.len()).unwrap_or(0), act == Action::None));
+        Some(())
+    });
+    if act.is_none() {
+        super::log("lasso test: no overlay");
+        return;
+    }
+    if let (Some(f), Some(img)) = (super::test_env("SKYSHOT_LASSO_FLAT"), selected()) {
+        let _ = std::fs::write(f, output::encode_png(&img).unwrap_or_default());
+    }
+    match how {
+        "copy" => {
+            perform(Action::Copy);
+            let png = super::clip::test_png();
+            super::log(&format!("lasso test: copied {} bytes; overlay open {}", png.as_ref().map(|p| p.len()).unwrap_or(0), is_open()));
+            if let (Some(f), Some(png)) = (super::test_env("SKYSHOT_LASSO_OUT"), png) {
+                let _ = std::fs::write(f, png);
+            }
+        }
+        "pdf" => perform(Action::SavePdf),
+        _ => perform(Action::Save),
+    }
+    super::log(&format!("lasso test: done; overlay open {}", is_open()));
 }
 
 /// For the tests (`SKYSHOT_TOOLS_TEST=folder`): the middle of the screen selected, then every

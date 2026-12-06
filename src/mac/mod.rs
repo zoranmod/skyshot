@@ -1177,6 +1177,12 @@ fn tests(args: &[String]) {
             });
             later(4.0, overlay::test_close);
         }
+        // `SKYSHOT_LASSO_TEST=copy|png|pdf`: a freeform area drawn and copied or saved (see
+        // overlay::test_lasso).
+        if let Some(how) = test_env("SKYSHOT_LASSO_TEST") {
+            later(1.0, move || overlay::test_lasso(&how));
+            later(4.0, overlay::test_close);
+        }
         // `SKYSHOT_DRAG_COPY_TEST=1`: an area dragged with the middle button is copied at once
         // (see overlay::test_drag_copy).
         if test_env("SKYSHOT_DRAG_COPY_TEST").is_some() {
