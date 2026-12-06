@@ -50,6 +50,14 @@ pub fn grab_screen() -> Option<(Shot, Screen)> {
     Some((Shot { x: 0, y: 0, w, h, px }, Screen { scale: w as f64 / screen.w, ..screen }))
 }
 
+/// Opens the overlay for a freeform area: every new area is drawn by hand around what is
+/// wanted.
+pub fn open_free() {
+    crate::ui::overlay::FREE_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(false);
+    crate::ui::overlay::FREE_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Opens the overlay to copy text: an area is chosen and the text in it is copied.
 pub fn open_text() {
     crate::ui::overlay::TEXT_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);

@@ -16,12 +16,13 @@ pub const TOG_H: f32 = 40.0;
 pub const FOOT_H: f32 = 52.0;
 pub const GAP: f32 = 10.0;
 
-pub const ACTS: [(&str, &str, Icon, u32); 5] = [
+pub const ACTS: [(&str, &str, Icon, u32); 6] = [
     ("Capture area", "Select, mark up, copy or save", Icon::Area, 0x7dacff),
     ("Full screen", "Saved straight to your folder", Icon::Monitor, 0xb6a3ff),
     ("Record video", "Select an area to record", Icon::Video, 0xf6809e),
     ("Clipboard history", "Text and pictures you copied", Icon::Copy, 0x7fd9a4),
     ("Copy text", "From an area you select", Icon::Ocr, 0xf2c078),
+    ("Freeform area", "Draw around what you want", Icon::Lasso, 0xd99cf5),
 ];
 
 /// The actions that have a shortcut and no row in the panel (it stays short): Settings >

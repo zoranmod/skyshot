@@ -304,7 +304,7 @@ pub fn capture_keys() -> Vec<(&'static str, &'static str)> {
     if crate::ui::private::FINDS {
         v.push(("Hide private", "Ctrl+H"));
     }
-    v.extend([("Copy text", "Ctrl+T"), ("Pin", "Ctrl+F"), ("Whole page", "Ctrl+L"), ("Record video", "Ctrl+R"), ("Record GIF", "Ctrl+G"), ("Full screen", "Ctrl+A"), ("Undo", "Ctrl+Z"), ("Copy at once", "Ctrl+drag")]);
+    v.extend([("Copy text", "Ctrl+T"), ("Pin", "Ctrl+F"), ("Whole page", "Ctrl+L"), ("Record video", "Ctrl+R"), ("Record GIF", "Ctrl+G"), ("Full screen", "Ctrl+A"), ("Undo", "Ctrl+Z"), ("Copy at once", "Ctrl+drag"), ("Freeform area", "Alt+drag")]);
     v
 }
 
@@ -395,6 +395,8 @@ pub enum Drag {
     New { ax: i32, ay: i32 },
     Move { mx: i32, my: i32, orig: R },
     Resize { mask: u8, orig: R },
+    /// A freeform area is being drawn around what is wanted (`Overlay::lasso`).
+    Lasso,
     Arrow,
     Blur { ax: i32, ay: i32 },
     /// The size slider is being dragged.
@@ -443,6 +445,13 @@ pub enum Action {
 /// system sets this, opens its overlay as for a capture, and clears it again.
 pub static TEXT_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The next overlay is opened for a freeform area ("Freeform area" in the panel, or its
+/// shortcut): every new area is drawn around what is wanted, as with Alt (Option) held.
+pub static FREE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Points of a freeform outline closer than this (in pixels) to the one before are left out.
+const LASSO_STEP: f32 = 1.5;
+
 /// How near to the spot the overlay was opened from a click counts as the same spot, in units.
 const SAME_SPOT: f32 = 8.0;
 
@@ -473,6 +482,17 @@ pub struct Overlay {
     /// Opened to record: the Record button is the main one and Enter starts recording.
     pub video: bool,
     pub sel: Option<R>,
+    /// A freeform area: its outline, each point as a part (0 to 1) of the selection's width
+    /// and height. `sel` is the rectangle around it, so moving, resizing and nudging the
+    /// selection take the outline along. None: the selection is the whole rectangle.
+    pub shape: Option<Vec<(f32, f32)>>,
+    /// Opened for a freeform area (`FREE_NEXT`): every new area is drawn by hand.
+    pub free: bool,
+    /// Alt is held (Option on a Mac): a new area is drawn by hand. Each system's window sets
+    /// this before it passes a press of the left button on.
+    pub alt: bool,
+    /// The outline being drawn by hand, in the overlay's pixels.
+    pub lasso: Vec<(f32, f32)>,
     pub drag: Drag,
     pub marks: Vec<Mark>,
     pub cur: Option<Arrow>,
@@ -525,6 +545,8 @@ pub struct Overlay {
     /// and whether the middle button began it. Until that button is let go, the other one
     /// is not heard.
     quick: Option<(Option<R>, bool)>,
+    /// The freeform outline of the selection a quick area replaced, put back with it.
+    quick_shape: Option<Vec<(f32, f32)>>,
     /// What the text being typed becomes: 0 plain text, 1 a callout (the point is its tail's
     /// tip), 2 text on a plate.
     pub text_kind: u8,
@@ -646,6 +668,10 @@ impl Overlay {
             picked: String::new(),
             video,
             sel,
+            shape: None,
+            free: !video && FREE_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
+            alt: false,
+            lasso: Vec::new(),
             drag: Drag::None,
             marks: Vec::new(),
             cur: None,
@@ -699,7 +725,57 @@ impl Overlay {
             inval: None,
             cmd: false,
             quick: None,
+            quick_shape: None,
         }
+    }
+
+    /// A freeform area is drawn by the next drag that makes a new area: Alt (Option) is held,
+    /// or the overlay was opened for one. Not when recording or copying text: those take a
+    /// rectangle.
+    fn lasso_on(&self) -> bool {
+        (self.alt || self.free) && !self.video && !self.text
+    }
+
+    /// The freeform outline in the overlay's pixels, as it lies in the selection now; None for
+    /// a plain rectangle.
+    pub fn outline(&self) -> Option<Vec<(f32, f32)>> {
+        let s = self.sel?;
+        let pts = self.shape.as_ref()?;
+        let (w, h) = (s.w() as f32, s.h() as f32);
+        Some(pts.iter().map(|&(u, v)| (s.l as f32 + u * w, s.t as f32 + v * h)).collect())
+    }
+
+    /// The selection as a picture, with its marks or without them. For a freeform area the
+    /// pixels outside the outline are see-through (white, alpha 0) and its edge is smooth:
+    /// `output::on_white` gives the same on white, for what has no see-through pixels.
+    pub fn picture(&self, marks: bool) -> Option<crate::output::Image> {
+        let s = self.sel?;
+        let mut img = crate::output::crop(&self.shot, s.l, s.t, s.r, s.b, if marks { &self.marks } else { &[] })?;
+        if let Some(pts) = self.outline() {
+            let (ox, oy) = (s.l.clamp(0, self.shot.w) as f32, s.t.clamp(0, self.shot.h) as f32);
+            let local: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x - ox, y - oy)).collect();
+            crate::output::cut_out(&mut img, &local);
+        }
+        Some(img)
+    }
+
+    /// Whether the selection is a freeform area (its picture has see-through pixels).
+    pub fn shaped(&self) -> bool {
+        self.sel.is_some() && self.shape.is_some()
+    }
+
+    /// The outline drawn by hand so far, as the selection: the rectangle around it, and the
+    /// points as parts of that rectangle.
+    fn lasso_to_sel(&mut self) {
+        let Some(&(x0, y0)) = self.lasso.first() else { return };
+        let (mut l, mut t, mut r, mut b) = (x0, y0, x0, y0);
+        for &(x, y) in &self.lasso {
+            (l, t, r, b) = (l.min(x), t.min(y), r.max(x), b.max(y));
+        }
+        let s = R { l: l.floor() as i32, t: t.floor() as i32, r: r.ceil() as i32, b: b.ceil() as i32 };
+        let (w, h) = (s.w().max(1) as f32, s.h().max(1) as f32);
+        self.shape = Some(self.lasso.iter().map(|&(x, y)| ((x - s.l as f32) / w, (y - s.t as f32) / h)).collect());
+        self.sel = Some(s);
     }
 
     /// Begins an area that is copied as soon as the button is let go. Only on a capture with
@@ -714,6 +790,7 @@ impl Overlay {
         // (what undo goes back to stays until an area is taken: a press that drags nothing
         // changes nothing)
         self.quick = Some((self.sel, middle));
+        self.quick_shape = self.shape.take();
         self.warned = None;
         self.selected = None;
         self.sel = Some(R { l: x, t: y, r: x, b: y });
@@ -752,6 +829,7 @@ impl Overlay {
             // (a click on a capture with a selection, or a drag along one line: as it was)
             _ => {
                 self.sel = before;
+                self.shape = self.quick_shape.take();
                 Action::None
             }
         };
@@ -766,6 +844,7 @@ impl Overlay {
         if let Some((before, _)) = self.quick.take() {
             self.drag = Drag::None;
             self.sel = before;
+            self.shape = self.quick_shape.take();
         } else if !matches!(self.drag, Drag::None) {
             self.up();
         }
@@ -1070,6 +1149,7 @@ impl Overlay {
             // Copy, Save and the rest apply to it.
             if let Some(win) = self.hover_win() {
                 self.sel = Some(win);
+                self.shape = None;
             }
             self.open_menu(x, y);
         }
@@ -1248,7 +1328,7 @@ impl Overlay {
     /// Whether the guide lines show: dashed lines across the whole screen through the pointer,
     /// while an area is being chosen (before there is a selection, and while one is dragged).
     pub fn guides(&self) -> bool {
-        self.menu.is_none() && !self.palette && (self.sel.is_none() || matches!(self.drag, Drag::New { .. })) && crate::config::get().guides
+        self.menu.is_none() && !self.palette && (self.sel.is_none() || matches!(self.drag, Drag::New { .. } | Drag::Lasso)) && crate::config::get().guides
     }
 
     pub fn bounds(&self) -> R {
@@ -1851,9 +1931,11 @@ impl Overlay {
             Mi::Full => {
                 let (x, y) = self.mouse;
                 self.sel = Some(self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 }));
+                self.shape = None;
             }
             Mi::Clear => {
                 self.sel = None;
+                self.shape = None;
                 self.marks.clear();
                 self.history.clear();
                 self.selected = None;
@@ -1874,7 +1956,7 @@ impl Overlay {
         match self.drag {
             Drag::Move { .. } => return Cursor::Move,
             Drag::Resize { mask, .. } => return Self::size_cursor(mask),
-            Drag::New { .. } | Drag::Arrow | Drag::Blur { .. } | Drag::Pen | Drag::Handle { .. } => return Cursor::Cross,
+            Drag::New { .. } | Drag::Lasso | Drag::Arrow | Drag::Blur { .. } | Drag::Pen | Drag::Handle { .. } => return Cursor::Cross,
             Drag::Mark { .. } | Drag::Bar { .. } => return Cursor::Move,
             Drag::Slider => return Cursor::Hand,
             Drag::None => {}
@@ -2065,8 +2147,15 @@ impl Overlay {
         // (a new selection: what was done in the one before is not undone into this one)
         self.history.clear();
         self.dying = None;
+        self.shape = None;
         self.sel = Some(R { l: x, t: y, r: x, b: y });
-        self.drag = Drag::New { ax: x, ay: y };
+        if self.lasso_on() {
+            // (drawn by hand around what is wanted)
+            self.lasso = vec![(x as f32, y as f32)];
+            self.drag = Drag::Lasso;
+        } else {
+            self.drag = Drag::New { ax: x, ay: y };
+        }
         Action::None
     }
 
@@ -2078,6 +2167,13 @@ impl Overlay {
             Drag::None => {}
             Drag::New { ax, ay } => {
                 self.sel = Some(R { l: ax, t: ay, r: cx, b: cy }.norm());
+            }
+            Drag::Lasso => {
+                let q = (cx as f32, cy as f32);
+                if self.lasso.last().map(|l| (l.0 - q.0).hypot(l.1 - q.1) >= LASSO_STEP).unwrap_or(true) {
+                    self.lasso.push(q);
+                    self.lasso_to_sel();
+                }
             }
             Drag::Move { mx, my, orig } => {
                 let dx = (x - mx).clamp(bd.l - orig.l, bd.r - orig.r);
@@ -2243,11 +2339,30 @@ impl Overlay {
                         } else {
                             // A plain click: take the window under the mouse, if there is one.
                             self.sel = self.win_at(self.mouse.0, self.mouse.1);
+                            self.shape = None;
                             self.marks.clear();
                             self.history.clear();
                             self.selected = None;
                         }
                     }
+                }
+            }
+            Drag::Lasso => {
+                let mut pts = std::mem::take(&mut self.lasso);
+                let small = self.sel.map(|s| s.w() < 3 || s.h() < 3).unwrap_or(true);
+                if small || pts.len() < 3 {
+                    // A plain click (or a scribble too small to hold anything): take the window
+                    // under the mouse, as a click does without Alt.
+                    self.sel = self.win_at(self.mouse.0, self.mouse.1);
+                    self.shape = None;
+                    self.marks.clear();
+                    self.history.clear();
+                    self.selected = None;
+                } else {
+                    smooth(&mut pts);
+                    self.lasso = pts;
+                    self.lasso_to_sel();
+                    self.lasso.clear();
                 }
             }
             Drag::Blur { ax, ay } => {
@@ -2567,7 +2682,7 @@ impl Overlay {
         if self.text && self.words.is_none() {
             return None;
         }
-        if matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
+        if matches!(self.drag, Drag::New { .. } | Drag::Lasso | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
         }
         let bs = self.px(32.0);
@@ -2925,6 +3040,33 @@ impl Overlay {
         }
     }
 
+    /// Dims, in the part of `area` inside the selection `s`, what lies outside the freeform
+    /// outline `pts` (smoothly along its edge): as the picture that is copied, which has
+    /// nothing there.
+    fn dim_outside_shape(&self, frame: &mut [u8], area: R, s: R, pts: &[(f32, f32)]) {
+        let (w, h) = (self.shot.w, self.shot.h);
+        let (l, r) = (area.l.max(s.l).clamp(0, w), area.r.min(s.r).clamp(0, w));
+        let (t, b) = (area.t.max(s.t).clamp(0, h), area.b.min(s.b).clamp(0, h));
+        if r <= l || b <= t {
+            return;
+        }
+        let (mw, mh) = (s.w().max(1) as u32, s.h().max(1) as u32);
+        let Some(cover) = outline_cover(pts, -(s.l as f32), -(s.t as f32), mw, mh) else { return };
+        for y in t..b {
+            for x in l..r {
+                let c = cover[((y - s.t) as u32 * mw + (x - s.l) as u32) as usize] as u32;
+                if c == 255 {
+                    continue;
+                }
+                let i = ((y * w + x) * 4) as usize;
+                for k in 0..4 {
+                    let dim = (self.shot.px[i + k] as u32 * 140) >> 8;
+                    frame[i + k] = ((frame[i + k] as u32 * c + dim * (255 - c) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
     /// One button of the toolbar or of its row, `g` of its size (while the toolbar turns its
     /// items shrink away and pop back in).
     #[allow(clippy::too_many_arguments)]
@@ -3109,6 +3251,10 @@ impl Overlay {
                     self.dim_outside(pm.data_mut(), area, s);
                 }
             }
+            // A freeform area: what lies outside its outline is dimmed, as outside the frame.
+            if let (Some(s), Some(pts)) = (self.sel, self.outline()) {
+                self.dim_outside_shape(pm.data_mut(), clip, s, &pts);
+            }
             // The words read: a thin line under each (this can be picked); the picked ones on a
             // coloured ground. Two different signs, so that one is not taken for the other.
             if let Some((words, (ox, oy))) = &self.words {
@@ -3164,7 +3310,7 @@ impl Overlay {
                 stroke_rrect(&mut pm, wr.l as f32, wr.t as f32, wr.w() as f32, wr.h() as f32, 0.01, (2.0 * sc).round(), ACCENT, 235);
                 // The lit window is only an offer: say what takes it, so a window that fills the
                 // screen is not mistaken for a selection that is already made.
-                let hint = "Click to select this window, or drag to select an area";
+                let hint = if self.free && !self.text { "Click to select this window, or draw around what you want" } else { "Click to select this window, or drag to select an area" };
                 let (pw, _) = self.pill_size(hint);
                 if wr.w() > pw + self.px(24.0) && wr.h() > self.px(80.0) {
                     let (tx, ty) = self.pill(&mut pm, hint, (wr.l + wr.r) / 2 - pw / 2, wr.t + self.px(16.0));
@@ -3228,11 +3374,18 @@ impl Overlay {
                 let (l, t, sw, sh) = (s.l as f32, s.t as f32, s.w() as f32, s.h() as f32);
                 let edge = if self.video { VIDEO } else { ACCENT };
                 let bwid = sc.round().max(1.0);
-                fill_rect(&mut pm, l - bwid, t - bwid, sw + 2.0 * bwid, bwid, edge, 255);
-                fill_rect(&mut pm, l - bwid, t + sh, sw + 2.0 * bwid, bwid, edge, 255);
-                fill_rect(&mut pm, l - bwid, t, bwid, sh, edge, 255);
-                fill_rect(&mut pm, l + sw, t, bwid, sh, edge, 255);
-                if !matches!(self.drag, Drag::New { .. }) && s.w() > 20 && s.h() > 20 {
+                if let Some(pts) = self.outline() {
+                    // A freeform area: its outline, and a faint frame around it that its
+                    // handles sit on.
+                    stroke_rrect(&mut pm, l - 1.0, t - 1.0, sw + 2.0, sh + 2.0, 0.01, 1.0, 0xffffff, 70);
+                    stroke_outline(&mut pm, &pts, (1.5 * sc).max(1.0), edge);
+                } else {
+                    fill_rect(&mut pm, l - bwid, t - bwid, sw + 2.0 * bwid, bwid, edge, 255);
+                    fill_rect(&mut pm, l - bwid, t + sh, sw + 2.0 * bwid, bwid, edge, 255);
+                    fill_rect(&mut pm, l - bwid, t, bwid, sh, edge, 255);
+                    fill_rect(&mut pm, l + sw, t, bwid, sh, edge, 255);
+                }
+                if !matches!(self.drag, Drag::New { .. } | Drag::Lasso) && s.w() > 20 && s.h() > 20 {
                     let hr = 4.0 * sc;
                     for (hx, hy) in [
                         (l, t),

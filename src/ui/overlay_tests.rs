@@ -3078,3 +3078,141 @@ fn the_same_button_shows_hidden_private_details_again() {
     o.key_down(Key::Letter(b'Z'), true, false);
     assert!(!o.private_hidden() && o.marks.is_empty());
 }
+
+/// An oval drawn by hand around (700, 400), 200 wide each way and 150 high, with Alt held.
+fn lasso(o: &mut Overlay) {
+    let pts: Vec<(i32, i32)> = (0..=72).map(|i| {
+        let a = i as f32 / 72.0 * std::f32::consts::TAU;
+        (700 + (200.0 * a.cos()).round() as i32, 400 + (150.0 * a.sin()).round() as i32)
+    }).collect();
+    o.alt = true;
+    o.mouse_move(pts[0].0, pts[0].1);
+    o.lbutton_down(pts[0].0, pts[0].1);
+    o.alt = false;
+    for p in &pts[1..] {
+        o.mouse_move(p.0, p.1);
+    }
+    let last = pts[pts.len() - 1];
+    o.lbutton_up(last.0, last.1);
+}
+
+fn near(a: R, b: R, by: i32) -> bool {
+    (a.l - b.l).abs() <= by && (a.t - b.t).abs() <= by && (a.r - b.r).abs() <= by && (a.b - b.b).abs() <= by
+}
+
+#[test]
+fn an_area_drawn_by_hand_with_alt_is_taken_with_nothing_outside_its_outline() {
+    let mut o = overlay_at(1.0);
+    lasso(&mut o);
+    assert!(o.shaped(), "no freeform area");
+    let s = o.sel.unwrap();
+    assert!(near(s, R { l: 500, t: 250, r: 900, b: 550 }, 4), "{:?}", (s.l, s.t, s.r, s.b));
+    // (the toolbar comes, as for any selection)
+    assert!(o.layout().is_some());
+    let img = o.picture(true).unwrap();
+    assert_eq!((img.w as i32, img.h as i32), (s.w(), s.h()));
+    let at = |x: i32, y: i32| {
+        let i = (((y - s.t) * s.w() + (x - s.l)) * 4) as usize;
+        [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+    };
+    // The middle is the screen as it was; a corner of the rectangle around is see-through
+    // white; and along the outline the edge is smooth.
+    let sh = shot();
+    let i = ((400 * SW + 700) * 4) as usize;
+    assert_eq!(at(700, 400), [sh.px[i], sh.px[i + 1], sh.px[i + 2], 255]);
+    assert_eq!(at(s.l, s.t), [255, 255, 255, 0]);
+    assert_eq!(at(s.r - 1, s.b - 1), [255, 255, 255, 0]);
+    assert!(img.px.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255), "a hard edge");
+    // Laid on white, nothing is see-through and the corner is white.
+    let flat = output::on_white(&img);
+    assert!(flat.px.chunks_exact(4).all(|p| p[3] == 255));
+    assert_eq!(&flat.px[..4], &[255, 255, 255, 255]);
+    // On screen, outside the outline is dimmed as outside the frame, and the middle is not.
+    let f = frame(&o);
+    let px = |x: i32, y: i32| f[((y * SW + x) * 4) as usize];
+    let dim = |x: i32, y: i32| ((sh.px[((y * SW + x) * 4) as usize] as u16 * 140) >> 8) as u8;
+    // (away from the corner's handle)
+    assert_eq!(px(s.l + 15, s.t + 15), dim(s.l + 15, s.t + 15));
+    assert_eq!(px(700, 400), sh.px[i]);
+}
+
+#[test]
+fn an_area_drawn_by_hand_moves_and_resizes_with_its_outline() {
+    let mut o = overlay_at(1.0);
+    lasso(&mut o);
+    let s = o.sel.unwrap();
+    let shape = o.shape.clone().unwrap();
+    let before = o.outline().unwrap();
+    // Moved by its label: the same outline, 100 to the right and 50 down.
+    let (lr, _) = o.label_rect(s);
+    let g = ((lr.l + lr.r) / 2, (lr.t + lr.b) / 2);
+    drag(&mut o, g, (g.0 + 100, g.1 + 50));
+    let m = o.sel.unwrap();
+    assert_eq!((m.l - s.l, m.t - s.t, m.w(), m.h()), (100, 50, s.w(), s.h()));
+    assert_eq!(o.shape.as_ref().unwrap(), &shape);
+    for (a, b) in before.iter().zip(o.outline().unwrap()) {
+        assert!((b.0 - a.0 - 100.0).abs() < 0.01 && (b.1 - a.1 - 50.0).abs() < 0.01);
+    }
+    // Made wider by its right edge: the outline is stretched with it, and still the one shape.
+    let y = (m.t + m.b) / 2;
+    drag(&mut o, (m.r, y), (m.r + 200, y));
+    let r = o.sel.unwrap();
+    assert_eq!((r.l, r.w(), r.h()), (m.l, m.w() + 200, m.h()));
+    assert_eq!(o.shape.as_ref().unwrap(), &shape);
+    let xs: Vec<f32> = o.outline().unwrap().iter().map(|p| p.0).collect();
+    let (lo, hi) = xs.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+    assert!(hi - lo > (m.w() + 190) as f32, "{lo} {hi}");
+    // Nudged with the arrow keys: it goes along too.
+    o.key_down(Key::Left, false, false);
+    assert_eq!(o.sel.unwrap().l, r.l - 1);
+    assert!(o.shaped());
+}
+
+#[test]
+fn a_new_rectangle_or_a_window_clicked_with_alt_is_no_freeform_area() {
+    // A rectangle dragged after it, away from it: a plain rectangle again.
+    let mut o = overlay_at(1.0);
+    lasso(&mut o);
+    drag(&mut o, (1300, 100), (1500, 300));
+    assert_eq!(o.sel, Some(R { l: 1300, t: 100, r: 1500, b: 300 }));
+    assert!(!o.shaped());
+    // A click with Alt held (nothing drawn) takes the window under it, as a rectangle.
+    let win = R { l: 300, t: 200, r: 900, b: 700 };
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+    o.alt = true;
+    click(&mut o, 400, 300);
+    assert_eq!(o.sel, Some(win));
+    assert!(!o.shaped());
+    // Opened for a freeform area, a plain drag draws one; recording and copying text take a
+    // rectangle even with Alt held.
+    let mut f = overlay_at(1.0);
+    f.free = true;
+    lasso(&mut f);
+    assert!(f.shaped());
+    let mut v = Overlay::new(shot(), 1.0, true, None, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+    lasso(&mut v);
+    assert!(!v.shaped());
+    let mut t = overlay_at(1.0);
+    t.text = true;
+    lasso(&mut t);
+    assert!(!t.shaped());
+}
+
+#[test]
+fn a_freeform_area_is_saved_with_its_see_through_pixels_and_on_white_as_a_pdf() {
+    let mut o = overlay_at(1.0);
+    lasso(&mut o);
+    let img = o.picture(true).unwrap();
+    let png = output::encode_cut(&img, "png", true).unwrap();
+    let reader = png::Decoder::new(std::io::Cursor::new(&png)).read_info().unwrap();
+    assert_eq!(reader.info().color_type, png::ColorType::Rgba);
+    // (read back as a picture, the see-through part is white)
+    let back = output::decode_png(&png).unwrap();
+    assert_eq!(&back.px[..4], &[255, 255, 255, 255]);
+    // A rectangle is still saved as before, without an alpha channel.
+    let plain = output::encode_cut(&img, "png", false).unwrap();
+    let reader = png::Decoder::new(std::io::Cursor::new(&plain)).read_info().unwrap();
+    assert_eq!(reader.info().color_type, png::ColorType::Rgb);
+    let pdf = output::encode_cut(&img, "pdf", true).unwrap();
+    assert!(pdf.starts_with(b"%PDF"));
+}

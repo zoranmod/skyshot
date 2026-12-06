@@ -113,6 +113,39 @@ pub fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.finish()
 }
 
+/// A freeform outline as a closed path, moved by (dx, dy); None with fewer than three points.
+pub fn outline_path(pts: &[(f32, f32)], dx: f32, dy: f32) -> Option<Path> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(pts[0].0 + dx, pts[0].1 + dy);
+    for &(x, y) in &pts[1..] {
+        pb.line_to(x + dx, y + dy);
+    }
+    pb.close();
+    pb.finish()
+}
+
+/// How much of each pixel of a w x h picture lies inside the outline (moved by (dx, dy)), 0
+/// to 255, with a smooth edge; where the outline crosses itself, all it goes around is inside.
+pub fn outline_cover(pts: &[(f32, f32)], dx: f32, dy: f32, w: u32, h: u32) -> Option<Vec<u8>> {
+    let path = outline_path(pts, dx, dy)?;
+    let mut mask = Mask::new(w, h)?;
+    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+    Some(mask.data().to_vec())
+}
+
+/// A freeform outline drawn as a line, with a dark edge under it so it shows on any picture.
+pub fn stroke_outline(pm: &mut PixmapMut, pts: &[(f32, f32)], width: f32, rgb: u32) {
+    if let Some(p) = outline_path(pts, 0.0, 0.0) {
+        let under = Stroke { width: width + 2.0, line_join: LineJoin::Round, ..Default::default() };
+        pm.stroke_path(&p, &paint(0x000000, 110), &under, Transform::identity(), None);
+        let st = Stroke { width, line_join: LineJoin::Round, ..Default::default() };
+        pm.stroke_path(&p, &paint(rgb, 255), &st, Transform::identity(), None);
+    }
+}
+
 pub fn fill_rrect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: u32, a: u8) {
     if let Some(p) = rrect(x, y, w, h, r) {
         pm.fill_path(&p, &paint(rgb, a), FillRule::Winding, Transform::identity(), None);
@@ -1113,6 +1146,8 @@ pub enum Icon {
     Label,
     /// Lines of text inside the corners of a frame: reads the text in the selection.
     Ocr,
+    /// A loop drawn by hand, with its rope's end: a freeform area.
+    Lasso,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1203,6 +1238,16 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
                 pb.quad_to(c.0, c.1, d.0, d.1);
                 pb.line_to(e.0, e.1);
             }
+        }
+        Icon::Lasso => {
+            // An uneven loop, open where its end hangs down from it.
+            pb.move_to(7.0, 13.6);
+            pb.cubic_to(3.6, 12.8, 2.2, 10.6, 3.0, 8.0);
+            pb.cubic_to(3.9, 4.9, 7.6, 3.0, 11.6, 3.3);
+            pb.cubic_to(15.6, 3.6, 17.8, 5.8, 17.4, 8.6);
+            pb.cubic_to(17.0, 11.6, 13.6, 13.6, 9.6, 13.8);
+            pb.move_to(8.2, 12.2);
+            pb.cubic_to(6.2, 13.8, 6.4, 15.6, 8.0, 17.0);
         }
         Icon::Monitor => {
             if let Some(p) = rrect(2.5, 3.5, 15.0, 10.5, 2.0) {

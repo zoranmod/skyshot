@@ -241,6 +241,7 @@ pub fn click(item: Item) {
                     0 => overlay::open(false),
                     1 => crate::full_save(),
                     4 => overlay::open_text(),
+                    5 => overlay::open_free(),
                     _ => overlay::open(true),
                 }
             }

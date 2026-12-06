@@ -15,7 +15,7 @@ use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
 pub const W: f32 = 640.0;
 /// The tallest the window is (its own window is this tall; a shorter tab leaves the rest
 /// see-through, and the panel glides to each tab's own height: `tab_height`).
-pub const H: f32 = 548.0;
+pub const H: f32 = 588.0;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 /// The part at the top by which the window is moved (the × excepted).

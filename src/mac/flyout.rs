@@ -198,6 +198,7 @@ pub fn click(item: Item) {
                 0 => super::overlay::open(false),
                 1 => crate::full_save(),
                 4 => super::overlay::open_text(),
+                5 => super::overlay::open_free(),
                 _ => super::overlay::open(true),
             });
         }

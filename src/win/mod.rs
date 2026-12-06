@@ -384,8 +384,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp as i32 {
                 4 => open_history(),
                 5 => overlay::open_text(),
-                6 => quick::repeat(),
-                7 => quick::window(),
+                6 => overlay::open_free(),
+                7 => quick::repeat(),
+                8 => quick::window(),
                 HK_REGION => overlay::open(false),
                 HK_VIDEO => overlay::open(true),
                 HK_FULL

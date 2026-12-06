@@ -573,11 +573,12 @@ fn hotkey(id: u32) {
     match id {
         4 => history::toggle(),
         5 => overlay::open_text(),
+        6 => overlay::open_free(),
         1 => overlay::open(false),
         3 => overlay::open(true),
         2 if !overlay::is_open() => full_save(),
-        6 if !overlay::is_open() => quick::repeat_area(),
-        7 if !overlay::is_open() => quick::active_window(),
+        7 if !overlay::is_open() => quick::repeat_area(),
+        8 if !overlay::is_open() => quick::active_window(),
         _ => {}
     }
 }

@@ -72,6 +72,8 @@ pub struct Config {
     pub history_hotkey: Hotkey,
     /// The shortcut of "Copy text" (the text in an area of the screen, to the clipboard).
     pub text_hotkey: Hotkey,
+    /// The shortcut of "Freeform area" (an area drawn by hand around what is wanted).
+    pub free_hotkey: Hotkey,
     /// "Repeat last area": the area chosen last time is taken again at once, and copied.
     pub repeat_hotkey: Hotkey,
     /// "Active window": the window in front is taken at once, and copied.
@@ -153,6 +155,13 @@ pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 2 | 4, vk: 0x2C };
 #[cfg(target_os = "macos")]
 pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 17 };
 
+/// "Freeform area": Win+Alt+F on Windows (the Print Screen keys are all taken, and Win+Alt
+/// is the history's too), Option+Shift+F on a Mac.
+#[cfg(windows)]
+pub const DEFAULT_FREE_HOTKEY: Hotkey = Hotkey { mods: 1 | 8, vk: 0x46 };
+#[cfg(target_os = "macos")]
+pub const DEFAULT_FREE_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 3 };
+
 /// "Repeat last area": Alt+Shift+Print Screen on Windows, Option+Shift+R on a Mac.
 #[cfg(windows)]
 pub const DEFAULT_REPEAT_HOTKEY: Hotkey = Hotkey { mods: 1 | 4, vk: 0x2C };
@@ -167,19 +176,19 @@ pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 1, vk: 0x2C };
 pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 13 };
 
 /// How many shortcuts there are.
-pub const HOTKEYS: usize = 7;
+pub const HOTKEYS: usize = 8;
 
 /// All the shortcuts: first those of the panel's actions, in their order (capture area, full
-/// screen, record video, clipboard history, copy text), then repeat last area and active
-/// window.
+/// screen, record video, clipboard history, copy text, freeform area), then repeat last area
+/// and active window.
 pub fn hotkeys() -> [Hotkey; HOTKEYS] {
     let c = get();
-    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey, c.text_hotkey, c.repeat_hotkey, c.window_hotkey]
+    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey, c.text_hotkey, c.free_hotkey, c.repeat_hotkey, c.window_hotkey]
 }
 
 /// The shortcuts a fresh Skyshot has, in the order of `hotkeys`.
 pub fn default_hotkeys() -> [Hotkey; HOTKEYS] {
-    [DEFAULT_HOTKEYS[0], DEFAULT_HOTKEYS[1], DEFAULT_HOTKEYS[2], DEFAULT_HISTORY_HOTKEY, DEFAULT_TEXT_HOTKEY, DEFAULT_REPEAT_HOTKEY, DEFAULT_WINDOW_HOTKEY]
+    [DEFAULT_HOTKEYS[0], DEFAULT_HOTKEYS[1], DEFAULT_HOTKEYS[2], DEFAULT_HISTORY_HOTKEY, DEFAULT_TEXT_HOTKEY, DEFAULT_FREE_HOTKEY, DEFAULT_REPEAT_HOTKEY, DEFAULT_WINDOW_HOTKEY]
 }
 
 /// Sets every shortcut to the one a fresh Skyshot has ("Reset to defaults").
@@ -195,7 +204,8 @@ pub fn set_hotkey(i: usize, h: Hotkey) {
         0..=2 => c.hotkeys[i] = h,
         3 => c.history_hotkey = h,
         4 => c.text_hotkey = h,
-        5 => c.repeat_hotkey = h,
+        5 => c.free_hotkey = h,
+        6 => c.repeat_hotkey = h,
         _ => c.window_hotkey = h,
     });
 }
@@ -228,6 +238,7 @@ impl Default for Config {
             hotkeys: DEFAULT_HOTKEYS,
             history_hotkey: DEFAULT_HISTORY_HOTKEY,
             text_hotkey: DEFAULT_TEXT_HOTKEY,
+            free_hotkey: DEFAULT_FREE_HOTKEY,
             repeat_hotkey: DEFAULT_REPEAT_HOTKEY,
             window_hotkey: DEFAULT_WINDOW_HOTKEY,
             theme: 0,
@@ -466,5 +477,6 @@ mod hotkey_tests {
         assert!(!c.toasts);
         assert!(c.repeat_hotkey == DEFAULT_REPEAT_HOTKEY);
         assert!(c.window_hotkey == DEFAULT_WINDOW_HOTKEY);
+        assert!(c.free_hotkey == DEFAULT_FREE_HOTKEY);
     }
 }

@@ -65,6 +65,80 @@ pub fn crop(shot: &Shot, l: i32, t: i32, r: i32, b: i32, arrows: &[Mark]) -> Opt
     Some(Image { w: w as u32, h: h as u32, px })
 }
 
+/// Makes everything outside the freeform outline `pts` (in the picture's own pixels)
+/// see-through: alpha 0 and white there, so that whatever ignores the alpha shows white; along
+/// the edge the alpha is how much of the pixel is inside, for a smooth edge. Every other pixel
+/// is made fully opaque.
+pub fn cut_out(img: &mut Image, pts: &[(f32, f32)]) {
+    let Some(cover) = crate::draw::outline_cover(pts, 0.0, 0.0, img.w, img.h) else { return };
+    for (p, &c) in img.px.chunks_exact_mut(4).zip(&cover) {
+        if c == 0 {
+            p.copy_from_slice(&[255, 255, 255, 0]);
+        } else {
+            p[3] = c;
+        }
+    }
+}
+
+/// The picture laid on white: what has no see-through pixels (a bitmap on the clipboard, a
+/// PDF, paper) shows a freeform area this way.
+pub fn on_white(img: &Image) -> Image {
+    let mut px = img.px.clone();
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a < 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+            }
+            p[3] = 255;
+        }
+    }
+    Image { w: img.w, h: img.h, px }
+}
+
+/// A freeform area as PNG: with its see-through pixels (RGBA), at the density of the last
+/// capture.
+pub fn encode_png_clear(img: &Image) -> Option<Vec<u8>> {
+    encode_png_clear_at(img, PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The same with the picture's own density, in percent (see `encode_png_at`).
+pub fn encode_png_clear_at(img: &Image, scale: u32) -> Option<Vec<u8>> {
+    let mut rgba = Vec::with_capacity(img.w as usize * img.h as usize * 4);
+    for p in img.px.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, img.w, img.h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        if scale > 100 {
+            let ppm = (72.0 * scale as f64 / 100.0 / 0.0254).round() as u32;
+            enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
+        }
+        let mut wr = enc.write_header().ok()?;
+        wr.write_image_data(&rgba).ok()?;
+    }
+    Some(out)
+}
+
+/// A capture written as a file of the kind `ext`: a freeform area (`clear`) keeps its
+/// see-through pixels in a PNG and is laid on white in a PDF.
+pub fn encode_cut_at(img: &Image, ext: &str, clear: bool, scale: u32) -> Option<Vec<u8>> {
+    match (clear, ext) {
+        (false, _) => encode_as_at(img, ext, scale),
+        (true, "pdf") => encode_pdf_at(&on_white(img), scale),
+        (true, _) => encode_png_clear_at(img, scale),
+    }
+}
+
+/// The same at the density of the last capture.
+pub fn encode_cut(img: &Image, ext: &str, clear: bool) -> Option<Vec<u8>> {
+    encode_cut_at(img, ext, clear, PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Lossless PNG (RGB, 8 bits per channel), with the density of the last capture (`PNG_SCALE`).
 pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
     encode_png_at(img, PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed))

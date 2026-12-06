@@ -21,10 +21,11 @@ pub mod thumb;
 pub mod trim;
 pub mod update;
 
-/// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac.
+/// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac (and
+/// "Alt+drag", "⌥drag").
 pub fn keys(s: &str) -> String {
     if cfg!(target_os = "macos") {
-        s.replace("Ctrl+", "⌘")
+        s.replace("Ctrl+", "⌘").replace("Alt+", "⌥")
     } else {
         s.to_string()
     }
