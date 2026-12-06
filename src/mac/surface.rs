@@ -49,6 +49,8 @@ pub enum Ev {
     MiddleUp(i32, i32),
     /// The wheel or two fingers: positive is up. `precise` is a trackpad's fine movement.
     Wheel(f64, bool),
+    /// Two fingers pinched on a trackpad: how much larger (positive) or smaller, as a part.
+    Magnify(f64),
     Key(KeyEv),
     /// The mouse left the window.
     Exited,
@@ -195,6 +197,14 @@ define_class!(
             }
         }
 
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify(&self, e: &NSEvent) {
+            let m: f64 = unsafe { msg_send![e, magnification] };
+            if m != 0.0 && m.is_finite() {
+                self.send(Ev::Magnify(m));
+            }
+        }
+
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, e: &NSEvent) {
             let flags: usize = unsafe { msg_send![e, modifierFlags] };
@@ -296,6 +306,9 @@ pub struct Surface {
     pub scale: f64,
     /// Whether the buffer has no see-through parts.
     opaque: bool,
+    /// The buffer is shown stretched over the whole window (`stretch_to`), as it was drawn for
+    /// another size: until the next `resize`.
+    stretched: std::cell::Cell<bool>,
 }
 
 /// How high a window floats: over everything (the overlay), over ordinary windows and the
@@ -343,7 +356,7 @@ impl Surface {
             let view = SkyView::new(mtm, kind, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)), scale);
             let _: () = msg_send![&*win, setContentView: &*view];
             let _: () = msg_send![&*win, setFrame: frame, display: false];
-            Some(Surface { win, view, buf: vec![0u8; (pw * ph * 4) as usize], w: pw, h: ph, scale, opaque })
+            Some(Surface { win, view, buf: vec![0u8; (pw * ph * 4) as usize], w: pw, h: ph, scale, opaque, stretched: std::cell::Cell::new(false) })
         }
     }
 
@@ -418,6 +431,7 @@ impl Surface {
     pub fn resize(&mut self, x: f64, y: f64, w: f64, h: f64) {
         let main_h = super::capture::screens().first().map(|s| s.h).unwrap_or(0.0);
         let frame = NSRect::new(NSPoint::new(x, main_h - (y + h)), NSSize::new(w, h));
+        self.stretched.set(false);
         let (pw, ph) = ((w * self.scale).round() as i32, (h * self.scale).round() as i32);
         if (pw, ph) != (self.w, self.h) {
             self.buf = vec![0u8; (pw * ph * 4) as usize];
@@ -427,6 +441,20 @@ impl Surface {
         unsafe {
             let _: () = msg_send![&*self.win, setFrame: frame, display: false];
             let _: () = msg_send![&*self.view, setFrameSize: NSSize::new(w, h)];
+        }
+    }
+
+    /// Moves and sizes the window as `resize` does, but keeps the buffer as it is and shows it
+    /// stretched over the window: quick enough to follow the fingers of a pinch, drawn again
+    /// properly once the size stays.
+    pub fn stretch_to(&self, x: f64, y: f64, w: f64, h: f64) {
+        let main_h = super::capture::screens().first().map(|s| s.h).unwrap_or(0.0);
+        let frame = NSRect::new(NSPoint::new(x, main_h - (y + h)), NSSize::new(w, h));
+        self.stretched.set(true);
+        unsafe {
+            let _: () = msg_send![&*self.win, setFrame: frame, display: false];
+            let _: () = msg_send![&*self.view, setFrameSize: NSSize::new(w, h)];
+            let _: () = msg_send![&*self.view, setNeedsDisplay: true];
         }
     }
 
@@ -459,6 +487,10 @@ impl Surface {
     /// Copies the part of the buffer under `dirty` (points) to the screen. For the view's
     /// draw event only.
     pub fn blit(&self, dirty: NSRect) {
+        if self.stretched.get() {
+            self.blit_stretched();
+            return;
+        }
         let s = self.scale;
         let l = ((dirty.origin.x * s).floor() as i32).clamp(0, self.w);
         let t = ((dirty.origin.y * s).floor() as i32).clamp(0, self.h);
@@ -497,6 +529,40 @@ impl Surface {
             CGContextSetInterpolationQuality(ctx, 1 /* none */);
             CGContextSetBlendMode(ctx, 17 /* copy: see-through pixels replace what was there */);
             CGContextDrawImage(ctx, NSRect::new(NSPoint::new(x, 0.0), NSSize::new(w, h)), image);
+            CGContextRestoreGState(ctx);
+            CGImageRelease(image);
+            CGDataProviderRelease(provider);
+        }
+    }
+
+    /// The whole buffer drawn over the whole view, smoothly scaled.
+    fn blit_stretched(&self) {
+        if self.w <= 0 || self.h <= 0 {
+            return;
+        }
+        unsafe {
+            let gc: Option<Retained<AnyObject>> = msg_send![class!(NSGraphicsContext), currentContext];
+            let Some(gc) = gc else { return };
+            let ctx: *mut CGContext = msg_send![&*gc, CGContext];
+            let ctx = ctx as Ref;
+            let bounds: NSRect = msg_send![&*self.view, bounds];
+            let row = self.w as usize * 4;
+            let provider = CGDataProviderCreateWithData(std::ptr::null_mut(), self.buf.as_ptr() as *const c_void, row * self.h as usize, None);
+            if provider.is_null() {
+                return;
+            }
+            let info = if self.opaque { BGRX } else { BGRA_PREMUL };
+            let image = CGImageCreate(self.w as usize, self.h as usize, 8, 32, row, srgb(), info, provider, std::ptr::null(), false, 0);
+            if image.is_null() {
+                CGDataProviderRelease(provider);
+                return;
+            }
+            CGContextSaveGState(ctx);
+            CGContextTranslateCTM(ctx, 0.0, bounds.size.height);
+            CGContextScaleCTM(ctx, 1.0, -1.0);
+            CGContextSetInterpolationQuality(ctx, 2 /* low: quick, and smooth enough while it moves */);
+            CGContextSetBlendMode(ctx, 17);
+            CGContextDrawImage(ctx, NSRect::new(NSPoint::new(0.0, 0.0), bounds.size), image);
             CGContextRestoreGState(ctx);
             CGImageRelease(image);
             CGDataProviderRelease(provider);

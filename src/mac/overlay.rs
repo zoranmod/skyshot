@@ -283,6 +283,8 @@ impl Host {
                 }
                 Action::None
             }
+            // (a pinch does nothing here: the wheel already sizes the tool)
+            Ev::Magnify(_) => Action::None,
             Ev::Key(k) => self.key(&k),
             Ev::Flags(shift) => {
                 if shift != self.ov.shift {

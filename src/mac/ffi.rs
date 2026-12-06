@@ -78,10 +78,16 @@ extern "C" {
     pub fn CFAttributedStringCreate(alloc: Ref, string: Ref, attributes: Ref) -> Ref;
     pub fn CFDataGetBytePtr(d: Ref) -> *const u8;
     pub fn CFDataGetLength(d: Ref) -> isize;
+    pub fn CFMachPortCreateRunLoopSource(alloc: Ref, port: Ref, order: isize) -> Ref;
+    pub fn CFRunLoopGetMain() -> Ref;
+    pub fn CFRunLoopAddSource(rl: Ref, src: Ref, mode: Ref);
+    pub static kCFRunLoopCommonModes: Ref;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    pub fn CGEventTapCreate(tap: u32, place: u32, options: u32, mask: u64, callback: extern "C" fn(Ref, u32, Ref, *mut c_void) -> Ref, user: *mut c_void) -> Ref;
+    pub fn CGEventTapEnable(tap: Ref, on: bool);
     pub static kCGColorSpaceSRGB: Ref;
     pub fn CGColorSpaceCreateWithName(name: Ref) -> Ref;
     pub fn CGColorSpaceRelease(s: Ref);

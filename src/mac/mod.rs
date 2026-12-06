@@ -767,6 +767,108 @@ fn watch_icon_presses() {
     }
 }
 
+thread_local! {
+    /// The tap that hears pinches (null while there is none), and whether it was already said
+    /// that it could not be made.
+    static PINCH_TAP: Cell<Ref> = const { Cell::new(std::ptr::null()) };
+    static PINCH_REFUSED: Cell<bool> = const { Cell::new(false) };
+    /// The pinch going on: the pinned picture it began over (none: it began elsewhere and is
+    /// the other program's), and when it was last heard of.
+    static PINCH_TO: Cell<Option<(Option<u32>, std::time::Instant)>> = const { Cell::new(None) };
+}
+
+/// Pinches on the trackpad, for a pinned picture under the pointer. macOS sends a pinch to the
+/// program in front, and a pinned picture never brings Skyshot forward, so its window would
+/// not hear of one: a tap on the gestures of the whole session takes those made over a pinned
+/// picture (the program in front does not get them) and lets every other one through as it
+/// is. It needs the Accessibility permission; without it (or when no tap can be made) a pinch
+/// only reaches a picture while a window of Skyshot's is the active one (`magnifyWithEvent:`
+/// in surface.rs). Asked again whenever a picture is pinned, in case the permission came later.
+pub(crate) fn watch_pinches() {
+    if !PINCH_TAP.with(|t| t.get()).is_null() {
+        return;
+    }
+    let said = PINCH_REFUSED.with(|r| r.get());
+    // (asked first: making the tap without the permission could bring up macOS's question)
+    if !unsafe { AXIsProcessTrusted() } {
+        if !said {
+            log("pinch: no tap (no Accessibility permission): a pinned picture hears a pinch only while Skyshot is active");
+            PINCH_REFUSED.with(|r| r.set(true));
+        }
+        return;
+    }
+    unsafe {
+        // The session's events, before the programs get them, and able to keep one back;
+        // only gestures (29, which a pinch comes as, and 30).
+        let port = CGEventTapCreate(1, 0, 0, (1u64 << 29) | (1u64 << 30), pinch_tapped, std::ptr::null_mut());
+        if port.is_null() {
+            if !said {
+                log("pinch: no tap could be made: a pinned picture hears a pinch only while Skyshot is active");
+                PINCH_REFUSED.with(|r| r.set(true));
+            }
+            return;
+        }
+        let src = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
+        if src.is_null() {
+            CFRelease(port);
+            log("pinch: the tap could not be put on the run loop");
+            return;
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+        CFRelease(src);
+        CGEventTapEnable(port, true);
+        // (the port is kept for as long as Skyshot runs)
+        PINCH_TAP.with(|t| t.set(port));
+        log("pinch: a tap made: a pinned picture under the pointer hears a pinch whichever program is active");
+    }
+}
+
+/// (main thread, from the run loop) A gesture of the session. A pinch that began over a pinned
+/// picture zooms it and is kept back (null); everything else goes on as it came.
+extern "C" fn pinch_tapped(_proxy: Ref, kind: u32, ev: Ref, _user: *mut c_void) -> Ref {
+    // macOS switched the tap off (Skyshot was slow to answer, or the user's input did it): on again.
+    if kind == 0xFFFF_FFFE || kind == 0xFFFF_FFFF {
+        let port = PINCH_TAP.with(|t| t.get());
+        if !port.is_null() {
+            unsafe { CGEventTapEnable(port, true) };
+        }
+        PINCH_TO.with(|t| t.set(None));
+        log(&format!("pinch: the tap was switched off ({kind:#x}) and is on again"));
+        return ev;
+    }
+    if ev.is_null() || pin::count() == 0 {
+        return ev;
+    }
+    // What kind of gesture it is, as AppKit reads it: only a pinch (30) is looked at, the
+    // beginnings and ends of gestures, turning, the smart zoom and the rest are not.
+    let (m, phase): (f64, usize) = unsafe {
+        let ns: Option<Retained<AnyObject>> = msg_send![class!(NSEvent), eventWithCGEvent: ev];
+        let Some(ns) = ns else { return ev };
+        let t: usize = msg_send![&*ns, type];
+        if t != 30 {
+            return ev;
+        }
+        (msg_send![&*ns, magnification], msg_send![&*ns, phase])
+    };
+    // Whose pinch it is, is settled where it begins (phase 1) and holds until it ends (8) or
+    // is called off (16), so one program gets all of it. A pinch whose beginning was not
+    // heard, or one without phases, is judged by where the pointer is now.
+    let now = std::time::Instant::now();
+    let to = match PINCH_TO.with(|t| t.get()) {
+        Some((to, at)) if phase & 1 == 0 && now.duration_since(at).as_secs_f64() < 1.0 => to,
+        _ => {
+            let (x, y) = capture::mouse();
+            pin::at(x, y)
+        }
+    };
+    PINCH_TO.with(|t| t.set(if phase == 0 || phase & (8 | 16) != 0 { None } else { Some((to, now)) }));
+    let Some(id) = to else { return ev };
+    if m != 0.0 && m.is_finite() {
+        pin::pinch(id, m);
+    }
+    std::ptr::null()
+}
+
 /// Opens the panel under the menu bar icon.
 fn open_panel() {
     // Under the icon: the middle of its button, and the bottom edge of the menu bar.
@@ -813,6 +915,7 @@ fn add_status_item() {
         STATUS.with(|s| *s.borrow_mut() = Some(item));
     }
     watch_icon_presses();
+    watch_pinches();
 }
 
 pub fn quit() {

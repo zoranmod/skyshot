@@ -1,7 +1,8 @@
 //! The windows of pinned screenshots on a Mac (how one is drawn: ui/pin.rs). A pinned picture
 //! stays above the other windows, where it was taken, and never takes the keyboard nor brings
-//! Skyshot forward. Dragged, it moves; the wheel makes it larger or smaller about the pointer; a
-//! double click or the middle button closes it; its buttons copy it, save it and close it.
+//! Skyshot forward. Dragged, it moves; the wheel or a pinch makes it larger or smaller about
+//! the pointer; a double click or the middle button closes it; its buttons copy it, save it and
+//! close it.
 
 use super::capture;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT, NONACTIVATING};
@@ -29,6 +30,10 @@ struct Pin {
     /// A freeform area: what lies outside its shape is see-through, on the screen and when it
     /// is copied, saved or sent (`ui::pin::prepare_clear`).
     clear: bool,
+    /// How much of the window the last fade asked for (None: whole, never faded).
+    fading_to: Cell<Option<f32>>,
+    /// Counts the steps of a pinch: the picture is drawn again properly after the last one.
+    pinch_gen: Cell<u32>,
     /// Pixels to the point of the screen it was taken on: what a copy or a file of it says
     /// (a later capture on another screen does not change it).
     density: f64,
@@ -73,9 +78,51 @@ thread_local! {
     static TEST_POINTER: Cell<Option<(f64, f64)>> = const { Cell::new(None) };
     static PINS: RefCell<Vec<Pin>> = const { RefCell::new(Vec::new()) };
     static NEXT: Cell<u32> = const { Cell::new(1) };
+    /// A pinch heard but not shown yet: the pin and how much larger, all its steps together.
+    static PINCHED: Cell<Option<(u32, f64)>> = const { Cell::new(None) };
 }
 
 impl Pin {
+    /// Fades the whole window to `to` (`pin::REST` while the pointer is elsewhere, 1 on it), in
+    /// `pin::FADE_MS` and eased out as on Windows; at once when motion is to be reduced.
+    fn fade(&self, to: f32) {
+        unsafe {
+            let now: f64 = msg_send![&*self.surface.win, alphaValue];
+            // (a fade already going there is left to finish)
+            if self.fading_to.get() == Some(to) || (self.fading_to.get().is_none() && (now - to as f64).abs() < 0.001) {
+                return;
+            }
+            self.fading_to.set(Some(to));
+            super::log(&format!("pin: fading from {now:.2} to {to:.2}"));
+            if super::settings::reduce_motion() {
+                let _: () = msg_send![&*self.surface.win, setAlphaValue: to as f64];
+                return;
+            }
+            let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
+            let ctx: Retained<AnyObject> = msg_send![class!(NSAnimationContext), currentContext];
+            let _: () = msg_send![&*ctx, setDuration: pin::FADE_MS as f64 / 1000.0];
+            let ease: Retained<AnyObject> = msg_send![class!(CAMediaTimingFunction), functionWithName: &*objc2_foundation::NSString::from_str("easeOut")];
+            let _: () = msg_send![&*ctx, setTimingFunction: &*ease];
+            let anim: Retained<AnyObject> = msg_send![&*self.surface.win, animator];
+            let _: () = msg_send![&*anim, setAlphaValue: to as f64];
+            let _: () = msg_send![class!(NSAnimationContext), endGrouping];
+        }
+    }
+
+    /// Zoomed to `zoom` about the point under the pointer; (pw, ph) is the size before.
+    fn zoom_to(&mut self, zoom: f32, pw: i32, ph: i32) {
+        if zoom == self.zoom {
+            return;
+        }
+        let (mx, my) = pointer();
+        let (fx, fy) = ((mx - self.x) * self.k / pw as f64, (my - self.y) * self.k / ph as f64);
+        self.zoom = zoom;
+        let (nw, nh) = self.size();
+        self.x = mx - fx * nw as f64 / self.k;
+        self.y = my - fy * nh as f64 / self.k;
+        self.show();
+    }
+
     /// The picture's size on the screen, in pixels.
     fn size(&self) -> (i32, i32) {
         pin::size(self.img.w, self.img.h, self.zoom)
@@ -150,6 +197,31 @@ pub fn count() -> usize {
     PINS.with(|p| p.try_borrow().map(|p| p.len()).unwrap_or(0))
 }
 
+/// The pinned picture under a point of the screen (points from the top-left of the main one):
+/// the point is on the picture itself, not its shadow, and the picture's window is the top one
+/// there (not under another pinned picture, nor under another program's window or menu). None
+/// while the pictures are being worked on.
+pub fn at(x: f64, y: f64) -> Option<u32> {
+    PINS.with(|pins| {
+        let pins = pins.try_borrow().ok()?;
+        let on = |p: &Pin| {
+            let (pw, ph) = p.size();
+            x >= p.x && x < p.x + pw as f64 / p.k && y >= p.y && y < p.y + ph as f64 / p.k
+        };
+        if !pins.iter().any(on) {
+            return None;
+        }
+        // (AppKit counts from the bottom-left of the main screen)
+        let top: isize = unsafe {
+            let screens: Option<Retained<AnyObject>> = msg_send![class!(NSScreen), screens];
+            let main: Option<Retained<AnyObject>> = msg_send![&*screens?, firstObject];
+            let f: objc2_foundation::NSRect = msg_send![&*main?, frame];
+            msg_send![class!(NSWindow), windowNumberAtPoint: objc2_foundation::NSPoint::new(x, f.size.height - y), belowWindowWithWindowNumber: 0isize]
+        };
+        pins.iter().find(|p| on(p) && p.surface.number() == top).map(|p| p.id)
+    })
+}
+
 /// (main thread) Pins a picture (pixels of the screen it was taken on, `k` to the point) with
 /// its top-left corner at (x, y) in points. False when it could not be (too many are pinned
 /// already, or no window could be made).
@@ -168,11 +240,25 @@ pub fn open_with(img: Image, x: f64, y: f64, k: f64, clear: bool) -> bool {
     let (w, h) = (img.w as f64 / k, img.h as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear };
+    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0) };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
     super::log(&format!("pin: a picture pinned at {x:.0}, {y:.0} ({} now)", count()));
+    // (whole for a moment, then a little see-through unless the pointer is on it)
+    super::later(pin::REST_AFTER_MS as f64 / 1000.0, move || {
+        PINS.with(|pins| {
+            if let Ok(pins) = pins.try_borrow() {
+                if let Some(p) = pins.iter().find(|p| p.id == id) {
+                    if !p.over && p.drag.is_none() && p.resize.is_none() {
+                        p.fade(pin::REST);
+                    }
+                }
+            }
+        });
+    });
+    // (pinches for it, when the tap could not be made before)
+    super::watch_pinches();
     true
 }
 
@@ -406,6 +492,9 @@ pub fn event(id: u32, ev: Ev) {
                 }
                 let hover = if over { p.item_at(cx, cy) } else { None };
                 p.set_cursor(if over { p.corner_at(cx, cy) } else { None });
+                if over != p.over {
+                    p.fade(if over { 1.0 } else { pin::REST });
+                }
                 if over != p.over || hover != p.hover {
                     p.over = over;
                     p.hover = hover;
@@ -414,6 +503,9 @@ pub fn event(id: u32, ev: Ev) {
                 Act::None
             }
             Ev::Exited => {
+                if p.drag.is_none() && p.resize.is_none() {
+                    p.fade(pin::REST);
+                }
                 if p.drag.is_none() && (p.over || p.hover.is_some()) {
                     p.over = false;
                     p.hover = None;
@@ -490,16 +582,41 @@ pub fn event(id: u32, ev: Ev) {
                     p.wheel -= p.wheel.signum();
                     let (pw, ph) = p.size();
                     let zoom = pin::zoomed(p.zoom, up, p.img.w, p.img.h);
-                    if zoom == p.zoom {
-                        continue;
-                    }
+                    p.zoom_to(zoom, pw, ph);
+                }
+                Act::None
+            }
+            Ev::Magnify(m) => {
+                // A pinch: larger or smaller by as much as the fingers moved, about the pointer,
+                // within the wheel's limits. While the fingers move, the picture as it was last
+                // drawn is only stretched to the new size (quick); it is drawn again properly
+                // once the pinch has rested a moment.
+                let (pw, ph) = p.size();
+                let least = (48.0 / p.img.w.min(p.img.h).max(1) as f32).min(1.0);
+                let zoom = (p.zoom * (1.0 + m.max(-0.9)) as f32).clamp(pin::ZOOM_MIN.max(least).min(1.0), pin::ZOOM_MAX);
+                if zoom != p.zoom {
                     let (mx, my) = pointer();
                     let (fx, fy) = ((mx - p.x) * p.k / pw as f64, (my - p.y) * p.k / ph as f64);
                     p.zoom = zoom;
                     let (nw, nh) = p.size();
                     p.x = mx - fx * nw as f64 / p.k;
                     p.y = my - fy * nh as f64 / p.k;
-                    p.show();
+                    // (the buffer's picture and room, as drawn, made as much larger as the picture)
+                    let mm = p.m();
+                    let r = nw as f64 / (p.surface.w - 2 * mm).max(1) as f64;
+                    let k = p.k;
+                    p.surface.stretch_to(p.x - mm as f64 * r / k, p.y - mm as f64 * r / k, p.surface.w as f64 * r / k, p.surface.h as f64 * r / k);
+                    let gen = p.pinch_gen.get() + 1;
+                    p.pinch_gen.set(gen);
+                    super::later(0.12, move || {
+                        PINS.with(|pins| {
+                            if let Ok(mut pins) = pins.try_borrow_mut() {
+                                if let Some(p) = pins.iter_mut().find(|p| p.id == id && p.pinch_gen.get() == gen) {
+                                    p.show();
+                                }
+                            }
+                        });
+                    });
                 }
                 Act::None
             }
@@ -507,6 +624,24 @@ pub fn event(id: u32, ev: Ev) {
         }
     });
     perform(id, act);
+}
+
+/// A step of a pinch on a pinned picture. The trackpad sends many small steps, more than a large
+/// picture can be drawn again: they are added up and shown together once the run loop is free,
+/// so the picture keeps up with the fingers and the pinch never waits on a drawing.
+pub fn pinch(id: u32, m: f64) {
+    let (was, f) = match PINCHED.with(|p| p.get()) {
+        Some((to, f)) if to == id => (true, f),
+        _ => (false, 1.0),
+    };
+    PINCHED.with(|p| p.set(Some((id, f * (1.0 + m.clamp(-0.5, 1.0))))));
+    if !was {
+        super::later(0.0, || {
+            if let Some((id, f)) = PINCHED.with(|p| p.take()) {
+                event(id, Ev::Magnify(f - 1.0));
+            }
+        });
+    }
 }
 
 /// For the tests (`SKYSHOT_PIN_SEND_TEST=file.png`): that picture pinned, the pointer as if on
@@ -537,12 +672,67 @@ pub fn test_drive() {
     let ok = open(img, 200.0, 200.0, k);
     let key = PINS.with(|p| p.borrow().last().map(|p| unsafe { objc2::msg_send![&*p.surface.win, isKeyWindow] }).unwrap_or(false));
     super::log(&format!("pin test: pinned {ok}; it has the keyboard: {key}"));
+    super::later(1.4, || {
+        let a: Option<f64> = PINS.with(|p| p.borrow().last().map(|p| unsafe { objc2::msg_send![&*p.surface.win, alphaValue] }));
+        super::log(&format!("pin test: after 1.4 s the window shows {a:?}"));
+    });
     super::later(1.5, || {
         let id = PINS.with(|p| p.borrow().last().map(|p| p.id));
         if let Some(id) = id {
             for _ in 0..3 {
                 event(id, Ev::Wheel(1.0, false));
             }
+            // (and a pinch: out by half, then in by a quarter, as the trackpad sends it in steps)
+            let z0 = PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| p.zoom));
+            for _ in 0..5 {
+                event(id, Ev::Magnify(0.1));
+            }
+            let z1 = PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| p.zoom));
+            for _ in 0..5 {
+                event(id, Ev::Magnify(-0.05));
+            }
+            let z2 = PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| p.zoom));
+            for _ in 0..80 {
+                event(id, Ev::Magnify(0.2));
+            }
+            let z3 = PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| p.zoom));
+            for _ in 0..80 {
+                event(id, Ev::Magnify(-0.2));
+            }
+            let z4 = PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| p.zoom));
+            super::log(&format!("pin test: pinched from {z0:?} out to {z1:?}, in to {z2:?}; far out {z3:?}, far in {z4:?}"));
+            // (which picture a pinch would go to: in its middle, on its shadow, and far away)
+            let place = PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| (p.x, p.y, p.size(), p.k)));
+            if let Some((x, y, (pw, ph), k)) = place {
+                let mid = at(x + pw as f64 / k / 2.0, y + ph as f64 / k / 2.0);
+                super::log(&format!("pin test: the picture {id} at its middle: {mid:?}, on its shadow: {:?}, far away: {:?}", at(x - 2.0, y - 2.0), at(x - 4000.0, y - 4000.0)));
+            }
+            // (back as the wheel left it, for what follows)
+            PINS.with(|p| {
+                if let (Some(p), Some(z)) = (p.borrow_mut().iter_mut().find(|p| p.id == id), z0) {
+                    let (pw, ph) = p.size();
+                    p.zoom_to(z, pw, ph);
+                }
+            });
+            // (the pinch as the trackpad sends it: twenty small steps added up and shown once)
+            let zoom = || PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| p.zoom));
+            for _ in 0..20 {
+                pinch(id, 0.01);
+            }
+            let held = zoom();
+            super::later(0.05, move || {
+                let zoom = PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| p.zoom));
+                super::log(&format!("pin test: twenty steps of a pinch: right away {held:?}, then {zoom:?}"));
+                if let (Some(z), Some(p)) = (z0, zoom) {
+                    let _ = p;
+                    PINS.with(|ps| {
+                        if let Some(p) = ps.borrow_mut().iter_mut().find(|p| p.id == id) {
+                            let (pw, ph) = p.size();
+                            p.zoom_to(z, pw, ph);
+                        }
+                    });
+                }
+            });
             PINS.with(|p| {
                 if let Some(p) = p.borrow_mut().iter_mut().find(|p| p.id == id) {
                     super::log(&format!("pin test: zoom {:.2}, window {} x {} px", p.zoom, p.surface.w, p.surface.h));
@@ -617,6 +807,17 @@ pub fn test_last(save: Option<&std::path::Path>) -> Option<(bool, f64, f64, u32,
             let img = Image { w: x.surface.w as u32, h: x.surface.h as u32, px };
             let _ = std::fs::write(path, output::encode_png(&img).unwrap_or_default());
         }
+        // (how many pixels of the window are all but invisible, alpha 1 to 3, and how many are 0)
+        let mut faint = 0usize;
+        let mut none = 0usize;
+        for q in x.surface.buf.chunks_exact(4) {
+            match q[3] {
+                0 => none += 1,
+                1..=3 => faint += 1,
+                _ => {}
+            }
+        }
+        super::log(&format!("pin test: alpha 1-3 {faint} px, alpha 0 {none} px of {} x {}", x.surface.w, x.surface.h));
         Some((x.clear, x.x, x.y, x.img.w, x.img.h))
     })
 }
