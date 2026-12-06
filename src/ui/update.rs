@@ -140,8 +140,6 @@ pub enum Page {
     /// It is being downloaded and put in place.
     Working,
     Failed,
-    /// Shown once after an update: this version is in, and what is new since the one before.
-    Updated,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -172,7 +170,6 @@ pub fn items_in(v: &View, news: bool) -> Vec<(Item, [f32; 4])> {
     let fy = height(news) - FOOT_H + 12.0;
     match v.page {
         Page::Working => vec![],
-        Page::Updated => vec![(Item::Primary, [W - P - 92.0, fy, 92.0, 32.0])],
         _ => vec![(Item::Primary, [W - P - 92.0, fy, 92.0, 32.0]), (Item::Secondary, [W - P - 92.0 - 8.0 - 132.0, fy, 132.0, 32.0])],
     }
 }
@@ -192,11 +189,9 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
     let news = news.filter(|(l, _)| !l.is_empty());
     let wh = height(news.is_some());
     let whats_new = match news {
-        Some((l, _)) if l.iter().any(|l| l.head) && v.page == Page::Updated => "What's new since your last version".to_string(),
         Some((l, _)) if l.iter().any(|l| l.head) => "What's new since your version".to_string(),
         _ => format!("What's new in {version}"),
     };
-    let installed = format!("Skyshot {version} is installed");
     let have = concat!("Version ", env!("CARGO_PKG_VERSION"));
     let found = format!("Skyshot {version} is available");
     let yours = concat!("You have ", env!("CARGO_PKG_VERSION"));
@@ -265,17 +260,6 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
                 let at = bx + (bw - part) * (0.5 - 0.5 * (v.phase * std::f32::consts::TAU).cos());
                 fill_rrect(&mut pm, u(at), u(by), part * s, 4.0 * s, 2.0 * s, ACCENT, 255);
             }
-            Page::Updated => {
-                // This version is in; what is new is below.
-                fill_circle(&mut pm, u(P + 26.0), u(CARD_Y + 34.0), 11.0 * s, ACCENT, 255);
-                draw_icon(&mut pm, Icon::Check, u(P + 26.0), u(CARD_Y + 34.0), 13.0 * s, 0xffffff);
-                labels.push((installed.as_str(), P + 52.0, CARD_Y + 17.0, Font::Strong, ink()));
-                labels.push(("The update is done", P + 52.0, CARD_Y + 36.0, Font::Small, muted()));
-                fill_rect(&mut pm, u(P + 12.0), u(CARD_Y + 68.0).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(16));
-                draw_icon(&mut pm, Icon::Info, u(P + 26.0), u(CARD_Y + 102.0), 18.0 * s, muted());
-                labels.push(("Here is what changed since your last version", P + 52.0, CARD_Y + 85.0, Font::Body, soft()));
-                labels.push(("Your settings and files stayed as they were", P + 52.0, CARD_Y + 104.0, Font::Small, muted()));
-            }
             Page::Failed => {
                 fill_circle(&mut pm, u(mid), u(CARD_Y + 38.0), 19.0 * s, RED, 255);
                 draw_icon(&mut pm, Icon::Close, u(mid), u(CARD_Y + 38.0), 18.0 * s, 0xffffff);
@@ -331,11 +315,7 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
             let hot = v.hover == Some(item);
             match item {
                 Item::Primary => {
-                    let t = match v.page {
-                        Page::Failed => "Try again",
-                        Page::Updated => "OK",
-                        _ => "Update",
-                    };
+                    let t = if v.page == Page::Failed { "Try again" } else { "Update" };
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, 255);
                     if hot {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, 36);
@@ -359,7 +339,7 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
         text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, t, *font, *rgb, 255, s);
     }
     // (the title is larger than any of the interface's fonts)
-    text::draw_px(buf, lw, lh, (o + (P + 70.0) * s).round() as i32, (o + (P + 8.0) * s).round() as i32, if v.page == Page::Updated { "Skyshot updated" } else { "Update Skyshot" }, 22.0 * s, ink());
+    text::draw_px(buf, lw, lh, (o + (P + 70.0) * s).round() as i32, (o + (P + 8.0) * s).round() as i32, "Update Skyshot", 22.0 * s, ink());
 }
 
 #[cfg(test)]

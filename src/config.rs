@@ -36,9 +36,6 @@ pub struct Config {
     pub check_updates: bool,
     /// The version the user put off with "Later": it is not offered again by itself.
     pub skipped_version: String,
-    /// The newest version that started here, or whose notes the update window showed: what is
-    /// new after it is shown once after an update (`update::after_update`).
-    pub seen_version: String,
     /// Arrow colour, 0xRRGGBB.
     pub arrow_color: u32,
     /// Arrow thickness in pixels at 100 % scaling.
@@ -231,7 +228,6 @@ impl Default for Config {
             guides: true,
             check_updates: true,
             skipped_version: String::new(),
-            seen_version: String::new(),
             arrow_color: 0xff3b30,
             arrow_width: 5.0,
             shots_dir: String::new(),

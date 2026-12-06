@@ -107,7 +107,7 @@ Applications to the Bin.
 | **Clipboard history** | Win+Alt+V (Option+Shift+V on a Mac): the last 50 things (1 to 100 in Settings, kept after a restart or not, as you choose): the text you copied and the screenshots Skyshot copied, each with a small picture. A click pastes an entry where you are typing; a right click only copies it. The window can be pinned (it stays open above everything, see-through until the pointer is on it), and so can entries you use often: they stay at the top, through Clear all too. Computers in a group bring each other's list, and its pins, up to date. |
 | **Devices** | Put your computers in a group with a six-digit code: copied text, and screenshots copied with Skyshot, are there on the others. Directly on your network, no account. |
 | **Tray panel** | Right-click the feather: the six actions with their shortcuts, and Settings. |
-| **Updates** | Skyshot looks for a new version once a day (or when you ask) and shows what is new before you update: every version since yours, if you skipped some. After an update it shows once what changed. The download is checked against its published checksum first. |
+| **Updates** | Skyshot looks for a new version once a day (or when you ask) and shows what is new before you update: every version since yours, if you skipped some. The download is checked against its published checksum first. |
 | **Settings** | One window with tabs: starting with the system, the theme (Dark, Light or OLED), updates, guide lines and the magnifier, where files go and whether to ask each time, your own shortcuts, devices. |
 | **Welcome** | The first start shows a few steps with the things worth choosing; every step that is not needed can be skipped. Settings > About shows it again. |
 

@@ -1034,7 +1034,7 @@ pub fn start_in_place() {
         });
     }
     // A look for a newer version: a little after starting, and then once a day.
-    later(4.0, update::first);
+    later(4.0, update::daily);
     update::forget_backup();
     // Sharing between computers runs whenever this one is in a group.
     if crate::sync::view().in_group {
