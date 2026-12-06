@@ -1177,6 +1177,14 @@ fn tests(args: &[String]) {
             });
             later(4.0, overlay::test_close);
         }
+        // `SKYSHOT_SCROLL_STOP_TEST=1`: whether the scrolling capture would stop with the pointer
+        // that far from where it keeps it (see scroll::test_stops; the mouse is not moved).
+        if test_env("SKYSHOT_SCROLL_STOP_TEST").is_some() {
+            later(1.0, || {
+                let r: Vec<String> = [0.0, 6.0, 10.0, 39.0, 41.0, 60.0].iter().map(|&d| format!("{d}: {:?}", scroll::test_stops(d))).collect();
+                log(&format!("scroll stop test: {}", r.join(", ")));
+            });
+        }
         // `SKYSHOT_LASSO_TEST=copy|png|pdf`: a freeform area drawn and copied or saved (see
         // overlay::test_lasso).
         if let Some(how) = test_env("SKYSHOT_LASSO_TEST") {

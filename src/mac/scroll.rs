@@ -361,3 +361,10 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
     let total_h = out.len() / row;
     Some(Image { w: pw as u32, h: total_h as u32, px: out })
 }
+
+/// For the tests: what `user_stops` says with the pointer where it is and the capture's middle
+/// `d` points to the right of it (the mouse is never moved).
+pub fn test_stops(d: f64) -> Option<&'static str> {
+    let (mx, my) = super::capture::mouse();
+    user_stops(mx + d, my)
+}
