@@ -178,6 +178,10 @@ fn shadow_ring(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, hole:
     }
 }
 
+/// How opaque (of 255) the see-through part of a pinned freeform area is: too little to see,
+/// enough that the pointer over it is over the pin.
+pub const HOLD_ALPHA: u8 = 2;
+
 /// Draws the pinned picture into a premultiplied BGRA buffer of lw x lh pixels: the picture is
 /// pw x ph pixels, with `M` units of room around it.
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View) {
@@ -208,6 +212,14 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
             shadow_ring(&mut pm, x - g, y - g + 8.0 * s, w + 2.0 * g, h + 2.0 * g, r + g, hole, a);
         }
         stroke_rrect(&mut pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 90);
+    }
+    // (a freeform area: the rectangle it lies in is all but invisible, not see-through, so the
+    // pointer that is over it stays over the picture there: on its buttons, its grip and its
+    // corners, and the system does not send it to what lies under the picture)
+    if clear {
+        if let Some(rc) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+            pm.fill_rect(rc, &Paint { shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(0, 0, 0, HOLD_ALPHA)), ..Default::default() }, Transform::identity(), None);
+        }
     }
     if let Some(path) = rrect(x, y, w, h, r) {
         let mut p = Paint::default();

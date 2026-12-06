@@ -146,6 +146,24 @@ pub fn stroke_outline(pm: &mut PixmapMut, pts: &[(f32, f32)], width: f32, rgb: u
     }
 }
 
+/// A line drawn by hand that is not closed yet, drawn as `stroke_outline` draws an outline.
+pub fn stroke_open(pm: &mut PixmapMut, pts: &[(f32, f32)], width: f32, rgb: u32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(pts[0].0, pts[0].1);
+    for &(x, y) in &pts[1..] {
+        pb.line_to(x, y);
+    }
+    if let Some(p) = pb.finish() {
+        let under = Stroke { width: width + 2.0, line_join: LineJoin::Round, line_cap: LineCap::Round, ..Default::default() };
+        pm.stroke_path(&p, &paint(0x000000, 110), &under, Transform::identity(), None);
+        let st = Stroke { width, line_join: LineJoin::Round, line_cap: LineCap::Round, ..Default::default() };
+        pm.stroke_path(&p, &paint(rgb, 255), &st, Transform::identity(), None);
+    }
+}
+
 pub fn fill_rrect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: u32, a: u8) {
     if let Some(p) = rrect(x, y, w, h, r) {
         pm.fill_path(&p, &paint(rgb, a), FillRule::Winding, Transform::identity(), None);

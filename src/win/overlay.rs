@@ -143,7 +143,8 @@ pub fn selftest(path: &str) {
                         ov.lbutton_up(z.0, z.1);
                     }
                     // (`lasso x y x y ...`: a freeform area drawn by hand through those points)
-                    Some("lasso") => {
+                    // (`lasso-open ...`: the same, with the mouse still held down)
+                    Some(k @ ("lasso" | "lasso-open")) => {
                         let pts: Vec<(i32, i32)> = (1..w.len()).step_by(2).map(|i| (n(i) as i32, n(i + 1) as i32)).collect();
                         if let (Some(a), Some(z)) = (pts.first(), pts.last()) {
                             ov.alt = true;
@@ -152,7 +153,9 @@ pub fn selftest(path: &str) {
                             for p in &pts[1..] {
                                 ov.mouse_move(p.0, p.1);
                             }
-                            ov.lbutton_up(z.0, z.1);
+                            if k == "lasso" {
+                                ov.lbutton_up(z.0, z.1);
+                            }
                         }
                     }
                     Some("arrow") => ov.marks.push(Mark::Arrow(Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6)))),

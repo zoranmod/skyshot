@@ -484,6 +484,96 @@ fn dense(pts: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
     out
 }
 
+/// The line `pts` with its points evenly `step` pixels apart along it (the first and the
+/// last kept): a hand moves unevenly, and the pointer's whole pixels make steps.
+fn even(pts: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+    let Some(&first) = pts.first() else { return Vec::new() };
+    let mut out = vec![first];
+    let mut left = step;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let len = (b.0 - a.0).hypot(b.1 - a.1);
+        let mut at = 0.0;
+        while len - at >= left {
+            at += left;
+            let t = at / len;
+            out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            left = step;
+        }
+        left -= len - at;
+    }
+    let last = pts[pts.len() - 1];
+    if out.len() == 1 || out.last().map(|l| (l.0 - last.0).hypot(l.1 - last.1) > step * 0.3).unwrap_or(true) {
+        out.push(last);
+    } else if let Some(l) = out.last_mut() {
+        *l = last;
+    }
+    out
+}
+
+/// How many times a freeform line is made calm (each time every point moves towards its
+/// neighbours, which lie `LASSO_EVEN` units apart).
+const LASSO_CALM: usize = 12;
+/// How far apart (in units) the points of a freeform line are put before it is made calm.
+const LASSO_EVEN: f32 = 2.0;
+
+/// A line drawn by hand made calm: the ends stay where they are (`closed`: it goes round, and
+/// where it began and ended is calmed as any other point).
+fn calm(pts: &mut [(f32, f32)], closed: bool) {
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    let mut next = pts.to_vec();
+    for _ in 0..LASSO_CALM {
+        for i in 0..n {
+            let (a, b) = if closed {
+                ((i + n - 1) % n, (i + 1) % n)
+            } else if i == 0 || i == n - 1 {
+                continue;
+            } else {
+                (i - 1, i + 1)
+            };
+            next[i] = ((pts[a].0 + 2.0 * pts[i].0 + pts[b].0) / 4.0, (pts[a].1 + 2.0 * pts[i].1 + pts[b].1) / 4.0);
+        }
+        pts.copy_from_slice(&next);
+    }
+}
+
+/// The line drawn by hand, calm: evenly spaced and smoothed between its corners (where a
+/// straight piece drawn with Shift begins and ends), which stay put. With no corner in it, it
+/// goes round smoothly where it began and ended.
+pub fn calm_line(pts: &[(f32, f32)], corners: &[usize], step: f32, closed: bool) -> Vec<(f32, f32)> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let mut cs: Vec<usize> = corners.iter().map(|&c| c.min(n - 1)).filter(|&c| c > 0 && c < n - 1).collect();
+    cs.sort_unstable();
+    cs.dedup();
+    if cs.is_empty() {
+        let mut out = even(pts, step);
+        // (closed: the way back to the start is part of the line, so it is evened too)
+        if closed && out.len() > 2 {
+            let back = even(&[out[out.len() - 1], out[0]], step);
+            out.extend_from_slice(&back[1..back.len() - 1]);
+        }
+        calm(&mut out, closed);
+        return out;
+    }
+    let mut ends = vec![0];
+    ends.extend(cs);
+    ends.push(n - 1);
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    for w in ends.windows(2) {
+        let mut piece = even(&pts[w[0]..=w[1]], step);
+        calm(&mut piece, false);
+        let skip = usize::from(!out.is_empty());
+        out.extend_from_slice(&piece[skip..]);
+    }
+    out
+}
+
 /// The point of the closed outline `pts` nearest to (x, y), and how far it is.
 fn nearest_on(pts: &[(f32, f32)], x: f32, y: f32) -> Option<(usize, f32)> {
     let n = pts.len();
@@ -2560,21 +2650,14 @@ impl Overlay {
                     self.history.clear();
                     self.selected = None;
                 } else {
-                    // Smoothed between the corners (the straight pieces keep their ends), then
-                    // with a point every few pixels, so that a pull bends a straight piece too.
+                    // Evened and smoothed between the corners (the straight pieces keep their
+                    // ends; with none, round where it began and ended too), then with a point
+                    // every few pixels, so that a pull bends a straight piece too.
                     let mut corners = std::mem::take(&mut self.lasso_corners);
                     if let Some(at) = self.lasso_anchor.take() {
                         corners.push(at);
                     }
-                    corners.push(pts.len() - 1);
-                    corners.sort_unstable();
-                    corners.dedup();
-                    for w in corners.windows(2) {
-                        let (a, b) = (w[0].min(pts.len() - 1), w[1].min(pts.len() - 1));
-                        if b > a + 1 {
-                            smooth(&mut pts[a..=b]);
-                        }
-                    }
+                    pts = calm_line(&pts, &corners, LASSO_EVEN * self.scale.max(1.0), true);
                     self.lasso = dense(&pts, 3.0 * self.scale.max(1.0));
                     self.lasso_to_sel();
                     self.lasso.clear();
@@ -3474,7 +3557,11 @@ impl Overlay {
                 }
             }
             // A freeform area: what lies outside its outline is dimmed, as outside the frame.
-            if let (Some(s), Some(pts)) = (self.sel, self.outline()) {
+            // (while it is drawn, all of it stays dimmed and only the line shows: the way back
+            // to where it began is no straight line that swings round with the pointer)
+            if matches!(self.drag, Drag::Lasso) {
+                self.dim_outside(pm.data_mut(), clip, R { l: -1, t: -1, r: -1, b: -1 });
+            } else if let (Some(s), Some(pts)) = (self.sel, self.outline()) {
                 self.dim_outside_shape(pm.data_mut(), clip, s, &pts);
             }
             // The words read: a thin line under each (this can be picked); the picked ones on a
@@ -3610,7 +3697,13 @@ impl Overlay {
                 let (l, t, sw, sh) = (s.l as f32, s.t as f32, s.w() as f32, s.h() as f32);
                 let edge = if self.video { VIDEO } else { ACCENT };
                 let bwid = sc.round().max(1.0);
-                if let Some(pts) = self.outline() {
+                if matches!(self.drag, Drag::Lasso) {
+                    // Being drawn: the line so far, as calm as it will be, open at the pointer.
+                    let mut corners = self.lasso_corners.clone();
+                    corners.extend(self.lasso_anchor);
+                    let pts = calm_line(&self.lasso, &corners, LASSO_EVEN * self.scale.max(1.0), false);
+                    stroke_open(&mut pm, &pts, (1.5 * sc).max(1.0), edge);
+                } else if let Some(pts) = self.outline() {
                     // A freeform area: its outline, and a faint frame around it that its
                     // handles sit on.
                     stroke_rrect(&mut pm, l - 1.0, t - 1.0, sw + 2.0, sh + 2.0, 0.01, 1.0, 0xffffff, 70);

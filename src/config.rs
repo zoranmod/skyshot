@@ -158,10 +158,10 @@ pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 2 | 4, vk: 0x2C };
 #[cfg(target_os = "macos")]
 pub const DEFAULT_TEXT_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 17 };
 
-/// "Freeform area": Win+Alt+F on Windows (the Print Screen keys are all taken, and Win+Alt
-/// is the history's too), Option+Shift+F on a Mac.
+/// "Freeform area": Ctrl+Alt+Print Screen on Windows (with the other Print Screen keys; Win+Alt+F
+/// is Windows' own), Option+Shift+F on a Mac.
 #[cfg(windows)]
-pub const DEFAULT_FREE_HOTKEY: Hotkey = Hotkey { mods: 1 | 8, vk: 0x46 };
+pub const DEFAULT_FREE_HOTKEY: Hotkey = Hotkey { mods: 1 | 2, vk: 0x2C };
 #[cfg(target_os = "macos")]
 pub const DEFAULT_FREE_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 3 };
 
@@ -330,7 +330,14 @@ fn load() -> Config {
 
 /// The settings a file's text holds; text that is not settings gives the usual ones.
 fn read(text: &str) -> Config {
-    serde_json::from_str(text).unwrap_or_default()
+    #[allow(unused_mut)]
+    let mut c: Config = serde_json::from_str(text).unwrap_or_default();
+    // (Win+Alt+F, the first trial's freeform shortcut, is Windows' own: it never worked)
+    #[cfg(windows)]
+    if c.free_hotkey == (Hotkey { mods: 1 | 8, vk: 0x46 }) {
+        c.free_hotkey = DEFAULT_FREE_HOTKEY;
+    }
+    c
 }
 
 pub fn get() -> Config {
@@ -484,5 +491,24 @@ mod hotkey_tests {
         assert!(c.repeat_hotkey == DEFAULT_REPEAT_HOTKEY);
         assert!(c.window_hotkey == DEFAULT_WINDOW_HOTKEY);
         assert!(c.free_hotkey == DEFAULT_FREE_HOTKEY);
+    }
+
+    #[test]
+    fn the_first_trials_freeform_shortcut_gives_way_to_the_new_one() {
+        #[cfg(windows)]
+        {
+            let c = read("{\"free_hotkey\":{\"mods\":9,\"vk\":70}}");
+            assert!(c.free_hotkey == DEFAULT_FREE_HOTKEY && DEFAULT_FREE_HOTKEY == (Hotkey { mods: 3, vk: 0x2C }));
+            // one the owner chose stays
+            let c = read("{\"free_hotkey\":{\"mods\":10,\"vk\":70}}");
+            assert!(c.free_hotkey == (Hotkey { mods: 10, vk: 70 }));
+        }
+        // no two default shortcuts are the same
+        let all = default_hotkeys();
+        for i in 0..all.len() {
+            for j in i + 1..all.len() {
+                assert!(all[i] != all[j], "{i} and {j}");
+            }
+        }
     }
 }

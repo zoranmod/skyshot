@@ -3331,7 +3331,9 @@ fn a_freeform_area_keeps_its_see_through_on_a_pin_and_the_card() {
     assert_eq!(pm.pixel(cx, cy).unwrap().alpha(), 255);
     // (the opaque way, as before, fills the corner)
     assert_eq!(crate::ui::pin::prepare(&img).unwrap().pixel(0, 0).unwrap().alpha(), 255);
-    // Drawn pinned, nothing is drawn in the corner of its rectangle: no frame, no shadow.
+    // Drawn pinned, nothing shows in the corner of its rectangle (no frame), and nothing
+    // around it (no shadow); the corner is all but invisible, but the pointer over it is
+    // over the pin, so its buttons and its grip there can be reached.
     let (pw, ph) = (img.w as i32, img.h as i32);
     let m = (crate::ui::pin::M * 1.0).round() as i32;
     let (lw, lh) = (pw + 2 * m, ph + 2 * m);
@@ -3339,8 +3341,10 @@ fn a_freeform_area_keeps_its_see_through_on_a_pin_and_the_card() {
     let mut buf = vec![0u8; (lw * lh * 4) as usize];
     crate::ui::pin::draw_with(&mut buf, lw, lh, 1.0, pw, ph, &v, true);
     let at = |x: i32, y: i32| buf[((y * lw + x) * 4 + 3) as usize];
-    assert_eq!(at(m + 1, m + 1), 0);
+    assert_eq!(at(m + 1, m + 1), crate::ui::pin::HOLD_ALPHA);
+    assert_eq!(at(m + pw - 2, m + ph - 2), crate::ui::pin::HOLD_ALPHA);
     assert_eq!(at(m - 6, m + ph + 6), 0, "a shadow");
+    assert_eq!(at(m - 2, m - 2), 0, "outside its rectangle");
     assert_eq!(at(m + pw / 2, m + ph / 2), 255);
     // The card's small picture is see-through there too.
     let small = crate::ui::thumb::small_of(&img, 1.0, true).unwrap();
@@ -3418,4 +3422,36 @@ fn a_freeform_area_can_have_a_line_or_a_sticker_edge() {
     let mut r = ov();
     r.rbutton_up(700, 400);
     assert!(!r.menu_layout().unwrap().1.iter().any(|(m, _)| *m == Mi::Edge));
+}
+
+#[test]
+fn a_line_drawn_by_hand_is_made_even_and_calm_and_keeps_its_corners() {
+    // A shaky hand along y = 100: the pointer's whole pixels make steps up and down.
+    let shaky: Vec<(f32, f32)> = (0..200).map(|x| (x as f32, 100.0 + if x % 2 == 0 { 1.0 } else { -1.0 })).collect();
+    let calm = calm_line(&shaky, &[0], 2.0, false);
+    assert!(calm.iter().skip(8).take(calm.len() - 16).all(|p| (p.1 - 100.0).abs() < 0.35), "still shaky");
+    // evenly apart, and the ends kept
+    for w in calm.windows(2) {
+        let d = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        assert!(d < 3.0, "a gap of {d}");
+    }
+    assert_eq!(calm[0], shaky[0]);
+    assert_eq!(*calm.last().unwrap(), shaky[199]);
+    // Closed: the way back to where it began is evened too, so it goes round with no long
+    // straight jump and no point is a sharp corner.
+    let ring: Vec<(f32, f32)> = (0..64).map(|i| {
+        let a = i as f32 / 72.0 * std::f32::consts::TAU;
+        (300.0 + 100.0 * a.cos(), 300.0 + 100.0 * a.sin())
+    }).collect();
+    let round = calm_line(&ring, &[0], 2.0, true);
+    let n = round.len();
+    for i in 0..n {
+        let (a, b) = (round[i], round[(i + 1) % n]);
+        assert!((b.0 - a.0).hypot(b.1 - a.1) < 3.0, "a jump at {i}");
+    }
+    // With a corner (where a straight piece drawn with Shift began), the corner stays put.
+    let mut bent: Vec<(f32, f32)> = (0..50).map(|x| (x as f32 * 2.0, 0.0)).collect();
+    bent.extend((1..50).map(|y| (98.0, y as f32 * 2.0)));
+    let kept = calm_line(&bent, &[0, 49], 2.0, false);
+    assert!(kept.iter().any(|&p| p == (98.0, 0.0)), "the corner was rounded");
 }
