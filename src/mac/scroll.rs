@@ -184,7 +184,8 @@ fn park(x: f64, y: f64) {
 }
 
 /// Whether the user wants it to stop: Esc, a mouse button, or the pointer moved away from where
-/// the capture put it (the middle of the area, in points) by more than a few points.
+/// the capture put it (the middle of the area, in points) by more than `ui::stitch::STOP_MOVE`
+/// points (a small twitch of the hand does not stop it).
 fn user_stops(cx: f64, cy: f64) -> Option<&'static str> {
     if esc_down() {
         return Some("Esc");
@@ -194,7 +195,8 @@ fn user_stops(cx: f64, cy: f64) -> Option<&'static str> {
         return Some("a click");
     }
     let (mx, my) = super::capture::mouse();
-    if (mx - cx).abs() > 6.0 || (my - cy).abs() > 6.0 {
+    let far = crate::ui::stitch::STOP_MOVE as f64;
+    if (mx - cx).abs() > far || (my - cy).abs() > far {
         return Some("the mouse moved");
     }
     None

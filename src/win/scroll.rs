@@ -154,7 +154,8 @@ fn esc_down() -> bool {
 }
 
 /// Whether the user wants it to stop: Esc, a mouse button, or the pointer moved away from where
-/// the capture put it (in the middle of the area) by more than a few pixels.
+/// the capture put it (in the middle of the area) by more than `ui::stitch::STOP_MOVE` units:
+/// a hand resting on the mouse that twitches it a little does not stop it (it did at 6 pixels).
 fn user_stops(cx: i32, cy: i32) -> Option<&'static str> {
     if esc_down() {
         return Some("Esc");
@@ -165,7 +166,8 @@ fn user_stops(cx: i32, cy: i32) -> Option<&'static str> {
             return Some("a click");
         }
         let mut p: windows_sys::Win32::Foundation::POINT = std::mem::zeroed();
-        if windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) != 0 && ((p.x - cx).abs() > 6 || (p.y - cy).abs() > 6) {
+        let far = (crate::ui::stitch::STOP_MOVE * crate::scale_at(cx, cy)).round() as i32;
+        if windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) != 0 && ((p.x - cx).abs() > far || (p.y - cy).abs() > far) {
             return Some("the mouse moved");
         }
     }

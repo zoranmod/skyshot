@@ -3,6 +3,10 @@
 /// How many upright strips a picture is cut into for `row_bands`.
 pub const BANDS: usize = 16;
 
+/// How far (in units, points on a Mac) the pointer has to be moved from where the capture
+/// keeps it to stop a scrolling capture: a deliberate move, not a hand twitching on the mouse.
+pub const STOP_MOVE: f32 = 40.0;
+
 /// One number per upright strip of each row of the picture: the picture is cut into strips
 /// of equal width, so that parts of a window that stay in place while the
 /// page moves (a sidebar, the window's edges, a scroll bar) only spoil their own strips.
