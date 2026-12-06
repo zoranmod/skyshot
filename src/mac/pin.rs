@@ -109,6 +109,39 @@ impl Pin {
         }
     }
 
+    /// Zoomed to `zoom` about the point under the pointer, quickly: while the wheel or the
+    /// fingers move, the picture as it was last drawn is only stretched to the new size, and it
+    /// is drawn again properly once they have rested `pin::SETTLE_MS`.
+    fn zoom_quick(&mut self, zoom: f32) {
+        if zoom == self.zoom {
+            return;
+        }
+        let (pw, ph) = self.size();
+        let (mx, my) = pointer();
+        let (fx, fy) = ((mx - self.x) * self.k / pw as f64, (my - self.y) * self.k / ph as f64);
+        self.zoom = zoom;
+        let (nw, nh) = self.size();
+        self.x = mx - fx * nw as f64 / self.k;
+        self.y = my - fy * nh as f64 / self.k;
+        // (the buffer's picture and room, as drawn, made as much larger as the picture)
+        let mm = self.m();
+        let r = nw as f64 / (self.surface.w - 2 * mm).max(1) as f64;
+        let k = self.k;
+        self.surface.stretch_to(self.x - mm as f64 * r / k, self.y - mm as f64 * r / k, self.surface.w as f64 * r / k, self.surface.h as f64 * r / k);
+        let gen = self.pinch_gen.get() + 1;
+        self.pinch_gen.set(gen);
+        let id = self.id;
+        super::later(pin::SETTLE_MS as f64 / 1000.0, move || {
+            PINS.with(|pins| {
+                if let Ok(mut pins) = pins.try_borrow_mut() {
+                    if let Some(p) = pins.iter_mut().find(|p| p.id == id && p.pinch_gen.get() == gen) {
+                        p.show();
+                    }
+                }
+            });
+        });
+    }
+
     /// Zoomed to `zoom` about the point under the pointer; (pw, ph) is the size before.
     fn zoom_to(&mut self, zoom: f32, pw: i32, ph: i32) {
         if zoom == self.zoom {
@@ -575,49 +608,22 @@ pub fn event(id: u32, ev: Ev) {
             }
             Ev::MiddleUp(..) => Act::Close,
             Ev::Wheel(dy, precise) => {
-                // Larger or smaller, about the point under the pointer.
+                // Larger or smaller, about the point under the pointer (stretched while it turns).
                 p.wheel += if precise { dy / 10.0 } else { dy.signum() };
                 while p.wheel.abs() >= 1.0 {
                     let up = p.wheel > 0.0;
                     p.wheel -= p.wheel.signum();
-                    let (pw, ph) = p.size();
                     let zoom = pin::zoomed(p.zoom, up, p.img.w, p.img.h);
-                    p.zoom_to(zoom, pw, ph);
+                    p.zoom_quick(zoom);
                 }
                 Act::None
             }
             Ev::Magnify(m) => {
                 // A pinch: larger or smaller by as much as the fingers moved, about the pointer,
-                // within the wheel's limits. While the fingers move, the picture as it was last
-                // drawn is only stretched to the new size (quick); it is drawn again properly
-                // once the pinch has rested a moment.
-                let (pw, ph) = p.size();
+                // within the wheel's limits.
                 let least = (48.0 / p.img.w.min(p.img.h).max(1) as f32).min(1.0);
                 let zoom = (p.zoom * (1.0 + m.max(-0.9)) as f32).clamp(pin::ZOOM_MIN.max(least).min(1.0), pin::ZOOM_MAX);
-                if zoom != p.zoom {
-                    let (mx, my) = pointer();
-                    let (fx, fy) = ((mx - p.x) * p.k / pw as f64, (my - p.y) * p.k / ph as f64);
-                    p.zoom = zoom;
-                    let (nw, nh) = p.size();
-                    p.x = mx - fx * nw as f64 / p.k;
-                    p.y = my - fy * nh as f64 / p.k;
-                    // (the buffer's picture and room, as drawn, made as much larger as the picture)
-                    let mm = p.m();
-                    let r = nw as f64 / (p.surface.w - 2 * mm).max(1) as f64;
-                    let k = p.k;
-                    p.surface.stretch_to(p.x - mm as f64 * r / k, p.y - mm as f64 * r / k, p.surface.w as f64 * r / k, p.surface.h as f64 * r / k);
-                    let gen = p.pinch_gen.get() + 1;
-                    p.pinch_gen.set(gen);
-                    super::later(0.12, move || {
-                        PINS.with(|pins| {
-                            if let Ok(mut pins) = pins.try_borrow_mut() {
-                                if let Some(p) = pins.iter_mut().find(|p| p.id == id && p.pinch_gen.get() == gen) {
-                                    p.show();
-                                }
-                            }
-                        });
-                    });
-                }
+                p.zoom_quick(zoom);
                 Act::None
             }
             _ => Act::None,
