@@ -249,6 +249,10 @@ pub enum Mark {
     /// A rectangle whose contents are blurred; `k` is how strongly (1: beyond reading at the
     /// usual size setting, less and more with the size slider).
     Blur { l: f32, t: f32, r: f32, b: f32, k: f32 },
+    /// A shape drawn by hand whose contents are blurred: the box (l, t) to (r, b) around it,
+    /// and its outline as parts (0 to 1) of the box's width and height, so that moving and
+    /// resizing the box take the outline along.
+    BlurShape { l: f32, t: f32, r: f32, b: f32, k: f32, pts: Vec<(f32, f32)> },
     /// A rectangle whose contents are turned into squares; `k` is how large they are (as for
     /// the blur).
     Pixel { l: f32, t: f32, r: f32, b: f32, k: f32 },
@@ -358,7 +362,7 @@ impl Mark {
                 let (mx, my) = a.mid();
                 (a.x1.min(a.x2).min(mx), a.y1.min(a.y2).min(my), a.x1.max(a.x2).max(mx), a.y1.max(a.y2).max(my))
             }
-            Mark::Blur { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 (l.min(*r), t.min(*b), l.max(*r), t.max(*b))
             }
             Mark::Text { x, y, text, px, .. } => {
@@ -443,7 +447,7 @@ impl Mark {
         match self {
             Mark::Arrow(a) => vec![(a.x1, a.y1), (a.x2, a.y2), a.mid()],
             Mark::Lens { l, t, r, b, sx, sy } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b), (*sx, *sy)],
-            Mark::Blur { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)]
             }
             Mark::Callout { x, y, .. } => vec![(*x, *y)],
@@ -459,7 +463,7 @@ impl Mark {
                 a.y1 += dy;
                 a.y2 += dy;
             }
-            Mark::Blur { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 *l += dx;
                 *r += dx;
                 *t += dy;
@@ -509,7 +513,7 @@ impl Mark {
                 *sx = x;
                 *sy = y;
             }
-            Mark::Blur { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 if i.is_multiple_of(2) {
                     *l = x;
                 } else {
@@ -536,7 +540,7 @@ impl Mark {
         match self {
             Mark::Arrow(a) => Some(a.color),
             Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Label { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => Some(*color),
-            Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => None,
+            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => None,
         }
     }
 
@@ -551,14 +555,14 @@ impl Mark {
             Mark::Rect { width, .. } | Mark::Shape { width, .. } | Mark::Pen { width, .. } => width / scale,
             Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => (px / scale - 10.0) / 2.4,
             Mark::Step { r, .. } => (r / scale - 9.0) / 0.9,
-            Mark::Blur { k, .. } | Mark::Pixel { k, .. } => k * 5.0 / scale,
+            Mark::Blur { k, .. } | Mark::BlurShape { k, .. } | Mark::Pixel { k, .. } => k * 5.0 / scale,
             Mark::Spot { .. } | Mark::Lens { .. } => return None,
         })
     }
 
     /// Whether the colour means anything for this mark.
     pub fn styled(&self) -> bool {
-        !matches!(self, Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. })
+        !matches!(self, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. })
     }
 
     /// Whether the size means anything for it (for a blur and for pixels: how strong).
@@ -571,7 +575,7 @@ impl Mark {
         match self {
             Mark::Arrow(a) => a.color = c,
             Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Label { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => *color = c,
-            Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
+            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
         }
     }
 
@@ -582,7 +586,7 @@ impl Mark {
             Mark::Rect { width, .. } | Mark::Shape { width, .. } | Mark::Pen { width, .. } => *width = size * scale,
             Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => *px = text_px(size, scale),
             Mark::Step { r, .. } => *r = step_r(size, scale),
-            Mark::Blur { k, .. } | Mark::Pixel { k, .. } => *k = strength(size, scale),
+            Mark::Blur { k, .. } | Mark::BlurShape { k, .. } | Mark::Pixel { k, .. } => *k = strength(size, scale),
             Mark::Spot { .. } | Mark::Lens { .. } => {}
         }
     }
@@ -930,6 +934,36 @@ pub fn draw_mark_in(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32, cl
         Mark::Blur { k, .. } => {
             let (l, t, r, b) = m.bbox();
             blur_box(pm, l - ox, t - oy, r - ox, b - oy, k * 6.0, clip)
+        }
+        Mark::BlurShape { k, pts, .. } => {
+            // Blurred as a box, then the picture as it was is put back outside the shape
+            // (smoothly along its edge).
+            let (l, t, r, b) = m.bbox();
+            let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+            let (x0, y0) = (((l - ox).floor() as i32).clamp(0, pw), ((t - oy).floor() as i32).clamp(0, ph));
+            let (x1, y1) = (((r - ox).ceil() as i32).clamp(0, pw), ((b - oy).ceil() as i32).clamp(0, ph));
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            let stride = pw as usize * 4;
+            let before: Vec<u8> = (0..h).flat_map(|y| pm.as_ref().data()[(y0 as usize + y) * stride + x0 as usize * 4..(y0 as usize + y) * stride + x1 as usize * 4].to_vec()).collect();
+            blur_box(pm, l - ox, t - oy, r - ox, b - oy, k * 6.0, clip);
+            let outline: Vec<(f32, f32)> = pts.iter().map(|&(u, v)| (l + u * (r - l) - ox - x0 as f32, t + v * (b - t) - oy - y0 as f32)).collect();
+            let Some(cover) = outline_cover(&outline, 0.0, 0.0, w as u32, h as u32) else { return };
+            let data = pm.data_mut();
+            for y in 0..h {
+                for x in 0..w {
+                    let c = cover[y * w + x] as u32;
+                    if c == 255 {
+                        continue;
+                    }
+                    let (i, j) = ((y0 as usize + y) * stride + (x0 as usize + x) * 4, (y * w + x) * 4);
+                    for q in 0..4 {
+                        data[i + q] = ((data[i + q] as u32 * c + before[j + q] as u32 * (255 - c) + 127) / 255) as u8;
+                    }
+                }
+            }
         }
         Mark::Rect { color, width, .. } => {
             // A plain outline with square corners, centred on the dragged edge.

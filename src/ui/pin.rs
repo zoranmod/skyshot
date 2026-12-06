@@ -53,6 +53,24 @@ pub fn prepare(img: &Image) -> Option<Pixmap> {
     Some(pm)
 }
 
+/// A freeform area ready to be drawn: its see-through pixels stay see-through (the picture
+/// keeps its alpha, made premultiplied as drawing wants it).
+pub fn prepare_clear(img: &Image) -> Option<Pixmap> {
+    let mut pm = Pixmap::new(img.w, img.h)?;
+    let d = pm.data_mut();
+    if d.len() != img.px.len() {
+        return None;
+    }
+    for (o, p) in d.chunks_exact_mut(4).zip(img.px.chunks_exact(4)) {
+        let a = p[3] as u32;
+        for k in 0..3 {
+            o[k] = ((p[k] as u32 * a + 127) / 255) as u8;
+        }
+        o[3] = p[3];
+    }
+    Some(pm)
+}
+
 /// The next zoom for a turn of the wheel, kept so that the picture stays at least 48 pixels on
 /// its shorter side (and within the limits).
 pub fn zoomed(zoom: f32, up: bool, w: u32, h: u32) -> f32 {
@@ -163,6 +181,14 @@ fn shadow_ring(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, hole:
 /// Draws the pinned picture into a premultiplied BGRA buffer of lw x lh pixels: the picture is
 /// pw x ph pixels, with `M` units of room around it.
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View) {
+    draw_with(buf, lw, lh, s, pw, ph, v, false)
+}
+
+/// The same; `clear` for a freeform area (made by `prepare_clear`): only the shape shows,
+/// with no frame, shadow or hairline around the rectangle it lies in (under the pointer, a
+/// faint frame shows where it can be taken hold of).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View, clear: bool) {
     buf.fill(0);
     let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
     let o = (M * s).round();
@@ -172,14 +198,17 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View
     // around the picture: what would lie under it is covered by it anyway, and filling that
     // fourteen times over was most of the work of drawing a large picture, which made a
     // resize by a corner stutter.)
-    let hole = tiny_skia::Rect::from_xywh(x + r + 2.0, y + r + 2.0, w - 2.0 * r - 4.0, h - 2.0 * r - 4.0);
-    for i in (1..=14).rev() {
-        let g = i as f32 * 2.0 * s;
-        let f = 1.0 - i as f32 / 15.0;
-        let a = (16.0 * f * f).round().max(1.0) as u8;
-        shadow_ring(&mut pm, x - g, y - g + 8.0 * s, w + 2.0 * g, h + 2.0 * g, r + g, hole, a);
+    let r = if clear { 0.01 } else { r };
+    if !clear {
+        let hole = tiny_skia::Rect::from_xywh(x + r + 2.0, y + r + 2.0, w - 2.0 * r - 4.0, h - 2.0 * r - 4.0);
+        for i in (1..=14).rev() {
+            let g = i as f32 * 2.0 * s;
+            let f = 1.0 - i as f32 / 15.0;
+            let a = (16.0 * f * f).round().max(1.0) as u8;
+            shadow_ring(&mut pm, x - g, y - g + 8.0 * s, w + 2.0 * g, h + 2.0 * g, r + g, hole, a);
+        }
+        stroke_rrect(&mut pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 90);
     }
-    stroke_rrect(&mut pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 90);
     if let Some(path) = rrect(x, y, w, h, r) {
         let mut p = Paint::default();
         p.anti_alias = true;
@@ -189,8 +218,14 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View
         p.shader = Pattern::new(v.pm.as_ref(), SpreadMode::Pad, q, 1.0, Transform::from_scale(kx, ky).post_translate(x, y));
         pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
     }
-    // A light hairline, so that a dark picture has an edge on a dark desktop.
-    stroke_rrect(&mut pm, x, y, w, h, r, 1.0, 0xffffff, if v.over { 70 } else { 36 });
+    // A light hairline, so that a dark picture has an edge on a dark desktop. (Around a
+    // freeform area only under the pointer, faintly: the rectangle it can be held by.)
+    if !clear {
+        stroke_rrect(&mut pm, x, y, w, h, r, 1.0, 0xffffff, if v.over { 70 } else { 36 });
+    } else if v.over {
+        stroke_rrect(&mut pm, x, y, w, h, r, 1.0, 0xffffff, 60);
+        stroke_rrect(&mut pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r, 1.0, 0x000000, 50);
+    }
     if !v.over {
         return;
     }

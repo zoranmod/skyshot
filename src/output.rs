@@ -80,6 +80,55 @@ pub fn cut_out(img: &mut Image, pts: &[(f32, f32)]) {
     }
 }
 
+/// The edge a freeform area can be given (`config.cut_edge`): 0 none, 1 a white line along
+/// its outline, 2 the line and a soft shadow under it, as a sticker.
+pub const EDGES: [&str; 3] = ["none", "line", "line and shadow"];
+
+/// A freeform area (made by `cut_out`, its outline `pts` in its own pixels) with an edge of
+/// the kind `kind` (see `EDGES`), `s` pixels to the unit: the picture grows by the room the
+/// edge needs on every side. Kind 0 gives it back as it is.
+pub fn with_edge(img: &Image, pts: &[(f32, f32)], kind: u8, s: f32) -> Image {
+    if kind == 0 || pts.len() < 3 {
+        return img.clone();
+    }
+    let line = (3.0 * s).max(2.0);
+    let m = if kind >= 2 { (16.0 * s).ceil() } else { line.ceil() };
+    let (w, h) = (img.w + 2 * m as u32, img.h + 2 * m as u32);
+    let Some(mut pm) = tiny_skia::Pixmap::new(w, h) else { return img.clone() };
+    let moved: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x + m, y + m)).collect();
+    if let Some(path) = crate::draw::outline_path(&moved, 0.0, 0.0) {
+        let id = tiny_skia::Transform::identity();
+        if kind >= 2 {
+            // (a soft shadow, a little below: the shape widened step by step, fainter outward)
+            let down = tiny_skia::Transform::from_translate(0.0, 3.0 * s);
+            for i in (1..=7).rev() {
+                let st = tiny_skia::Stroke { width: line + 2.0 * i as f32 * s, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+                let a = (10.0 * (1.0 - i as f32 / 8.0)).round().max(2.0) as u8;
+                pm.stroke_path(&path, &crate::draw::paint(0x000000, a), &st, down, None);
+            }
+            pm.fill_path(&path, &crate::draw::paint(0x000000, 60), tiny_skia::FillRule::Winding, down, None);
+        }
+        if let Some(pic) = crate::ui::pin::prepare_clear(img) {
+            pm.draw_pixmap(m as i32, m as i32, pic.as_ref(), &tiny_skia::PixmapPaint::default(), id, None);
+        }
+        let st = tiny_skia::Stroke { width: line, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+        pm.stroke_path(&path, &crate::draw::paint(0xffffff, 255), &st, id, None);
+    }
+    // (back to plain alpha; see-through pixels white, as `cut_out` leaves them)
+    let mut px = pm.take();
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a == 0 {
+            p.copy_from_slice(&[255, 255, 255, 0]);
+        } else if a < 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    Image { w, h, px }
+}
+
 /// The picture laid on white: what has no see-through pixels (a bitmap on the clipboard, a
 /// PDF, paper) shows a freeform area this way.
 pub fn on_white(img: &Image) -> Image {
@@ -210,6 +259,33 @@ pub fn decode_png(data: &[u8]) -> Option<Image> {
         return None;
     }
     Some(Image { w, h, px })
+}
+
+/// A PNG back to a picture that keeps its see-through pixels (alpha, not premultiplied), and
+/// whether it has any: a freeform area that came from another computer. A picture with none
+/// is the same as `decode_png` gives.
+pub fn decode_png_clear(data: &[u8]) -> Option<(Image, bool)> {
+    let mut img = decode_png(data)?;
+    let mut dec = png::Decoder::new(std::io::Cursor::new(data));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let (color, _) = reader.output_color_type();
+    let n = match color {
+        png::ColorType::Rgba => 4,
+        png::ColorType::GrayscaleAlpha => 2,
+        _ => return Some((img, false)),
+    };
+    let w = img.w as usize;
+    let mut clear = false;
+    for y in 0..img.h as usize {
+        let Ok(Some(row)) = reader.next_row() else { return Some((img, false)) };
+        for (x, p) in row.data().chunks_exact(n).take(w).enumerate() {
+            let a = p[n - 1];
+            img.px[(y * w + x) * 4 + 3] = a;
+            clear |= a < 255;
+        }
+    }
+    Some((img, clear))
 }
 
 /// The picture made smaller to fit in max_w x max_h (each new pixel the average of the ones

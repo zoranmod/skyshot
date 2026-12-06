@@ -440,7 +440,8 @@ macro_rules! place_tests {
                     o.rbutton_up(x, y);
                     let (r, items) = o.menu_layout().expect("the menu");
                     assert!(inside(r, SCREEN));
-                    assert_eq!(items.len(), MENU.len());
+                    // (every item but the edge of a freeform area)
+                    assert_eq!(items.len(), MENU.len() - 1);
                     assert!(items.iter().all(|(_, i)| inside(*i, r)));
                 }
             }
@@ -1835,7 +1836,7 @@ fn a_picture_with_every_kind_of_mark_is_saved_as_a_png_and_read_back() {
             at += 1;
         }
     }
-    assert_eq!(o.marks.len(), 19);
+    assert_eq!(o.marks.len(), 20);
     let img = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
     let png = output::encode_png(&img).unwrap();
     assert_eq!(output::png_size(&png), Some((SEL.w() as u32, SEL.h() as u32)));
@@ -3280,4 +3281,141 @@ fn a_pull_bends_the_line_smoothly_and_reaches_only_so_far() {
     assert!((p[120].0 - 120.0).abs() < 0.6 && (p[80].0 - 100.0).abs() < 0.6, "{:?} {:?}", p[120], p[80]);
     // and nothing on the far side
     assert!((p[300].0 - sq[300].0).abs() < 1e-3 && p[300].1 == sq[300].1);
+}
+
+#[test]
+fn with_shift_held_the_line_drawn_by_hand_runs_straight_between_corners() {
+    let mut o = overlay_at(1.0);
+    o.alt = true;
+    o.mouse_move(300, 300);
+    o.lbutton_down(300, 300);
+    o.alt = false;
+    // freehand down to (320, 500), then Shift: straight to (700, 520) however the mouse goes
+    for y in (300..=500).step_by(20) {
+        o.mouse_move(300 + (y - 300) / 10, y);
+    }
+    o.shift = true;
+    for p in [(400, 600), (650, 380), (700, 520)] {
+        o.mouse_move(p.0, p.1);
+    }
+    // Shift let go: freehand again, back up to near the start
+    o.shift = false;
+    o.mouse_move(700, 520);
+    for p in [(690, 420), (600, 330), (450, 300), (310, 300)] {
+        o.mouse_move(p.0, p.1);
+    }
+    o.lbutton_up(310, 300);
+    assert!(o.shaped());
+    let pts = o.outline().unwrap();
+    // The straight piece from (320, 500) to (700, 520): every point near it lies on the line
+    // between them (none of the mouse's way round by (400, 600) or (650, 380) is left).
+    let on_line = |p: &(f32, f32)| {
+        let (ax, ay, bx, by) = (320.0f32, 500.0f32, 700.0f32, 520.0f32);
+        let t = ((p.0 - ax) * (bx - ax) + (p.1 - ay) * (by - ay)) / ((bx - ax).powi(2) + (by - ay).powi(2));
+        (0.05..=0.95).contains(&t) && ((ax + t * (bx - ax) - p.0).hypot(ay + t * (by - ay) - p.1)) < 1.0
+    };
+    let n = pts.iter().filter(|p| on_line(p)).count();
+    assert!(n >= 20, "only {n} points on the straight piece");
+    assert!(pts.iter().all(|p| p.1 < 525.0), "the mouse's way below the line was kept");
+    assert!(pts.iter().all(|p| !(p.0 > 600.0 && p.1 < 400.0 && p.1 > 395.0 && p.0 < 660.0)));
+}
+
+#[test]
+fn a_freeform_area_keeps_its_see_through_on_a_pin_and_the_card() {
+    let mut o = overlay_at(1.0);
+    lasso(&mut o);
+    let img = o.picture(true).unwrap();
+    let pm = crate::ui::pin::prepare_clear(&img).unwrap();
+    assert_eq!(pm.pixel(0, 0).unwrap().alpha(), 0);
+    let (cx, cy) = (img.w / 2, img.h / 2);
+    assert_eq!(pm.pixel(cx, cy).unwrap().alpha(), 255);
+    // (the opaque way, as before, fills the corner)
+    assert_eq!(crate::ui::pin::prepare(&img).unwrap().pixel(0, 0).unwrap().alpha(), 255);
+    // Drawn pinned, nothing is drawn in the corner of its rectangle: no frame, no shadow.
+    let (pw, ph) = (img.w as i32, img.h as i32);
+    let m = (crate::ui::pin::M * 1.0).round() as i32;
+    let (lw, lh) = (pw + 2 * m, ph + 2 * m);
+    let v = crate::ui::pin::View { pm: &pm, zoom: 1.0, over: false, hover: None, send: false };
+    let mut buf = vec![0u8; (lw * lh * 4) as usize];
+    crate::ui::pin::draw_with(&mut buf, lw, lh, 1.0, pw, ph, &v, true);
+    let at = |x: i32, y: i32| buf[((y * lw + x) * 4 + 3) as usize];
+    assert_eq!(at(m + 1, m + 1), 0);
+    assert_eq!(at(m - 6, m + ph + 6), 0, "a shadow");
+    assert_eq!(at(m + pw / 2, m + ph / 2), 255);
+    // The card's small picture is see-through there too.
+    let small = crate::ui::thumb::small_of(&img, 1.0, true).unwrap();
+    assert_eq!(small.pixel(0, 0).unwrap().alpha(), 0);
+    // And a PNG sent to another computer comes back with it.
+    let png = output::encode_png_clear(&img).unwrap();
+    let (back, clear) = output::decode_png_clear(&png).unwrap();
+    assert!(clear && back.px[3] == 0 && back.px == img.px);
+    let (_, plain) = output::decode_png_clear(&output::encode_png(&img).unwrap()).unwrap();
+    assert!(!plain);
+}
+
+#[test]
+fn the_hide_tool_blurs_a_shape_drawn_by_hand_and_nothing_outside_it() {
+    let mut o = ov();
+    take(&mut o, Tool::Hide, 2);
+    assert_eq!(o.vars[Tool::Hide.idx()], 2);
+    // a triangle: (400, 250), (700, 550), (400, 550)
+    o.mouse_move(400, 250);
+    o.lbutton_down(400, 250);
+    for i in 1..=30 {
+        o.mouse_move(400 + i * 10, 250 + i * 10);
+    }
+    for i in 1..=30 {
+        o.mouse_move(700 - i * 10, 550);
+    }
+    for i in 1..=29 {
+        o.mouse_move(400, 550 - i * 10);
+    }
+    o.lbutton_up(400, 260);
+    let m = o.marks.last().expect("no mark").clone();
+    assert!(matches!(m, Mark::BlurShape { .. }), "not a blurred shape");
+    let img = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
+    let plain = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &[]).unwrap();
+    let px = |i: &output::Image, x: i32, y: i32| {
+        let k = (((y - SEL.t) * SEL.w() + (x - SEL.l)) * 4) as usize;
+        [i.px[k], i.px[k + 1], i.px[k + 2]]
+    };
+    // inside the triangle the picture changed; in its box but outside it (top right) not
+    assert_ne!(px(&img, 450, 500), px(&plain, 450, 500));
+    assert_eq!(px(&img, 650, 300), px(&plain, 650, 300));
+    // It moves with its box, as the blur does.
+    let before = m.bbox();
+    let mut moved = m.clone();
+    moved.translate(50.0, 20.0);
+    assert_eq!(moved.bbox(), (before.0 + 50.0, before.1 + 20.0, before.2 + 50.0, before.3 + 20.0));
+}
+
+#[test]
+fn a_freeform_area_can_have_a_line_or_a_sticker_edge() {
+    let mut o = overlay_at(1.0);
+    lasso(&mut o);
+    let s = o.sel.unwrap();
+    let img = o.picture(true).unwrap();
+    let pts: Vec<(f32, f32)> = o.outline().unwrap().iter().map(|&(x, y)| (x - s.l as f32, y - s.t as f32)).collect();
+    assert_eq!(output::with_edge(&img, &pts, 0, 1.0).px, img.px);
+    let line = output::with_edge(&img, &pts, 1, 1.0);
+    let m = (line.w - img.w) / 2;
+    assert!(m >= 2 && line.h - img.h == 2 * m);
+    // white along the outline (the rightmost point), see-through in the corner
+    let (rx, ry) = pts.iter().fold((0.0f32, 0.0f32), |a, &p| if p.0 > a.0 { p } else { a });
+    let k = (((ry.round() as u32 + m) * line.w + rx.round() as u32 + m) * 4) as usize;
+    assert_eq!(&line.px[k..k + 4], &[255, 255, 255, 255]);
+    assert_eq!(line.px[3], 0);
+    // with a shadow: something under the shape's bottom, beyond the line
+    let sticker = output::with_edge(&img, &pts, 2, 1.0);
+    let m2 = (sticker.w - img.w) / 2;
+    assert!(m2 > m);
+    let (bx, by) = pts.iter().fold((0.0f32, 0.0f32), |a, &p| if p.1 > a.1 { p } else { a });
+    let below = (((by.round() as u32 + m2 + 7) * sticker.w + bx.round() as u32 + m2) * 4 + 3) as usize;
+    assert!(sticker.px[below] > 0 && sticker.px[below] < 255, "{}", sticker.px[below]);
+    // The menu has the edge only for a freeform area.
+    o.rbutton_up(700, 400);
+    assert!(o.menu_layout().unwrap().1.iter().any(|(m, _)| *m == Mi::Edge));
+    let mut r = ov();
+    r.rbutton_up(700, 400);
+    assert!(!r.menu_layout().unwrap().1.iter().any(|(m, _)| *m == Mi::Edge));
 }

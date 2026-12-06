@@ -31,6 +31,8 @@ struct Thumb {
     area: RECT,
     /// The picture as it was taken, for pinning, copying and saving.
     img: Image,
+    /// A freeform area: its outside is see-through, on the card and wherever it goes from it.
+    clear: bool,
     /// The picture as the card shows it.
     small: Pixmap,
     view: View,
@@ -112,27 +114,32 @@ impl Thumb {
 /// Shows the thumbnail of a capture that was just made; `label` says what was done with it
 /// ("Copied", "Saved").
 pub fn show(label: &str, img: Image) {
-    show_of(label, img, Kind::Shot, None)
+    show_of(label, img, Kind::Shot, None, false)
+}
+
+/// The same for a freeform area, whose outside stays see-through.
+pub fn show_clear(label: &str, img: Image) {
+    show_of(label, img, Kind::Shot, None, true)
 }
 
 /// The card of a screenshot saved as a PDF: its buttons show the file in its folder.
 pub fn show_pdf(img: Image, file: &std::path::Path) {
-    show_of("Saved as PDF", img, Kind::Pdf, Some(file.to_path_buf()))
+    show_of("Saved as PDF", img, Kind::Pdf, Some(file.to_path_buf()), false)
 }
 
 /// The card of a recording that was saved (`img` is its first picture): Trim, and the file in
 /// its folder.
 pub fn show_film(label: &str, img: Image, file: &std::path::Path) {
-    show_of(label, img, Kind::Film, Some(file.to_path_buf()))
+    show_of(label, img, Kind::Film, Some(file.to_path_buf()), false)
 }
 
-fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>) {
+fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>, clear: bool) {
     close();
     unsafe {
         let mut at: POINT = zeroed();
         GetCursorPos(&mut at);
         let s = crate::scale_at(at.x, at.y);
-        let Some(small) = thumb::small(&img, s) else { return };
+        let Some(small) = thumb::small_of(&img, s, clear) else { return };
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
         let (pw, ph, m) = ((W * s).round() as i32, (H * s).round() as i32, (M * s).round() as i32);
 
@@ -171,7 +178,7 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
             DestroyWindow(hwnd);
             return;
         };
-        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0 };
+        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0 };
         t.render();
         t.layer.present(hwnd, x, y, 0);
         THUMB.with(|c| *c.borrow_mut() = Some(t));
@@ -214,7 +221,8 @@ fn perform(act: Act) {
                 KillTimer(t.hwnd, 1);
                 DestroyWindow(t.hwnd);
             }
-            if !super::print::open(t.img) {
+            let img = if t.clear { output::on_white(&t.img) } else { t.img };
+            if !super::print::open(img) {
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
         }
@@ -243,21 +251,21 @@ fn perform(act: Act) {
             let edge = (EDGE * t.s).round() as i32;
             let x = (t.area.right - edge - t.img.w as i32).max(t.area.left + edge);
             let y = (t.area.bottom - edge - t.img.h as i32).max(t.area.top + edge);
-            if !super::pin::open(t.img, x, y) {
+            if !super::pin::open_with(t.img, x, y, t.clear) {
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
             }
         }
         Act::Copy => {
-            let Some(img) = THUMB.with(|t| t.borrow().as_ref().map(|t| t.img.clone())) else { return };
-            let ok = super::overlay::copy_out(img);
+            let Some((img, clear)) = THUMB.with(|t| t.borrow().as_ref().map(|t| (t.img.clone(), t.clear))) else { return };
+            let ok = if clear { super::overlay::copy_clear(&img) } else { super::overlay::copy_out(img) };
             said(if ok { "Copied" } else { "Could not copy" });
         }
         Act::Save => {
-            let Some(img) = THUMB.with(|t| t.borrow().as_ref().map(|t| t.img.clone())) else { return };
+            let Some((img, clear)) = THUMB.with(|t| t.borrow().as_ref().map(|t| (t.img.clone(), t.clear))) else { return };
             // Straight into the screenshots folder under the next free number (or where the
             // save dialog says, when Skyshot is set to ask); written whole or not at all.
             let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-            let ok = output::encode_png(&img).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+            let ok = output::encode_cut(&img, "png", clear).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
             if !ok && std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                 let _ = std::fs::remove_file(&path);
             }
@@ -270,11 +278,11 @@ fn perform(act: Act) {
 /// tells of, or, for a screenshot, a PNG written for it into Skyshot's own temporary folder.
 /// Windows runs the drag (`SHDoDragDrop`) until the button is let go; the card stays.
 fn drag_out(hwnd: HWND) {
-    let Some((file, img)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone())))) else { return };
+    let Some((file, img, clear)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone(), t.clear)))) else { return };
     let path = match file {
         Some(f) if f.exists() => f,
         _ => {
-            let Some(p) = drag_file(&img) else { return };
+            let Some(p) = drag_file(&img, clear) else { return };
             p
         }
     };
@@ -309,7 +317,7 @@ pub fn selftest_drag(picture: &str, out: &str) {
         use windows::Win32::System::Ole::OleInitialize;
         use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, BHID_DataObject};
         let _ = OleInitialize(None);
-        let path = drag_file(&img)?;
+        let path = drag_file(&img, false)?;
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
         let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).ok()?;
         let fmt = FORMATETC { cfFormat: 15 /* CF_HDROP */, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
@@ -358,7 +366,7 @@ pub fn selftest_swipe(out: &str) {
             SendMessageW(hwnd, WM_LBUTTONUP, 0, at(x0 + dx - shown, y0 + dy));
         };
         let hwnd_now = || THUMB.with(|c| c.borrow().as_ref().map(|t| t.hwnd));
-        show_of("Saved", img, Kind::Shot, None);
+        show_of("Saved", img, Kind::Shot, None, false);
         pump(200);
         let Some(h) = hwnd_now() else {
             let _ = std::fs::write(out, "no card");
@@ -395,7 +403,7 @@ pub fn selftest_swipe(out: &str) {
 
 /// A PNG of the picture in Skyshot's temporary folder, named as a screenshot is, for a drag;
 /// the ones of earlier drags older than a day are taken away first.
-fn drag_file(img: &Image) -> Option<std::path::PathBuf> {
+fn drag_file(img: &Image, clear: bool) -> Option<std::path::PathBuf> {
     let dir = std::env::temp_dir().join("Skyshot drag");
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(list) = std::fs::read_dir(&dir) {
@@ -408,7 +416,7 @@ fn drag_file(img: &Image) -> Option<std::path::PathBuf> {
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let path = dir.join(format!("Screenshot {stamp}.png"));
-    let png = output::encode_png(img)?;
+    let png = output::encode_cut(img, "png", clear)?;
     crate::config::write_safely(&path, &png).then_some(path)
 }
 

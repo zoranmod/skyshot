@@ -109,6 +109,7 @@ impl Tool {
             Tool::Shape => 6,
             Tool::Text => 3,
             Tool::Step => 1,
+            Tool::Hide => 3,
             _ => 2,
         }
     }
@@ -137,6 +138,7 @@ impl Tool {
             (Tool::Text, _) => (Icon::Text, "Text (click, then type)"),
             (Tool::Step, _) => (Icon::Step, "Numbered step (click to place 1, 2, 3...)"),
             (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area"),
+            (Tool::Hide, 2) => (Icon::Lasso, "Blur a shape you draw"),
             (Tool::Hide, _) => (Icon::Blur, "Blur an area"),
             (Tool::Focus, 1) => (Icon::Lens, "Magnifier: drag over a detail to show it larger"),
             (Tool::Focus, _) => (Icon::Spot, "Spotlight: dims everything else"),
@@ -279,6 +281,8 @@ pub enum Mi {
     Full,
     Clear,
     Cancel,
+    /// The edge of a freeform area (`config.cut_edge`): each pick takes the next one.
+    Edge,
 }
 
 /// Whether this system reads text from the selection and pins it above the windows (both do:
@@ -308,7 +312,7 @@ pub fn capture_keys() -> Vec<(&'static str, &'static str)> {
     v
 }
 
-pub const MENU: [(Mi, &str, &str); 13] = [
+pub const MENU: [(Mi, &str, &str); 14] = [
     (Mi::Copy, "Copy", "Ctrl+C"),
     (Mi::Save, "Save", "Ctrl+S"),
     (Mi::Print, "Print", if PRINTS { "Ctrl+P" } else { "" }),
@@ -316,6 +320,7 @@ pub const MENU: [(Mi, &str, &str); 13] = [
     (Mi::Private, "Hide private details", "Ctrl+H"),
     (Mi::Ocr, "Select text to copy", "Ctrl+T"),
     (Mi::Pin, "Pin above the windows", "Ctrl+F"),
+    (Mi::Edge, "Freeform edge", ""),
     (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
     (Mi::Record, "Record video", "Ctrl+R"),
     (Mi::Gif, "Record GIF", "Ctrl+G"),
@@ -340,6 +345,7 @@ fn mi_icon(m: Mi) -> Icon {
         Mi::Full => Icon::Monitor,
         Mi::Clear => Icon::Trash,
         Mi::Cancel => Icon::Close,
+        Mi::Edge => Icon::Lasso,
     }
 }
 
@@ -461,6 +467,23 @@ const LINE_GRIP: f32 = 7.0;
 /// was taken move half as much.
 const PULL_REACH: f32 = 70.0;
 
+/// The outline with a point at least every `step` pixels: a long straight piece gets points
+/// along it.
+fn dense(pts: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+    let mut out = Vec::with_capacity(pts.len());
+    for (i, &p) in pts.iter().enumerate() {
+        out.push(p);
+        if let Some(&q) = pts.get(i + 1) {
+            let n = ((q.0 - p.0).hypot(q.1 - p.1) / step).floor() as usize;
+            for k in 1..n {
+                let t = k as f32 / n as f32;
+                out.push((p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t));
+            }
+        }
+    }
+    out
+}
+
 /// The point of the closed outline `pts` nearest to (x, y), and how far it is.
 fn nearest_on(pts: &[(f32, f32)], x: f32, y: f32) -> Option<(usize, f32)> {
     let n = pts.len();
@@ -548,6 +571,12 @@ pub struct Overlay {
     pub alt: bool,
     /// The outline being drawn by hand, in the overlay's pixels.
     pub lasso: Vec<(f32, f32)>,
+    /// The corners of the outline being drawn: where Shift went down (the line from there
+    /// runs straight to the pointer while it is held) and where a straight piece ended. They
+    /// stay sharp when the rest is smoothed.
+    lasso_corners: Vec<usize>,
+    /// Shift is held while drawing: the straight piece begins at this point of `lasso`.
+    lasso_anchor: Option<usize>,
     pub drag: Drag,
     pub marks: Vec<Mark>,
     pub cur: Option<Arrow>,
@@ -727,6 +756,8 @@ impl Overlay {
             free: !video && FREE_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
             alt: false,
             lasso: Vec::new(),
+            lasso_corners: Vec::new(),
+            lasso_anchor: None,
             drag: Drag::None,
             marks: Vec::new(),
             cur: None,
@@ -829,6 +860,11 @@ impl Overlay {
             let (ox, oy) = (s.l.clamp(0, self.shot.w) as f32, s.t.clamp(0, self.shot.h) as f32);
             let local: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x - ox, y - oy)).collect();
             crate::output::cut_out(&mut img, &local);
+            // (the edge chosen in the menu goes on the picture with its marks: what is copied,
+            // saved, pinned and printed; text is read from the picture as it is)
+            if marks {
+                img = crate::output::with_edge(&img, &local, crate::config::get().cut_edge, self.scale);
+            }
         }
         Some(img)
     }
@@ -1479,9 +1515,15 @@ impl Overlay {
         matches!(m, Mi::Ocr | Mi::Record | Mi::Full | Mi::Cancel)
     }
 
+    /// The menu's rows: every item, the edge of a freeform area only for one.
+    pub fn menu_rows(&self) -> Vec<(Mi, &'static str, &'static str)> {
+        MENU.iter().copied().filter(|(m, _, _)| *m != Mi::Edge || self.shaped()).collect()
+    }
+
     pub fn menu_size(&self) -> (i32, i32) {
-        let seps = MENU.iter().filter(|(m, _, _)| Self::menu_sep(*m)).count() as i32;
-        (self.px(248.0), self.px(32.0) * MENU.len() as i32 + seps * self.px(9.0) + 2 * self.px(6.0))
+        let rows = self.menu_rows();
+        let seps = rows.iter().filter(|(m, _, _)| Self::menu_sep(*m)).count() as i32;
+        (self.px(248.0), self.px(32.0) * rows.len() as i32 + seps * self.px(9.0) + 2 * self.px(6.0))
     }
 
     pub fn open_menu(&mut self, x: i32, y: i32) {
@@ -1499,7 +1541,7 @@ impl Overlay {
         let (rh, pad, gap) = (self.px(32.0), self.px(6.0), self.px(9.0));
         let mut y = my + pad;
         let mut items = Vec::new();
-        for (m, _, _) in MENU.iter() {
+        for (m, _, _) in self.menu_rows().iter() {
             if Self::menu_sep(*m) {
                 y += gap;
             }
@@ -1555,7 +1597,7 @@ impl Overlay {
         let through = !matches!(self.tool, Tool::None | Tool::Hide);
         (0..self.marks.len()).rev().find(|i| {
             let m = &self.marks[*i];
-            !(through && matches!(m, Mark::Blur { .. } | Mark::Pixel { .. })) && m.hit(x as f32, y as f32, tol)
+            !(through && matches!(m, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. })) && m.hit(x as f32, y as f32, tol)
         })
     }
 
@@ -1918,6 +1960,26 @@ impl Overlay {
         }
     }
 
+    /// A blurred shape for the outline `pts` drawn by hand (smoothed); None when it is too
+    /// small to hold anything.
+    pub fn blur_shape(&self, pts: &[(f32, f32)]) -> Option<Mark> {
+        if pts.len() < 3 {
+            return None;
+        }
+        let mut pts = pts.to_vec();
+        smooth(&mut pts);
+        let (mut l, mut t, mut r, mut b) = (pts[0].0, pts[0].1, pts[0].0, pts[0].1);
+        for &(x, y) in &pts {
+            (l, t, r, b) = (l.min(x), t.min(y), r.max(x), b.max(y));
+        }
+        if r - l < 4.0 || b - t < 4.0 {
+            return None;
+        }
+        let (w, h) = (r - l, b - t);
+        let pts = pts.iter().map(|&(x, y)| ((x - l) / w, (y - t) / h)).collect();
+        Some(Mark::BlurShape { l, t, r, b, k: strength(self.width, self.scale), pts })
+    }
+
     /// The palette: its panel and every swatch, beyond the row it is opened from (or on the
     /// other side of the toolbar when there is no room).
     pub fn palette_layout(&self) -> Option<(R, Vec<(u32, R)>)> {
@@ -1981,6 +2043,9 @@ impl Overlay {
         if m == Mi::Private && !crate::ui::private::FINDS {
             return false;
         }
+        if m == Mi::Edge {
+            return self.shaped();
+        }
         matches!(m, Mi::Full | Mi::Cancel) || self.sel.is_some()
     }
 
@@ -2013,6 +2078,10 @@ impl Overlay {
                 self.marks.clear();
                 self.history.clear();
                 self.selected = None;
+            }
+            Mi::Edge => {
+                let next = (crate::config::get().cut_edge.min(2) + 1) % 3;
+                crate::config::update(|c| c.cut_edge = next);
             }
         }
         Action::None
@@ -2065,7 +2134,7 @@ impl Overlay {
                     return Cursor::Hand;
                 }
                 if let Some(idx) = self.mark_at(x, y) {
-                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::Pixel { .. });
+                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. });
                     if !large || matches!(self.tool, Tool::None | Tool::Hide) {
                         // (a hand on both systems: the Mac's move pointer is an open hand,
                         // while Windows' is four small arrows that say much less)
@@ -2101,9 +2170,16 @@ impl Overlay {
         if let Some((_, items)) = self.menu_layout() {
             // A click picks an item or, anywhere else, just closes the menu.
             let hit = items.into_iter().find(|(_, r)| r.has(x, y)).map(|(m, _)| m);
-            self.menu = None;
+            let open = self.menu.take();
             return match hit {
-                Some(m) if self.menu_enabled(m) => self.menu_pick(m),
+                Some(m) if self.menu_enabled(m) => {
+                    let a = self.menu_pick(m);
+                    // (the edge: the menu stays, to show the one chosen or take the next)
+                    if m == Mi::Edge {
+                        self.menu = open;
+                    }
+                    a
+                }
                 _ => Action::None,
             };
         }
@@ -2169,7 +2245,7 @@ impl Overlay {
             // be drawn over it.)
             if s.has(x, y) {
                 if let Some(idx) = self.mark_at(x, y) {
-                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::Pixel { .. });
+                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. });
                     if !large || matches!(self.tool, Tool::None | Tool::Hide) {
                         // With the text tool, a plain click on text opens it for typing again
                         // (when the button is let go: a drag moves it, as any other mark).
@@ -2203,6 +2279,11 @@ impl Overlay {
                         self.text_kind = var.min(2);
                         let th = text::measure_px("Ag", self.text_px()).1;
                         self.typing = Some(if self.text_kind == 1 { (x, y, String::new()) } else { (x, y - th / 2, String::new()) });
+                    }
+                    Tool::Hide if var == 2 => {
+                        // (a shape to blur, drawn by hand as with the pen)
+                        self.cur_pen = Some(vec![(x as f32, y as f32)]);
+                        self.drag = Drag::Pen;
                     }
                     Tool::Shape | Tool::Hide | Tool::Focus => {
                         self.cur_blur = Some(R { l: x, t: y, r: x, b: y });
@@ -2239,6 +2320,8 @@ impl Overlay {
         if self.lasso_on() {
             // (drawn by hand around what is wanted)
             self.lasso = vec![(x as f32, y as f32)];
+            self.lasso_corners = vec![0];
+            self.lasso_anchor = None;
             self.drag = Drag::Lasso;
         } else {
             self.drag = Drag::New { ax: x, ay: y };
@@ -2267,9 +2350,30 @@ impl Overlay {
             }
             Drag::Lasso => {
                 let q = (cx as f32, cy as f32);
-                if self.lasso.last().map(|l| (l.0 - q.0).hypot(l.1 - q.1) >= LASSO_STEP).unwrap_or(true) {
-                    self.lasso.push(q);
-                    self.lasso_to_sel();
+                match (self.shift, self.lasso_anchor) {
+                    // Shift held: one straight piece from where it went down to the pointer.
+                    (true, at) => {
+                        let at = at.unwrap_or(self.lasso.len().saturating_sub(1));
+                        self.lasso_anchor = Some(at);
+                        self.lasso.truncate(at + 1);
+                        if !self.lasso_corners.contains(&at) {
+                            self.lasso_corners.push(at);
+                        }
+                        self.lasso.push(q);
+                        self.lasso_to_sel();
+                    }
+                    // Shift let go: the straight piece stays, its end a corner, and the line is
+                    // free again from there.
+                    (false, Some(_)) => {
+                        self.lasso_anchor = None;
+                        self.lasso_corners.push(self.lasso.len() - 1);
+                    }
+                    (false, None) => {
+                        if self.lasso.last().map(|l| (l.0 - q.0).hypot(l.1 - q.1) >= LASSO_STEP).unwrap_or(true) {
+                            self.lasso.push(q);
+                            self.lasso_to_sel();
+                        }
+                    }
                 }
             }
             Drag::Move { mx, my, orig } => {
@@ -2456,8 +2560,22 @@ impl Overlay {
                     self.history.clear();
                     self.selected = None;
                 } else {
-                    smooth(&mut pts);
-                    self.lasso = pts;
+                    // Smoothed between the corners (the straight pieces keep their ends), then
+                    // with a point every few pixels, so that a pull bends a straight piece too.
+                    let mut corners = std::mem::take(&mut self.lasso_corners);
+                    if let Some(at) = self.lasso_anchor.take() {
+                        corners.push(at);
+                    }
+                    corners.push(pts.len() - 1);
+                    corners.sort_unstable();
+                    corners.dedup();
+                    for w in corners.windows(2) {
+                        let (a, b) = (w[0].min(pts.len() - 1), w[1].min(pts.len() - 1));
+                        if b > a + 1 {
+                            smooth(&mut pts[a..=b]);
+                        }
+                    }
+                    self.lasso = dense(&pts, 3.0 * self.scale.max(1.0));
                     self.lasso_to_sel();
                     self.lasso.clear();
                 }
@@ -2487,7 +2605,14 @@ impl Overlay {
             Drag::Pen => {
                 if let Some(mut pts) = self.cur_pen.take() {
                     let len: f32 = pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
-                    if len >= 6.0 {
+                    if self.tool == Tool::Hide {
+                        if let Some(m) = self.blur_shape(&pts) {
+                            self.checkpoint();
+                            self.marks.push(m);
+                            self.selected = Some(self.marks.len() - 1);
+                            self.settle(self.marks.len() - 1);
+                        }
+                    } else if len >= 6.0 {
                         smooth(&mut pts);
                         let marker = self.vars[Tool::Pen.idx()] == 1;
                         self.checkpoint();
@@ -3371,7 +3496,7 @@ impl Overlay {
             // The selected mark: a thin frame around what has no outline of its own, round
             // handles where it can be reshaped. None of this is part of the picture.
             if let Some(m) = self.selected.and_then(|i| self.marks.get(i)) {
-                if matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. } | Mark::Blur { .. } | Mark::Pixel { .. } | Mark::Pen { .. } | Mark::Step { .. } | Mark::Lens { .. }) {
+                if matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. } | Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Pen { .. } | Mark::Step { .. } | Mark::Lens { .. }) {
                     let (l, t, r, b) = m.bbox();
                     stroke_rrect(&mut pm, l - 3.0 * sc, t - 2.0 * sc, r - l + 6.0 * sc, b - t + 4.0 * sc, 3.0 * sc, 1.0, 0xffffff, 190);
                     stroke_rrect(&mut pm, l - 3.0 * sc - 1.0, t - 2.0 * sc - 1.0, r - l + 6.0 * sc + 2.0, b - t + 4.0 * sc + 2.0, 3.0 * sc, 1.0, 0x000000, 90);
@@ -3461,7 +3586,21 @@ impl Overlay {
             if let Some(a) = &self.cur {
                 ghost(&mut pm, around(&Mark::Arrow(*a), 30.0 * sc + a.width * 4.0), 0.8, |pm| draw_arrow_pop(pm, a, 0.0, 0.0, 0.0));
             }
-            if let Some(pts) = &self.cur_pen {
+            if let (Some(pts), Tool::Hide) = (&self.cur_pen, self.tool) {
+                // (a shape to blur: blurred as it is drawn, its line shown thin)
+                if let Some(m) = self.blur_shape(pts) {
+                    draw_mark_in(&mut pm, &m, 0.0, 0.0, 1.0, within);
+                }
+                let mut pb = tiny_skia::PathBuilder::new();
+                pb.move_to(pts[0].0, pts[0].1);
+                for p in &pts[1..] {
+                    pb.line_to(p.0, p.1);
+                }
+                if let Some(path) = pb.finish() {
+                    let st = tiny_skia::Stroke { width: (1.5 * sc).max(1.0), ..Default::default() };
+                    pm.stroke_path(&path, &paint(0xffffff, 200), &st, tiny_skia::Transform::identity(), None);
+                }
+            } else if let Some(pts) = &self.cur_pen {
                 let m = Mark::Pen { pts: pts.clone(), color: self.color, width: self.width * self.scale, marker: self.vars[Tool::Pen.idx()] == 1 };
                 ghost(&mut pm, around(&m, 8.0 * sc), 0.8, |pm| draw_mark_pop(pm, &m, 0.0, 0.0, 0.0));
             }
@@ -3652,9 +3791,20 @@ impl Overlay {
                     }
                     let body_h = text::measure("Ag", Font::Body, sc).1;
                     let small_h = text::measure("Ag", Font::Small, sc).1;
+                    let rows = self.menu_rows();
                     for (i, (mi, ir)) in items.iter().enumerate() {
-                        let (_, label, key) = MENU[i];
-                        let label = if *mi == Mi::Private && self.private_hidden() { "Show private details" } else { label };
+                        let (_, label, key) = rows[i];
+                        let edge;
+                        let label = if *mi == Mi::Private && self.private_hidden() {
+                            "Show private details"
+                        } else if *mi == Mi::Edge {
+                            // (what the edge is now: a pick takes the next)
+                            let e = crate::config::get().cut_edge.min(2) as usize;
+                            edge = format!("Freeform edge: {}", crate::output::EDGES[e]);
+                            &edge
+                        } else {
+                            label
+                        };
                         let key = crate::ui::keys(key);
                         let able = self.menu_enabled(*mi);
                         let hot = able && ir.has(self.mouse.0, self.mouse.1);

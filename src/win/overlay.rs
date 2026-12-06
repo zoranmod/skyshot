@@ -549,7 +549,10 @@ fn perform(hwnd: HWND, act: Action) {
                 let s = ov.sel?;
                 let img = ov.picture(marks)?;
                 let img = if ov.shaped() { output::on_white(&img) } else { img };
-                Some((img, s.l.max(0) + ov.shot.x, s.t.max(0) + ov.shot.y))
+                // (a freeform edge makes the picture larger on every side: it stands that much
+                // further out)
+                let pad = ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0);
+                Some((img, s.l.max(0) + ov.shot.x - pad, s.t.max(0) + ov.shot.y - pad))
             })
         })
     };
@@ -656,13 +659,16 @@ fn perform(hwnd: HWND, act: Action) {
         }
         Action::Pin => {
             let Some((img, x, y)) = cut(true) else { return };
+            // (a freeform area is pinned with its outside see-through)
+            let clear = clear_cut();
+            let img = clear.clone().unwrap_or(img);
             if crate::pin::count() >= crate::ui::pin::MAX {
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
             // still open)
-            if !crate::pin::open(img, x, y) {
+            if !crate::pin::open_with(img, x, y, clear.is_some()) {
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
@@ -691,9 +697,9 @@ fn perform(hwnd: HWND, act: Action) {
             // (the picture stays open until it is on the clipboard: a copy that fails loses
             // nothing, and can be tried again)
             // (kept for the thumbnail that says it was copied)
-            let shown = notify.then(|| img.clone());
-            let copied = match clear {
-                Some(c) => copy_clear(&c),
+            let shown = notify.then(|| clear.clone().unwrap_or_else(|| img.clone()));
+            let copied = match &clear {
+                Some(c) => copy_clear(c),
                 None => copy_out(img),
             };
             if !copied {
@@ -702,8 +708,10 @@ fn perform(hwnd: HWND, act: Action) {
                 completed();
                 close(hwnd);
                 config::count(config::Counted::Shot);
-                if let Some(img) = shown {
-                    crate::shot_done("Copied", img);
+                match (shown, clear.is_some()) {
+                    (Some(img), true) => super::thumb::show_clear("Copied", img),
+                    (Some(img), false) => crate::shot_done("Copied", img),
+                    _ => {}
                 }
             }
         }
@@ -732,7 +740,9 @@ fn perform(hwnd: HWND, act: Action) {
             completed();
             close(hwnd);
             config::count(config::Counted::Shot);
-            if notify && ext == "png" {
+            if notify && ext == "png" && clear.is_some() {
+                super::thumb::show_clear("Saved", clear.unwrap_or(img));
+            } else if notify && ext == "png" {
                 crate::shot_done("Saved", img);
             } else if notify {
                 // (a PDF: the same card in the corner, its buttons for the file)

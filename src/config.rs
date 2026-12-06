@@ -92,6 +92,9 @@ pub struct Config {
     pub history_pinned: bool,
     /// Where the pinned history window was last put (its top-left corner on the screen).
     pub history_pos: Option<[i32; 2]>,
+    /// The edge a freeform area is given when it is copied, saved or pinned
+    /// (`output::EDGES`): 0 none, 1 a white line, 2 the line and a soft shadow.
+    pub cut_edge: u8,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -249,6 +252,7 @@ impl Default for Config {
             stats: Stats::default(),
             history_pinned: false,
             history_pos: None,
+            cut_edge: 0,
         }
     }
 }
