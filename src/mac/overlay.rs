@@ -50,6 +50,14 @@ pub fn grab_screen() -> Option<(Shot, Screen)> {
     Some((Shot { x: 0, y: 0, w, h, px }, Screen { scale: w as f64 / screen.w, ..screen }))
 }
 
+/// Opens the overlay for a freeform area: every new area is drawn by hand around what is
+/// wanted.
+pub fn open_free() {
+    crate::ui::overlay::FREE_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(false);
+    crate::ui::overlay::FREE_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Opens the overlay to copy text: an area is chosen and the text in it is copied.
 pub fn open_text() {
     crate::ui::overlay::TEXT_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -239,6 +247,8 @@ impl Host {
         // (Cmd held as the left button goes down: the area dragged is copied at once)
         if matches!(ev, Ev::MouseDown(..)) {
             self.ov.cmd = cmd_held();
+            // (Option held: a new area is drawn by hand around what is wanted)
+            self.ov.alt = opt_held();
         }
         match ev {
             Ev::MouseDown(..) | Ev::MiddleDown(..) => self.held = true,
@@ -273,6 +283,8 @@ impl Host {
                 }
                 Action::None
             }
+            // (a pinch does nothing here: the wheel already sizes the tool)
+            Ev::Magnify(_) => Action::None,
             Ev::Key(k) => self.key(&k),
             Ev::Flags(shift) => {
                 if shift != self.ov.shift {
@@ -310,6 +322,12 @@ impl Host {
 fn shift_held() -> bool {
     let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
     flags & (1 << 17) != 0
+}
+
+/// Whether Option is held now.
+fn opt_held() -> bool {
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    flags & (1 << 19) != 0
 }
 
 /// Whether Cmd is held now.
@@ -425,9 +443,15 @@ fn perform(act: Action) {
         Action::Copy => {
             // (the overlay stays, with the selection and its marks, until the copy is done)
             let Some(img) = selected() else { return };
+            let clear = selected_clear();
             let k = scale_now();
-            let keep = config::get().toasts.then(|| img.clone());
-            if !copy_out(img, k) {
+            let keep = config::get().toasts.then(|| clear.clone().unwrap_or_else(|| img.clone()));
+            let is_clear = clear.is_some();
+            let copied = match clear {
+                Some(c) => copy_clear(&c, k),
+                None => copy_out(img, k),
+            };
+            if !copied {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
@@ -435,8 +459,10 @@ fn perform(act: Action) {
             close();
             config::count(config::Counted::Shot);
             // (the thumbnail of what was copied, in place of a note)
-            if let Some(img) = keep {
-                super::thumb::show(img, k, "Copied");
+            match keep {
+                Some(img) if is_clear => super::thumb::show_clear(img, k, "Copied"),
+                Some(img) => super::thumb::show(img, k, "Copied"),
+                None => {}
             }
         }
         Action::TextPicked => copy_picked(),
@@ -500,7 +526,8 @@ fn perform(act: Action) {
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
             // still open)
-            if !super::pin::open(img, x, y, k) {
+            let clear = OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.ov.shaped()))).unwrap_or(false);
+            if !super::pin::open_with(img, x, y, k, clear) {
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
@@ -526,8 +553,16 @@ fn perform(act: Action) {
             };
             // (the overlay stays, with the selection and its marks, until the file is written)
             let Some(img) = selected() else { return };
-            // (with this picture's own density, whatever was captured since it was opened)
-            let ok = output::encode_as_at(&img, ext, (scale_now() * 100.0).round() as u32).map(|d| write_beside(&path, &d)).unwrap_or(false);
+            // (with this picture's own density, whatever was captured since it was opened; a
+            // freeform area keeps its see-through pixels in a PNG, and is on white in a PDF)
+            let pct = (scale_now() * 100.0).round() as u32;
+            let clear = selected_clear();
+            let ok = match &clear {
+                Some(c) => output::encode_cut_at(c, ext, true, pct),
+                None => output::encode_as_at(&img, ext, pct),
+            }
+            .map(|d| write_beside(&path, &d))
+            .unwrap_or(false);
             if !ok {
                 // (a numbered name reserved for it stays empty: it goes)
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -546,7 +581,9 @@ fn perform(act: Action) {
                 remember_shot();
                 close();
                 config::count(config::Counted::Shot);
-                if config::get().toasts && ext == "png" {
+                if config::get().toasts && ext == "png" && clear.is_some() {
+                    super::thumb::show_clear(clear.unwrap_or(img), k, "Saved");
+                } else if config::get().toasts && ext == "png" {
                     super::thumb::show(img, k, "Saved");
                 } else if config::get().toasts {
                     // (a PDF: the same card, its buttons for the file)
@@ -687,8 +724,7 @@ fn selected_plain() -> Option<output::Image> {
     OV.with(|o| {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
-        let s = h.ov.sel?;
-        output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &[])
+        flat(&h.ov, false)
     })
 }
 
@@ -699,9 +735,14 @@ fn selected_at() -> Option<(output::Image, f64, f64, f64)> {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
         let s = h.ov.sel?;
-        let img = output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks)?;
+        // (a freeform area keeps its see-through outside on the pin)
+        let img = if h.ov.shaped() { h.ov.picture(true)? } else { flat(&h.ov, true)? };
         let k = h.screen.scale;
-        Some((img, h.screen.x + s.l as f64 / k, h.screen.y + s.t as f64 / k, k))
+        // (a freeform edge makes the picture larger on every side: it stands that much further
+        // out)
+        let pad = ((img.w as i32 - (s.r.min(h.ov.shot.w) - s.l.max(0))) / 2).max(0);
+        let (l, t) = (s.l.max(0) - pad, s.t.max(0) - pad);
+        Some((img, h.screen.x + l as f64 / k, h.screen.y + t as f64 / k, k))
     })
 }
 
@@ -724,7 +765,25 @@ pub fn copy_out(img: output::Image, k: f64) -> bool {
     true
 }
 
-/// What is selected, with its marks, as a picture (the overlay stays as it is).
+/// Puts a freeform area on the pasteboard as a PNG with its see-through pixels; the same PNG
+/// goes into the clipboard history (its thumbnail on white) and to the other computers when
+/// sharing is on. False when the pasteboard did not take it.
+pub fn copy_clear(img: &output::Image, k: f64) -> bool {
+    let Some(png) = output::encode_png_clear_at(img, (k * 100.0).round() as u32) else { return false };
+    if !output::copy_png(&png) {
+        return false;
+    }
+    let flat = output::on_white(img);
+    let share = super::clip::sharing_pictures();
+    std::thread::spawn(move || {
+        crate::history::add_image(&flat, &png, None);
+        if share {
+            crate::sync::send_picture(png);
+        }
+    });
+    true
+}
+
 /// A capture was completed (copied, saved, pinned, its text copied): its area and screen are
 /// what "Repeat last area" takes again. (A selection closed unused changes nothing.)
 fn remember_shot() {
@@ -751,8 +810,24 @@ fn selected() -> Option<output::Image> {
     OV.with(|o| {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
-        let s = h.ov.sel?;
-        output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks)
+        flat(&h.ov, true)
+    })
+}
+
+/// The selection as a picture, with its marks or without them; a freeform area laid on white
+/// (reading its text, pinning and printing it have no use for see-through pixels).
+fn flat(ov: &crate::ui::overlay::Overlay, marks: bool) -> Option<output::Image> {
+    let img = ov.picture(marks)?;
+    Some(if ov.shaped() { output::on_white(&img) } else { img })
+}
+
+/// A freeform area with its see-through pixels and its marks, for copying and saving; None for
+/// a rectangle.
+fn selected_clear() -> Option<output::Image> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        h.ov.shaped().then(|| h.ov.picture(true)).flatten()
     })
 }
 
@@ -1075,6 +1150,90 @@ pub fn test_drag_copy() {
     perform(act);
     let size = super::clip::test_png().and_then(|d| crate::output::decode_png(&d)).map(|i| (i.w, i.h));
     super::log(&format!("drag copy test: on the pasteboard {size:?}; overlay open {}", is_open()));
+}
+
+/// For the tests (`SKYSHOT_LASSO_TEST=copy|png|pdf`): the overlay opened for a freeform
+/// area, a rough circle drawn with the left button through the overlay's own events, then
+/// copied (to the test pasteboard) or saved. `SKYSHOT_LASSO_OUT` gets what was copied, and
+/// `SKYSHOT_LASSO_FLAT` the picture as printing and pinning take it (on white).
+pub fn test_lasso(how: &str) {
+    // (`SKYSHOT_LASSO_EDGE=n`: the freeform edge, 0 none, 1 line, 2 line and shadow)
+    if let Some(e) = super::test_env("SKYSHOT_LASSO_EDGE").and_then(|v| v.parse::<u8>().ok()) {
+        config::update(|c| c.cut_edge = e);
+    }
+    open_free();
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return None };
+        let h = g.as_mut()?;
+        h.ov.animate = false;
+        let (w, hh) = (h.ov.shot.w as f32, h.ov.shot.h as f32);
+        let (cx, cy, r) = (w / 2.0, hh / 2.0, hh / 5.0);
+        let at = |i: i32| {
+            let a = i as f32 / 40.0 * std::f32::consts::TAU;
+            ((cx + r * a.cos()) as i32, (cy + r * a.sin()) as i32)
+        };
+        let p0 = at(0);
+        h.handle(Ev::MouseMove(p0.0, p0.1));
+        h.handle(Ev::MouseDown(p0.0, p0.1));
+        for i in 1..=40 {
+            let p = at(i);
+            h.handle(Ev::MouseMove(p.0, p.1));
+        }
+        let act = h.handle(Ev::MouseUp(p0.0, p0.1));
+        super::log(&format!("lasso test: free {}, shaped {}, sel {:?}, outline points {}, let go asked for nothing {}", h.ov.free, h.ov.shaped(), h.ov.sel.map(|s| (s.l, s.t, s.r, s.b)), h.ov.outline().map(|o| o.len()).unwrap_or(0), act == Action::None));
+        Some(())
+    });
+    if act.is_none() {
+        super::log("lasso test: no overlay");
+        return;
+    }
+    if let (Some(f), Some(img)) = (super::test_env("SKYSHOT_LASSO_FLAT"), selected()) {
+        let _ = std::fs::write(f, output::encode_png(&img).unwrap_or_default());
+    }
+    let out = |name: &str| super::test_env("SKYSHOT_LASSO_DIR").map(|d| std::path::Path::new(&d).join(name));
+    let save_png = |name: &str| {
+        if let (Some(f), Some(png)) = (out(name), super::clip::test_png()) {
+            let _ = std::fs::write(f, png);
+        }
+    };
+    match how {
+        // Pinned (its outside see-through), then copied and saved from the pin.
+        "pin" => {
+            let sel = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.map(|s| (s.l as f64 / h.screen.scale + h.screen.x, s.t as f64 / h.screen.scale + h.screen.y))));
+            perform(Action::Pin);
+            super::log(&format!("lasso test: the selection's corner at {sel:?}; pinned {:?}", super::pin::test_last(out("pin.png").as_deref())));
+            super::pin::test_copy_save(true);
+            save_png("pin-copied.png");
+            super::pin::test_copy_save(false);
+        }
+        // Copied: the corner card (see-through), then copied, saved and dragged from it.
+        "card" => {
+            perform(Action::Copy);
+            if let Some(f) = out("card.png") {
+                super::thumb::test_save(&f);
+            }
+            super::log(&format!("lasso test: card {:?}", super::thumb::test_state()));
+            super::thumb::test_click(crate::ui::thumb::Item::Copy);
+            save_png("card-copied.png");
+            super::thumb::test_click(crate::ui::thumb::Item::Save);
+            let drag = super::thumb::test_drag_file();
+            if let (Some(d), Some(f)) = (drag, out("card-drag.png")) {
+                let _ = std::fs::copy(d, f);
+            }
+            super::log(&format!("lasso test: card after {:?}", super::thumb::test_state()));
+        }
+        "copy" => {
+            perform(Action::Copy);
+            let png = super::clip::test_png();
+            super::log(&format!("lasso test: copied {} bytes; overlay open {}", png.as_ref().map(|p| p.len()).unwrap_or(0), is_open()));
+            if let (Some(f), Some(png)) = (super::test_env("SKYSHOT_LASSO_OUT"), png) {
+                let _ = std::fs::write(f, png);
+            }
+        }
+        "pdf" => perform(Action::SavePdf),
+        _ => perform(Action::Save),
+    }
+    super::log(&format!("lasso test: done; overlay open {}", is_open()));
 }
 
 /// For the tests (`SKYSHOT_TOOLS_TEST=folder`): the middle of the screen selected, then every

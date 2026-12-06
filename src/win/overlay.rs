@@ -117,7 +117,8 @@ pub fn is_open() -> bool {
 /// `SKYSHOT_SELFTEST_MARKS` gives the selection and the marks instead (for pictures of the
 /// program over a made-up page), as parts divided by `;`, numbers in screen pixels:
 /// `sel l t r b`, `arrow x1 y1 x2 y2 colour width`, `rect l t r b colour width`,
-/// `blur l t r b`, `step x y n colour radius`, `text x y colour px words...` (colour: 0 to 4,
+/// `blur l t r b`, `step x y n colour radius`, `text x y colour px words...`, `lasso x y x y
+/// ...` (a freeform area drawn through those points) (colour: 0 to 4,
 /// one of the palette). The picture is then the selection with room for the toolbar.
 pub fn selftest(path: &str) {
     open(false);
@@ -132,6 +133,31 @@ pub fn selftest(path: &str) {
                 let col = |i: usize| COLORS[(n(i) as usize).min(COLORS.len() - 1)];
                 match w.first().copied() {
                     Some("sel") => ov.sel = Some(R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 }),
+                    // (`drag x1 y1 x2 y2`: the mouse pressed at one point and let go at the other)
+                    Some("drag") => {
+                        let (a, z) = ((n(1) as i32, n(2) as i32), (n(3) as i32, n(4) as i32));
+                        ov.mouse_move(a.0, a.1);
+                        ov.lbutton_down(a.0, a.1);
+                        ov.mouse_move((a.0 + z.0) / 2, (a.1 + z.1) / 2);
+                        ov.mouse_move(z.0, z.1);
+                        ov.lbutton_up(z.0, z.1);
+                    }
+                    // (`lasso x y x y ...`: a freeform area drawn by hand through those points)
+                    // (`lasso-open ...`: the same, with the mouse still held down)
+                    Some(k @ ("lasso" | "lasso-open")) => {
+                        let pts: Vec<(i32, i32)> = (1..w.len()).step_by(2).map(|i| (n(i) as i32, n(i + 1) as i32)).collect();
+                        if let (Some(a), Some(z)) = (pts.first(), pts.last()) {
+                            ov.alt = true;
+                            ov.lbutton_down(a.0, a.1);
+                            ov.alt = false;
+                            for p in &pts[1..] {
+                                ov.mouse_move(p.0, p.1);
+                            }
+                            if k == "lasso" {
+                                ov.lbutton_up(z.0, z.1);
+                            }
+                        }
+                    }
                     Some("arrow") => ov.marks.push(Mark::Arrow(Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6)))),
                     // (the newer marks: a double arrow, a line, an arrow bent by its middle; a
                     // pen and a marker through points; shapes; a callout; pixels; a spotlight;
@@ -240,6 +266,14 @@ pub fn open_from_icon() {
     FROM_ICON.with(|f| f.set(true));
     open(false);
     FROM_ICON.with(|f| f.set(false));
+}
+
+/// Opens the overlay for a freeform area: every new area is drawn by hand around what is
+/// wanted.
+pub fn open_free() {
+    crate::ui::overlay::FREE_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(false);
+    crate::ui::overlay::FREE_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Opens the overlay to copy text: an area is chosen and the text in it is copied.
@@ -510,15 +544,23 @@ fn perform(hwnd: HWND, act: Action) {
         _ => {}
     }
     // The selection as a picture, with its marks or without them, and where it is on the screen.
+    // A freeform area comes laid on white: reading its text, pinning and printing it have no
+    // use for see-through pixels (copying and saving it keep them: `clear_cut`).
     let cut = |marks: bool| {
         OV.with(|o| {
             o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
                 let s = ov.sel?;
-                let img = output::crop(&ov.shot, s.l, s.t, s.r, s.b, if marks { &ov.marks } else { &[] })?;
-                Some((img, s.l.max(0) + ov.shot.x, s.t.max(0) + ov.shot.y))
+                let img = ov.picture(marks)?;
+                let img = if ov.shaped() { output::on_white(&img) } else { img };
+                // (a freeform edge makes the picture larger on every side: it stands that much
+                // further out)
+                let pad = ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0);
+                Some((img, s.l.max(0) + ov.shot.x - pad, s.t.max(0) + ov.shot.y - pad))
             })
         })
     };
+    // A freeform area with its see-through pixels, for copying and saving; None for a rectangle.
+    let clear_cut = || OV.with(|o| o.borrow().as_ref().map(|h| &h.ov).filter(|ov| ov.shaped()).and_then(|ov| ov.picture(true)));
     // The area of a capture that was completed (copied, saved, pinned): what "Repeat last
     // area" takes again. An area that was only selected and then closed is not one.
     let completed = || {
@@ -620,13 +662,16 @@ fn perform(hwnd: HWND, act: Action) {
         }
         Action::Pin => {
             let Some((img, x, y)) = cut(true) else { return };
+            // (a freeform area is pinned with its outside see-through)
+            let clear = clear_cut();
+            let img = clear.clone().unwrap_or(img);
             if crate::pin::count() >= crate::ui::pin::MAX {
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
             // still open)
-            if !crate::pin::open(img, x, y) {
+            if !crate::pin::open_with(img, x, y, clear.is_some()) {
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
@@ -648,21 +693,28 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
+    let clear = clear_cut();
     let Some((img, _, _)) = cut(true) else { return };
     match act {
         Action::Copy => {
             // (the picture stays open until it is on the clipboard: a copy that fails loses
             // nothing, and can be tried again)
             // (kept for the thumbnail that says it was copied)
-            let shown = notify.then(|| img.clone());
-            if !copy_out(img) {
+            let shown = notify.then(|| clear.clone().unwrap_or_else(|| img.clone()));
+            let copied = match &clear {
+                Some(c) => copy_clear(c),
+                None => copy_out(img),
+            };
+            if !copied {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
             } else {
                 completed();
                 close(hwnd);
                 config::count(config::Counted::Shot);
-                if let Some(img) = shown {
-                    crate::shot_done("Copied", img);
+                match (shown, clear.is_some()) {
+                    (Some(img), true) => super::thumb::show_clear("Copied", img),
+                    (Some(img), false) => crate::shot_done("Copied", img),
+                    _ => {}
                 }
             }
         }
@@ -674,7 +726,12 @@ fn perform(hwnd: HWND, act: Action) {
             // Written beside its place and put there whole (a write that fails halfway leaves
             // no half file); and the picture stays open until it is saved, so that a save that
             // fails loses nothing.
-            let ok = output::encode_as(&img, ext).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+            let ok = match &clear {
+                Some(c) => output::encode_cut(c, ext, true),
+                None => output::encode_as(&img, ext),
+            }
+            .map(|d| config::write_safely(&path, &d))
+            .unwrap_or(false);
             if !ok {
                 // (the empty file that held the name, if this save made it)
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -686,7 +743,9 @@ fn perform(hwnd: HWND, act: Action) {
             completed();
             close(hwnd);
             config::count(config::Counted::Shot);
-            if notify && ext == "png" {
+            if notify && ext == "png" && clear.is_some() {
+                super::thumb::show_clear("Saved", clear.unwrap_or(img));
+            } else if notify && ext == "png" {
                 crate::shot_done("Saved", img);
             } else if notify {
                 // (a PDF: the same card in the corner, its buttons for the file)
@@ -710,6 +769,25 @@ pub fn copy_out(img: output::Image) -> bool {
             if share {
                 crate::sync::send_picture(png);
             }
+        }
+    });
+    true
+}
+
+/// Puts a freeform area on the clipboard: as a PNG with its see-through pixels (what programs
+/// that take PNG paste), and laid on white as the plain bitmap every program can paste. The
+/// same PNG goes into the clipboard history and out to the other computers when sharing is on.
+pub fn copy_clear(img: &output::Image) -> bool {
+    let Some(png) = output::encode_png_clear(img) else { return false };
+    let flat = output::on_white(img);
+    if !output::copy_with_png(crate::tray_hwnd(), &flat, Some(&png)) {
+        return false;
+    }
+    let share = config::get().share_pictures && crate::sync::active();
+    std::thread::spawn(move || {
+        crate::history::add_image(&flat, &png, None);
+        if share {
+            crate::sync::send_picture(png);
         }
     });
     true
@@ -770,6 +848,8 @@ impl Host {
                     self.ov.shift = wp & 0x4 != 0;
                     // (MK_CONTROL: an area dragged with Ctrl held is copied at once)
                     self.ov.cmd = wp & 0x8 != 0;
+                    // (Alt: a new area is drawn by hand around what is wanted)
+                    self.ov.alt = GetKeyState(VK_MENU as i32) < 0;
                     self.ov.lbutton_down(x, y);
                     (Some(0), Action::None)
                 }
@@ -848,6 +928,9 @@ impl Host {
                 }
                 // Shift pressed or let go in the middle of a drag: what is being drawn is
                 // straightened (or freed) at once, not only at the next move of the mouse.
+                // Alt alone does nothing here (it draws a freeform area with the mouse): let go,
+                // it would otherwise put the window in menu mode and eat the next key.
+                WM_SYSKEYDOWN | WM_SYSKEYUP if wp as u16 == VK_MENU => (Some(0), Action::None),
                 WM_KEYDOWN | WM_KEYUP if wp as u16 == VK_SHIFT => {
                     self.ov.shift = msg == WM_KEYDOWN;
                     let (x, y) = self.ov.mouse;

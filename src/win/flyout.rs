@@ -230,17 +230,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn click(item: Item) {
     unsafe {
         match item {
-            Item::Act(3) => {
+            Item::Act(crate::ui::panel::ACT_HISTORY) => {
                 close();
                 crate::open_history();
             }
             Item::Act(i) => {
+                use crate::ui::panel::*;
                 close();
                 Sleep(170); // let the panel leave the screen before it is captured
                 match i {
-                    0 => overlay::open(false),
-                    1 => crate::full_save(),
-                    4 => overlay::open_text(),
+                    ACT_AREA => overlay::open(false),
+                    ACT_FULL => crate::full_save(),
+                    ACT_TEXT => overlay::open_text(),
+                    ACT_FREE => overlay::open_free(),
                     _ => overlay::open(true),
                 }
             }

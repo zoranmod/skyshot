@@ -344,6 +344,13 @@ mod tests {
         assert!(news("Just a fix.", "Windows").is_empty());
         let json = serde_json::json!({"tag_name": "v2.1.2", "assets": [{"name": "Skyshot-Setup.exe", "browser_download_url": "https://github.com/zoranmod/skyshot/releases/download/v2.1.2/Skyshot-Setup.exe"}]});
         assert!(parse(&json.to_string(), "Skyshot-Setup.exe").unwrap().news.is_empty());
+        // 2.2.0's notes: every point shows; the Mac's own only on a Mac, the asides gone on Windows
+        let notes = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases/2.2.0.md")).unwrap();
+        let (win, mac) = (news(&notes, "Windows"), news(&notes, "Mac"));
+        assert_eq!((win.len(), mac.len()), (11, 12));
+        let text = |v: &Vec<Point>| v.iter().map(|p| p.iter().map(|t| t.0.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(!text(&win).contains("on a Mac") && text(&mac).contains("Option+Shift+F"), "{}", text(&win));
+        assert!(text(&win).starts_with("Freeform area.") && text(&win).contains("Ctrl+Alt+Print Screen"));
         // a list that goes on and on is cut
         let long = format!("New in 9.0:\n\n{}", "- **A.** b\n".repeat(100));
         assert_eq!(news(&long, "Windows").len(), NEWS_POINTS);

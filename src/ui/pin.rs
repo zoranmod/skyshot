@@ -53,11 +53,57 @@ pub fn prepare(img: &Image) -> Option<Pixmap> {
     Some(pm)
 }
 
+/// A freeform area ready to be drawn: its see-through pixels stay see-through (the picture
+/// keeps its alpha, made premultiplied as drawing wants it).
+pub fn prepare_clear(img: &Image) -> Option<Pixmap> {
+    let mut pm = Pixmap::new(img.w, img.h)?;
+    let d = pm.data_mut();
+    if d.len() != img.px.len() {
+        return None;
+    }
+    for (o, p) in d.chunks_exact_mut(4).zip(img.px.chunks_exact(4)) {
+        let a = p[3] as u32;
+        for k in 0..3 {
+            o[k] = ((p[k] as u32 * a + 127) / 255) as u8;
+        }
+        o[3] = p[3];
+    }
+    Some(pm)
+}
+
 /// The next zoom for a turn of the wheel, kept so that the picture stays at least 48 pixels on
 /// its shorter side (and within the limits).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn zoomed(zoom: f32, up: bool, w: u32, h: u32) -> f32 {
+    zoomed_by(zoom, if up { 1.0 } else { -1.0 }, w, h)
+}
+
+/// The same for `notches` of the wheel, whole or in parts (a touchpad's pinch and its fine
+/// scrolling come as parts of a notch): 1.1 times larger for each.
+pub fn zoomed_by(zoom: f32, notches: f32, w: u32, h: u32) -> f32 {
     let least = (48.0 / w.min(h).max(1) as f32).min(1.0);
-    (zoom * if up { 1.1 } else { 1.0 / 1.1 }).clamp(ZOOM_MIN.max(least).min(1.0), ZOOM_MAX)
+    (zoom * 1.1f32.powf(notches)).clamp(ZOOM_MIN.max(least).min(1.0), ZOOM_MAX)
+}
+
+/// How long (ms) after the last step of a zoom the picture is drawn again properly; till then
+/// what was drawn last is shown stretched (`stretch`), so that zooming a large picture keeps up.
+pub const SETTLE_MS: u32 = 120;
+
+/// `src` (sw x sh BGRA pixels) stretched to fill `dst` (dw x dh), pixel for nearest pixel: fast
+/// enough to follow every step of a zoom.
+pub fn stretch(src: &[u8], sw: i32, sh: i32, dst: &mut [u8], dw: i32, dh: i32) {
+    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+        return;
+    }
+    let xs: Vec<usize> = (0..dw).map(|x| (((x as i64 * 2 + 1) * sw as i64 / (dw as i64 * 2)) as usize).min(sw as usize - 1) * 4).collect();
+    for y in 0..dh as usize {
+        let sy = (((y as i64 * 2 + 1) * sh as i64 / (dh as i64 * 2)) as usize).min(sh as usize - 1);
+        let row = &src[sy * sw as usize * 4..(sy + 1) * sw as usize * 4];
+        let out = &mut dst[y * dw as usize * 4..(y + 1) * dw as usize * 4];
+        for (o, &sx) in out.chunks_exact_mut(4).zip(&xs) {
+            o.copy_from_slice(&row[sx..sx + 4]);
+        }
+    }
 }
 
 /// How near a corner of the picture a press takes hold of the corner, in units.
@@ -160,9 +206,37 @@ fn shadow_ring(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, hole:
     }
 }
 
+/// How opaque (of 255) the see-through part of a pinned freeform area is: too little to see,
+/// enough that the pointer over it is over the pin.
+pub const HOLD_ALPHA: u8 = 3;
+
+/// How much of a pinned picture shows while the pointer is elsewhere (the owner's wish, 6 Dec
+/// 2026): a little see-through, so what lies under it shows through; all of it under the
+/// pointer. (A freeform pin's `HOLD_ALPHA` rectangle still holds the pointer at this.)
+pub const REST: f32 = 0.8;
+/// How long (ms) the fade between the two takes.
+pub const FADE_MS: f32 = 150.0;
+/// How long (ms) a new pin stays whole before it fades, when the pointer is not on it.
+pub const REST_AFTER_MS: f32 = 1200.0;
+
+/// How much of the pin shows `ms` after a fade from `from` to `to` began (eased, so that it
+/// comes to rest softly).
+pub fn faded(from: f32, to: f32, ms: f32) -> f32 {
+    let t = (ms / FADE_MS).clamp(0.0, 1.0);
+    from + (to - from) * crate::ui::anim::ease_out(t)
+}
+
 /// Draws the pinned picture into a premultiplied BGRA buffer of lw x lh pixels: the picture is
 /// pw x ph pixels, with `M` units of room around it.
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View) {
+    draw_with(buf, lw, lh, s, pw, ph, v, false)
+}
+
+/// The same; `clear` for a freeform area (made by `prepare_clear`): only the shape shows,
+/// with no frame, shadow or hairline around the rectangle it lies in (under the pointer, a
+/// faint frame shows where it can be taken hold of).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View, clear: bool) {
     buf.fill(0);
     let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
     let o = (M * s).round();
@@ -172,14 +246,25 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View
     // around the picture: what would lie under it is covered by it anyway, and filling that
     // fourteen times over was most of the work of drawing a large picture, which made a
     // resize by a corner stutter.)
-    let hole = tiny_skia::Rect::from_xywh(x + r + 2.0, y + r + 2.0, w - 2.0 * r - 4.0, h - 2.0 * r - 4.0);
-    for i in (1..=14).rev() {
-        let g = i as f32 * 2.0 * s;
-        let f = 1.0 - i as f32 / 15.0;
-        let a = (16.0 * f * f).round().max(1.0) as u8;
-        shadow_ring(&mut pm, x - g, y - g + 8.0 * s, w + 2.0 * g, h + 2.0 * g, r + g, hole, a);
+    let r = if clear { 0.01 } else { r };
+    if !clear {
+        let hole = tiny_skia::Rect::from_xywh(x + r + 2.0, y + r + 2.0, w - 2.0 * r - 4.0, h - 2.0 * r - 4.0);
+        for i in (1..=14).rev() {
+            let g = i as f32 * 2.0 * s;
+            let f = 1.0 - i as f32 / 15.0;
+            let a = (16.0 * f * f).round().max(1.0) as u8;
+            shadow_ring(&mut pm, x - g, y - g + 8.0 * s, w + 2.0 * g, h + 2.0 * g, r + g, hole, a);
+        }
+        stroke_rrect(&mut pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 90);
     }
-    stroke_rrect(&mut pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 90);
+    // (a freeform area: the rectangle it lies in is all but invisible, not see-through, so the
+    // pointer that is over it stays over the picture there: on its buttons, its grip and its
+    // corners, and the system does not send it to what lies under the picture)
+    if clear {
+        if let Some(rc) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+            pm.fill_rect(rc, &Paint { shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(0, 0, 0, HOLD_ALPHA)), ..Default::default() }, Transform::identity(), None);
+        }
+    }
     if let Some(path) = rrect(x, y, w, h, r) {
         let mut p = Paint::default();
         p.anti_alias = true;
@@ -189,8 +274,14 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View
         p.shader = Pattern::new(v.pm.as_ref(), SpreadMode::Pad, q, 1.0, Transform::from_scale(kx, ky).post_translate(x, y));
         pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
     }
-    // A light hairline, so that a dark picture has an edge on a dark desktop.
-    stroke_rrect(&mut pm, x, y, w, h, r, 1.0, 0xffffff, if v.over { 70 } else { 36 });
+    // A light hairline, so that a dark picture has an edge on a dark desktop. (Around a
+    // freeform area only under the pointer, faintly: the rectangle it can be held by.)
+    if !clear {
+        stroke_rrect(&mut pm, x, y, w, h, r, 1.0, 0xffffff, if v.over { 70 } else { 36 });
+    } else if v.over {
+        stroke_rrect(&mut pm, x, y, w, h, r, 1.0, 0xffffff, 60);
+        stroke_rrect(&mut pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r, 1.0, 0x000000, 50);
+    }
     if !v.over {
         return;
     }

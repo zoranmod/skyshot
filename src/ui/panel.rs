@@ -16,13 +16,25 @@ pub const TOG_H: f32 = 40.0;
 pub const FOOT_H: f32 = 52.0;
 pub const GAP: f32 = 10.0;
 
-pub const ACTS: [(&str, &str, Icon, u32); 5] = [
+pub const ACTS: [(&str, &str, Icon, u32); 6] = [
     ("Capture area", "Select, mark up, copy or save", Icon::Area, 0x7dacff),
     ("Full screen", "Saved straight to your folder", Icon::Monitor, 0xb6a3ff),
+    ("Freeform area", "Draw around what you want", Icon::Lasso, 0xd99cf5),
     ("Record video", "Select an area to record", Icon::Video, 0xf6809e),
-    ("Clipboard history", "Text and pictures you copied", Icon::Copy, 0x7fd9a4),
     ("Copy text", "From an area you select", Icon::Ocr, 0xf2c078),
+    ("Clipboard history", "Text and pictures you copied", Icon::Copy, 0x7fd9a4),
 ];
+
+/// Where each action is: its row in the panel (`ACTS`, then `QUICK`), and its place in
+/// `config::hotkeys` (its shortcut's id is one more).
+pub const ACT_AREA: usize = 0;
+pub const ACT_FULL: usize = 1;
+pub const ACT_FREE: usize = 2;
+pub const ACT_VIDEO: usize = 3;
+pub const ACT_TEXT: usize = 4;
+pub const ACT_HISTORY: usize = 5;
+pub const ACT_REPEAT: usize = 6;
+pub const ACT_WINDOW: usize = 7;
 
 /// The actions that have a shortcut and no row in the panel (it stays short): Settings >
 /// Shortcuts lists them after `ACTS`, and their shortcuts follow those of `ACTS` in

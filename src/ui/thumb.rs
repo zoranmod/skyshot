@@ -180,7 +180,12 @@ pub fn fit(w: u32, h: u32, s: f32) -> (u32, u32) {
 
 /// The picture made small for the card (see `fit`), once, when the card is shown.
 pub fn small(img: &Image, s: f32) -> Option<Pixmap> {
-    let full = crate::ui::pin::prepare(img)?;
+    small_of(img, s, false)
+}
+
+/// The same for a freeform area (`clear`): what lies outside its shape stays see-through.
+pub fn small_of(img: &Image, s: f32, clear: bool) -> Option<Pixmap> {
+    let full = if clear { crate::ui::pin::prepare_clear(img)? } else { crate::ui::pin::prepare(img)? };
     let (w, h) = fit(img.w, img.h, s);
     let mut out = Pixmap::new(w, h)?;
     let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..PixmapPaint::default() };

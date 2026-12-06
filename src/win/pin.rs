@@ -18,6 +18,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The timer that fades the pin between whole and `pin::REST`.
+const FADE_TIMER: usize = 7;
+/// The timer that draws the picture properly once a zoom has come to rest.
+const SETTLE_TIMER: usize = 8;
 
 struct Pin {
     hwnd: HWND,
@@ -44,6 +48,17 @@ struct Pin {
     send: bool,
     /// The computers this picture was sent to be pinned on (as `sync::pin_targets` names them).
     sent: Vec<String>,
+    /// A freeform area: what lies outside its shape is see-through, on the screen and when it
+    /// is copied, saved or sent (`ui::pin::prepare_clear`).
+    clear: bool,
+    /// How much of the pin shows now (1 under the pointer, `pin::REST` elsewhere).
+    alpha: f32,
+    /// A fade under way: from, to, and when it begins (a new pin's waits a moment).
+    fade: Option<(f32, f32, std::time::Instant)>,
+    /// The picture's size in `layer` as it was drawn last (a zoom stretches that drawing).
+    drawn: (i32, i32),
+    /// While a zoom goes on: the last drawing stretched, and where its window stands.
+    quick: Option<(Layer, i32, i32)>,
 }
 
 enum Act {
@@ -80,8 +95,76 @@ impl Pin {
         }
         let Some(layer) = self.layer.as_mut() else { return };
         let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
-        pin::draw(layer.bytes(), lw, lh, self.s, pw, ph, &v);
-        layer.present(self.hwnd, self.x - m, self.y - m, 255);
+        pin::draw_with(layer.bytes(), lw, lh, self.s, pw, ph, &v, self.clear);
+        self.drawn = (pw, ph);
+        self.quick = None;
+        self.present();
+    }
+
+    /// Puts what was drawn last on the screen: the drawing, or while a zoom goes on, it stretched.
+    fn present(&self) {
+        let a = (self.alpha * 255.0).round() as u8;
+        if let Some((q, qx, qy)) = &self.quick {
+            q.present(self.hwnd, *qx, *qy, a);
+        } else if let Some(layer) = self.layer.as_ref() {
+            let m = self.m();
+            layer.present(self.hwnd, self.x - m, self.y - m, a);
+        }
+    }
+
+    /// A step of a zoom: the last drawing, all of it with its room around the picture,
+    /// stretched to the new size (cheap), and the proper drawing a moment after the last step.
+    fn zoom_quick(&mut self) {
+        let (pw, ph) = self.size();
+        let (dw, dh) = self.drawn;
+        let Some(layer) = self.layer.as_mut() else { return self.show() };
+        if dw <= 0 || dh <= 0 {
+            return self.show();
+        }
+        let (rx, ry) = (pw as f32 / dw as f32, ph as f32 / dh as f32);
+        let m = (M * self.s).round();
+        let (qw, qh) = (((layer.w as f32) * rx).round() as i32, ((layer.h as f32) * ry).round() as i32);
+        let Some(mut q) = self.quick.take().map(|q| q.0).filter(|q| q.w == qw && q.h == qh).or_else(|| Layer::new(qw, qh)) else { return self.show() };
+        let (lw, lh) = (layer.w, layer.h);
+        pin::stretch(layer.bytes(), lw, lh, q.bytes(), qw, qh);
+        let (qx, qy) = (self.x - (m * rx).round() as i32, self.y - (m * ry).round() as i32);
+        self.quick = Some((q, qx, qy));
+        self.present();
+        unsafe {
+            SetTimer(self.hwnd, SETTLE_TIMER, pin::SETTLE_MS, None);
+        }
+    }
+
+    /// Fades the pin to `to` (1 whole, `pin::REST` a little see-through), after `wait` ms.
+    fn fade_to(&mut self, to: f32, wait: f32) {
+        if self.fade.map(|f| f.1) == Some(to) || (self.fade.is_none() && (self.alpha - to).abs() < 0.001) {
+            return;
+        }
+        let at = std::time::Instant::now() + std::time::Duration::from_millis(wait as u64);
+        self.fade = Some((self.alpha, to, at));
+        unsafe {
+            SetTimer(self.hwnd, FADE_TIMER, 16, None);
+        }
+    }
+
+    /// A step of the fade: only the window's whole alpha changes, the picture is not drawn again.
+    fn fade_step(&mut self) {
+        let Some((from, to, at)) = self.fade else {
+            unsafe { KillTimer(self.hwnd, FADE_TIMER) };
+            return;
+        };
+        let now = std::time::Instant::now();
+        if now < at {
+            return;
+        }
+        let ms = (now - at).as_secs_f32() * 1000.0;
+        self.alpha = pin::faded(from, to, ms);
+        if ms >= pin::FADE_MS {
+            self.alpha = to;
+            self.fade = None;
+            unsafe { KillTimer(self.hwnd, FADE_TIMER) };
+        }
+        self.present();
     }
 
     /// The corner at a point of the window, when no button lies there.
@@ -109,10 +192,15 @@ pub fn count() -> usize {
 /// (main thread) Pins a picture with its top-left corner at (x, y) on the screen. False when
 /// it could not be (too many are pinned already, or Windows made no window).
 pub fn open(img: Image, x: i32, y: i32) -> bool {
+    open_with(img, x, y, false)
+}
+
+/// The same; `clear` for a freeform area, whose outside stays see-through.
+pub fn open_with(img: Image, x: i32, y: i32, clear: bool) -> bool {
     if count() >= pin::MAX {
         return false;
     }
-    let Some(pm) = pin::prepare(&img) else { return false };
+    let Some(pm) = (if clear { pin::prepare_clear(&img) } else { pin::prepare(&img) }) else { return false };
     unsafe {
         let hinst = GetModuleHandleW(null_mut());
         let class = wide("SkyshotPin");
@@ -144,11 +232,18 @@ pub fn open(img: Image, x: i32, y: i32) -> bool {
             return false;
         }
         let s = crate::scale_at(x + img.w as i32 / 2, y + img.h as i32 / 2);
-        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new() };
+        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None };
         p.show();
         if p.layer.is_none() {
             DestroyWindow(hwnd);
             return false;
+        }
+        // (pinned, it stays whole a moment; then, with the pointer elsewhere, it fades a little)
+        let mut at: POINT = zeroed();
+        GetCursorPos(&mut at);
+        let (pw, ph) = p.size();
+        if !(at.x >= x && at.x < x + pw && at.y >= y && at.y < y + ph) {
+            p.fade_to(pin::REST, pin::REST_AFTER_MS);
         }
         PINS.with(|pins| pins.borrow_mut().push(p));
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -171,12 +266,15 @@ fn close(hwnd: HWND) {
 
 fn perform(hwnd: HWND, act: Act) {
     let copy = || PINS.with(|p| p.try_borrow().ok()?.iter().find(|x| x.hwnd == hwnd).map(|x| Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() }));
+    let clear = PINS.with(|p| p.try_borrow().ok().and_then(|p| p.iter().find(|x| x.hwnd == hwnd).map(|x| x.clear))).unwrap_or(false);
     match act {
         Act::None => {}
         Act::Close => close(hwnd),
         Act::Print => {
-            // (the picture stays pinned; Skyshot's print window opens on it)
+            // (the picture stays pinned; Skyshot's print window opens on it, a freeform area
+            // on white)
             let Some(img) = copy() else { return };
+            let img = if clear { output::on_white(&img) } else { img };
             if !super::print::open(img) {
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
@@ -187,7 +285,7 @@ fn perform(hwnd: HWND, act: Act) {
             let sent = PINS.with(|p| p.try_borrow().ok().and_then(|p| p.iter().find(|x| x.hwnd == hwnd).map(|x| x.sent.clone()))).unwrap_or_default();
             match targets.len() {
                 0 => crate::notify("No computer to pin on", "Another computer of your group has to be connected, with a Skyshot that knows this."),
-                1 => send_to(hwnd, img, targets[0].clone()),
+                1 => send_to(hwnd, img, clear, targets[0].clone()),
                 _ => {
                     // (more than one: a short list at the pointer, to pick the computer from;
                     // a tick stands beside each one the picture went to already)
@@ -197,9 +295,9 @@ fn perform(hwnd: HWND, act: Act) {
                     let marks: Vec<bool> = std::iter::once(all).chain(targets.iter().map(|t| sent.contains(&t.0))).collect();
                     super::pick::open("Pin on", &names, &marks, move |i| {
                         if i == 0 {
-                            send_all(hwnd, img, targets);
+                            send_all(hwnd, img, clear, targets);
                         } else if let Some(t) = targets.get(i - 1) {
-                            send_to(hwnd, img, t.clone());
+                            send_to(hwnd, img, clear, t.clone());
                         }
                     });
                 }
@@ -207,7 +305,8 @@ fn perform(hwnd: HWND, act: Act) {
         }
         Act::Copy => {
             let Some(img) = copy() else { return };
-            if crate::overlay::copy_out(img) {
+            let copied = if clear { crate::overlay::copy_clear(&img) } else { crate::overlay::copy_out(img) };
+            if copied {
                 if config::get().toasts {
                     crate::notify("Copied to the clipboard", "");
                 }
@@ -218,7 +317,7 @@ fn perform(hwnd: HWND, act: Act) {
         Act::Save => {
             let Some(img) = copy() else { return };
             let Some(path) = output::target(false, "Screenshot", "png", hwnd as isize) else { return };
-            let ok = output::encode_as(&img, "png").map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+            let ok = output::encode_cut(&img, "png", clear).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
             if !ok {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);
@@ -235,8 +334,8 @@ fn perform(hwnd: HWND, act: Act) {
 }
 
 /// Sends the picture to be pinned on every computer it can be pinned on, and says how it went.
-fn send_all(hwnd: HWND, img: Image, targets: Vec<(String, String)>) {
-    let Some(png) = output::encode_png(&img) else { return };
+fn send_all(hwnd: HWND, img: Image, clear: bool, targets: Vec<(String, String)>) {
+    let Some(png) = output::encode_cut(&img, "png", clear) else { return };
     let went: Vec<String> = targets.iter().filter(|(id, _)| crate::sync::send_pin(id, png.clone())).map(|(id, _)| id.clone()).collect();
     PINS.with(|p| {
         if let Ok(mut p) = p.try_borrow_mut() {
@@ -258,8 +357,8 @@ fn send_all(hwnd: HWND, img: Image, targets: Vec<(String, String)>) {
 
 /// Sends the picture to be pinned on that computer, and says how it went. (Sent there a
 /// second time it is not pinned twice: that computer keeps the one it has, see `arrived`.)
-fn send_to(hwnd: HWND, img: Image, (id, name): (String, String)) {
-    let sent = output::encode_png(&img).map(|png| crate::sync::send_pin(&id, png)).unwrap_or(false);
+fn send_to(hwnd: HWND, img: Image, clear: bool, (id, name): (String, String)) {
+    let sent = output::encode_cut(&img, "png", clear).map(|png| crate::sync::send_pin(&id, png)).unwrap_or(false);
     if sent {
         // (remembered: the list shows a tick beside this computer from now on)
         PINS.with(|p| {
@@ -281,7 +380,8 @@ fn send_to(hwnd: HWND, img: Image, (id, name): (String, String)) {
 /// size in the middle of the screen the pointer is on, with a note that says where it is from.
 pub fn arrived(png: &[u8], from: &str) {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    let Some(img) = output::decode_png(png) else { return };
+    // (a freeform area keeps its see-through outside here too)
+    let Some((img, clear)) = output::decode_png_clear(png) else { return };
     unsafe {
         let mut at: POINT = zeroed();
         GetCursorPos(&mut at);
@@ -298,7 +398,7 @@ pub fn arrived(png: &[u8], from: &str) {
             crate::notify(&format!("Already pinned here, from {name}"), "");
             return;
         }
-        if open(img, x, y) {
+        if open_with(img, x, y, clear) {
             crate::notify(&format!("Pinned from {name}"), "");
         } else {
             crate::notify("Skyshot", &format!("A picture came from {name} to be pinned, but too many are pinned here already."));
@@ -319,6 +419,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let p = pins.iter_mut().find(|p| p.hwnd == hwnd)?;
         let (pw, ph) = p.size();
         match msg {
+            WM_TIMER if wp == SETTLE_TIMER => {
+                KillTimer(hwnd, SETTLE_TIMER);
+                if p.quick.is_some() {
+                    p.show();
+                }
+                Some((0, Act::None))
+            }
+            WM_TIMER if wp == FADE_TIMER => {
+                p.fade_step();
+                Some((0, Act::None))
+            }
             WM_NCHITTEST => {
                 // Only the picture itself takes the mouse: its shadow lets clicks through.
                 let (sx, sy) = point(lp);
@@ -380,6 +491,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     p.send = !crate::sync::pin_targets().is_empty();
                 }
                 let hover = p.item_at(cx, cy);
+                if !p.over {
+                    p.fade_to(1.0, 0.0);
+                }
                 if !p.over || hover != p.hover {
                     p.over = true;
                     p.hover = hover;
@@ -398,6 +512,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     p.hover = None;
                     p.press = None;
                     p.show();
+                    p.fade_to(pin::REST, 0.0);
                 }
                 Some((0, Act::None))
             }
@@ -458,17 +573,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MBUTTONUP => Some((0, Act::Close)),
             WM_MOUSEWHEEL => {
-                // Larger or smaller, about the point under the mouse.
-                let up = ((wp >> 16) & 0xffff) as i16 > 0;
+                // Larger or smaller, about the point under the mouse. A touchpad (its pinch comes
+                // as the wheel with Ctrl) sends parts of a notch: each zooms by its part. The steps that
+                // are waiting already are taken together, and the picture is drawn again
+                // properly only when the zoom has come to rest (`zoom_quick`).
+                let mut delta = ((wp >> 16) & 0xffff) as i16 as i32;
+                let mut later: MSG = zeroed();
+                while PeekMessageW(&mut later, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE) != 0 {
+                    delta += ((later.wParam >> 16) & 0xffff) as i16 as i32;
+                }
+                let notches = delta as f32 / 120.0;
                 let (sx, sy) = point(lp);
-                let zoom = pin::zoomed(p.zoom, up, p.img.w, p.img.h);
+                let zoom = pin::zoomed_by(p.zoom, notches, p.img.w, p.img.h);
                 if zoom != p.zoom {
                     let (fx, fy) = ((sx - p.x) as f32 / pw as f32, (sy - p.y) as f32 / ph as f32);
                     p.zoom = zoom;
                     let (nw, nh) = p.size();
                     p.x = sx - (fx * nw as f32).round() as i32;
                     p.y = sy - (fy * nh as f32).round() as i32;
-                    p.show();
+                    p.zoom_quick();
                 }
                 Some((0, Act::None))
             }

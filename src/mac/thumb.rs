@@ -19,6 +19,8 @@ use tiny_skia::Pixmap;
 struct Thumb {
     surface: Surface,
     img: Image,
+    /// A freeform area: its outside is see-through, on the card and wherever it goes from it.
+    clear: bool,
     /// Pixels to the point of the screen the picture was taken on.
     k: f64,
     small: Pixmap,
@@ -59,30 +61,35 @@ thread_local! {
 /// Shows the card for a picture taken at `k` pixels to the point; `label` says what was done
 /// with it ("Copied", "Saved"). A card already there gives way.
 pub fn show(img: Image, k: f64, label: &str) {
-    show_of(img, k, label, Card::Shot, None);
+    show_of(img, k, label, Card::Shot, None, false);
+}
+
+/// The same for a freeform area, whose outside stays see-through.
+pub fn show_clear(img: Image, k: f64, label: &str) {
+    show_of(img, k, label, Card::Shot, None, true);
 }
 
 /// The card of a screenshot saved as a PDF at `path`.
 pub fn show_pdf(img: Image, k: f64, path: &Path) {
-    show_of(img, k, "Saved as PDF", Card::Pdf, Some(path.to_path_buf()));
+    show_of(img, k, "Saved as PDF", Card::Pdf, Some(path.to_path_buf()), false);
 }
 
 /// The card of a recording at `path` ("Recording saved", "Trimmed recording saved"), with its
 /// first picture. When that cannot be read: the note with the Trim button.
 pub fn show_film(label: &str, path: &Path) {
     match super::trim::first_frame(path) {
-        Some(img) => show_of(img, 1.0, label, Card::Film, Some(path.to_path_buf())),
+        Some(img) => show_of(img, 1.0, label, Card::Film, Some(path.to_path_buf()), false),
         None => super::toast::show_trim(label, path),
     }
 }
 
-fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>) {
+fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, clear: bool) {
     close();
     super::toast::close();
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let s = screen.scale as f32;
-    let Some(small) = thumb::small(&img, s) else { return };
+    let Some(small) = thumb::small_of(&img, s, clear) else { return };
     let (vx, vy, vw, vh) = screen.visible;
     let (x, y) = (vx + vw - W as f64 - EDGE as f64, vy + vh - H as f64 - EDGE as f64);
     let (pw, ph) = ((W * s).round() as i32, (H * s).round() as i32);
@@ -93,7 +100,7 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>) {
     let m = M as f64;
     let Some(surface) = Surface::new_styled(Kind::Thumb, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, false, false, NONACTIVATING) else { return };
     surface.hide_from_capture();
-    let mut t = Thumb { surface, img, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None };
+    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None };
     t.render();
     t.surface.set_alpha(0);
     t.surface.show(false);
@@ -268,7 +275,7 @@ thread_local! {
 /// The file a drag of the card carries: the one the card names (a PDF, a recording), or, for a
 /// screenshot, a PNG written for it into Skyshot's own temporary folder (anything there older
 /// than a day goes).
-fn drag_file(file: Option<PathBuf>, img: &Image, k: f64) -> Option<PathBuf> {
+fn drag_file(file: Option<PathBuf>, img: &Image, k: f64, clear: bool) -> Option<PathBuf> {
     if let Some(f) = file.filter(|f| f.exists()) {
         return Some(f);
     }
@@ -284,7 +291,7 @@ fn drag_file(file: Option<PathBuf>, img: &Image, k: f64) -> Option<PathBuf> {
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let path = dir.join(format!("Screenshot {stamp}.png"));
-    let png = output::encode_png_at(img, (k * 100.0).round() as u32)?;
+    let png = output::encode_cut_at(img, "png", clear, (k * 100.0).round() as u32)?;
     super::overlay::write_beside(&path, &png).then_some(path)
 }
 
@@ -295,8 +302,8 @@ fn drag_out() {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-    let Some((file, img, k)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone(), t.k)))) else { return };
-    let Some(path) = drag_file(file, &img, k) else { return };
+    let Some((file, img, k, clear)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone(), t.k, t.clear)))) else { return };
+    let Some(path) = drag_file(file, &img, k, clear) else { return };
     super::log(&format!("thumb: dragging {}", path.display()));
     THUMB.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
@@ -310,7 +317,7 @@ fn drag_out() {
             let item: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSDraggingItem), alloc];
             let item: Retained<AnyObject> = msg_send![item, initWithPasteboardWriter: &*url];
             // (the picture itself is what follows the pointer, as large as on the card)
-            let png = output::encode_png(&img).unwrap_or_default();
+            let png = output::encode_cut(&img, "png", clear).unwrap_or_default();
             let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
             let image: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSImage), alloc];
             let image: Option<Retained<AnyObject>> = msg_send![image, initWithData: &*data];
@@ -327,8 +334,8 @@ fn drag_out() {
 
 /// For the tests: the file a drag of the card would carry now.
 pub fn test_drag_file() -> Option<PathBuf> {
-    let (file, img, k) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.file.clone(), t.img.clone(), t.k)))?;
-    drag_file(file, &img, k)
+    let (file, img, k, clear) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.file.clone(), t.img.clone(), t.k, t.clear)))?;
+    drag_file(file, &img, k, clear)
 }
 
 fn perform(item: Item) {
@@ -345,7 +352,7 @@ fn perform(item: Item) {
         Item::Trim => {}
         Item::Print => {
             // (the card goes; Skyshot's print window opens on the picture)
-            let Some(img) = THUMB.with(|c| c.borrow().as_ref().map(|t| t.img.clone())) else { return };
+            let Some(img) = THUMB.with(|c| c.borrow().as_ref().map(|t| if t.clear { output::on_white(&t.img) } else { t.img.clone() })) else { return };
             close();
             if !super::print::open(img) {
                 crate::notify("Skyshot", "The print window could not be opened.");
@@ -359,29 +366,30 @@ fn perform(item: Item) {
         }
         Item::Picture => {
             // Pinned where the card is: its bottom right corner at the card's, on the screen.
-            let Some((img, x, y, k)) = THUMB.with(|c| {
+            let Some((img, x, y, k, clear)) = THUMB.with(|c| {
                 let g = c.borrow();
                 let t = g.as_ref()?;
                 let (w, h) = (t.img.w as f64 / t.k, t.img.h as f64 / t.k);
                 let (sx, sy) = (t.x + W as f64, t.y + H as f64);
                 let screen = capture::screen_at(t.x + 1.0, t.y + 1.0)?;
                 let (vx, vy, _, _) = screen.visible;
-                Some((t.img.clone(), (sx - w).max(vx), (sy - h).max(vy), t.k))
+                Some((t.img.clone(), (sx - w).max(vx), (sy - h).max(vy), t.k, t.clear))
             }) else {
                 return;
             };
             close();
             if super::pin::count() >= crate::ui::pin::MAX {
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
-            } else if !super::pin::open(img, x, y, k) {
+            } else if !super::pin::open_with(img, x, y, k, clear) {
                 crate::notify("Skyshot", "The picture could not be pinned.");
             }
         }
         Item::Copy | Item::Save => {
-            let Some((img, k)) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.img.clone(), t.k))) else { return };
+            let Some((img, k, clear)) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.img.clone(), t.k, t.clear))) else { return };
             // (the PNG says the density the picture was taken at)
             let said = if item == Item::Copy {
-                if super::overlay::copy_out(img, k) {
+                let copied = if clear { super::overlay::copy_clear(&img, k) } else { super::overlay::copy_out(img, k) };
+                if copied {
                     "Copied"
                 } else {
                     "Could not copy"
@@ -390,7 +398,7 @@ fn perform(item: Item) {
                 // (as any save: into the folder chosen in Settings, or where the save dialog
                 // says when "Ask where to save each file" is on; cancelled there, nothing)
                 let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-                let ok = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+                let ok = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
                 if ok {
                     crate::config::count(crate::config::Counted::Shot);
                     "Saved"
