@@ -3216,3 +3216,68 @@ fn a_freeform_area_is_saved_with_its_see_through_pixels_and_on_white_as_a_pdf() 
     let pdf = output::encode_cut(&img, "pdf", true).unwrap();
     assert!(pdf.starts_with(b"%PDF"));
 }
+
+#[test]
+fn the_line_of_an_area_drawn_by_hand_is_pulled_into_a_new_shape() {
+    let mut o = overlay_at(1.0);
+    lasso(&mut o);
+    let s = o.sel.unwrap();
+    let before = o.outline().unwrap();
+    // Taken hold of at its rightmost point (900, 400) and pulled 120 to the right: that point
+    // goes with the pointer, the ones beside it less, the far side of the oval not at all.
+    let (i, _) = before.iter().enumerate().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).unwrap();
+    let grab = (before[i].0.round() as i32, before[i].1.round() as i32);
+    assert!(o.line_at(grab.0, grab.1).is_some());
+    o.mouse_move(grab.0, grab.1 + 30);
+    assert!(matches!(o.cursor(), Cursor::Hand) || o.line_at(grab.0, grab.1 + 30).is_none());
+    // (the middle of the right side is a round handle: there it resizes; a little above it,
+    // where the line runs along the frame, the line is taken)
+    let grab = (grab.0, grab.1 - 20);
+    let (i, _) = nearest_on(&before, grab.0 as f32, grab.1 as f32).unwrap();
+    o.mouse_move(grab.0, grab.1);
+    assert!(matches!(o.cursor(), Cursor::Hand));
+    drag(&mut o, grab, (grab.0 + 120, grab.1));
+    let after = o.outline().unwrap();
+    assert_eq!(after.len(), before.len());
+    assert!((after[i].0 - before[i].0 - 120.0).abs() < 1.5, "{:?} {:?}", before[i], after[i]);
+    let (j, _) = before.iter().enumerate().min_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).unwrap();
+    assert!((after[j].0 - before[j].0).abs() < 0.5 && (after[j].1 - before[j].1).abs() < 0.5);
+    // Points a little along the line went part of the way, and none went the other way.
+    let part = before.iter().zip(&after).filter(|(b, a)| a.0 - b.0 > 20.0 && a.0 - b.0 < 100.0).count();
+    assert!(part >= 2, "{part}");
+    assert!(before.iter().zip(&after).all(|(b, a)| a.0 >= b.0 - 0.01));
+    // The selection grew to hold it, and it is still a freeform area.
+    let r = o.sel.unwrap();
+    assert!(o.shaped() && (r.r - s.r - 120).abs() <= 2 && r.l == s.l, "{:?}", (r.l, r.r));
+    // Inside, away from the line, a drag still moves the whole area; with a tool on, the line
+    // is not taken hold of.
+    assert!(o.line_at(700, 400).is_none());
+    o.tool = Tool::Arrow;
+    let now = o.outline().unwrap();
+    let p = (now[i].0.round() as i32, now[i].1.round() as i32);
+    assert!(o.line_at(p.0, p.1).is_none());
+}
+
+#[test]
+fn a_pull_bends_the_line_smoothly_and_reaches_only_so_far() {
+    // A square of 400 points around (0, 0)..(100, 100), pulled at one corner.
+    let mut sq: Vec<(f32, f32)> = Vec::new();
+    for i in 0..100 {
+        sq.push((i as f32, 0.0));
+    }
+    for i in 0..100 {
+        sq.push((100.0, i as f32));
+    }
+    for i in 0..100 {
+        sq.push((100.0 - i as f32, 100.0));
+    }
+    for i in 0..100 {
+        sq.push((0.0, 100.0 - i as f32));
+    }
+    let p = pulled(&sq, 100, 40.0, 0.0, 20.0);
+    assert_eq!(p[100], (140.0, 0.0));
+    // half as much 20 along the line, either way round
+    assert!((p[120].0 - 120.0).abs() < 0.6 && (p[80].0 - 100.0).abs() < 0.6, "{:?} {:?}", p[120], p[80]);
+    // and nothing on the far side
+    assert!((p[300].0 - sq[300].0).abs() < 1e-3 && p[300].1 == sq[300].1);
+}

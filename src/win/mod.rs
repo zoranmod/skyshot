@@ -50,9 +50,6 @@ thread_local! {
     /// The tray panel was open when the right button went down on the icon.
     static PANEL_WAS_OPEN: Cell<bool> = const { Cell::new(false) };
 }
-const HK_REGION: i32 = 1;
-const HK_FULL: i32 = 2;
-const HK_VIDEO: i32 = 3;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -381,18 +378,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             flyout::close();
-            match wp as i32 {
-                4 => open_history(),
-                5 => overlay::open_text(),
-                6 => overlay::open_free(),
-                7 => quick::repeat(),
-                8 => quick::window(),
-                HK_REGION => overlay::open(false),
-                HK_VIDEO => overlay::open(true),
-                HK_FULL
-                    if !overlay::is_open() => {
-                        full_save()
-                    }
+            use crate::ui::panel::*;
+            match (wp as i32 - 1) as usize {
+                ACT_HISTORY => open_history(),
+                ACT_TEXT => overlay::open_text(),
+                ACT_FREE => overlay::open_free(),
+                ACT_REPEAT => quick::repeat(),
+                ACT_WINDOW => quick::window(),
+                ACT_AREA => overlay::open(false),
+                ACT_VIDEO => overlay::open(true),
+                ACT_FULL if !overlay::is_open() => full_save(),
                 _ => {}
             }
             0

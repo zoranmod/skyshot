@@ -179,16 +179,17 @@ pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 13 };
 pub const HOTKEYS: usize = 8;
 
 /// All the shortcuts: first those of the panel's actions, in their order (capture area, full
-/// screen, record video, clipboard history, copy text, freeform area), then repeat last area
-/// and active window.
+/// screen, freeform area, record video, copy text, clipboard history: `ui::panel::ACT_*`),
+/// then repeat last area and active window. (The settings keep each under its own name, so
+/// the order can change.)
 pub fn hotkeys() -> [Hotkey; HOTKEYS] {
     let c = get();
-    [c.hotkeys[0], c.hotkeys[1], c.hotkeys[2], c.history_hotkey, c.text_hotkey, c.free_hotkey, c.repeat_hotkey, c.window_hotkey]
+    [c.hotkeys[0], c.hotkeys[1], c.free_hotkey, c.hotkeys[2], c.text_hotkey, c.history_hotkey, c.repeat_hotkey, c.window_hotkey]
 }
 
 /// The shortcuts a fresh Skyshot has, in the order of `hotkeys`.
 pub fn default_hotkeys() -> [Hotkey; HOTKEYS] {
-    [DEFAULT_HOTKEYS[0], DEFAULT_HOTKEYS[1], DEFAULT_HOTKEYS[2], DEFAULT_HISTORY_HOTKEY, DEFAULT_TEXT_HOTKEY, DEFAULT_FREE_HOTKEY, DEFAULT_REPEAT_HOTKEY, DEFAULT_WINDOW_HOTKEY]
+    [DEFAULT_HOTKEYS[0], DEFAULT_HOTKEYS[1], DEFAULT_FREE_HOTKEY, DEFAULT_HOTKEYS[2], DEFAULT_TEXT_HOTKEY, DEFAULT_HISTORY_HOTKEY, DEFAULT_REPEAT_HOTKEY, DEFAULT_WINDOW_HOTKEY]
 }
 
 /// Sets every shortcut to the one a fresh Skyshot has ("Reset to defaults").
@@ -201,10 +202,11 @@ pub fn reset_hotkeys() {
 /// Sets the shortcut of the panel's action `i` (as `hotkeys` counts them).
 pub fn set_hotkey(i: usize, h: Hotkey) {
     update(|c| match i {
-        0..=2 => c.hotkeys[i] = h,
-        3 => c.history_hotkey = h,
+        0 | 1 => c.hotkeys[i] = h,
+        2 => c.free_hotkey = h,
+        3 => c.hotkeys[2] = h,
         4 => c.text_hotkey = h,
-        5 => c.free_hotkey = h,
+        5 => c.history_hotkey = h,
         6 => c.repeat_hotkey = h,
         _ => c.window_hotkey = h,
     });

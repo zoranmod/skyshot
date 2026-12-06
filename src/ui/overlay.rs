@@ -397,6 +397,10 @@ pub enum Drag {
     Resize { mask: u8, orig: R },
     /// A freeform area is being drawn around what is wanted (`Overlay::lasso`).
     Lasso,
+    /// The line of a freeform area is pulled where it was taken hold of (`at`, a point of
+    /// `orig`, the outline as it was, in pixels): the points near it follow, less the farther
+    /// along the line they are.
+    Reshape { mx: i32, my: i32, at: usize, orig: Vec<(f32, f32)> },
     Arrow,
     Blur { ax: i32, ay: i32 },
     /// The size slider is being dragged.
@@ -451,6 +455,57 @@ pub static FREE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 /// Points of a freeform outline closer than this (in pixels) to the one before are left out.
 const LASSO_STEP: f32 = 1.5;
+/// How near (in units) the pointer has to be to the line of a freeform area to pull it.
+const LINE_GRIP: f32 = 7.0;
+/// How far along the line (in units) a pull reaches: the points about this far from where it
+/// was taken move half as much.
+const PULL_REACH: f32 = 70.0;
+
+/// The point of the closed outline `pts` nearest to (x, y), and how far it is.
+fn nearest_on(pts: &[(f32, f32)], x: f32, y: f32) -> Option<(usize, f32)> {
+    let n = pts.len();
+    if n < 3 {
+        return None;
+    }
+    let mut best: Option<(usize, f32)> = None;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 { (((x - a.0) * dx + (y - a.1) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let d = (a.0 + t * dx - x).hypot(a.1 + t * dy - y);
+        if best.map(|(_, bd)| d < bd).unwrap_or(true) {
+            best = Some((if t < 0.5 { i } else { (i + 1) % n }, d));
+        }
+    }
+    best
+}
+
+/// The outline `orig` pulled by (dx, dy) where it was taken hold of (point `at`): every point
+/// moves by as much as a bell curve of its distance along the line from there gives (`reach`
+/// pixels: half as much), so the line bends smoothly and stays one line.
+pub fn pulled(orig: &[(f32, f32)], at: usize, dx: f32, dy: f32, reach: f32) -> Vec<(f32, f32)> {
+    let n = orig.len();
+    // (the distance along the line from `at`, both ways round, the shorter one)
+    let mut along = vec![0f32; n];
+    let mut total = 0.0;
+    for k in 1..=n {
+        let (a, b) = (orig[(at + k - 1) % n], orig[(at + k) % n]);
+        total += (b.0 - a.0).hypot(b.1 - a.1);
+        if k < n {
+            along[(at + k) % n] = total;
+        }
+    }
+    let k = std::f32::consts::LN_2 / (reach * reach).max(1.0);
+    orig.iter()
+        .enumerate()
+        .map(|(i, &(x, y))| {
+            let d = along[i].min(total - along[i]);
+            let w = (-k * d * d).exp();
+            (x + w * dx, y + w * dy)
+        })
+        .collect()
+}
 
 /// How near to the spot the overlay was opened from a click counts as the same spot, in units.
 const SAME_SPOT: f32 = 8.0;
@@ -734,6 +789,25 @@ impl Overlay {
     /// rectangle.
     fn lasso_on(&self) -> bool {
         (self.alt || self.free) && !self.video && !self.text
+    }
+
+    /// Whether (x, y) is on one of the round handles of the frame `s` (its corners and the
+    /// middles of its sides).
+    fn on_handle(&self, s: R, x: i32, y: i32) -> bool {
+        let r = 7.0 * self.scale;
+        let (mx, my) = ((s.l + s.r) as f32 / 2.0, (s.t + s.b) as f32 / 2.0);
+        [s.l as f32, mx, s.r as f32].iter().any(|&hx| [s.t as f32, my, s.b as f32].iter().any(|&hy| (hx, hy) != (mx, my) && (x as f32 - hx).hypot(y as f32 - hy) <= r))
+    }
+
+    /// The point of the freeform outline the pointer at (x, y) would take hold of: near the
+    /// line, with no tool in use and nothing else open; None anywhere else.
+    pub fn line_at(&self, x: i32, y: i32) -> Option<usize> {
+        if self.tool != Tool::None || self.words.is_some() || self.typing.is_some() || self.menu.is_some() {
+            return None;
+        }
+        let pts = self.outline()?;
+        let (i, d) = nearest_on(&pts, x as f32, y as f32)?;
+        (d <= LINE_GRIP * self.scale).then_some(i)
     }
 
     /// The freeform outline in the overlay's pixels, as it lies in the selection now; None for
@@ -1958,6 +2032,7 @@ impl Overlay {
             Drag::Resize { mask, .. } => return Self::size_cursor(mask),
             Drag::New { .. } | Drag::Lasso | Drag::Arrow | Drag::Blur { .. } | Drag::Pen | Drag::Handle { .. } => return Cursor::Cross,
             Drag::Mark { .. } | Drag::Bar { .. } => return Cursor::Move,
+            Drag::Reshape { .. } => return Cursor::Hand,
             Drag::Slider => return Cursor::Hand,
             Drag::None => {}
         }
@@ -1976,6 +2051,9 @@ impl Overlay {
         if let Some(s) = self.sel {
             if self.label_rect(s).0.has(x, y) {
                 return Cursor::Move;
+            }
+            if self.line_at(x, y).is_some() && !self.on_handle(s, x, y) {
+                return Cursor::Hand;
             }
             let m = self.edge_hit(s, x, y);
             if m != 0 {
@@ -2064,6 +2142,15 @@ impl Overlay {
                 self.move_marks = self.marks.clone();
                 self.drag = Drag::Move { mx: x, my: y, orig: s };
                 return Action::None;
+            }
+            // The line of a freeform area, with no tool in use: taken hold of, it is pulled
+            // into a new shape. (Where it runs along the frame, the line comes first; the
+            // round handles still resize.)
+            if let Some(at) = self.line_at(x, y).filter(|_| !self.on_handle(s, x, y)) {
+                if let Some(orig) = self.outline() {
+                    self.drag = Drag::Reshape { mx: x, my: y, at, orig };
+                    return Action::None;
+                }
             }
             let m = self.edge_hit(s, x, y);
             if m != 0 {
@@ -2167,6 +2254,16 @@ impl Overlay {
             Drag::None => {}
             Drag::New { ax, ay } => {
                 self.sel = Some(R { l: ax, t: ay, r: cx, b: cy }.norm());
+            }
+            Drag::Reshape { mx, my, at, ref orig } => {
+                let reach = PULL_REACH * self.scale;
+                let mut pts = pulled(orig, at, (x - mx) as f32, (y - my) as f32, reach);
+                for p in &mut pts {
+                    *p = (p.0.clamp(bd.l as f32, bd.r as f32), p.1.clamp(bd.t as f32, bd.b as f32));
+                }
+                self.lasso = pts;
+                self.lasso_to_sel();
+                self.lasso.clear();
             }
             Drag::Lasso => {
                 let q = (cx as f32, cy as f32);
@@ -2682,7 +2779,7 @@ impl Overlay {
         if self.text && self.words.is_none() {
             return None;
         }
-        if matches!(self.drag, Drag::New { .. } | Drag::Lasso | Drag::Move { .. } | Drag::Resize { .. }) {
+        if matches!(self.drag, Drag::New { .. } | Drag::Lasso | Drag::Reshape { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
         }
         let bs = self.px(32.0);

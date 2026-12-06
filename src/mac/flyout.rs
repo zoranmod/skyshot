@@ -187,18 +187,19 @@ pub fn test_click(item: Item) {
 
 pub fn click(item: Item) {
     match item {
-        Item::Act(3) => {
+        Item::Act(crate::ui::panel::ACT_HISTORY) => {
             close();
             super::history::open();
         }
         Item::Act(i) => {
+            use crate::ui::panel::*;
             close();
             // (the panel has to leave the screen before it is captured)
             super::later(0.17, move || match i {
-                0 => super::overlay::open(false),
-                1 => crate::full_save(),
-                4 => super::overlay::open_text(),
-                5 => super::overlay::open_free(),
+                ACT_AREA => super::overlay::open(false),
+                ACT_FULL => crate::full_save(),
+                ACT_TEXT => super::overlay::open_text(),
+                ACT_FREE => super::overlay::open_free(),
                 _ => super::overlay::open(true),
             });
         }

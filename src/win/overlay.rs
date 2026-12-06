@@ -133,6 +133,15 @@ pub fn selftest(path: &str) {
                 let col = |i: usize| COLORS[(n(i) as usize).min(COLORS.len() - 1)];
                 match w.first().copied() {
                     Some("sel") => ov.sel = Some(R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 }),
+                    // (`drag x1 y1 x2 y2`: the mouse pressed at one point and let go at the other)
+                    Some("drag") => {
+                        let (a, z) = ((n(1) as i32, n(2) as i32), (n(3) as i32, n(4) as i32));
+                        ov.mouse_move(a.0, a.1);
+                        ov.lbutton_down(a.0, a.1);
+                        ov.mouse_move((a.0 + z.0) / 2, (a.1 + z.1) / 2);
+                        ov.mouse_move(z.0, z.1);
+                        ov.lbutton_up(z.0, z.1);
+                    }
                     // (`lasso x y x y ...`: a freeform area drawn by hand through those points)
                     Some("lasso") => {
                         let pts: Vec<(i32, i32)> = (1..w.len()).step_by(2).map(|i| (n(i) as i32, n(i + 1) as i32)).collect();

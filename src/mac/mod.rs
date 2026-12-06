@@ -562,7 +562,8 @@ pub fn full_save() {
     }
 }
 
-/// One of the three global shortcuts was pressed (1 area, 2 full screen, 3 video).
+/// One of the global shortcuts was pressed: its id is its place in `config::hotkeys` plus one
+/// (`ui::panel::ACT_*`).
 fn hotkey(id: u32) {
     // While recording, any of the hotkeys stops it.
     if rec::active() {
@@ -570,15 +571,16 @@ fn hotkey(id: u32) {
         return;
     }
     flyout::close();
-    match id {
-        4 => history::toggle(),
-        5 => overlay::open_text(),
-        6 => overlay::open_free(),
-        1 => overlay::open(false),
-        3 => overlay::open(true),
-        2 if !overlay::is_open() => full_save(),
-        7 if !overlay::is_open() => quick::repeat_area(),
-        8 if !overlay::is_open() => quick::active_window(),
+    use crate::ui::panel::*;
+    match (id as usize).wrapping_sub(1) {
+        ACT_HISTORY => history::toggle(),
+        ACT_TEXT => overlay::open_text(),
+        ACT_FREE => overlay::open_free(),
+        ACT_AREA => overlay::open(false),
+        ACT_VIDEO => overlay::open(true),
+        ACT_FULL if !overlay::is_open() => full_save(),
+        ACT_REPEAT if !overlay::is_open() => quick::repeat_area(),
+        ACT_WINDOW if !overlay::is_open() => quick::active_window(),
         _ => {}
     }
 }
