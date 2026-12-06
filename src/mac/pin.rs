@@ -26,6 +26,9 @@ struct Pin {
     y: f64,
     /// Pixels to the point of the screen it is on.
     k: f64,
+    /// A freeform area: what lies outside its shape is see-through, on the screen and when it
+    /// is copied, saved or sent (`ui::pin::prepare_clear`).
+    clear: bool,
     /// Pixels to the point of the screen it was taken on: what a copy or a file of it says
     /// (a later capture on another screen does not change it).
     density: f64,
@@ -92,7 +95,7 @@ impl Pin {
         self.surface.resize(self.x - m as f64 / k, self.y - m as f64 / k, lw as f64 / k, lh as f64 / k);
         let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
         let (bw, bh) = (self.surface.w, self.surface.h);
-        pin::draw(&mut self.surface.buf, bw, bh, k as f32, pw, ph, &v);
+        pin::draw_with(&mut self.surface.buf, bw, bh, k as f32, pw, ph, &v, self.clear);
         self.surface.invalidate(None);
     }
 
@@ -151,16 +154,21 @@ pub fn count() -> usize {
 /// its top-left corner at (x, y) in points. False when it could not be (too many are pinned
 /// already, or no window could be made).
 pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
+    open_with(img, x, y, k, false)
+}
+
+/// The same; `clear` for a freeform area, whose outside stays see-through.
+pub fn open_with(img: Image, x: f64, y: f64, k: f64, clear: bool) -> bool {
     if count() >= pin::MAX {
         return false;
     }
-    let Some(pm) = pin::prepare(&img) else { return false };
+    let Some(pm) = (if clear { pin::prepare_clear(&img) } else { pin::prepare(&img) }) else { return false };
     let id = NEXT.with(|n| n.replace(n.get() + 1));
     let m = (M as f64 * k).round() / k;
     let (w, h) = (img.w as f64 / k, img.h as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new() };
+    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
@@ -169,8 +177,8 @@ pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
 }
 
 /// Sends the picture to be pinned on every computer it can be pinned on, and says how it went.
-fn send_all(pin: u32, img: Image, k: f64, targets: Vec<(String, String)>) {
-    let Some(png) = output::encode_png_at(&img, (k * 100.0).round() as u32) else { return };
+fn send_all(pin: u32, img: Image, k: f64, clear: bool, targets: Vec<(String, String)>) {
+    let Some(png) = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32) else { return };
     let went: Vec<String> = targets.iter().filter(|(id, _)| crate::sync::send_pin(id, png.clone())).map(|(id, _)| id.clone()).collect();
     PINS.with(|p| {
         if let Ok(mut p) = p.try_borrow_mut() {
@@ -193,8 +201,8 @@ fn send_all(pin: u32, img: Image, k: f64, targets: Vec<(String, String)>) {
 /// Sends the picture to be pinned on that computer (with the density it was taken at), and
 /// says how it went. (Sent there a second time it is not pinned twice: that computer keeps
 /// the one it has, see `arrived`.)
-fn send_to(pin: u32, img: Image, k: f64, (id, name): (String, String)) {
-    let sent = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|png| crate::sync::send_pin(&id, png)).unwrap_or(false);
+fn send_to(pin: u32, img: Image, k: f64, clear: bool, (id, name): (String, String)) {
+    let sent = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32).map(|png| crate::sync::send_pin(&id, png)).unwrap_or(false);
     if sent {
         // (remembered: the list shows a tick beside this computer from now on)
         PINS.with(|p| {
@@ -238,7 +246,8 @@ pub fn arrived(_ptr: usize) {
         if !config::get().share_pins || !crate::sync::active() {
             continue;
         }
-        let Some(img) = output::decode_png(&png) else { continue };
+        // (a freeform area keeps its see-through outside here too)
+        let Some((img, clear)) = output::decode_png_clear(&png) else { continue };
         let (mx, my) = capture::mouse();
         let Some(screen) = capture::screen_at(mx, my) else { continue };
         let k = screen.scale;
@@ -255,7 +264,7 @@ pub fn arrived(_ptr: usize) {
             continue;
         }
         super::log(&format!("pin: a picture of {} x {} px came from {name} to be pinned", img.w, img.h));
-        if open(img, x, y, k) {
+        if open_with(img, x, y, k, clear) {
             crate::notify(&format!("Pinned from {name}"), "");
         } else {
             crate::notify("Skyshot", &format!("A picture came from {name} to be pinned, but too many are pinned here already."));
@@ -283,11 +292,14 @@ fn perform(id: u32, act: Act) {
             Some((Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() }, x.density))
         })
     };
+    let clear = PINS.with(|p| p.try_borrow().ok().and_then(|p| p.iter().find(|x| x.id == id).map(|x| x.clear))).unwrap_or(false);
     match act {
         Act::None => {}
         Act::Close => close(id),
         Act::Print => {
             let Some((img, _)) = copy() else { return };
+            // (a freeform area on white)
+            let img = if clear { output::on_white(&img) } else { img };
             if !super::print::open(img) {
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
@@ -298,7 +310,7 @@ fn perform(id: u32, act: Act) {
             let sent = PINS.with(|p| p.try_borrow().ok().and_then(|p| p.iter().find(|x| x.id == id).map(|x| x.sent.clone()))).unwrap_or_default();
             match targets.len() {
                 0 => crate::notify("No computer to pin on", "Another computer of your group has to be connected, with a Skyshot that knows this."),
-                1 => send_to(id, img, k, targets[0].clone()),
+                1 => send_to(id, img, k, clear, targets[0].clone()),
                 _ => {
                     // (more than one: a short list at the pointer, to pick the computer from;
                     // a tick stands beside each one the picture went to already; "All
@@ -308,9 +320,9 @@ fn perform(id: u32, act: Act) {
                     let marks: Vec<bool> = std::iter::once(all).chain(targets.iter().map(|t| sent.contains(&t.0))).collect();
                     super::pick::open("Pin on", &names, &marks, move |i| {
                         if i == 0 {
-                            send_all(id, img, k, targets);
+                            send_all(id, img, k, clear, targets);
                         } else if let Some(t) = targets.get(i - 1) {
-                            send_to(id, img, k, t.clone());
+                            send_to(id, img, k, clear, t.clone());
                         }
                     });
                 }
@@ -318,7 +330,8 @@ fn perform(id: u32, act: Act) {
         }
         Act::Copy => {
             let Some((img, k)) = copy() else { return };
-            if super::overlay::copy_out(img, k) {
+            let copied = if clear { super::overlay::copy_clear(&img, k) } else { super::overlay::copy_out(img, k) };
+            if copied {
                 if config::get().toasts {
                     crate::notify("Copied to the clipboard", "");
                 }
@@ -329,7 +342,7 @@ fn perform(id: u32, act: Act) {
         Act::Save => {
             let Some((img, k)) = copy() else { return };
             let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-            let ok = output::encode_png_at(&img, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+            let ok = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
             if !ok {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);
@@ -584,4 +597,33 @@ pub fn test_drive() {
         }
         super::log(&format!("pin test: after the middle button, pinned {}", count()));
     });
+}
+
+/// For the tests: the last picture pinned: whether it is a freeform one, where it stands
+/// (points), and its size (pixels); `save` gets the window as drawn, over white.
+pub fn test_last(save: Option<&std::path::Path>) -> Option<(bool, f64, f64, u32, u32)> {
+    PINS.with(|p| {
+        let p = p.borrow();
+        let x = p.last()?;
+        if let Some(path) = save {
+            let mut px = x.surface.buf.clone();
+            for q in px.chunks_exact_mut(4) {
+                let a = q[3] as u32;
+                for ch in &mut q[..3] {
+                    *ch = (*ch as u32 + (255 - a)).min(255) as u8;
+                }
+                q[3] = 255;
+            }
+            let img = Image { w: x.surface.w as u32, h: x.surface.h as u32, px };
+            let _ = std::fs::write(path, output::encode_png(&img).unwrap_or_default());
+        }
+        Some((x.clear, x.x, x.y, x.img.w, x.img.h))
+    })
+}
+
+/// For the tests: the last pinned picture copied (`true`) or saved, as its buttons do.
+pub fn test_copy_save(copy: bool) {
+    if let Some(id) = PINS.with(|p| p.borrow().last().map(|x| x.id)) {
+        perform(id, if copy { Act::Copy } else { Act::Save });
+    }
 }

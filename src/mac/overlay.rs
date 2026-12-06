@@ -443,7 +443,8 @@ fn perform(act: Action) {
             let Some(img) = selected() else { return };
             let clear = selected_clear();
             let k = scale_now();
-            let keep = config::get().toasts.then(|| img.clone());
+            let keep = config::get().toasts.then(|| clear.clone().unwrap_or_else(|| img.clone()));
+            let is_clear = clear.is_some();
             let copied = match clear {
                 Some(c) => copy_clear(&c, k),
                 None => copy_out(img, k),
@@ -456,8 +457,10 @@ fn perform(act: Action) {
             close();
             config::count(config::Counted::Shot);
             // (the thumbnail of what was copied, in place of a note)
-            if let Some(img) = keep {
-                super::thumb::show(img, k, "Copied");
+            match keep {
+                Some(img) if is_clear => super::thumb::show_clear(img, k, "Copied"),
+                Some(img) => super::thumb::show(img, k, "Copied"),
+                None => {}
             }
         }
         Action::TextPicked => copy_picked(),
@@ -521,7 +524,8 @@ fn perform(act: Action) {
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
             // still open)
-            if !super::pin::open(img, x, y, k) {
+            let clear = OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.ov.shaped()))).unwrap_or(false);
+            if !super::pin::open_with(img, x, y, k, clear) {
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
@@ -550,8 +554,9 @@ fn perform(act: Action) {
             // (with this picture's own density, whatever was captured since it was opened; a
             // freeform area keeps its see-through pixels in a PNG, and is on white in a PDF)
             let pct = (scale_now() * 100.0).round() as u32;
-            let ok = match selected_clear() {
-                Some(c) => output::encode_cut_at(&c, ext, true, pct),
+            let clear = selected_clear();
+            let ok = match &clear {
+                Some(c) => output::encode_cut_at(c, ext, true, pct),
                 None => output::encode_as_at(&img, ext, pct),
             }
             .map(|d| write_beside(&path, &d))
@@ -574,7 +579,9 @@ fn perform(act: Action) {
                 remember_shot();
                 close();
                 config::count(config::Counted::Shot);
-                if config::get().toasts && ext == "png" {
+                if config::get().toasts && ext == "png" && clear.is_some() {
+                    super::thumb::show_clear(clear.unwrap_or(img), k, "Saved");
+                } else if config::get().toasts && ext == "png" {
                     super::thumb::show(img, k, "Saved");
                 } else if config::get().toasts {
                     // (a PDF: the same card, its buttons for the file)
@@ -726,9 +733,14 @@ fn selected_at() -> Option<(output::Image, f64, f64, f64)> {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
         let s = h.ov.sel?;
-        let img = flat(&h.ov, true)?;
+        // (a freeform area keeps its see-through outside on the pin)
+        let img = if h.ov.shaped() { h.ov.picture(true)? } else { flat(&h.ov, true)? };
         let k = h.screen.scale;
-        Some((img, h.screen.x + s.l as f64 / k, h.screen.y + s.t as f64 / k, k))
+        // (a freeform edge makes the picture larger on every side: it stands that much further
+        // out)
+        let pad = ((img.w as i32 - (s.r.min(h.ov.shot.w) - s.l.max(0))) / 2).max(0);
+        let (l, t) = (s.l.max(0) - pad, s.t.max(0) - pad);
+        Some((img, h.screen.x + l as f64 / k, h.screen.y + t as f64 / k, k))
     })
 }
 
@@ -1143,6 +1155,10 @@ pub fn test_drag_copy() {
 /// copied (to the test pasteboard) or saved. `SKYSHOT_LASSO_OUT` gets what was copied, and
 /// `SKYSHOT_LASSO_FLAT` the picture as printing and pinning take it (on white).
 pub fn test_lasso(how: &str) {
+    // (`SKYSHOT_LASSO_EDGE=n`: the freeform edge, 0 none, 1 line, 2 line and shadow)
+    if let Some(e) = super::test_env("SKYSHOT_LASSO_EDGE").and_then(|v| v.parse::<u8>().ok()) {
+        config::update(|c| c.cut_edge = e);
+    }
     open_free();
     let act = OV.with(|o| {
         let Ok(mut g) = o.try_borrow_mut() else { return None };
@@ -1172,7 +1188,38 @@ pub fn test_lasso(how: &str) {
     if let (Some(f), Some(img)) = (super::test_env("SKYSHOT_LASSO_FLAT"), selected()) {
         let _ = std::fs::write(f, output::encode_png(&img).unwrap_or_default());
     }
+    let out = |name: &str| super::test_env("SKYSHOT_LASSO_DIR").map(|d| std::path::Path::new(&d).join(name));
+    let save_png = |name: &str| {
+        if let (Some(f), Some(png)) = (out(name), super::clip::test_png()) {
+            let _ = std::fs::write(f, png);
+        }
+    };
     match how {
+        // Pinned (its outside see-through), then copied and saved from the pin.
+        "pin" => {
+            let sel = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.map(|s| (s.l as f64 / h.screen.scale + h.screen.x, s.t as f64 / h.screen.scale + h.screen.y))));
+            perform(Action::Pin);
+            super::log(&format!("lasso test: the selection's corner at {sel:?}; pinned {:?}", super::pin::test_last(out("pin.png").as_deref())));
+            super::pin::test_copy_save(true);
+            save_png("pin-copied.png");
+            super::pin::test_copy_save(false);
+        }
+        // Copied: the corner card (see-through), then copied, saved and dragged from it.
+        "card" => {
+            perform(Action::Copy);
+            if let Some(f) = out("card.png") {
+                super::thumb::test_save(&f);
+            }
+            super::log(&format!("lasso test: card {:?}", super::thumb::test_state()));
+            super::thumb::test_click(crate::ui::thumb::Item::Copy);
+            save_png("card-copied.png");
+            super::thumb::test_click(crate::ui::thumb::Item::Save);
+            let drag = super::thumb::test_drag_file();
+            if let (Some(d), Some(f)) = (drag, out("card-drag.png")) {
+                let _ = std::fs::copy(d, f);
+            }
+            super::log(&format!("lasso test: card after {:?}", super::thumb::test_state()));
+        }
         "copy" => {
             perform(Action::Copy);
             let png = super::clip::test_png();
