@@ -52,6 +52,33 @@ struct Found {
     release: Option<Release>,
 }
 
+/// Soon after Skyshot starts: once after an update, what is new since the version that ran
+/// before (then the look waits for the daily one); otherwise the daily look.
+pub fn first() {
+    if whats_new() {
+        super::later(24.0 * 3600.0, daily);
+    } else {
+        daily();
+    }
+}
+
+/// At the first start of this version after an update: shows once what is new since the
+/// version that ran before (from the notes in the program, `upd::after_update`). Whether it
+/// did.
+fn whats_new() -> bool {
+    let seen = config::get().seen_version;
+    let groups = upd::after_update(config::fresh(), &seen, upd::SYSTEM);
+    if seen != upd::current() && !upd::newer(&seen, upd::current()) {
+        config::update(|c| c.seen_version = upd::current().to_string());
+    }
+    super::log(&format!("update: this is {}, seen before {seen:?}: {} versions to tell of", upd::current(), groups.len()));
+    if groups.is_empty() || WIN.with(|w| w.borrow().is_some()) || super::overlay::is_open() || super::rec::active() || super::scroll::active() {
+        return false;
+    }
+    open_page(Release { version: upd::current().to_string(), url: String::new(), digest: None, news: groups }, Page::Updated);
+    true
+}
+
 /// The look Skyshot takes by itself: now, and again in a day. (Not with the switch off.)
 pub fn daily() {
     if config::get().check_updates {
@@ -155,6 +182,11 @@ pub fn found(ptr: usize) {
 
 /// Shows the window that offers the release, in the middle of the screen the pointer is on.
 fn open(release: Release) {
+    open_page(release, Page::Offer)
+}
+
+/// The same window on a page: the offer, or what is new after an update.
+fn open_page(release: Release, page: Page) {
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let (vx, vy, vw, vh) = screen.visible;
@@ -170,7 +202,7 @@ fn open(release: Release) {
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Update, x - m, y - m, W as f64 + 2.0 * m, h as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
-    let view = View { page: Page::Offer, hover: None, phase: 0.0 };
+    let view = View { page, hover: None, phase: 0.0 };
     let mut w = Win { surface, bd, s, view, release, started: Instant::now(), news, scroll: 0, wheel: 0.0 };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -219,6 +251,7 @@ enum Act {
 fn click(w: &Win, item: Item) -> Act {
     match (item, w.view.page) {
         (Item::Primary, Page::Offer | Page::Failed) => Act::Work,
+        (Item::Primary, Page::Updated) => Act::Close,
         (Item::Secondary, Page::Offer) => Act::Later,
         (Item::Secondary, _) => Act::Close,
         _ => Act::None,
@@ -544,6 +577,10 @@ pub fn finished(ok: bool) {
             }
         });
         return;
+    }
+    // (what is new was shown in this window: the new version does not show it again)
+    if let Some(v) = WIN.with(|c| c.borrow().as_ref().filter(|w| !w.news.is_empty()).map(|w| w.release.version.clone())) {
+        config::update(|c| c.seen_version = v);
     }
     close();
     restart();

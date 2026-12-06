@@ -301,6 +301,7 @@ fn update(path: &str, s: f32) {
         page: match page.as_str() {
             "working" => Page::Working,
             "failed" => Page::Failed,
+            "updated" => Page::Updated,
             _ => Page::Offer,
         },
         hover: (page == "offer" || page.is_empty()).then_some(Item::Primary),
@@ -313,7 +314,14 @@ fn update(path: &str, s: f32) {
     let tags: Vec<String> = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v.as_array().map(|a| a.iter().filter_map(|r| r.get("tag_name")?.as_str().map(|t| t.trim_start_matches('v').to_string())).collect())).unwrap_or_default();
     let newest = tags.first().cloned().unwrap_or_else(|| "1.4.0".into());
     let have = std::env::var("SKYSHOT_UPDATE_HAVE").unwrap_or_else(|_| tags.get(1).cloned().unwrap_or_else(|| "0.0.0".into()));
-    let news = lay_out(&crate::update::news_since(&json, &have, &newest, crate::update::SYSTEM), s);
+    // (the page after an update: this version's own notes, since `SKYSHOT_UPDATE_HAVE`)
+    let (newest, groups) = if page == "updated" {
+        (crate::update::current().to_string(), crate::update::after_update(false, &have, crate::update::SYSTEM))
+    } else {
+        let g = crate::update::news_since(&json, &have, &newest, crate::update::SYSTEM);
+        (newest, g)
+    };
+    let news = lay_out(&groups, s);
     let scroll = std::env::var("SKYSHOT_UPDATE_SCROLL").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(scroll_max(&news));
     let h = height(!news.is_empty());
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((h + 2.0 * M) * s).round() as i32);
