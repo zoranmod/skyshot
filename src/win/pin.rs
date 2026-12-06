@@ -18,6 +18,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The timer that fades the pin between whole and `pin::REST`.
+const FADE_TIMER: usize = 7;
 
 struct Pin {
     hwnd: HWND,
@@ -47,6 +49,10 @@ struct Pin {
     /// A freeform area: what lies outside its shape is see-through, on the screen and when it
     /// is copied, saved or sent (`ui::pin::prepare_clear`).
     clear: bool,
+    /// How much of the pin shows now (1 under the pointer, `pin::REST` elsewhere).
+    alpha: f32,
+    /// A fade under way: from, to, and when it begins (a new pin's waits a moment).
+    fade: Option<(f32, f32, std::time::Instant)>,
 }
 
 enum Act {
@@ -84,7 +90,42 @@ impl Pin {
         let Some(layer) = self.layer.as_mut() else { return };
         let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
         pin::draw_with(layer.bytes(), lw, lh, self.s, pw, ph, &v, self.clear);
-        layer.present(self.hwnd, self.x - m, self.y - m, 255);
+        layer.present(self.hwnd, self.x - m, self.y - m, (self.alpha * 255.0).round() as u8);
+    }
+
+    /// Fades the pin to `to` (1 whole, `pin::REST` a little see-through), after `wait` ms.
+    fn fade_to(&mut self, to: f32, wait: f32) {
+        if self.fade.map(|f| f.1) == Some(to) || (self.fade.is_none() && (self.alpha - to).abs() < 0.001) {
+            return;
+        }
+        let at = std::time::Instant::now() + std::time::Duration::from_millis(wait as u64);
+        self.fade = Some((self.alpha, to, at));
+        unsafe {
+            SetTimer(self.hwnd, FADE_TIMER, 16, None);
+        }
+    }
+
+    /// A step of the fade: only the window's whole alpha changes, the picture is not drawn again.
+    fn fade_step(&mut self) {
+        let Some((from, to, at)) = self.fade else {
+            unsafe { KillTimer(self.hwnd, FADE_TIMER) };
+            return;
+        };
+        let now = std::time::Instant::now();
+        if now < at {
+            return;
+        }
+        let ms = (now - at).as_secs_f32() * 1000.0;
+        self.alpha = pin::faded(from, to, ms);
+        if ms >= pin::FADE_MS {
+            self.alpha = to;
+            self.fade = None;
+            unsafe { KillTimer(self.hwnd, FADE_TIMER) };
+        }
+        let m = self.m();
+        if let Some(layer) = self.layer.as_ref() {
+            layer.present(self.hwnd, self.x - m, self.y - m, (self.alpha * 255.0).round() as u8);
+        }
     }
 
     /// The corner at a point of the window, when no button lies there.
@@ -152,11 +193,18 @@ pub fn open_with(img: Image, x: i32, y: i32, clear: bool) -> bool {
             return false;
         }
         let s = crate::scale_at(x + img.w as i32 / 2, y + img.h as i32 / 2);
-        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear };
+        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None };
         p.show();
         if p.layer.is_none() {
             DestroyWindow(hwnd);
             return false;
+        }
+        // (pinned, it stays whole a moment; then, with the pointer elsewhere, it fades a little)
+        let mut at: POINT = zeroed();
+        GetCursorPos(&mut at);
+        let (pw, ph) = p.size();
+        if !(at.x >= x && at.x < x + pw && at.y >= y && at.y < y + ph) {
+            p.fade_to(pin::REST, pin::REST_AFTER_MS);
         }
         PINS.with(|pins| pins.borrow_mut().push(p));
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -332,6 +380,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let p = pins.iter_mut().find(|p| p.hwnd == hwnd)?;
         let (pw, ph) = p.size();
         match msg {
+            WM_TIMER if wp == FADE_TIMER => {
+                p.fade_step();
+                Some((0, Act::None))
+            }
             WM_NCHITTEST => {
                 // Only the picture itself takes the mouse: its shadow lets clicks through.
                 let (sx, sy) = point(lp);
@@ -393,6 +445,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     p.send = !crate::sync::pin_targets().is_empty();
                 }
                 let hover = p.item_at(cx, cy);
+                if !p.over {
+                    p.fade_to(1.0, 0.0);
+                }
                 if !p.over || hover != p.hover {
                     p.over = true;
                     p.hover = hover;
@@ -411,6 +466,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     p.hover = None;
                     p.press = None;
                     p.show();
+                    p.fade_to(pin::REST, 0.0);
                 }
                 Some((0, Act::None))
             }

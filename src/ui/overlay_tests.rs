@@ -3455,3 +3455,19 @@ fn a_line_drawn_by_hand_is_made_even_and_calm_and_keeps_its_corners() {
     let kept = calm_line(&bent, &[0, 49], 2.0, false);
     assert!(kept.iter().any(|&p| p == (98.0, 0.0)), "the corner was rounded");
 }
+
+#[test]
+fn a_pin_fades_softly_to_a_little_see_through_and_back() {
+    use crate::ui::pin::{faded, FADE_MS, HOLD_ALPHA, REST};
+    assert!(REST > 0.5 && REST < 1.0);
+    assert_eq!(faded(1.0, REST, 0.0), 1.0);
+    assert_eq!(faded(1.0, REST, FADE_MS), REST);
+    assert_eq!(faded(1.0, REST, FADE_MS * 3.0), REST);
+    // on its way, and further along the earlier half (it comes to rest softly)
+    let half = faded(1.0, REST, FADE_MS / 2.0);
+    assert!(half < 1.0 && half > REST);
+    assert!((1.0 - half) > (1.0 - REST) / 2.0);
+    assert_eq!(faded(REST, 1.0, FADE_MS), 1.0);
+    // a freeform pin's all-but-invisible rectangle still holds the pointer when faded
+    assert!((HOLD_ALPHA as f32 * REST).round() >= 2.0);
+}

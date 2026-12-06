@@ -180,7 +180,23 @@ fn shadow_ring(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, hole:
 
 /// How opaque (of 255) the see-through part of a pinned freeform area is: too little to see,
 /// enough that the pointer over it is over the pin.
-pub const HOLD_ALPHA: u8 = 2;
+pub const HOLD_ALPHA: u8 = 3;
+
+/// How much of a pinned picture shows while the pointer is elsewhere (the owner's wish, 6 Dec
+/// 2026): a little see-through, so what lies under it shows through; all of it under the
+/// pointer. (A freeform pin's `HOLD_ALPHA` rectangle still holds the pointer at this.)
+pub const REST: f32 = 0.8;
+/// How long (ms) the fade between the two takes.
+pub const FADE_MS: f32 = 150.0;
+/// How long (ms) a new pin stays whole before it fades, when the pointer is not on it.
+pub const REST_AFTER_MS: f32 = 1200.0;
+
+/// How much of the pin shows `ms` after a fade from `from` to `to` began (eased, so that it
+/// comes to rest softly).
+pub fn faded(from: f32, to: f32, ms: f32) -> f32 {
+    let t = (ms / FADE_MS).clamp(0.0, 1.0);
+    from + (to - from) * crate::ui::anim::ease_out(t)
+}
 
 /// Draws the pinned picture into a premultiplied BGRA buffer of lw x lh pixels: the picture is
 /// pw x ph pixels, with `M` units of room around it.
