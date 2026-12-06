@@ -20,6 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The timer that fades the pin between whole and `pin::REST`.
 const FADE_TIMER: usize = 7;
+/// The timer that draws the picture properly once a zoom has come to rest.
+const SETTLE_TIMER: usize = 8;
 
 struct Pin {
     hwnd: HWND,
@@ -53,6 +55,10 @@ struct Pin {
     alpha: f32,
     /// A fade under way: from, to, and when it begins (a new pin's waits a moment).
     fade: Option<(f32, f32, std::time::Instant)>,
+    /// The picture's size in `layer` as it was drawn last (a zoom stretches that drawing).
+    drawn: (i32, i32),
+    /// While a zoom goes on: the last drawing stretched, and where its window stands.
+    quick: Option<(Layer, i32, i32)>,
 }
 
 enum Act {
@@ -90,7 +96,43 @@ impl Pin {
         let Some(layer) = self.layer.as_mut() else { return };
         let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
         pin::draw_with(layer.bytes(), lw, lh, self.s, pw, ph, &v, self.clear);
-        layer.present(self.hwnd, self.x - m, self.y - m, (self.alpha * 255.0).round() as u8);
+        self.drawn = (pw, ph);
+        self.quick = None;
+        self.present();
+    }
+
+    /// Puts what was drawn last on the screen: the drawing, or while a zoom goes on, it stretched.
+    fn present(&self) {
+        let a = (self.alpha * 255.0).round() as u8;
+        if let Some((q, qx, qy)) = &self.quick {
+            q.present(self.hwnd, *qx, *qy, a);
+        } else if let Some(layer) = self.layer.as_ref() {
+            let m = self.m();
+            layer.present(self.hwnd, self.x - m, self.y - m, a);
+        }
+    }
+
+    /// A step of a zoom: the last drawing, all of it with its room around the picture,
+    /// stretched to the new size (cheap), and the proper drawing a moment after the last step.
+    fn zoom_quick(&mut self) {
+        let (pw, ph) = self.size();
+        let (dw, dh) = self.drawn;
+        let Some(layer) = self.layer.as_mut() else { return self.show() };
+        if dw <= 0 || dh <= 0 {
+            return self.show();
+        }
+        let (rx, ry) = (pw as f32 / dw as f32, ph as f32 / dh as f32);
+        let m = (M * self.s).round();
+        let (qw, qh) = (((layer.w as f32) * rx).round() as i32, ((layer.h as f32) * ry).round() as i32);
+        let Some(mut q) = self.quick.take().map(|q| q.0).filter(|q| q.w == qw && q.h == qh).or_else(|| Layer::new(qw, qh)) else { return self.show() };
+        let (lw, lh) = (layer.w, layer.h);
+        pin::stretch(layer.bytes(), lw, lh, q.bytes(), qw, qh);
+        let (qx, qy) = (self.x - (m * rx).round() as i32, self.y - (m * ry).round() as i32);
+        self.quick = Some((q, qx, qy));
+        self.present();
+        unsafe {
+            SetTimer(self.hwnd, SETTLE_TIMER, pin::SETTLE_MS, None);
+        }
     }
 
     /// Fades the pin to `to` (1 whole, `pin::REST` a little see-through), after `wait` ms.
@@ -122,10 +164,7 @@ impl Pin {
             self.fade = None;
             unsafe { KillTimer(self.hwnd, FADE_TIMER) };
         }
-        let m = self.m();
-        if let Some(layer) = self.layer.as_ref() {
-            layer.present(self.hwnd, self.x - m, self.y - m, (self.alpha * 255.0).round() as u8);
-        }
+        self.present();
     }
 
     /// The corner at a point of the window, when no button lies there.
@@ -193,7 +232,7 @@ pub fn open_with(img: Image, x: i32, y: i32, clear: bool) -> bool {
             return false;
         }
         let s = crate::scale_at(x + img.w as i32 / 2, y + img.h as i32 / 2);
-        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None };
+        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None };
         p.show();
         if p.layer.is_none() {
             DestroyWindow(hwnd);
@@ -380,6 +419,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let p = pins.iter_mut().find(|p| p.hwnd == hwnd)?;
         let (pw, ph) = p.size();
         match msg {
+            WM_TIMER if wp == SETTLE_TIMER => {
+                KillTimer(hwnd, SETTLE_TIMER);
+                if p.quick.is_some() {
+                    p.show();
+                }
+                Some((0, Act::None))
+            }
             WM_TIMER if wp == FADE_TIMER => {
                 p.fade_step();
                 Some((0, Act::None))
@@ -527,17 +573,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MBUTTONUP => Some((0, Act::Close)),
             WM_MOUSEWHEEL => {
-                // Larger or smaller, about the point under the mouse.
-                let up = ((wp >> 16) & 0xffff) as i16 > 0;
+                // Larger or smaller, about the point under the mouse. A touchpad (its pinch comes
+                // as the wheel with Ctrl) sends parts of a notch: each zooms by its part. The steps that
+                // are waiting already are taken together, and the picture is drawn again
+                // properly only when the zoom has come to rest (`zoom_quick`).
+                let mut delta = ((wp >> 16) & 0xffff) as i16 as i32;
+                let mut later: MSG = zeroed();
+                while PeekMessageW(&mut later, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE) != 0 {
+                    delta += ((later.wParam >> 16) & 0xffff) as i16 as i32;
+                }
+                let notches = delta as f32 / 120.0;
                 let (sx, sy) = point(lp);
-                let zoom = pin::zoomed(p.zoom, up, p.img.w, p.img.h);
+                let zoom = pin::zoomed_by(p.zoom, notches, p.img.w, p.img.h);
                 if zoom != p.zoom {
                     let (fx, fy) = ((sx - p.x) as f32 / pw as f32, (sy - p.y) as f32 / ph as f32);
                     p.zoom = zoom;
                     let (nw, nh) = p.size();
                     p.x = sx - (fx * nw as f32).round() as i32;
                     p.y = sy - (fy * nh as f32).round() as i32;
-                    p.show();
+                    p.zoom_quick();
                 }
                 Some((0, Act::None))
             }

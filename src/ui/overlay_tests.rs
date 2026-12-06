@@ -3471,3 +3471,25 @@ fn a_pin_fades_softly_to_a_little_see_through_and_back() {
     // a freeform pin's all-but-invisible rectangle still holds the pointer when faded
     assert!((HOLD_ALPHA as f32 * REST).round() >= 2.0);
 }
+
+#[test]
+fn a_pin_zooms_by_parts_of_a_notch_and_stretches_its_last_drawing_while_it_does() {
+    use crate::ui::pin::{stretch, zoomed, zoomed_by};
+    // a whole notch as before; parts of one add up to it; limits kept
+    assert!((zoomed_by(1.0, 1.0, 800, 600) - zoomed(1.0, true, 800, 600)).abs() < 1e-6);
+    let mut z = 1.0;
+    for _ in 0..4 {
+        z = zoomed_by(z, 0.25, 800, 600);
+    }
+    assert!((z - 1.1).abs() < 1e-4);
+    assert_eq!(zoomed_by(1.0, 100.0, 800, 600), crate::ui::pin::ZOOM_MAX);
+    // stretched: each pixel from the nearest one, the corners from the corners
+    let src: Vec<u8> = (0..4u8).flat_map(|i| [i, i, i, 255]).collect(); // 2 x 2
+    let mut dst = vec![0u8; 4 * 4 * 4];
+    stretch(&src, 2, 2, &mut dst, 4, 4);
+    let at = |x: usize, y: usize| dst[(y * 4 + x) * 4];
+    assert_eq!((at(0, 0), at(1, 1), at(2, 1), at(3, 3), at(0, 3)), (0, 0, 1, 3, 2));
+    let mut small = vec![0u8; 4];
+    stretch(&src, 2, 2, &mut small, 1, 1);
+    assert_eq!(small[3], 255);
+}

@@ -73,9 +73,37 @@ pub fn prepare_clear(img: &Image) -> Option<Pixmap> {
 
 /// The next zoom for a turn of the wheel, kept so that the picture stays at least 48 pixels on
 /// its shorter side (and within the limits).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn zoomed(zoom: f32, up: bool, w: u32, h: u32) -> f32 {
+    zoomed_by(zoom, if up { 1.0 } else { -1.0 }, w, h)
+}
+
+/// The same for `notches` of the wheel, whole or in parts (a touchpad's pinch and its fine
+/// scrolling come as parts of a notch): 1.1 times larger for each.
+pub fn zoomed_by(zoom: f32, notches: f32, w: u32, h: u32) -> f32 {
     let least = (48.0 / w.min(h).max(1) as f32).min(1.0);
-    (zoom * if up { 1.1 } else { 1.0 / 1.1 }).clamp(ZOOM_MIN.max(least).min(1.0), ZOOM_MAX)
+    (zoom * 1.1f32.powf(notches)).clamp(ZOOM_MIN.max(least).min(1.0), ZOOM_MAX)
+}
+
+/// How long (ms) after the last step of a zoom the picture is drawn again properly; till then
+/// what was drawn last is shown stretched (`stretch`), so that zooming a large picture keeps up.
+pub const SETTLE_MS: u32 = 120;
+
+/// `src` (sw x sh BGRA pixels) stretched to fill `dst` (dw x dh), pixel for nearest pixel: fast
+/// enough to follow every step of a zoom.
+pub fn stretch(src: &[u8], sw: i32, sh: i32, dst: &mut [u8], dw: i32, dh: i32) {
+    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+        return;
+    }
+    let xs: Vec<usize> = (0..dw).map(|x| (((x as i64 * 2 + 1) * sw as i64 / (dw as i64 * 2)) as usize).min(sw as usize - 1) * 4).collect();
+    for y in 0..dh as usize {
+        let sy = (((y as i64 * 2 + 1) * sh as i64 / (dh as i64 * 2)) as usize).min(sh as usize - 1);
+        let row = &src[sy * sw as usize * 4..(sy + 1) * sw as usize * 4];
+        let out = &mut dst[y * dw as usize * 4..(y + 1) * dw as usize * 4];
+        for (o, &sx) in out.chunks_exact_mut(4).zip(&xs) {
+            o.copy_from_slice(&row[sx..sx + 4]);
+        }
+    }
 }
 
 /// How near a corner of the picture a press takes hold of the corner, in units.
