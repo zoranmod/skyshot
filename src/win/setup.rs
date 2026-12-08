@@ -304,6 +304,36 @@ fn install_with(fresh: bool, now: bool) -> bool {
     true
 }
 
+/// A silent install (`Skyshot-Setup.exe /S`, for winget and for administrators): no window and
+/// no question, only Windows' own consent prompt when this is not run as administrator. It does
+/// what the installer's window does: into Program Files, a Start menu entry, the entry under
+/// "Installed apps"; starting with Windows is on for a new install and stays as it was for an
+/// update. The installed copy is not started (it starts with Windows, or from the Start menu).
+/// Returns the exit code: 0 when it worked, 1 when it failed, 2 when consent was declined,
+/// 3 when a recording could not be finished in time.
+pub fn install_silent() -> i32 {
+    let had = program_dir().join("skyshot.exe").exists();
+    let autostart = if had { crate::autostart_on() } else { true };
+    let code = match elevated(&format!("--install-elevated {}", std::process::id()), true) {
+        None => return 2,
+        Some(c) => c as i32,
+    };
+    if code != 0 {
+        return code;
+    }
+    let dst = program_dir().join("skyshot.exe");
+    let _ = std::fs::remove_file(user_shortcut());
+    if old_dir().is_dir() {
+        remove_dir_later(&old_dir());
+    }
+    if autostart {
+        crate::write_autostart(&dst);
+    } else {
+        crate::remove_run_entry();
+    }
+    0
+}
+
 /// Opened as "Skyshot-Setup.exe": the installer's window, and that is all.
 pub fn run_setup() {
     install(true);

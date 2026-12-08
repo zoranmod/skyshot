@@ -598,6 +598,10 @@ pub fn run() {
             setup::uninstall();
             return;
         }
+        // (`/S` or `--silent`: installed without a window, for winget and for administrators)
+        if args.len() == 2 && matches!(args[1].as_str(), "/S" | "/s" | "--silent") {
+            std::process::exit(setup::install_silent());
+        }
         if args.len() == 1 && setup::is_setup_name() {
             setup::run_setup();
             return;
