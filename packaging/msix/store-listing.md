@@ -71,12 +71,12 @@ screenshot, screen recorder, snipping tool, screen capture, annotate, gif record
 - Copyright: © 2026 Adaptiva
 - System requirements: Windows 10 version 1809 or later, x64
 
-## Screenshots (1 to 10, PNG, 1366x768 or larger)
+## Screenshots (PNG, 1920 x 1080, all of made-up content)
 
-To make on a made-up backdrop (never the real screen):
-1. An area being selected, with the magnifier
-2. A screenshot marked up: arrow, numbered steps, a blur
-3. The tray panel (site/assets/panel.webp, redrawn as PNG)
-4. A pinned screenshot over a page
-5. Clipboard history
-6. Settings
+In packaging/msix/store-pictures/, in this order (made by store-pictures.py):
+1. 1-markup.png: Mark it up.
+2. 2-panel.png: One key away.
+3. 3-history.png: All you copied.
+4. 4-trim.png: Record it.
+5. 5-print.png: On paper.
+6. 6-settings.png: Your way.

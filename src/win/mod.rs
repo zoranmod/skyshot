@@ -267,6 +267,22 @@ pub fn selftest_scale() -> f32 {
         .unwrap_or_else(|| unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0 })
 }
 
+/// What stands behind a test render of w x h pixels at (x, y): the screen there, or, with
+/// `SKYSHOT_SELFTEST_BEHIND=file.png` (a made-up picture of exactly w x h), that picture, so
+/// that pictures to be published never hold anything of the real screen.
+pub fn selftest_behind(x: i32, y: i32, w: i32, h: i32) -> Option<crate::output::Shot> {
+    match std::env::var("SKYSHOT_SELFTEST_BEHIND").ok() {
+        Some(f) => match std::fs::read(&f).ok().and_then(|d| crate::output::decode_png(&d)) {
+            Some(img) if img.w as i32 == w && img.h as i32 == h => Some(crate::output::Shot { x: 0, y: 0, w, h, px: img.px }),
+            _ => {
+                eprintln!("SKYSHOT_SELFTEST_BEHIND must be a PNG of {w} x {h}");
+                None
+            }
+        },
+        None => capture::capture_rect(x, y, w, h, false),
+    }
+}
+
 /// Saves a test render as a PNG: the window over the screen behind it, as it would look; or,
 /// with `SKYSHOT_SELFTEST_ALPHA` set, the window alone with its shadow, see-through around it.
 /// `behind` and `layer` are BGRA of w x h pixels, the layer premultiplied.
