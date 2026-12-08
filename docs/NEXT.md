@@ -286,8 +286,8 @@ Redoslijed koji preporučujem (Mac sesija, 29. 11.):
 2. **Jednostavna stranica** + GitHub izdanja kao mjesto preuzimanja.
 3. **winget** (Windows) i **Homebrew cask** (Mac): besplatno, tehnički korisnici tako
    instaliraju.
-4. **Microsoft Store**: prima i obične Windows programe i potpisuje ih, pa nestaje plavo
-   upozorenje. Uslove registracije provjeriti na dan prijave.
+4. **Microsoft Store**: Zoran je 8. 12. odlučio da je ovo prvi korak (plaćena verzija);
+   detalji pod "Potpis i distribucija na Windowsu".
 5. **Mac App Store** na kraju, samo ako ima potražnje: traži sandbox, pa bi u toj verziji
    otpali scrolling capture (Accessibility), samostalno ažuriranje i instalacijski prozor;
    Apple pregleda svaku verziju.
@@ -338,11 +338,17 @@ Potpis i distribucija na Windowsu (prijedlog):
   puta: certifikat za potpisivanje koda (godišnja pretplata kod izdavača certifikata), ili
   Microsoftova usluga za potpisivanje (mjesečna pretplata). Cijene i uslove provjeriti na dan
   odluke; potpisivanje se može ugraditi u GitHub izgradnju, pa se ništa ne radi ručno.
-- **Microsoft Store**: prima i obične programe s vlastitim instalaterom (.exe), a Store ih
-  sam potpisuje, pa i to rješava upozorenje za one koji instaliraju iz Storea. Treba nalog
-  Microsoft Partner Center. Uslov: instalater mora moći raditi bez pitanja (tihi način), što
-  Skyshot još nema; to je mala izmjena (npr. `Skyshot-Setup.exe --silent`). Ažuriranje u
-  Store verziji tada radi Store, pa bi Skyshotovo samoažuriranje tamo trebalo isključiti.
+- **Microsoft Store** (Zoranova odluka, 8. 12.: Store prvo, plaćena verzija, cijena oko
+  2–3 USD, tačnu cijenu bira on). Dva puta, provjereno 8. 12. u Microsoftovim uputama:
+  - **MSIX paket** (preporuka): Store ga sam potpisuje besplatno i sam ažurira, plaćanje i
+    licencu vodi Store. Skyshotovo samoažuriranje u toj verziji mora biti isključeno
+    (instalacijski folder je samo za čitanje), a pokretanje pri prijavi ide preko MSIX
+    "StartupTask", ne preko registra.
+  - **Obični instalater (.exe)**: Store ga NE potpisuje; instalater i programi moraju biti
+    potpisani našim certifikatom (plaća se), instalater mora imati tihi način i stalnu
+    adresu po verziji, a ažuriranja ne radi Store. Za plaćenu verziju lošiji put.
+  - Nalog: Partner Center, za pojedince besplatan od 9. 2025; prijavu i provjeru
+    identiteta radi Zoran sam.
 - **winget**: isti uslov (tihi način instalacije) i stalna adresa instalatera po verziji, a
   GitHub izdanja to već jesu. Prijava je pull request u Microsoftov winget repozitorij.
 - Redoslijed: 1) tihi način instalatera (treba za oba), 2) winget (besplatno), 3) potpis ili
