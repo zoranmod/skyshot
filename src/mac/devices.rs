@@ -73,7 +73,7 @@ pub fn open() {
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Devices, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
-    let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None };
+    let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None, caret: None, removing: None };
     let mut w = Win { surface, bd, s, view, started: Instant::now() };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));

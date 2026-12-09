@@ -46,9 +46,10 @@ thread_local! {
 impl Win {
     fn render(&mut self) {
         self.view.sync = sync::view();
-        // (out of the group, or on another page, there is no row to rename)
+        // (out of the group, or on another page, there is no row to rename or take out)
         if !self.view.sync.in_group || self.view.page != Page::Main {
             self.view.editing = None;
+            self.view.removing = None;
         }
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
@@ -106,7 +107,7 @@ pub fn open() {
         });
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Devices").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
-        let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None };
+        let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None, caret: None, removing: None };
         let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false, fade: super::fade::Fade::new() };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -170,9 +171,26 @@ enum Act {
     Join(String),
 }
 
+/// (on a connection's thread) Another computer took this one out of the group: it has left
+/// it, and asks whether to clear the clipboard history here too.
+pub fn taken_out(by: String) {
+    let who = if by.is_empty() { "Another computer".to_string() } else { by };
+    let text = format!("{who} took this computer out of the Skyshot group.\n\nClear the clipboard history on this computer too? Pinned entries stay.");
+    let yes = unsafe { MessageBoxW(null_mut(), wide(&text).as_ptr(), wide("Skyshot").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) } == IDYES;
+    if yes {
+        crate::history::clear();
+    }
+    log_out(yes);
+}
+
+fn log_out(cleared: bool) {
+    crate::sync::note(if cleared { "Taken out of the group; the clipboard history was cleared" } else { "Taken out of the group" });
+}
+
 /// Ends renaming a computer: with `keep`, the typed name is given to it on every computer of
 /// the group; else it stays as it was.
 fn end_editing(w: &mut Win, keep: bool) {
+    w.view.caret = None;
     if let Some((id, typed)) = w.view.editing.take() {
         if keep {
             sync::rename(id.as_deref(), &typed);
@@ -192,8 +210,22 @@ fn click(w: &mut Win, item: Item) -> Act {
         end_editing(w, true);
     }
     match (item, w.view.page) {
+        (Item::RemoveYes, _) => {
+            match w.view.removing.take().map(|r| r.0) {
+                Some(Some(id)) => sync::remove(&id),
+                Some(None) => sync::leave(),
+                None => {}
+            }
+            w.render();
+        }
+        (Item::RemoveNo, _) => {
+            w.view.removing = None;
+            w.render();
+        }
         (Item::Name(n), Page::Main) => {
+            w.view.removing = None;
             w.view.editing = crate::ui::devices::row_of(&w.view, n);
+            w.view.caret = None;
             w.render();
         }
         (Item::Close, _) => return Act::Close,
@@ -298,6 +330,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // (a click on an empty spot keeps a name being typed, as on a Mac)
             WM_LBUTTONUP => Some(match w.item_at(mx, my) {
+                // (a click in the name being typed puts the caret there)
+                Some(Item::Name(n)) if w.view.editing.is_some() && crate::ui::devices::row_of(&w.view, n).map(|r| r.0) == w.view.editing.as_ref().map(|e| e.0.clone()) => {
+                    w.view.caret = Some(crate::ui::devices::caret_at(&w.view, mx as f32 / w.s - M, w.s));
+                    w.render();
+                    Act::None
+                }
                 Some(i) => click(w, i),
                 None => {
                     if w.view.editing.is_some() {
@@ -309,25 +347,65 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Renaming a computer: letters, Backspace, Ctrl+V; Enter keeps it, Esc does not.
             WM_CHAR if w.view.editing.is_some() => {
                 let c = char::from_u32(wp as u32).unwrap_or('\0');
+                let at = crate::ui::devices::caret(&w.view);
                 if let Some((_, typed)) = w.view.editing.as_mut() {
+                    // (typed at the caret: a name of at most 40 characters takes no more)
+                    let mut chars: Vec<char> = typed.chars().collect();
+                    let mut at = at;
                     if c == '\u{8}' {
-                        typed.pop();
-                    } else if c == '\u{16}' {
-                        typed.push_str(&clipboard_text());
-                    } else if !c.is_control() {
-                        typed.push(c);
+                        if at > 0 {
+                            chars.remove(at - 1);
+                            at -= 1;
+                        }
+                    } else {
+                        let add: Vec<char> = if c == '\u{16}' { clipboard_text().chars().collect() } else if !c.is_control() { vec![c] } else { vec![] };
+                        let add: Vec<char> = add.into_iter().take(40usize.saturating_sub(chars.len())).collect();
+                        chars.splice(at..at, add.iter().copied());
+                        at += add.len();
                     }
-                    *typed = typed.chars().take(40).collect();
+                    *typed = chars.into_iter().collect();
+                    w.view.caret = Some(at);
                 }
                 w.render();
                 Some(Act::None)
             }
+            // A right click on a computer asks whether to take it out of the group.
+            WM_RBUTTONUP => {
+                if let Some(Item::Name(n)) = w.item_at(mx, my) {
+                    if w.view.editing.is_some() {
+                        end_editing(w, false);
+                    }
+                    w.view.removing = crate::ui::devices::row_of(&w.view, n);
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            WM_KEYDOWN if w.view.removing.is_some() && wp as u16 == VK_ESCAPE => {
+                w.view.removing = None;
+                w.render();
+                Some(Act::None)
+            }
             WM_KEYDOWN if w.view.editing.is_some() => {
+                let len = w.view.editing.as_ref().map(|e| e.1.chars().count()).unwrap_or(0);
+                let at = crate::ui::devices::caret(&w.view);
                 match wp as u16 {
                     VK_RETURN => end_editing(w, true),
                     VK_ESCAPE => end_editing(w, false),
+                    // (the caret: arrows, Home and End; Delete takes the character after it)
+                    VK_LEFT => w.view.caret = Some(at.saturating_sub(1)),
+                    VK_RIGHT => w.view.caret = Some((at + 1).min(len)),
+                    VK_HOME => w.view.caret = Some(0),
+                    VK_END => w.view.caret = Some(len),
+                    VK_DELETE if at < len => {
+                        if let Some((_, typed)) = w.view.editing.as_mut() {
+                            let mut chars: Vec<char> = typed.chars().collect();
+                            chars.remove(at);
+                            *typed = chars.into_iter().collect();
+                        }
+                    }
                     _ => {}
                 }
+                w.render();
                 Some(Act::None)
             }
             // Typing the code: digits, Backspace, Ctrl+V; Enter joins; Esc goes back or closes.
@@ -422,10 +500,10 @@ pub fn selftest(path: &str) {
         4 => (Page::Joining, "482915", ""),
         _ => (Page::Main, "", ""),
     };
-    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: None, error: error.into(), phase: 0.3, editing: None };
+    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: None, error: error.into(), phase: 0.3, editing: None, caret: None, removing: None };
     // (`SKYSHOT_DEVICES_EDIT`: the second computer being renamed, with what is typed; `SKYSHOT_DEVICES_HOVER`: the pointer on its row)
     let mut view = view;
-    view.editing = std::env::var("SKYSHOT_DEVICES_EDIT").ok().map(|t| (Some("a1".into()), t));
+    view.editing = std::env::var("SKYSHOT_DEVICES_EDIT").ok().map(|t| (Some("a1".into()), t)); view.caret = std::env::var("SKYSHOT_DEVICES_CARET").ok().and_then(|c| c.parse().ok()); if std::env::var_os("SKYSHOT_DEVICES_REMOVE").is_some() { view.removing = Some((Some("a1".into()), "MacBook".into())); }
     if std::env::var_os("SKYSHOT_DEVICES_HOVER").is_some() {
         view.hover = Some(crate::ui::devices::Item::Name(1));
     }

@@ -210,6 +210,10 @@ pub enum Msg {
     /// A computer of the group (`id`, 32 hex digits; it may be the receiver itself) was given
     /// this name on the sending computer: it is called so on every computer of the group.
     Rename { id: String, name: String },
+    /// A computer of the group (`id`, 32 hex digits; it may be the receiver itself) was taken
+    /// out of it on the sending computer: the others forget it and do not let it back in; it
+    /// leaves the group (and asks whether to clear its clipboard history).
+    Remove { id: String },
 }
 
 /// The largest screenshot that is shared, as a PNG.
@@ -247,6 +251,11 @@ pub fn encode(m: &Msg) -> Vec<u8> {
         }
         Msg::PinnedText { at, pin_at, from, text } => pinned(8, *at, *pin_at, from, text.as_bytes()),
         Msg::PinnedPicture { at, pin_at, from, png } => pinned(9, *at, *pin_at, from, png),
+        Msg::Remove { id } => {
+            let mut out = vec![13u8];
+            out.extend_from_slice(serde_json::json!({ "id": id }).to_string().as_bytes());
+            out
+        }
         Msg::Rename { id, name } => {
             let mut out = vec![12u8];
             out.extend_from_slice(serde_json::json!({ "id": id, "name": name }).to_string().as_bytes());
@@ -357,6 +366,11 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
             let id = v.get("id")?.as_str()?;
             let name: String = v.get("name")?.as_str()?.chars().take(64).collect();
             (id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())).then(|| Msg::Rename { id: id.to_ascii_lowercase(), name })
+        }
+        13 if b.len() <= 1024 => {
+            let v: serde_json::Value = serde_json::from_slice(&b[1..]).ok()?;
+            let id = v.get("id")?.as_str()?;
+            (id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())).then(|| Msg::Remove { id: id.to_ascii_lowercase() })
         }
         11 if b.len() - 1 <= PICTURE_MAX && b[1..].starts_with(b"\x89PNG") => Some(Msg::Pin { png: b[1..].to_vec() }),
         2 => Some(Msg::Ping),

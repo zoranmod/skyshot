@@ -348,7 +348,7 @@ fn devices(path: &str, s: f32) {
         4 => (Page::Joining, "482915", ""),
         _ => (Page::Main, "", ""),
     };
-    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: (std::env::var_os("SKYSHOT_DEVICES_NOTE").is_some()).then(|| crate::mac::clip::NOT_ALLOWED.to_string()), error: error.into(), phase: 0.3, editing: None };
+    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: (std::env::var_os("SKYSHOT_DEVICES_NOTE").is_some()).then(|| crate::mac::clip::NOT_ALLOWED.to_string()), error: error.into(), phase: 0.3, editing: None, caret: None, removing: None };
     // (`SKYSHOT_DEVICES_EDIT`: the second computer being renamed, with what is typed;
     // `SKYSHOT_DEVICES_HOVER`: the pointer on its row)
     let mut view = view;

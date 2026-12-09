@@ -67,6 +67,7 @@ pub fn start(tray: HWND) {
     sync::on_clip(arrived);
     sync::on_picture(arrived_picture);
     sync::on_pin(arrived_pin);
+    sync::on_removed(super::devices::taken_out);
     sync::take_pictures(config::get().share_pictures);
     sync::take_pins(config::get().share_pins);
     crate::sync::take_text(config::get().share_clip);

@@ -51,8 +51,13 @@ pub enum Item {
     ShareClip,
     /// The "Share copied screenshots" switch.
     SharePictures,
-    /// A computer of the list (0: this one): a click gives it another name.
+    /// A computer of the list (0: this one): a click gives it another name, a right click
+    /// asks whether to take it out of the group.
     Name(usize),
+    /// "Remove" (or "Leave") in the row that asks.
+    RemoveYes,
+    /// "Cancel" there.
+    RemoveNo,
 }
 
 /// What the window shows at this moment.
@@ -78,6 +83,80 @@ pub struct View {
     /// A computer being renamed: which one (None: this computer; else its id) and the name
     /// typed so far.
     pub editing: Option<(Option<String>, String)>,
+    /// Where the caret stands in the name being typed, in characters (None: at its end).
+    pub caret: Option<usize>,
+    /// A computer whose row asks whether to take it out of the group: which one (None: this
+    /// computer, which then leaves) and its name.
+    pub removing: Option<(Option<String>, String)>,
+}
+
+/// The two buttons of the row that asks to take a computer out: (Remove, Cancel) as [x, y, w, h].
+fn remove_buttons(v: &View) -> Option<([f32; 4], [f32; 4])> {
+    let (id, _) = v.removing.as_ref()?;
+    let (rows, shown) = rows(v);
+    let n = rows.iter().take(shown).position(|r| &r.0 == id)?;
+    let y = CARD_Y + 4.0 + n as f32 * ROW_H + 5.0;
+    let (cw, rw) = (64.0, 74.0);
+    let cancel = [W - P - 10.0 - cw, y, cw, ROW_H - 10.0];
+    Some(([cancel[0] - 6.0 - rw, y, rw, ROW_H - 10.0], cancel))
+}
+
+/// Where the caret of the name being typed stands, in characters.
+pub fn caret(v: &View) -> usize {
+    let len = v.editing.as_ref().map(|e| e.1.chars().count()).unwrap_or(0);
+    v.caret.unwrap_or(len).min(len)
+}
+
+/// The field a name is typed in: its left edge and width, in design units.
+const FIELD_X: f32 = P + 36.0;
+const FIELD_W: f32 = W - 2.0 * P - 48.0;
+
+/// The line at the right of the field. (The key is called Return on a Mac's keyboard.)
+fn edit_hint(me: bool) -> &'static str {
+    match (me, cfg!(target_os = "macos")) {
+        (true, false) => "Enter saves · the others see it",
+        (false, false) => "Enter saves · Esc cancels",
+        (true, true) => "Return saves · the others see it",
+        (false, true) => "Return saves · Esc cancels",
+    }
+}
+
+/// What of the name being typed shows in its field: (the first character shown, the text
+/// shown). All of it when it fits; else as much as fits, from where the caret is kept in view.
+fn field_text(typed: &str, caret: usize, me: bool, s: f32) -> (usize, String) {
+    let room = FIELD_W - 16.0 - text::measure(edit_hint(me), Font::Small, s).0 as f32 / s - 12.0;
+    let chars: Vec<char> = typed.chars().collect();
+    let fits = |a: usize, b: usize| text::measure(&chars[a..b].iter().collect::<String>(), Font::Body, s).0 as f32 / s <= room;
+    if fits(0, chars.len()) {
+        return (0, typed.to_string());
+    }
+    // (the caret at the right edge when it is far in; the shown part runs on as far as fits)
+    let mut start = 0;
+    while start < caret && !fits(start, caret) {
+        start += 1;
+    }
+    let mut end = caret;
+    while end < chars.len() && fits(start, end + 1) {
+        end += 1;
+    }
+    (start, chars[start..end].iter().collect())
+}
+
+/// The caret position nearest to `x` (design units, from the window's left) in the name being
+/// typed: for a click in its field.
+pub fn caret_at(v: &View, x: f32, s: f32) -> usize {
+    let Some((id, typed)) = v.editing.as_ref() else { return 0 };
+    let (start, shown) = field_text(typed, caret(v), id.is_none(), s);
+    let at = x - (FIELD_X + 8.0);
+    let chars: Vec<char> = shown.chars().collect();
+    let width = |k: usize| text::measure(&chars[..k].iter().collect::<String>(), Font::Body, s).0 as f32 / s;
+    let mut best = 0;
+    for k in 0..=chars.len() {
+        if (width(k) - at).abs() < (width(best) - at).abs() {
+            best = k;
+        }
+    }
+    start + best
 }
 
 /// The computers of the list as shown: (id, None for this computer; name; connected), and
@@ -111,12 +190,6 @@ fn secondary_label(v: &View) -> &'static str {
     }
 }
 
-/// The end of what is being typed that fits in `max` design units (the caret stays in view).
-fn tail_fit(t: &str, max: f32, s: f32) -> String {
-    let chars: Vec<char> = t.chars().collect();
-    (0..=chars.len()).map(|k| chars[k..].iter().collect::<String>()).find(|x| text::measure(x, Font::Body, s).0 as f32 / s <= max).unwrap_or_default()
-}
-
 /// Every clickable part as (item, [x, y, w, h]) in design units.
 pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     let fy = H - FOOT_H + 12.0;
@@ -128,6 +201,11 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
         Page::Code => vec![close, primary],
         Page::Main if v.sync.in_group => {
             let mut it = vec![close, primary, secondary, (Item::ShareClip, [P, SWITCH_Y, W - 2.0 * P, SWITCH_H]), (Item::SharePictures, [P, SWITCH_Y + SWITCH_H, W - 2.0 * P, SWITCH_H])];
+            // (the row that asks takes clicks only on its two buttons; they come first)
+            if let Some((yes, no)) = remove_buttons(v) {
+                it.insert(0, (Item::RemoveYes, yes));
+                it.insert(1, (Item::RemoveNo, no));
+            }
             for n in 0..rows(v).1 {
                 it.push((Item::Name(n), [P, CARD_Y + 4.0 + n as f32 * ROW_H, W - 2.0 * P, ROW_H]));
             }
@@ -200,23 +278,38 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                     draw_icon(&mut pm, Icon::Monitor, u(P + 24.0), u(y + ROW_H / 2.0), 16.0 * s, muted());
                     if let Some((_, typed)) = v.editing.as_ref().filter(|(e, _)| e == id) {
-                        let (fx, fw) = (P + 36.0, W - 2.0 * P - 48.0);
+                        let (fx, fw) = (FIELD_X, FIELD_W);
                         fill_rrect(&mut pm, u(fx), u(y + 4.0), fw * s, (ROW_H - 8.0) * s, 6.0 * s, layer(), la(22));
                         stroke_rrect(&mut pm, u(fx), u(y + 4.0), fw * s, (ROW_H - 8.0) * s, 6.0 * s, 1.5 * s, ACCENT, 255);
-                        // (the key is called Return on a Mac's keyboard)
-                        let hint = match (me, cfg!(target_os = "macos")) {
-                            (true, false) => "Enter saves · the others see it",
-                            (false, false) => "Enter saves · Esc cancels",
-                            (true, true) => "Return saves · the others see it",
-                            (false, true) => "Return saves · Esc cancels",
-                        };
+                        let hint = edit_hint(me);
                         let hw = tw(hint, Font::Small);
-                        let room = fw - 16.0 - hw - 12.0;
-                        let shown_text = tail_fit(typed, room, s);
+                        let at = caret(v);
+                        let (start, shown_text) = field_text(typed, at, me, s);
                         labels.push((shown_text.clone(), fx + 8.0, y + (ROW_H - th(Font::Body)) / 2.0, Font::Body, ink()));
-                        let cx = fx + 8.0 + tw(&shown_text, Font::Body) + 1.0;
+                        let before: String = shown_text.chars().take(at.saturating_sub(start)).collect();
+                        let cx = fx + 8.0 + tw(&before, Font::Body) + if before.is_empty() { 0.0 } else { 1.0 };
                         fill_rect(&mut pm, u(cx), u(y + 10.0), (1.5 * s).max(1.0), (ROW_H - 20.0) * s, ACCENT, 255);
                         labels.push((hint.into(), fx + fw - 8.0 - hw, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+                        continue;
+                    }
+                    if v.removing.as_ref().is_some_and(|(r, _)| r == id) {
+                        // The row asks: "Remove NAME from the group?" (or "Leave the group?"
+                        // for this computer), and two buttons.
+                        fill_rrect(&mut pm, u(P + 4.0), u(y + 3.0), (W - 2.0 * P - 8.0) * s, (ROW_H - 6.0) * s, 7.0 * s, RED, 34);
+                        let ask = if me { "Leave the group?".to_string() } else { format!("Remove {name}?") };
+                        if let Some((yes, no)) = remove_buttons(v) {
+                            let room = yes[0] - 10.0 - (P + 44.0);
+                            labels.push((crate::ui::panel::fit_end(&ask, room, Font::Body, s), P + 44.0, y + (ROW_H - th(Font::Body)) / 2.0, Font::Body, ink()));
+                            for (item, [bx, by, bw, bh], label, red) in [(Item::RemoveYes, yes, if me { "Leave" } else { "Remove" }, true), (Item::RemoveNo, no, "Cancel", false)] {
+                                let hot = v.hover == Some(item);
+                                if red {
+                                    fill_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 6.0 * s, RED, if hot { 255 } else { 220 });
+                                } else {
+                                    fill_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 6.0 * s, layer(), la(if hot { 36 } else { 20 }));
+                                }
+                                labels.push((label.into(), bx + (bw - tw(label, Font::Small)) / 2.0, by + (bh - th(Font::Small)) / 2.0, Font::Small, if red { 0xffffff } else { ink() }));
+                            }
+                        }
                         continue;
                     }
                     if v.hover == Some(Item::Name(n)) {
@@ -349,7 +442,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
                     labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
-                Item::ShareClip | Item::SharePictures | Item::Name(_) => {}
+                Item::ShareClip | Item::SharePictures | Item::Name(_) | Item::RemoveYes | Item::RemoveNo => {}
                 Item::Close => {
                     if hot {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(26));
@@ -376,9 +469,11 @@ pub fn summary(v: &Sync) -> String {
     if !v.running {
         return "Sharing is off".into();
     }
-    let on = v.peers.iter().filter(|p| p.connected).count();
-    match v.peers.len() {
-        0 => "No other computer yet".into(),
+    // (this computer counts too: three computers, all of them on, say "All 3 connected")
+    let on = v.peers.iter().filter(|p| p.connected).count() + 1;
+    match v.peers.len() + 1 {
+        1 => "No other computer yet".into(),
+        n if on == n => format!("All {n} connected"),
         n => format!("{on} of {n} connected"),
     }
 }
