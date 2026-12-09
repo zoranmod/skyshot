@@ -116,7 +116,8 @@ pub enum Item {
 
 /// The pills at the top, as (picture, label, [x, y, w, h]).
 fn pills() -> [(bool, &'static str, [f32; 4]); 2] {
-    let (tw, pw) = (76.0, 96.0);
+    // (room for the label and its count, up to three digits)
+    let (tw, pw) = (100.0, 124.0);
     [(false, "Text", [P, PILLS_Y, tw, PILL_H]), (true, "Pictures", [P + tw + 8.0, PILLS_Y, pw, PILL_H])]
 }
 
@@ -300,6 +301,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
 
         // The pills: one that is on has a blue edge and a blue tint.
+        // (each pill says how many of its kind the history holds: "Text 22", "Pictures 28")
+        let all = crate::history::entries();
+        let pictures = all.iter().filter(|e| e.is_image()).count();
+        let counts = [all.len() - pictures, pictures];
         for (picture, label, [x, y, w, h]) in pills() {
             let on = showing(picture);
             let hot = v.hover == Some(Item::Show(picture));
@@ -312,10 +317,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, 1.0, layer(), la(30));
             }
             let icon = if picture { Icon::Area } else { Icon::Text };
-            let (lw_, iw) = (tw(label, Font::Small), 14.0);
-            let x0 = x + (w - iw - 6.0 - lw_) / 2.0;
+            let count = counts[picture as usize].to_string();
+            let (lw_, cw, iw) = (tw(label, Font::Small), tw(&count, Font::Small), 14.0);
+            let x0 = x + (w - iw - 6.0 - lw_ - 6.0 - cw) / 2.0;
             draw_icon(&mut pm, icon, u(x0 + iw / 2.0), u(y + h / 2.0), iw * s, if on { ACCENT } else { muted() });
             labels.push((label.into(), x0 + iw + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { muted() }));
+            labels.push((count, x0 + iw + 6.0 + lw_ + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ACCENT } else { faint() }));
         }
         if v.entries.is_empty() {
             let mid = W / 2.0;
