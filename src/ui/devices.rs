@@ -51,6 +51,8 @@ pub enum Item {
     ShareClip,
     /// The "Share copied screenshots" switch.
     SharePictures,
+    /// A computer of the list (0: this one): a click gives it another name.
+    Name(usize),
 }
 
 /// What the window shows at this moment.
@@ -73,6 +75,24 @@ pub struct View {
     pub error: String,
     /// Where the moving part of the progress bar is, 0..1.
     pub phase: f32,
+    /// A computer being renamed: which one (None: this computer; else its id) and the name
+    /// typed so far.
+    pub editing: Option<(Option<String>, String)>,
+}
+
+/// The computers of the list as shown: (id, None for this computer; name; connected), and
+/// how many rows of them fit.
+fn rows(v: &View) -> (Vec<(Option<String>, String, bool)>, usize) {
+    let mut rows: Vec<(Option<String>, String, bool)> = vec![(None, v.sync.name.clone(), true)];
+    rows.extend(v.sync.peers.iter().map(|p| (Some(p.id.clone()), p.name.clone(), p.connected)));
+    let shown = if rows.len() > ROWS { ROWS - 1 } else { rows.len() };
+    (rows, shown)
+}
+
+/// The computer of row `n` (for `View::editing`): None for this one, or its id, with its name.
+pub fn row_of(v: &View, n: usize) -> Option<(Option<String>, String)> {
+    let (rows, shown) = rows(v);
+    rows.into_iter().take(shown).nth(n).map(|(id, name, _)| (id, name))
 }
 
 fn primary_label(v: &View) -> &'static str {
@@ -91,6 +111,12 @@ fn secondary_label(v: &View) -> &'static str {
     }
 }
 
+/// The end of what is being typed that fits in `max` design units (the caret stays in view).
+fn tail_fit(t: &str, max: f32, s: f32) -> String {
+    let chars: Vec<char> = t.chars().collect();
+    (0..=chars.len()).map(|k| chars[k..].iter().collect::<String>()).find(|x| text::measure(x, Font::Body, s).0 as f32 / s <= max).unwrap_or_default()
+}
+
 /// Every clickable part as (item, [x, y, w, h]) in design units.
 pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     let fy = H - FOOT_H + 12.0;
@@ -100,7 +126,14 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     match v.page {
         Page::Joining => vec![close],
         Page::Code => vec![close, primary],
-        Page::Main if v.sync.in_group => vec![close, primary, secondary, (Item::ShareClip, [P, SWITCH_Y, W - 2.0 * P, SWITCH_H]), (Item::SharePictures, [P, SWITCH_Y + SWITCH_H, W - 2.0 * P, SWITCH_H])],
+        Page::Main if v.sync.in_group => {
+            let mut it = vec![close, primary, secondary, (Item::ShareClip, [P, SWITCH_Y, W - 2.0 * P, SWITCH_H]), (Item::SharePictures, [P, SWITCH_Y + SWITCH_H, W - 2.0 * P, SWITCH_H])];
+            // (renaming is on Windows so far; the Mac adds its keys and clicks in mac/devices.rs)
+            for n in 0..if cfg!(windows) { rows(v).1 } else { 0 } {
+                it.push((Item::Name(n), [P, CARD_Y + 4.0 + n as f32 * ROW_H, W - 2.0 * P, ROW_H]));
+            }
+            it
+        }
         _ => vec![close, primary, secondary],
     }
 }
@@ -156,22 +189,40 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         match v.page {
             Page::Main if v.sync.in_group => {
                 // This computer first, then the others: a dot says whether each is connected.
-                let mut rows: Vec<(String, bool, bool)> = vec![(v.sync.name.clone(), true, true)];
-                rows.extend(v.sync.peers.iter().map(|p| (p.name.clone(), p.connected, false)));
-                // (more than fit: the last row says how many more there are)
-                let shown = if rows.len() > ROWS { ROWS - 1 } else { rows.len() };
+                // (more than fit: the last row says how many more there are) A click on a row
+                // renames that computer: the row becomes a field until Enter or Esc.
+                let (rows, shown) = rows(v);
                 let more = rows.len() - shown;
-                for (n, (name, on, me)) in rows.iter().take(shown).enumerate() {
+                for (n, (id, name, on)) in rows.iter().take(shown).enumerate() {
+                    let me = id.is_none();
                     let y = CARD_Y + 4.0 + n as f32 * ROW_H;
                     if n > 0 {
                         line(&mut pm, y);
                     }
                     draw_icon(&mut pm, Icon::Monitor, u(P + 24.0), u(y + ROW_H / 2.0), 16.0 * s, muted());
+                    if let Some((_, typed)) = v.editing.as_ref().filter(|(e, _)| e == id) {
+                        let (fx, fw) = (P + 36.0, W - 2.0 * P - 48.0);
+                        fill_rrect(&mut pm, u(fx), u(y + 4.0), fw * s, (ROW_H - 8.0) * s, 6.0 * s, layer(), la(22));
+                        stroke_rrect(&mut pm, u(fx), u(y + 4.0), fw * s, (ROW_H - 8.0) * s, 6.0 * s, 1.5 * s, ACCENT, 255);
+                        let hint = if me { "Enter saves · the others see it" } else { "Enter saves · Esc cancels" };
+                        let hw = tw(hint, Font::Small);
+                        let room = fw - 16.0 - hw - 12.0;
+                        let shown_text = tail_fit(typed, room, s);
+                        labels.push((shown_text.clone(), fx + 8.0, y + (ROW_H - th(Font::Body)) / 2.0, Font::Body, ink()));
+                        let cx = fx + 8.0 + tw(&shown_text, Font::Body) + 1.0;
+                        fill_rect(&mut pm, u(cx), u(y + 10.0), (1.5 * s).max(1.0), (ROW_H - 20.0) * s, ACCENT, 255);
+                        labels.push((hint.into(), fx + fw - 8.0 - hw, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+                        continue;
+                    }
+                    if v.hover == Some(Item::Name(n)) {
+                        fill_rrect(&mut pm, u(P + 4.0), u(y + 3.0), (W - 2.0 * P - 8.0) * s, (ROW_H - 6.0) * s, 7.0 * s, layer(), la(14));
+                        draw_icon(&mut pm, Icon::Pen, u(P + 44.0 + tw(name, Font::Body) + 14.0), u(y + ROW_H / 2.0), 13.0 * s, muted());
+                    }
                     labels.push((name.clone(), P + 44.0, y + (ROW_H - th(Font::Body)) / 2.0, Font::Body, soft()));
-                    let state = if *me { "This computer" } else if *on { "Connected" } else { "Not connected" };
+                    let state = if me { "This computer" } else if *on { "Connected" } else { "Not connected" };
                     let sw = tw(state, Font::Small);
                     labels.push((state.into(), W - P - 14.0 - sw, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, muted()));
-                    let dot = if *me || *on { 0x34c759 } else { 0x8e8e93 };
+                    let dot = if me || *on { 0x34c759 } else { 0x8e8e93 };
                     fill_circle(&mut pm, u(W - P - 24.0 - sw), u(y + ROW_H / 2.0), 3.5 * s, dot, 255);
                 }
                 if rows.len() == 1 {
@@ -293,7 +344,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
                     labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
-                Item::ShareClip | Item::SharePictures => {}
+                Item::ShareClip | Item::SharePictures | Item::Name(_) => {}
                 Item::Close => {
                     if hot {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(26));

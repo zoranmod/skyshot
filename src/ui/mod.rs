@@ -21,8 +21,6 @@ pub mod thumb;
 pub mod trim;
 pub mod update;
 
-/// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac (and
-/// "Alt+drag", "⌥drag").
 /// This copy came from the Microsoft Store: the Store keeps it up to date, so nothing offers
 /// to look for updates on GitHub. (Only on Windows; a Mac copy is never a Store package yet.)
 pub fn store_copy() -> bool {
@@ -37,6 +35,8 @@ pub fn store_copy() -> bool {
     }
 }
 
+/// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac (and
+/// "Alt+drag", "⌥drag").
 pub fn keys(s: &str) -> String {
     if cfg!(target_os = "macos") {
         s.replace("Ctrl+", "⌘").replace("Alt+", "⌥")

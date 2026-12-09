@@ -308,14 +308,17 @@ fn install_with(fresh: bool, now: bool) -> bool {
 /// no question, only Windows' own consent prompt when this is not run as administrator. It does
 /// what the installer's window does: into Program Files, a Start menu entry, the entry under
 /// "Installed apps"; starting with Windows is on for a new install and stays as it was for an
-/// update. The installed copy is not started (it starts with Windows, or from the Start menu).
-/// Returns the exit code: 0 when it worked, 1 when it failed, 2 when consent was declined,
-/// 3 when a recording could not be finished in time.
+/// update. A new install is not started (it starts with Windows, or from the Start menu); an
+/// update starts the new copy again, as Skyshot was closed to replace it.
+/// Returns the exit code: 0 when it worked, 1 when it failed, 2 when the administrator's part
+/// could not be started (consent declined), 3 when a recording could not be finished in time.
 pub fn install_silent() -> i32 {
     let had = program_dir().join("skyshot.exe").exists();
     let autostart = if had { crate::autostart_on() } else { true };
     let code = match elevated(&format!("--install-elevated {}", std::process::id()), true) {
         None => return 2,
+        // (still at work after two minutes: STILL_ACTIVE, 259, counts as failed)
+        Some(c) if c > 3 => return 1,
         Some(c) => c as i32,
     };
     if code != 0 {
@@ -330,6 +333,9 @@ pub fn install_silent() -> i32 {
         crate::write_autostart(&dst);
     } else {
         crate::remove_run_entry();
+    }
+    if had {
+        let _ = std::process::Command::new(&dst).spawn();
     }
     0
 }

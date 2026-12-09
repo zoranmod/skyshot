@@ -46,6 +46,10 @@ thread_local! {
 impl Win {
     fn render(&mut self) {
         self.view.sync = sync::view();
+        // (out of the group, or on another page, there is no row to rename)
+        if !self.view.sync.in_group || self.view.page != Page::Main {
+            self.view.editing = None;
+        }
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
         let (a, dy) = self.fade.step(self.hwnd, self.s);
@@ -102,7 +106,7 @@ pub fn open() {
         });
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Devices").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
-        let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0 };
+        let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None };
         let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false, fade: super::fade::Fade::new() };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -131,6 +135,11 @@ fn close() {
 
 /// Digits on the clipboard (a code copied from a message), at most six.
 fn clipboard_digits() -> String {
+    clipboard_text().chars().filter(|c| c.is_ascii_digit()).take(6).collect()
+}
+
+/// The text on the clipboard (its first line, at most 200 characters).
+fn clipboard_text() -> String {
     unsafe {
         if OpenClipboard(null_mut()) == 0 {
             return String::new();
@@ -145,7 +154,7 @@ fn clipboard_digits() -> String {
                 while n < cap && *p.add(n) != 0 {
                     n += 1;
                 }
-                out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n)).chars().filter(|c| c.is_ascii_digit()).take(6).collect();
+                out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n)).lines().next().unwrap_or("").chars().take(200).collect();
                 GlobalUnlock(h);
             }
         }
@@ -161,8 +170,32 @@ enum Act {
     Join(String),
 }
 
+/// Ends renaming a computer: with `keep`, the typed name is given to it on every computer of
+/// the group; else it stays as it was.
+fn end_editing(w: &mut Win, keep: bool) {
+    if let Some((id, typed)) = w.view.editing.take() {
+        if keep {
+            sync::rename(id.as_deref(), &typed);
+        }
+    }
+    w.render();
+}
+
 fn click(w: &mut Win, item: Item) -> Act {
+    // (a click anywhere else ends the renaming and keeps the name; a click on the row being
+    // renamed leaves it be; a click on another row renames that one next)
+    if w.view.editing.is_some() {
+        let editing = w.view.editing.as_ref().map(|e| e.0.clone());
+        if matches!(item, Item::Name(n) if crate::ui::devices::row_of(&w.view, n).map(|r| r.0) == editing) {
+            return Act::None;
+        }
+        end_editing(w, true);
+    }
     match (item, w.view.page) {
+        (Item::Name(n), Page::Main) => {
+            w.view.editing = crate::ui::devices::row_of(&w.view, n);
+            w.render();
+        }
         (Item::Close, _) => return Act::Close,
         (Item::ShareClip, _) => {
             crate::config::update(|c| c.share_clip = !c.share_clip);
@@ -264,6 +297,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_LBUTTONUP => Some(w.item_at(mx, my).map(|i| click(w, i)).unwrap_or(Act::None)),
+            // Renaming a computer: letters, Backspace, Ctrl+V; Enter keeps it, Esc does not.
+            WM_CHAR if w.view.editing.is_some() => {
+                let c = char::from_u32(wp as u32).unwrap_or('\0');
+                if let Some((_, typed)) = w.view.editing.as_mut() {
+                    if c == '\u{8}' {
+                        typed.pop();
+                    } else if c == '\u{16}' {
+                        typed.push_str(&clipboard_text());
+                    } else if !c.is_control() {
+                        typed.push(c);
+                    }
+                    *typed = typed.chars().take(40).collect();
+                }
+                w.render();
+                Some(Act::None)
+            }
+            WM_KEYDOWN if w.view.editing.is_some() => {
+                match wp as u16 {
+                    VK_RETURN => end_editing(w, true),
+                    VK_ESCAPE => end_editing(w, false),
+                    _ => {}
+                }
+                Some(Act::None)
+            }
             // Typing the code: digits, Backspace, Ctrl+V; Enter joins; Esc goes back or closes.
             WM_CHAR if w.view.page == Page::Join => {
                 let c = char::from_u32(wp as u32).unwrap_or('\0');
@@ -341,7 +398,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn selftest(path: &str) {
     use crate::sync::{PeerView, View as Sync};
     let n: u32 = std::env::var("SKYSHOT_DEVICES_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let peers = vec![PeerView { name: "MacBook".into(), connected: true }, PeerView { name: "OFFICE-PC".into(), connected: false }];
+    let peers = vec![PeerView { id: "a1".into(), name: "MacBook".into(), connected: true }, PeerView { id: String::new(), name: "OFFICE-PC".into(), connected: false }];
     let sync = Sync {
         running: true,
         name: "STUDIO-PC".into(),
@@ -356,7 +413,13 @@ pub fn selftest(path: &str) {
         4 => (Page::Joining, "482915", ""),
         _ => (Page::Main, "", ""),
     };
-    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: None, error: error.into(), phase: 0.3 };
+    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: None, error: error.into(), phase: 0.3, editing: None };
+    // (`SKYSHOT_DEVICES_EDIT`: the second computer being renamed, with what is typed; `SKYSHOT_DEVICES_HOVER`: the pointer on its row)
+    let mut view = view;
+    view.editing = std::env::var("SKYSHOT_DEVICES_EDIT").ok().map(|t| (Some("a1".into()), t));
+    if std::env::var_os("SKYSHOT_DEVICES_HOVER").is_some() {
+        view.hover = Some(crate::ui::devices::Item::Name(1));
+    }
     unsafe {
         let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);

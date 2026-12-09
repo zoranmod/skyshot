@@ -333,7 +333,7 @@ fn devices(path: &str, s: f32) {
     use crate::sync::{PeerView, View as Sync};
     use crate::ui::devices::{draw, Page, View, H, M, W};
     let n: u32 = std::env::var("SKYSHOT_DEVICES_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let peers = vec![PeerView { name: "HOME-PC".into(), connected: true }, PeerView { name: "OFFICE-PC".into(), connected: false }];
+    let peers = vec![PeerView { id: String::new(), name: "HOME-PC".into(), connected: true }, PeerView { id: String::new(), name: "OFFICE-PC".into(), connected: false }];
     let sync = Sync {
         running: true,
         name: "MacBook Pro".into(),
@@ -348,7 +348,7 @@ fn devices(path: &str, s: f32) {
         4 => (Page::Joining, "482915", ""),
         _ => (Page::Main, "", ""),
     };
-    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: (std::env::var_os("SKYSHOT_DEVICES_NOTE").is_some()).then(|| crate::mac::clip::NOT_ALLOWED.to_string()), error: error.into(), phase: 0.3 };
+    let view = View { page, hover: None, sync, typed: typed.into(), share_clip: true, share_pictures: true, clip_note: (std::env::var_os("SKYSHOT_DEVICES_NOTE").is_some()).then(|| crate::mac::clip::NOT_ALLOWED.to_string()), error: error.into(), phase: 0.3, editing: None };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
