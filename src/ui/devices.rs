@@ -128,8 +128,7 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
         Page::Code => vec![close, primary],
         Page::Main if v.sync.in_group => {
             let mut it = vec![close, primary, secondary, (Item::ShareClip, [P, SWITCH_Y, W - 2.0 * P, SWITCH_H]), (Item::SharePictures, [P, SWITCH_Y + SWITCH_H, W - 2.0 * P, SWITCH_H])];
-            // (renaming is on Windows so far; the Mac adds its keys and clicks in mac/devices.rs)
-            for n in 0..if cfg!(windows) { rows(v).1 } else { 0 } {
+            for n in 0..rows(v).1 {
                 it.push((Item::Name(n), [P, CARD_Y + 4.0 + n as f32 * ROW_H, W - 2.0 * P, ROW_H]));
             }
             it
@@ -204,7 +203,13 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         let (fx, fw) = (P + 36.0, W - 2.0 * P - 48.0);
                         fill_rrect(&mut pm, u(fx), u(y + 4.0), fw * s, (ROW_H - 8.0) * s, 6.0 * s, layer(), la(22));
                         stroke_rrect(&mut pm, u(fx), u(y + 4.0), fw * s, (ROW_H - 8.0) * s, 6.0 * s, 1.5 * s, ACCENT, 255);
-                        let hint = if me { "Enter saves · the others see it" } else { "Enter saves · Esc cancels" };
+                        // (the key is called Return on a Mac's keyboard)
+                        let hint = match (me, cfg!(target_os = "macos")) {
+                            (true, false) => "Enter saves · the others see it",
+                            (false, false) => "Enter saves · Esc cancels",
+                            (true, true) => "Return saves · the others see it",
+                            (false, true) => "Return saves · Esc cancels",
+                        };
                         let hw = tw(hint, Font::Small);
                         let room = fw - 16.0 - hw - 12.0;
                         let shown_text = tail_fit(typed, room, s);

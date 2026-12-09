@@ -29,6 +29,10 @@ impl Win {
     fn render(&mut self) {
         self.view.sync = sync::view();
         self.view.clip_note = super::clip::note();
+        // (out of the group, or on another page, there is no row to rename)
+        if !self.view.sync.in_group || self.view.page != Page::Main {
+            self.view.editing = None;
+        }
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
@@ -100,12 +104,28 @@ fn close() {
 /// Digits on the clipboard (a code copied from a message), at most six. Only on Cmd+V: macOS
 /// lets a program read the clipboard without asking when the user pastes.
 fn clipboard_digits() -> String {
+    clipboard_text().chars().filter(|c| c.is_ascii_digit()).take(6).collect()
+}
+
+/// The text on the clipboard (its first line, at most 200 characters); only on Cmd+V, as above.
+fn clipboard_text() -> String {
     unsafe {
         let pb = super::clip::pasteboard();
         let kind = NSString::from_str("public.utf8-plain-text");
         let s: Option<Retained<NSString>> = msg_send![&*pb, stringForType: &*kind];
-        s.map(|s| s.to_string().chars().filter(|c| c.is_ascii_digit()).take(6).collect()).unwrap_or_default()
+        s.map(|s| s.to_string().lines().next().unwrap_or("").chars().take(200).collect()).unwrap_or_default()
     }
+}
+
+/// Ends renaming a computer: with `keep`, the typed name is given to it on every computer of
+/// the group; else it stays as it was.
+fn end_editing(w: &mut Win, keep: bool) {
+    if let Some((id, typed)) = w.view.editing.take() {
+        if keep {
+            sync::rename(id.as_deref(), &typed);
+        }
+    }
+    w.render();
 }
 
 /// What a click or a key asks for; done after the window's state is let go.
@@ -116,7 +136,20 @@ enum Act {
 }
 
 fn click(w: &mut Win, item: Item) -> Act {
+    // (a click anywhere else ends the renaming and keeps the name; a click on the row being
+    // renamed leaves it be; a click on another row renames that one next)
+    if w.view.editing.is_some() {
+        let editing = w.view.editing.as_ref().map(|e| e.0.clone());
+        if matches!(item, Item::Name(n) if crate::ui::devices::row_of(&w.view, n).map(|r| r.0) == editing) {
+            return Act::None;
+        }
+        end_editing(w, true);
+    }
     match (item, w.view.page) {
+        (Item::Name(n), Page::Main) => {
+            w.view.editing = crate::ui::devices::row_of(&w.view, n);
+            w.render();
+        }
         (Item::Close, _) => return Act::Close,
         (Item::ShareClip, _) => {
             crate::config::update(|c| c.share_clip = !c.share_clip);
@@ -190,7 +223,38 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
-            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i)).unwrap_or(Act::None),
+            Ev::MouseUp(x, y) => match w.item_at(x, y) {
+                Some(i) => click(w, i),
+                // (a click on no button while renaming keeps the name, as a click elsewhere does)
+                None => {
+                    if w.view.editing.is_some() {
+                        end_editing(w, true);
+                    }
+                    Act::None
+                }
+            },
+            // Renaming a computer: letters, Delete, Cmd+V; Return keeps it, Esc does not.
+            Ev::Key(k) if w.view.editing.is_some() => {
+                match k.code {
+                    36 | 76 => end_editing(w, true),
+                    53 => end_editing(w, false),
+                    _ => {
+                        if let Some((_, typed)) = w.view.editing.as_mut() {
+                            if k.code == 51 {
+                                typed.pop();
+                            } else if k.cmd && k.plain.eq_ignore_ascii_case("v") {
+                                typed.push_str(&clipboard_text());
+                            } else if !k.cmd && !k.ctrl {
+                                // (arrows and other function keys type characters of the private area: not a name)
+                                typed.extend(k.chars.chars().filter(|c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(c)));
+                            }
+                            *typed = typed.chars().take(40).collect();
+                        }
+                        w.render();
+                    }
+                }
+                Act::None
+            }
             Ev::Key(k) if w.view.page != Page::Joining => {
                 // Typing the code: digits, Delete, Cmd+V; Return joins; Esc goes back or closes.
                 if w.view.page == Page::Join && !k.cmd {
@@ -313,6 +377,57 @@ pub fn test_drive(what: String, dir: std::path::PathBuf) {
         }
     });
     super::later(6.0, move || b("devices-2.png"));
+    // (`SKYSHOT_DEVICES_RENAME_AT=seconds`: then renaming by clicks and keys, as the hand
+    // would: the second computer of the list gets `SKYSHOT_DEVICES_RENAME` (a letter too many
+    // typed and taken back, Return keeps it), this one "Mac Studio" (its old name deleted, a
+    // click on nothing keeps it), and a third try on the second is called off with Esc)
+    if let Some(at) = super::test_env("SKYSHOT_DEVICES_RENAME_AT").ok_or(()).ok().and_then(|v| v.parse::<f64>().ok()) {
+        let new = super::test_env("SKYSHOT_DEVICES_RENAME").ok_or(()).unwrap_or_else(|_| "Studio PC".into());
+        let key = |code: u16, c: &str| Ev::Key(super::surface::KeyEv { code, chars: c.into(), plain: c.into(), cmd: false, shift: false, ctrl: false, opt: false });
+        let typing = move |t: &str| {
+            for c in t.chars() {
+                event(key(0, &c.to_string()));
+            }
+        };
+        let click_row = |n: usize| {
+            let act = WIN.with(|c| c.borrow_mut().as_mut().map(|w| click(w, Item::Name(n))));
+            if let Some(a) = act {
+                perform(a);
+            }
+        };
+        let shown = || WIN.with(|c| c.borrow().as_ref().map(|w| format!("{:?}", w.view.editing)).unwrap_or_default());
+        super::later(at, move || {
+            let v = sync::view();
+            super::log(&format!("rename test: before, this computer {:?}, the others {:?}", v.name, v.peers.iter().map(|p| &p.name).collect::<Vec<_>>()));
+            click_row(1);
+            super::log(&format!("rename test: editing {}", shown()));
+            for _ in 0..40 {
+                event(key(51, "\u{7f}"));
+            }
+            typing(&new);
+            typing("x");
+            event(key(123, "\u{f702}"));
+            event(key(51, "\u{7f}"));
+            super::log(&format!("rename test: typed {}", shown()));
+            event(key(36, "\r"));
+            super::log(&format!("rename test: after Return {}", shown()));
+            click_row(0);
+            for _ in 0..40 {
+                event(key(51, "\u{7f}"));
+            }
+            typing("Mac Studio");
+            event(Ev::MouseUp(1, 1));
+            super::log(&format!("rename test: after a click on nothing {}", shown()));
+            click_row(1);
+            typing("zzz");
+            event(key(53, "\u{1b}"));
+            super::log(&format!("rename test: after Esc {}", shown()));
+        });
+        super::later(at + 2.0, || {
+            let v = sync::view();
+            super::log(&format!("rename test: after, this computer {:?}, the others {:?}", v.name, v.peers.iter().map(|p| &p.name).collect::<Vec<_>>()));
+        });
+    }
     // (`SKYSHOT_DEVICES_SWITCH_AT=seconds`: then a click on "Share copied text")
     if let Some(at) = super::test_env("SKYSHOT_DEVICES_SWITCH_AT").ok_or(()).ok().and_then(|v| v.parse::<f64>().ok()) {
         super::later(at, || {

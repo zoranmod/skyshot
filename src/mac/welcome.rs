@@ -234,7 +234,7 @@ impl Win {
         if p < 0 {
             Act::None
         } else if p as usize >= pages().len() {
-            Act::Finish(self.view.devices)
+            Act::Finish
         } else {
             Act::Go(p as usize)
         }
@@ -352,8 +352,8 @@ enum Act {
     None,
     Close,
     Go(usize),
-    /// Done on the last step: closes, and opens the Devices tab if that was asked for.
-    Finish(bool),
+    /// Done on the last step: closes (Devices was opened when "Set up now" was clicked).
+    Finish,
     Do(Item),
     /// The capture "Try it now" opened has ended: the window comes back on the next step.
     Return,
@@ -368,12 +368,7 @@ fn perform(act: Act) {
                 w.go(p);
             }
         }),
-        Act::Finish(devices) => {
-            close();
-            if devices {
-                super::settings::open(Some(crate::ui::settings::DEVICES_TAB));
-            }
-        }
+        Act::Finish => close(),
         Act::Return => WIN.with(|c| {
             if let Some(w) = c.borrow_mut().as_mut() {
                 w.trying = false;
@@ -414,11 +409,18 @@ fn perform(act: Act) {
                 }
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
-                Item::Devices(on) => WIN.with(|c| {
-                    if let Some(w) = c.borrow_mut().as_mut() {
-                        w.view.devices = on;
+                // ("Set up now" opens Devices at once, above the welcome, which stays where it
+                // was to be finished afterwards)
+                Item::Devices(on) => {
+                    WIN.with(|c| {
+                        if let Some(w) = c.borrow_mut().as_mut() {
+                            w.view.devices = on;
+                        }
+                    });
+                    if on {
+                        super::settings::open(Some(crate::ui::settings::DEVICES_TAB));
                     }
-                }),
+                }
                 Item::OpenAccess(i) => open_access(i),
                 Item::Restart(_) => restart_here(),
                 _ => {}
