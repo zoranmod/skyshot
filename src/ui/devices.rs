@@ -108,7 +108,7 @@ pub fn caret(v: &View) -> usize {
 }
 
 /// The field a name is typed in: its left edge and width, in design units.
-const FIELD_X: f32 = P + 36.0;
+pub const FIELD_X: f32 = P + 36.0;
 const FIELD_W: f32 = W - 2.0 * P - 48.0;
 
 /// The line at the right of the field. (The key is called Return on a Mac's keyboard.)

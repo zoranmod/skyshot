@@ -195,11 +195,8 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     if PINS {
         out.push((Item::Pin, [W - P - 26.0 - 32.0, P - 4.0, 28.0, 28.0]));
     }
-    // (on Windows so far; the Mac adds its click in mac/history.rs)
-    if cfg!(windows) {
-        for (picture, _, r) in pills() {
-            out.push((Item::Show(picture), r));
-        }
+    for (picture, _, r) in pills() {
+        out.push((Item::Show(picture), r));
     }
     if v.entries.iter().any(|e| !e.pinned) {
         out.push((Item::Clear, [W - P - 124.0, H - FOOT_H + 12.0, 124.0, 32.0]));
@@ -303,24 +300,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
 
         // The pills: one that is on has a blue edge and a blue tint.
-        if cfg!(windows) {
-            for (picture, label, [x, y, w, h]) in pills() {
-                let on = showing(picture);
-                let hot = v.hover == Some(Item::Show(picture));
-                let fill = if on { la(1) } else { la(if hot { 22 } else { 10 }) };
-                if on {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, ACCENT, if hot { 70 } else { 46 });
-                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, 1.5 * s, ACCENT, 255);
-                } else {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, layer(), fill);
-                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, 1.0, layer(), la(30));
-                }
-                let icon = if picture { Icon::Area } else { Icon::Text };
-                let (lw_, iw) = (tw(label, Font::Small), 14.0);
-                let x0 = x + (w - iw - 6.0 - lw_) / 2.0;
-                draw_icon(&mut pm, icon, u(x0 + iw / 2.0), u(y + h / 2.0), iw * s, if on { ACCENT } else { muted() });
-                labels.push((label.into(), x0 + iw + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { muted() }));
+        for (picture, label, [x, y, w, h]) in pills() {
+            let on = showing(picture);
+            let hot = v.hover == Some(Item::Show(picture));
+            let fill = if on { la(1) } else { la(if hot { 22 } else { 10 }) };
+            if on {
+                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, ACCENT, if hot { 70 } else { 46 });
+                stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, 1.5 * s, ACCENT, 255);
+            } else {
+                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, layer(), fill);
+                stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, 1.0, layer(), la(30));
             }
+            let icon = if picture { Icon::Area } else { Icon::Text };
+            let (lw_, iw) = (tw(label, Font::Small), 14.0);
+            let x0 = x + (w - iw - 6.0 - lw_) / 2.0;
+            draw_icon(&mut pm, icon, u(x0 + iw / 2.0), u(y + h / 2.0), iw * s, if on { ACCENT } else { muted() });
+            labels.push((label.into(), x0 + iw + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { muted() }));
         }
         if v.entries.is_empty() {
             let mid = W / 2.0;

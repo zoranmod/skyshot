@@ -353,6 +353,12 @@ fn devices(path: &str, s: f32) {
     // `SKYSHOT_DEVICES_HOVER`: the pointer on its row)
     let mut view = view;
     view.editing = std::env::var("SKYSHOT_DEVICES_EDIT").ok().map(|t| (Some("a1".into()), t));
+    // (`SKYSHOT_DEVICES_CARET`: where the caret stands in it; `SKYSHOT_DEVICES_REMOVE`: the
+    // second computer's row asks whether to take it out)
+    view.caret = std::env::var("SKYSHOT_DEVICES_CARET").ok().and_then(|c| c.parse().ok());
+    if std::env::var_os("SKYSHOT_DEVICES_REMOVE").is_some() {
+        view.removing = Some((Some("a1".into()), "HOME-PC".into()));
+    }
     if std::env::var_os("SKYSHOT_DEVICES_HOVER").is_some() {
         view.hover = Some(crate::ui::devices::Item::Name(1));
     }

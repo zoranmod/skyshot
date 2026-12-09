@@ -133,7 +133,7 @@ impl Win {
     fn reload(&mut self) {
         self.seen = crate::history::changes();
         let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
-        self.view.entries = crate::history::entries();
+        self.view.entries = crate::ui::history::shown();
         self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
         follow(&mut self.view);
     }
@@ -217,7 +217,7 @@ fn open_at(at: Option<(f64, f64)>) {
         msg_send![&*ws, frontmostApplication]
     };
     let seen = crate::history::changes();
-    let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
+    let view = View { entries: crate::ui::history::shown(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
     crate::ui::history::opened();
     let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false };
     w.render();
@@ -300,6 +300,14 @@ enum Act {
 
 fn click(w: &mut Win, item: Item, right: bool) -> Act {
     match item {
+        // (a pill: the list shows text, screenshots or both)
+        Item::Show(picture) if !right => {
+            crate::ui::history::toggle_show(picture);
+            w.reload();
+            w.view.scroll = 0;
+            w.render();
+            Act::None
+        }
         Item::Close if !right => Act::Close,
         Item::Pin if !right => Act::PinWindow,
         Item::Clear if !right => {
@@ -672,6 +680,21 @@ pub fn test_drive(dir: std::path::PathBuf) {
     open();
     super::later(1.0, move || {
         super::log(&format!("history test: drawn {} times in the first second; still moving {}", DRAWN.with(|d| d.get()), crate::ui::history::animating()));
+        // (`SKYSHOT_HISTORY_PILLS=1`: Text off, then Pictures off (refused: the last one on
+        // stays on), then Text on again: what the list shows each time)
+        if super::test_env("SKYSHOT_HISTORY_PILLS").is_some() {
+            let what = || WIN.with(|c| c.borrow().as_ref().map(|w| format!("{} text, {} pictures", w.view.entries.iter().filter(|e| e.image.is_empty()).count(), w.view.entries.iter().filter(|e| !e.image.is_empty()).count())).unwrap_or_default());
+            super::log(&format!("history test: pills, at first {}", what()));
+            for (picture, said) in [(false, "Text"), (true, "Pictures"), (false, "Text")] {
+                WIN.with(|c| {
+                    if let Some(w) = c.borrow_mut().as_mut() {
+                        let _ = click(w, Item::Show(picture), false);
+                    }
+                });
+                let cfg = crate::config::get();
+                super::log(&format!("history test: a click on {said}: text {}, pictures {}; the list {}", cfg.history_text, cfg.history_pictures, what()));
+            }
+        }
         if let Some(n) = super::test_env("SKYSHOT_HISTORY_PIN_ROW").and_then(|n| n.parse::<usize>().ok()) {
             WIN.with(|c| {
                 if let Some(w) = c.borrow_mut().as_mut() {
