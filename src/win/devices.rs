@@ -296,7 +296,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetCursor(LoadCursorW(null_mut(), if w.view.hover.is_some() { IDC_HAND } else { IDC_ARROW }));
                 Some(Act::None)
             }
-            WM_LBUTTONUP => Some(w.item_at(mx, my).map(|i| click(w, i)).unwrap_or(Act::None)),
+            // (a click on an empty spot keeps a name being typed, as on a Mac)
+            WM_LBUTTONUP => Some(match w.item_at(mx, my) {
+                Some(i) => click(w, i),
+                None => {
+                    if w.view.editing.is_some() {
+                        end_editing(w, true);
+                    }
+                    Act::None
+                }
+            }),
             // Renaming a computer: letters, Backspace, Ctrl+V; Enter keeps it, Esc does not.
             WM_CHAR if w.view.editing.is_some() => {
                 let c = char::from_u32(wp as u32).unwrap_or('\0');
