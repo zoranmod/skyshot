@@ -78,13 +78,16 @@ fn thumb(e: &Entry) -> Option<Pixmap> {
 
 // Design units (multiplied by the display scaling).
 pub const W: f32 = 420.0;
-pub const H: f32 = 486.0;
+pub const H: f32 = 522.0;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 const P: f32 = 20.0;
-const CARD_Y: f32 = 92.0;
+const CARD_Y: f32 = 128.0;
 /// The part at the top by which the window is moved (the × excepted).
-pub const HEAD: f32 = CARD_Y - 8.0;
+pub const HEAD: f32 = 84.0;
+/// The row of pills that choose what the list shows: Text, Pictures.
+const PILLS_Y: f32 = 88.0;
+const PILL_H: f32 = 28.0;
 pub const ROW_H: f32 = 40.0;
 /// How many entries show at once; the wheel and the arrow keys move through the rest.
 pub const ROWS: usize = 8;
@@ -107,6 +110,41 @@ pub enum Item {
     Clear,
     /// The × at the top right.
     Close,
+    /// A pill at the top: the list shows copied text (false) or screenshots (true).
+    Show(bool),
+}
+
+/// The pills at the top, as (picture, label, [x, y, w, h]).
+fn pills() -> [(bool, &'static str, [f32; 4]); 2] {
+    let (tw, pw) = (76.0, 96.0);
+    [(false, "Text", [P, PILLS_Y, tw, PILL_H]), (true, "Pictures", [P + tw + 8.0, PILLS_Y, pw, PILL_H])]
+}
+
+/// The pill shows its kind now.
+pub fn showing(picture: bool) -> bool {
+    let c = crate::config::get();
+    if picture { c.history_pictures } else { c.history_text }
+}
+
+/// The entries the list shows: those of the kinds whose pill is on, newest first.
+pub fn shown() -> Vec<Entry> {
+    crate::history::entries().into_iter().filter(|e| showing(e.is_image())).collect()
+}
+
+/// A click on a pill: it turns its kind on or off; the last one on stays on (with only one
+/// on, the list would otherwise show nothing).
+pub fn toggle_show(picture: bool) {
+    let other = showing(!picture);
+    if showing(picture) && !other {
+        return;
+    }
+    crate::config::update(|c| {
+        if picture {
+            c.history_pictures = !c.history_pictures;
+        } else {
+            c.history_text = !c.history_text;
+        }
+    });
 }
 
 /// What the window shows at this moment.
@@ -156,6 +194,12 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     let mut out = vec![(Item::Close, [W - P - 26.0, P - 4.0, 28.0, 28.0])];
     if PINS {
         out.push((Item::Pin, [W - P - 26.0 - 32.0, P - 4.0, 28.0, 28.0]));
+    }
+    // (on Windows so far; the Mac adds its click in mac/history.rs)
+    if cfg!(windows) {
+        for (picture, _, r) in pills() {
+            out.push((Item::Show(picture), r));
+        }
     }
     if v.entries.iter().any(|e| !e.pinned) {
         out.push((Item::Clear, [W - P - 124.0, H - FOOT_H + 12.0, 124.0, 32.0]));
@@ -258,10 +302,34 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             draw_icon(&mut pm, Icon::Pin, u(x + 14.0), u(y + 14.0), 15.0 * s, if v.pinned { ACCENT } else { muted() });
         }
 
+        // The pills: one that is on has a blue edge and a blue tint.
+        if cfg!(windows) {
+            for (picture, label, [x, y, w, h]) in pills() {
+                let on = showing(picture);
+                let hot = v.hover == Some(Item::Show(picture));
+                let fill = if on { la(1) } else { la(if hot { 22 } else { 10 }) };
+                if on {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, ACCENT, if hot { 70 } else { 46 });
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, 1.5 * s, ACCENT, 255);
+                } else {
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, layer(), fill);
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, h / 2.0 * s, 1.0, layer(), la(30));
+                }
+                let icon = if picture { Icon::Area } else { Icon::Text };
+                let (lw_, iw) = (tw(label, Font::Small), 14.0);
+                let x0 = x + (w - iw - 6.0 - lw_) / 2.0;
+                draw_icon(&mut pm, icon, u(x0 + iw / 2.0), u(y + h / 2.0), iw * s, if on { ACCENT } else { muted() });
+                labels.push((label.into(), x0 + iw + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { muted() }));
+            }
+        }
         if v.entries.is_empty() {
             let mid = W / 2.0;
             draw_icon(&mut pm, Icon::Copy, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint());
-            let t = "Nothing copied yet";
+            let t = match (showing(false), showing(true)) {
+                (true, false) => "No copied text here",
+                (false, true) => "No screenshots here",
+                _ => "Nothing copied yet",
+            };
             labels.push((t.into(), mid - tw(t, Font::Body) / 2.0, CARD_Y + CARD_H / 2.0, Font::Body, soft()));
             let t = "Text and screenshots you copy show here";
             labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + CARD_H / 2.0 + 20.0, Font::Small, muted()));

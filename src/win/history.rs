@@ -125,7 +125,7 @@ impl Win {
     fn reload(&mut self) {
         self.seen = crate::history::changes();
         let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
-        self.view.entries = crate::history::entries();
+        self.view.entries = crate::ui::history::shown();
         self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
         follow(&mut self.view);
     }
@@ -195,7 +195,7 @@ fn open_at(at: Option<(i32, i32)>) {
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | if pinned { WS_EX_NOACTIVATE } else { 0 };
         let hwnd = CreateWindowExW(ex, class.as_ptr(), wide("Clipboard history").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
-        let view = View { entries: crate::history::entries(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned, flash: None };
+        let view = View { entries: crate::ui::history::shown(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned, flash: None };
         crate::ui::history::opened();
         let mut w = Win {
             hwnd,
@@ -262,6 +262,14 @@ enum Act {
 
 fn click(w: &mut Win, item: Item, right: bool) -> Act {
     match item {
+        // (a pill: the list shows text, screenshots or both)
+        Item::Show(picture) if !right => {
+            crate::ui::history::toggle_show(picture);
+            w.reload();
+            w.view.scroll = 0;
+            w.render();
+            Act::None
+        }
         Item::Close if !right => Act::Close,
         Item::Pin if !right => Act::PinWindow,
         Item::Clear if !right => {
