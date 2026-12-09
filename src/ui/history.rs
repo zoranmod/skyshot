@@ -304,7 +304,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         // (each pill says how many of its kind the history holds: "Text 22", "Pictures 28")
         let all = crate::history::entries();
         let pictures = all.iter().filter(|e| e.is_image()).count();
-        let counts = [all.len() - pictures, pictures];
+        let mut counts = [all.len() - pictures, pictures];
+        // (a render of made-up entries counts those: `SKYSHOT_HISTORY_COUNTED` in test mode)
+        if crate::test_env("SKYSHOT_HISTORY_COUNTED").is_some() {
+            let p = v.entries.iter().filter(|e| e.is_image()).count();
+            counts = [v.entries.len() - p, p];
+        }
         for (picture, label, [x, y, w, h]) in pills() {
             let on = showing(picture);
             let hot = v.hover == Some(Item::Show(picture));
