@@ -234,6 +234,12 @@ define_class!(
             clip::put_picture(ptr);
         }
 
+        #[unsafe(method(takenOut:))]
+        fn taken_out(&self, ptr: &AnyObject) {
+            let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
+            devices::taken_out_ask(ptr);
+        }
+
         #[unsafe(method(pinArrived:))]
         fn pin_arrived(&self, ptr: &AnyObject) {
             let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
@@ -361,6 +367,12 @@ pub fn clip_arrived(ptr: usize) {
 /// A screenshot arrived from another computer (said by the connection's thread).
 pub fn picture_arrived(ptr: usize) {
     on_main(sel!(pictureArrived:), ptr);
+}
+
+/// Another computer took this one out of the group (said by a connection's thread; `ptr`
+/// carries its name).
+pub fn taken_out(ptr: usize) {
+    on_main(sel!(takenOut:), ptr);
 }
 
 /// A picture came from another computer to be pinned here (said by a connection's thread).

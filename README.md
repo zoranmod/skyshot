@@ -89,6 +89,12 @@ Applications to the Bin.
 
 ## What it does
 
+<p align="center">
+  <img src="site/assets/toolbar.webp" width="720" alt="A made-up chart, selected and marked up with a box, an arrow, a numbered step and a label; under it the toolbar: drawing tools on the left, then hide private details and undo, then copy, save, print, PDF, copy text, pin, whole page, record video, record a GIF and close">
+</p>
+
+The toolbar under a selection, button by button, is on the [website](https://zoranmod.github.io/skyshot/#toolbar).
+
 | | |
 |---|---|
 | **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. Drag with the middle mouse button, or with Ctrl held (Cmd on a Mac), and the area is copied the moment you let go. A magnifier beside the pointer shows the pixels around it, where it is and its colour (C copies the colour). Clicked the tray icon by mistake? Click the same spot again and the capture closes. |

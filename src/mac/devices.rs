@@ -29,6 +29,12 @@ impl Win {
     fn render(&mut self) {
         self.view.sync = sync::view();
         self.view.clip_note = super::clip::note();
+        // (out of the group, or on another page, there is no row to rename or take out)
+        if !self.view.sync.in_group || self.view.page != Page::Main {
+            self.view.editing = None;
+            self.view.caret = None;
+            self.view.removing = None;
+        }
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
@@ -69,7 +75,7 @@ pub fn open() {
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Devices, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
-    let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0 };
+    let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None, caret: None, removing: None };
     let mut w = Win { surface, bd, s, view, started: Instant::now() };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -100,12 +106,80 @@ fn close() {
 /// Digits on the clipboard (a code copied from a message), at most six. Only on Cmd+V: macOS
 /// lets a program read the clipboard without asking when the user pastes.
 fn clipboard_digits() -> String {
+    clipboard_text().chars().filter(|c| c.is_ascii_digit()).take(6).collect()
+}
+
+/// The text on the clipboard (its first line, at most 200 characters); only on Cmd+V, as above.
+fn clipboard_text() -> String {
     unsafe {
         let pb = super::clip::pasteboard();
         let kind = NSString::from_str("public.utf8-plain-text");
         let s: Option<Retained<NSString>> = msg_send![&*pb, stringForType: &*kind];
-        s.map(|s| s.to_string().chars().filter(|c| c.is_ascii_digit()).take(6).collect()).unwrap_or_default()
+        s.map(|s| s.to_string().lines().next().unwrap_or("").chars().take(200).collect()).unwrap_or_default()
     }
+}
+
+/// (on a connection's thread) Another computer took this one out of the group: it has left
+/// it; the main thread asks whether to clear the clipboard history here too.
+pub fn taken_out(by: String) {
+    super::taken_out(Box::into_raw(Box::new(by)) as usize);
+}
+
+/// (main thread) The question after being taken out of the group: Clear History empties the
+/// clipboard history (the pinned entries stay), Keep leaves it. (`SKYSHOT_TAKEN_OUT_ANSWER`
+/// = clear or keep answers it in tests, without the window.)
+pub fn taken_out_ask(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    let by = unsafe { *Box::from_raw(ptr as *mut String) };
+    let who = if by.is_empty() { "Another computer".to_string() } else { by };
+    let clear = match super::test_env("SKYSHOT_TAKEN_OUT_ANSWER").ok_or(()) {
+        Ok(a) => a == "clear",
+        Err(_) => unsafe {
+            let app: Retained<objc2::runtime::AnyObject> = msg_send![objc2::class!(NSApplication), sharedApplication];
+            let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+            let alert: Retained<objc2::runtime::AnyObject> = msg_send![objc2::class!(NSAlert), new];
+            let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str(&format!("{who} took this Mac out of the Skyshot group"))];
+            let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str("Clear the clipboard history on this Mac too? Pinned entries stay.")];
+            let _: *mut objc2::runtime::AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Clear History")];
+            let _: *mut objc2::runtime::AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Keep")];
+            // (a modal alert stays under windows that float, as Skyshot's do: they step down
+            // under it meanwhile, as the welcome does for a folder picker)
+            let windows: Retained<objc2::runtime::AnyObject> = msg_send![&*app, windows];
+            let n: usize = msg_send![&*windows, count];
+            let mut lowered = Vec::new();
+            for k in 0..n {
+                let w: *mut objc2::runtime::AnyObject = msg_send![&*windows, objectAtIndex: k];
+                let level: isize = msg_send![w, level];
+                if level >= LEVEL_FLOAT {
+                    let _: () = msg_send![w, setLevel: 0isize];
+                    lowered.push((Retained::retain(w), level));
+                }
+            }
+            let r: isize = msg_send![&*alert, runModal];
+            for (w, level) in lowered.into_iter().filter_map(|(w, l)| w.map(|w| (w, l))) {
+                let _: () = msg_send![&*w, setLevel: level];
+            }
+            // (NSAlertFirstButtonReturn)
+            r == 1000
+        },
+    };
+    let cleared = clear && crate::history::clear();
+    sync::note(if cleared { "Taken out of the group; the clipboard history was cleared" } else { "Taken out of the group" });
+    super::log(&format!("taken out of the group by {who}; history cleared: {cleared}"));
+}
+
+/// Ends renaming a computer: with `keep`, the typed name is given to it on every computer of
+/// the group; else it stays as it was.
+fn end_editing(w: &mut Win, keep: bool) {
+    w.view.caret = None;
+    if let Some((id, typed)) = w.view.editing.take() {
+        if keep {
+            sync::rename(id.as_deref(), &typed);
+        }
+    }
+    w.render();
 }
 
 /// What a click or a key asks for; done after the window's state is let go.
@@ -116,7 +190,34 @@ enum Act {
 }
 
 fn click(w: &mut Win, item: Item) -> Act {
+    // (a click anywhere else ends the renaming and keeps the name; a click on the row being
+    // renamed leaves it be; a click on another row renames that one next)
+    if w.view.editing.is_some() {
+        let editing = w.view.editing.as_ref().map(|e| e.0.clone());
+        if matches!(item, Item::Name(n) if crate::ui::devices::row_of(&w.view, n).map(|r| r.0) == editing) {
+            return Act::None;
+        }
+        end_editing(w, true);
+    }
     match (item, w.view.page) {
+        (Item::RemoveYes, _) => {
+            match w.view.removing.take().map(|r| r.0) {
+                Some(Some(id)) => sync::remove(&id),
+                Some(None) => sync::leave(),
+                None => {}
+            }
+            w.render();
+        }
+        (Item::RemoveNo, _) => {
+            w.view.removing = None;
+            w.render();
+        }
+        (Item::Name(n), Page::Main) => {
+            w.view.removing = None;
+            w.view.editing = crate::ui::devices::row_of(&w.view, n);
+            w.view.caret = None;
+            w.render();
+        }
         (Item::Close, _) => return Act::Close,
         (Item::ShareClip, _) => {
             crate::config::update(|c| c.share_clip = !c.share_clip);
@@ -190,7 +291,95 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
-            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i)).unwrap_or(Act::None),
+            Ev::MouseUp(x, y) => match w.item_at(x, y) {
+                // (a click in the name being typed puts the caret there)
+                Some(Item::Name(n)) if w.view.editing.is_some() && crate::ui::devices::row_of(&w.view, n).map(|r| r.0) == w.view.editing.as_ref().map(|e| e.0.clone()) => {
+                    w.view.caret = Some(crate::ui::devices::caret_at(&w.view, x as f32 / w.s - M, w.s));
+                    w.render();
+                    Act::None
+                }
+                Some(i) => click(w, i),
+                // (a click on no button while renaming keeps the name, as a click elsewhere does)
+                None => {
+                    if w.view.editing.is_some() {
+                        end_editing(w, true);
+                    }
+                    Act::None
+                }
+            },
+            // A right click (two fingers on a trackpad) on a computer asks whether to take it
+            // out of the group.
+            Ev::RightUp(x, y) => {
+                if let Some(Item::Name(n)) = w.item_at(x, y) {
+                    if w.view.editing.is_some() {
+                        end_editing(w, false);
+                    }
+                    w.view.removing = crate::ui::devices::row_of(&w.view, n);
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::Key(k) if w.view.removing.is_some() && k.code == 53 => {
+                w.view.removing = None;
+                w.render();
+                Act::None
+            }
+            // Renaming a computer: letters, Delete, Cmd+V at the caret; the arrows, Home and End
+            // (also Cmd+arrows) move it, Fn+Delete takes the letter after it; Return keeps the
+            // name, Esc does not.
+            Ev::Key(k) if w.view.editing.is_some() => {
+                let len = w.view.editing.as_ref().map(|e| e.1.chars().count()).unwrap_or(0);
+                let at = crate::ui::devices::caret(&w.view);
+                match k.code {
+                    36 | 76 => end_editing(w, true),
+                    53 => end_editing(w, false),
+                    123 if k.cmd => w.view.caret = Some(0),
+                    124 if k.cmd => w.view.caret = Some(len),
+                    123 => w.view.caret = Some(at.saturating_sub(1)),
+                    124 => w.view.caret = Some((at + 1).min(len)),
+                    115 | 126 => w.view.caret = Some(0),
+                    119 | 125 => w.view.caret = Some(len),
+                    117 => {
+                        if let Some((_, typed)) = w.view.editing.as_mut() {
+                            let mut chars: Vec<char> = typed.chars().collect();
+                            if at < chars.len() {
+                                chars.remove(at);
+                            }
+                            *typed = chars.into_iter().collect();
+                        }
+                    }
+                    _ => {
+                        if let Some((_, typed)) = w.view.editing.as_mut() {
+                            // (typed at the caret: a name of at most 40 characters takes no more)
+                            let mut chars: Vec<char> = typed.chars().collect();
+                            let mut at = at;
+                            if k.code == 51 {
+                                if at > 0 {
+                                    chars.remove(at - 1);
+                                    at -= 1;
+                                }
+                            } else {
+                                let add: Vec<char> = if k.cmd && k.plain.eq_ignore_ascii_case("v") {
+                                    clipboard_text().chars().collect()
+                                } else if !k.cmd && !k.ctrl {
+                                    // (arrows and other function keys type characters of the
+                                    // private area: not a name)
+                                    k.chars.chars().filter(|c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(c)).collect()
+                                } else {
+                                    vec![]
+                                };
+                                let add: Vec<char> = add.into_iter().take(40usize.saturating_sub(chars.len())).collect();
+                                chars.splice(at..at, add.iter().copied());
+                                at += add.len();
+                            }
+                            *typed = chars.into_iter().collect();
+                            w.view.caret = Some(at);
+                        }
+                    }
+                }
+                w.render();
+                Act::None
+            }
             Ev::Key(k) if w.view.page != Page::Joining => {
                 // Typing the code: digits, Delete, Cmd+V; Return joins; Esc goes back or closes.
                 if w.view.page == Page::Join && !k.cmd {
@@ -254,6 +443,7 @@ pub fn joined(ptr: usize) {
                 if ok {
                     w.view.page = Page::Main;
                 } else {
+                    super::log(&format!("devices: could not join: {why}"));
                     w.view.page = Page::Join;
                     w.view.error = why;
                 }
@@ -277,6 +467,16 @@ pub fn tick() {
             }
         }
     });
+}
+
+/// For the tests: the middle of an item of the window, in the view's pixels.
+fn at_item(item: Item) -> Option<(i32, i32)> {
+    WIN.with(|c| {
+        let g = c.borrow();
+        let w = g.as_ref()?;
+        let (_, r) = items(&w.view).into_iter().find(|(i, _)| *i == item)?;
+        Some((((r[0] + r[2] / 2.0 + M) * w.s) as i32, ((r[1] + r[3] / 2.0 + M) * w.s) as i32))
+    })
 }
 
 /// For the tests: opens the window on a page by itself (`SKYSHOT_DEVICES_TEST`: add opens "Add
@@ -313,6 +513,102 @@ pub fn test_drive(what: String, dir: std::path::PathBuf) {
         }
     });
     super::later(6.0, move || b("devices-2.png"));
+    // (`SKYSHOT_DEVICES_RENAME_AT=seconds`: then renaming by clicks and keys, as the hand
+    // would: the second computer of the list gets `SKYSHOT_DEVICES_RENAME` (a letter too many
+    // typed and taken back, Return keeps it), this one "Mac Studio" (its old name deleted, a
+    // click on nothing keeps it), and a third try on the second is called off with Esc)
+    if let Some(at) = super::test_env("SKYSHOT_DEVICES_RENAME_AT").ok_or(()).ok().and_then(|v| v.parse::<f64>().ok()) {
+        let new = super::test_env("SKYSHOT_DEVICES_RENAME").ok_or(()).unwrap_or_else(|_| "Studio PC".into());
+        let key = |code: u16, c: &str| Ev::Key(super::surface::KeyEv { code, chars: c.into(), plain: c.into(), cmd: false, shift: false, ctrl: false, opt: false });
+        let typing = move |t: &str| {
+            for c in t.chars() {
+                event(key(0, &c.to_string()));
+            }
+        };
+        let click_row = |n: usize| {
+            let act = WIN.with(|c| c.borrow_mut().as_mut().map(|w| click(w, Item::Name(n))));
+            if let Some(a) = act {
+                perform(a);
+            }
+        };
+        let shown = || WIN.with(|c| c.borrow().as_ref().map(|w| format!("{:?}", w.view.editing)).unwrap_or_default());
+        let caret = || WIN.with(|c| c.borrow().as_ref().map(|w| crate::ui::devices::caret(&w.view)).unwrap_or(0));
+        super::later(at, move || {
+            let v = sync::view();
+            super::log(&format!("rename test: before, this computer {:?}, the others {:?}", v.name, v.peers.iter().map(|p| &p.name).collect::<Vec<_>>()));
+            click_row(1);
+            super::log(&format!("rename test: editing {}", shown()));
+            for _ in 0..40 {
+                event(key(51, "\u{7f}"));
+            }
+            typing(&new);
+            typing("x");
+            event(key(51, "\u{7f}"));
+            // (the caret: three letters back, a dash typed there and taken back; Home, a star
+            // typed at the start and taken out with Fn+Delete; End)
+            for _ in 0..3 {
+                event(key(123, "\u{f702}"));
+            }
+            typing("-");
+            super::log(&format!("rename test: a dash at the caret {} caret {}", shown(), caret()));
+            event(key(51, "\u{7f}"));
+            event(key(115, "\u{f729}"));
+            typing("*");
+            super::log(&format!("rename test: a star at the start {} caret {}", shown(), caret()));
+            event(key(115, "\u{f729}"));
+            event(key(117, "\u{f728}"));
+            event(key(119, "\u{f72b}"));
+            super::log(&format!("rename test: typed {} caret {}", shown(), caret()));
+            // (a click near the field's left end puts the caret at the start)
+            if let Some((x, y)) = at_item(Item::Name(1)) {
+                let xs = WIN.with(|c| c.borrow().as_ref().map(|w| ((M + crate::ui::devices::FIELD_X + 9.0) * w.s) as i32)).unwrap_or(x);
+                event(Ev::MouseUp(xs, y));
+            }
+            super::log(&format!("rename test: after a click at the field's start, caret {}", caret()));
+            event(key(119, "\u{f72b}"));
+            event(key(36, "\r"));
+            super::log(&format!("rename test: after Return {}", shown()));
+            click_row(0);
+            for _ in 0..40 {
+                event(key(51, "\u{7f}"));
+            }
+            typing("Mac Studio");
+            event(Ev::MouseUp(1, 1));
+            super::log(&format!("rename test: after a click on nothing {}", shown()));
+            click_row(1);
+            typing("zzz");
+            event(key(53, "\u{1b}"));
+            super::log(&format!("rename test: after Esc {}", shown()));
+        });
+        super::later(at + 2.0, || {
+            let v = sync::view();
+            super::log(&format!("rename test: after, this computer {:?}, the others {:?}", v.name, v.peers.iter().map(|p| &p.name).collect::<Vec<_>>()));
+        });
+    }
+    // (`SKYSHOT_DEVICES_REMOVE_AT=seconds`: then a right click on the second computer, Esc,
+    // another right click and a click on Remove, as the hand would)
+    if let Some(at) = super::test_env("SKYSHOT_DEVICES_REMOVE_AT").ok_or(()).ok().and_then(|v| v.parse::<f64>().ok()) {
+        super::later(at, || {
+            let asks = || WIN.with(|c| c.borrow().as_ref().map(|w| format!("{:?}", w.view.removing)).unwrap_or_default());
+            let v = sync::view();
+            super::log(&format!("remove test: before, in a group {}, the others {:?}", v.in_group, v.peers.iter().map(|p| &p.name).collect::<Vec<_>>()));
+            if let Some((x, y)) = at_item(Item::Name(1)) {
+                event(Ev::RightUp(x, y));
+                super::log(&format!("remove test: a right click asks {}", asks()));
+                event(Ev::Key(super::surface::KeyEv { code: 53, chars: "\u{1b}".into(), plain: "\u{1b}".into(), cmd: false, shift: false, ctrl: false, opt: false }));
+                super::log(&format!("remove test: after Esc {}", asks()));
+                event(Ev::RightUp(x, y));
+                if let Some((bx, by)) = at_item(Item::RemoveYes) {
+                    event(Ev::MouseUp(bx, by));
+                }
+                super::log(&format!("remove test: after Remove {}", asks()));
+            }
+        });
+        super::later(at + 2.0, || {
+            let v = sync::view();
+            super::log(&format!("remove test: after, in a group {}, the others {:?}", v.in_group, v.peers.iter().map(|p| &p.name).collect::<Vec<_>>()));
+        });
+    }
     // (`SKYSHOT_DEVICES_SWITCH_AT=seconds`: then a click on "Share copied text")
     if let Some(at) = super::test_env("SKYSHOT_DEVICES_SWITCH_AT").ok_or(()).ok().and_then(|v| v.parse::<f64>().ok()) {
         super::later(at, || {

@@ -143,9 +143,50 @@ pub fn hotkey_name(h: config::Hotkey) -> String {
     s + &key
 }
 
-/// Whether this copy runs from an installed place (see setup.rs).
+/// Whether this copy runs from an installed place (see setup.rs), or from its Microsoft Store
+/// package (which Windows installed).
 pub fn installed() -> bool {
-    setup::installed()
+    packaged() || setup::installed()
+}
+
+/// The Microsoft Store's name for Skyshot's package family, and its product there.
+pub const STORE_FAMILY: &str = "Adaptiva.Skyshot-ScreenshotRecorder_qzgrxz4ym7ar0";
+pub const STORE_ID: &str = "9PN854VZW66S";
+/// The startup task the package declares (packaging/msix/AppxManifest.xml).
+const STARTUP_TASK: &str = "SkyshotStartup";
+
+/// Whether Skyshot runs from its Microsoft Store package. Then the Store updates it, Windows
+/// removes it, and starting with Windows is the package's startup task, which Settings > Apps >
+/// Startup turns on and off (a packaged app's own Run entry would never be read).
+pub fn packaged() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentPackageFullName(len: *mut u32, name: *mut u16) -> i32;
+        }
+        let mut len = 0u32;
+        // (ERROR_INSUFFICIENT_BUFFER: there is a package; APPMODEL_ERROR_NO_PACKAGE: none)
+        unsafe { GetCurrentPackageFullName(&mut len, null_mut()) == 122 }
+    })
+}
+
+/// Opens a link, a Settings page (`ms-settings:`) or the Store (`ms-windows-store:`).
+pub fn open_link(link: &str) {
+    unsafe {
+        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(link).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// The package's startup task as Windows keeps it: on unless the user (or a policy) turned it
+/// off. (0 and 1: off, by the app or by the user; 2: on; 3: off by policy; 4: on by policy.
+/// Before Windows has looked at it, the manifest's "on" holds.)
+fn startup_task_on() -> bool {
+    let key = format!(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\{STORE_FAMILY}\{STARTUP_TASK}");
+    let mut v = 0u32;
+    let mut size = 4u32;
+    let found = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(&key).as_ptr(), wide("State").as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as *mut _, &mut size) == 0 };
+    !found || v == 2 || v == 4
 }
 
 /// The Install button of the tray panel: into Program Files, then carry on from there.
@@ -158,6 +199,11 @@ pub fn install() {
 }
 
 pub fn uninstall() {
+    // (a Store copy is removed by Windows, under Installed apps)
+    if packaged() {
+        open_link("ms-settings:appsfeatures");
+        return;
+    }
     setup::uninstall();
 }
 
@@ -219,6 +265,22 @@ pub fn selftest_scale() -> f32 {
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|v| (0.5..=4.0).contains(v))
         .unwrap_or_else(|| unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0 })
+}
+
+/// What stands behind a test render of w x h pixels at (x, y): the screen there, or, with
+/// `SKYSHOT_SELFTEST_BEHIND=file.png` (a made-up picture of exactly w x h), that picture, so
+/// that pictures to be published never hold anything of the real screen.
+pub fn selftest_behind(x: i32, y: i32, w: i32, h: i32) -> Option<crate::output::Shot> {
+    match std::env::var("SKYSHOT_SELFTEST_BEHIND").ok() {
+        Some(f) => match std::fs::read(&f).ok().and_then(|d| crate::output::decode_png(&d)) {
+            Some(img) if img.w as i32 == w && img.h as i32 == h => Some(crate::output::Shot { x: 0, y: 0, w, h, px: img.px }),
+            _ => {
+                eprintln!("SKYSHOT_SELFTEST_BEHIND must be a PNG of {w} x {h}");
+                None
+            }
+        },
+        None => capture::capture_rect(x, y, w, h, false),
+    }
 }
 
 /// Saves a test render as a PNG: the window over the screen behind it, as it would look; or,
@@ -338,10 +400,19 @@ fn make_icon(size: u32) -> HICON {
 }
 
 pub fn autostart_on() -> bool {
+    if packaged() {
+        return startup_task_on();
+    }
     run_entry()
 }
 
 pub fn set_autostart(on: bool) {
+    // (a Store copy starts with Windows through its startup task, which only the user turns
+    // on and off: Settings > Apps > Startup)
+    if packaged() {
+        open_link("ms-settings:startupapps");
+        return;
+    }
     if on {
         let Ok(exe) = std::env::current_exe() else { return };
         if !write_autostart(&exe) {
@@ -526,6 +597,10 @@ pub fn run() {
         if args.len() == 2 && args[1] == "--uninstall" {
             setup::uninstall();
             return;
+        }
+        // (`/S` or `--silent`: installed without a window, for winget and for administrators)
+        if args.len() == 2 && matches!(args[1].as_str(), "/S" | "/s" | "--silent") {
+            std::process::exit(setup::install_silent());
         }
         if args.len() == 1 && setup::is_setup_name() {
             setup::run_setup();

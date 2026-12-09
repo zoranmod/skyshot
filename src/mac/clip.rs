@@ -300,6 +300,8 @@ pub fn start() {
     crate::sync::on_picture(arrived_picture);
     // (a picture another computer asks this one to pin: only while screenshots are shared)
     crate::sync::on_pin(super::pin::arrived_elsewhere);
+    // (another computer took this one out of the group)
+    crate::sync::on_removed(super::devices::taken_out);
     crate::sync::take_pictures(config::get().share_pictures);
     crate::sync::take_pins(config::get().share_pins);
     crate::sync::take_text(config::get().share_clip);

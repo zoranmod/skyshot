@@ -51,6 +51,9 @@ const MAX_PEERS: usize = 64;
 /// One computer of the group, as the window shows it.
 #[derive(Clone)]
 pub struct PeerView {
+    /// Its id (for `rename`).
+    pub id: String,
+    /// The name it is shown by: the one given to it here, or else its own.
     pub name: String,
     pub connected: bool,
 }
@@ -75,10 +78,20 @@ struct Peer {
     /// It said in its Hello that it shows a picture it is asked to pin.
     pin: bool,
     name: String,
+    /// A name given to it on this computer that it has not been told yet (empty: none). It is
+    /// told when it next connects, and is called so meanwhile.
+    nick: String,
     addr: Option<SocketAddr>,
     connected: bool,
     connecting: bool,
     first_seen: Option<Instant>,
+}
+
+impl Peer {
+    /// The name it is shown by here: one given to it here and not yet told, or else its own.
+    fn shown(&self) -> String {
+        if self.nick.is_empty() { self.name.clone() } else { self.nick.clone() }
+    }
 }
 
 struct Conn {
@@ -97,6 +110,8 @@ struct Inner {
     joinable: HashMap<Id, (SocketAddr, Instant)>,
     conns: HashMap<Id, Arc<Mutex<Conn>>>,
     note: String,
+    /// Computers taken out of the group: one that comes back is told so and not let in.
+    removed: std::collections::HashSet<Id>,
 }
 
 type Core = Arc<Mutex<Inner>>;
@@ -187,7 +202,7 @@ pub fn pin_targets() -> Vec<(String, String)> {
         return Vec::new();
     }
     let i = lock();
-    let mut v: Vec<(String, String)> = i.peers.iter().filter(|(id, p)| p.connected && p.pin && p.pictures && i.conns.contains_key(*id)).map(|(id, p)| (hex(id), p.name.clone())).collect();
+    let mut v: Vec<(String, String)> = i.peers.iter().filter(|(id, p)| p.connected && p.pin && p.pictures && i.conns.contains_key(*id)).map(|(id, p)| (hex(id), p.shown())).collect();
     v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
     v
 }
@@ -223,7 +238,7 @@ fn received_pin(png: Vec<u8>, from: &Id) {
             return;
         }
     }
-    let name = lock().peers.get(from).map(|p| p.name.clone()).unwrap_or_default();
+    let name = lock().peers.get(from).map(|p| p.shown()).unwrap_or_default();
     log(&format!("a picture came to be pinned from {} ({} bytes)", hex(from), png.len()));
     if let Some(f) = DELIVER_PIN.get() {
         f(png, name);
@@ -280,6 +295,10 @@ struct Stored {
     device_name: String,
     group_id: String,
     devices: HashMap<String, String>,
+    /// Names given here to others that have not been told yet, by their id.
+    nicknames: HashMap<String, String>,
+    /// Computers taken out of the group, by their id.
+    removed: Vec<String>,
 }
 
 fn stored_path() -> PathBuf {
@@ -300,6 +319,8 @@ fn snapshot(i: &Inner) -> Stored {
         device_name: i.name.clone(),
         group_id: i.group.as_ref().map(|g| hex(&g.id)).unwrap_or_default(),
         devices: i.peers.iter().map(|(id, p)| (hex(id), p.name.clone())).collect(),
+        nicknames: i.peers.iter().filter(|(_, p)| !p.nick.is_empty()).map(|(id, p)| (hex(id), p.nick.clone())).collect(),
+        removed: i.removed.iter().map(|id| hex(id)).collect(),
     }
 }
 
@@ -401,9 +422,9 @@ fn core() -> &'static Core {
         let peers = s
             .devices
             .iter()
-            .filter_map(|(id, n)| Some((unhex::<16>(id)?, Peer { name: n.clone(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false })))
+            .filter_map(|(id, n)| Some((unhex::<16>(id)?, Peer { name: n.clone(), nick: s.nicknames.get(id).cloned().unwrap_or_default(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false })))
             .collect();
-        let inner = Inner { me, name, port: port(), group, pairing: None, peers, joinable: HashMap::new(), conns: HashMap::new(), note: String::new() };
+        let inner = Inner { me, name, port: port(), group, pairing: None, peers, joinable: HashMap::new(), conns: HashMap::new(), note: String::new(), removed: s.removed.iter().filter_map(|id| unhex::<16>(id)).collect() };
         persist(&inner);
         Arc::new(Mutex::new(inner))
     })
@@ -413,7 +434,8 @@ fn lock() -> std::sync::MutexGuard<'static, Inner> {
     core().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn note(n: &str) {
+/// Sets the line the Devices window shows at its foot (and writes it to the log).
+pub fn note(n: &str) {
     log(n);
     lock().note = n.to_string();
 }
@@ -539,15 +561,215 @@ pub fn leave() {
     JOIN_GEN.fetch_add(1, Ordering::SeqCst);
     i.pairing = None;
     i.peers.clear();
+    i.removed.clear();
+    // (a new id: the others may have taken this computer out, and do not let that id back in;
+    // added again with a code, it is a new member)
+    i.me = random();
     i.note = "Left the group".into();
     persist(&i);
     log("left the group");
 }
 
+/// Takes a computer out of the group (`id` from `PeerView`), on every computer of it: the
+/// connected ones are told at once, and every one of them forgets it and does not let it back
+/// in. The computer itself leaves the group when it is told, now or when it next connects, and
+/// asks whether to clear its clipboard history. (It can be added again with a code.)
+pub fn remove(id: &str) {
+    let Some(target) = unhex::<16>(id) else { return };
+    {
+        let mut i = lock();
+        if target == i.me || i.group.is_none() {
+            return;
+        }
+        i.peers.remove(&target);
+        i.removed.insert(target);
+        i.note = "A computer was taken out".into();
+        persist(&i);
+    }
+    log(&format!("took {} out of the group", hex(&target)));
+    tell(Tell::Remove(target));
+}
+
+/// What one computer tells the others it is connected to (see `tell`).
+enum Tell {
+    /// `id` is called this now; not told to the computer it came from.
+    Name(Id, String, Option<Id>),
+    /// `id` was taken out of the group: everyone hears it, then its connection ends.
+    Remove(Id),
+}
+
+/// (on a connection's thread) A computer of the group was taken out; this one, perhaps.
+fn received_remove(id: &str, from: &Id) {
+    let Some(target) = unhex::<16>(id) else { return };
+    let (me, by) = {
+        let i = lock();
+        (i.me, i.peers.get(from).map(|p| p.shown()).unwrap_or_default())
+    };
+    if target == me {
+        log(&format!("this computer was taken out of the group by {}", hex(from)));
+        leave();
+        lock().note = format!("Taken out of the group by {by}");
+        if let Some(f) = ON_REMOVED.get() {
+            f(by);
+        }
+        return;
+    }
+    let conn = {
+        let mut i = lock();
+        i.peers.remove(&target);
+        i.removed.insert(target);
+        persist(&i);
+        i.conns.remove(&target)
+    };
+    if let Some(c) = conn {
+        if let Ok(c) = c.lock() {
+            let _ = c.stream.shutdown(Shutdown::Both);
+        }
+    }
+    log(&format!("{} was taken out of the group", hex(&target)));
+}
+
+/// What this computer does when it is taken out of the group by another (given that one's
+/// name): on Windows and the Mac, it asks whether to clear the clipboard history here too.
+static ON_REMOVED: OnceLock<Box<dyn Fn(String) + Send + Sync>> = OnceLock::new();
+
+pub fn on_removed(f: impl Fn(String) + Send + Sync + 'static) {
+    let _ = ON_REMOVED.set(Box::new(f));
+}
+
+/// Renames a computer of the group (`id` from `PeerView`; None: this computer), on every
+/// computer of the group: those connected are told at once, the renamed one (when it is away)
+/// when it next connects, and the rest learn it from it. (Usually one person's computers: a
+/// name changed on one of them is the same on all.) An empty name for this computer takes it
+/// back to the system's name; for another one, it changes nothing.
+pub fn rename(id: Option<&str>, name: &str) {
+    let mut name = clean_name(name);
+    let target = {
+        let mut i = lock();
+        let target = match id {
+            None => {
+                if name.is_empty() {
+                    name = computer_name();
+                }
+                i.name = name.clone();
+                i.me
+            }
+            Some(id) => {
+                let Some(id) = unhex::<16>(id) else { return };
+                let Some(p) = i.peers.get_mut(&id) else { return };
+                if name.is_empty() || name == p.shown() {
+                    return;
+                }
+                // (back to the name it has: what was not told yet is not told)
+                if name == p.name {
+                    p.nick.clear();
+                } else {
+                    p.nick = name.clone();
+                }
+                id
+            }
+        };
+        persist(&i);
+        target
+    };
+    log(&format!("renamed {} to {name}", hex(&target)));
+    tell(Tell::Name(target, name, None));
+}
+
+/// What waits to be told, in the order it happened: one thread tells it, so two quick renames
+/// (or a rename and a removal) reach every computer in that order.
+static TELL: OnceLock<std::sync::mpsc::Sender<Tell>> = OnceLock::new();
+
+/// Tells the connected computers of the group.
+fn tell(t: Tell) {
+    let tx = TELL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Tell>();
+        std::thread::spawn(move || {
+            for t in rx {
+                let not = match &t {
+                    Tell::Name(_, _, not) => *not,
+                    Tell::Remove(_) => None,
+                };
+                let conns: Vec<(Id, Arc<Mutex<Conn>>)> = lock().conns.iter().filter(|(c, _)| Some(**c) != not).map(|(c, conn)| (*c, conn.clone())).collect();
+                match t {
+                    Tell::Name(id, name, _) => {
+                        for (c, conn) in conns {
+                            if send_to(&conn, &Msg::Rename { id: hex(&id), name: name.clone() }).is_ok() && c == id {
+                                told_name(&id, &name);
+                            }
+                        }
+                    }
+                    Tell::Remove(id) => {
+                        for (_, conn) in &conns {
+                            let _ = send_to(conn, &Msg::Remove { id: hex(&id) });
+                        }
+                        // (then its connection ends: it is no member any more)
+                        if let Some(c) = lock().conns.remove(&id) {
+                            if let Ok(c) = c.lock() {
+                                let _ = c.stream.shutdown(Shutdown::Both);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        tx
+    });
+    let _ = tx.send(t);
+}
+
+/// The renamed computer has been told its new name: it is its own name now.
+fn told_name(id: &Id, name: &str) {
+    let mut i = lock();
+    if let Some(p) = i.peers.get_mut(id) {
+        if p.nick == name {
+            p.name = name.to_string();
+            p.nick.clear();
+        }
+    }
+    persist(&i);
+}
+
+/// (on a connection's thread) Another computer of the group renamed one of them, or this one.
+fn received_rename(id: &str, name: &str, from: &Id) {
+    let name = clean_name(name);
+    if name.is_empty() {
+        return;
+    }
+    let mut i = lock();
+    let me = i.me;
+    if id == hex(&me) {
+        if i.name == name {
+            return;
+        }
+        i.name = name.clone();
+        persist(&i);
+        drop(i);
+        log(&format!("this computer is called {name} now"));
+        // (the others it is connected to hear it from it: one that met it before the rename
+        // reached it may still have its old name)
+        tell(Tell::Name(me, name, Some(*from)));
+        return;
+    } else if let Some(p) = unhex::<16>(id).and_then(|id| i.peers.get_mut(&id)) {
+        p.name = name.clone();
+        p.nick.clear();
+    } else {
+        return;
+    }
+    persist(&i);
+    drop(i);
+    log(&format!("{id} is called {name} now"));
+}
+
+/// A name as typed, made fit to keep and to show.
+fn clean_name(typed: &str) -> String {
+    typed.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(40).collect()
+}
+
 pub fn view() -> View {
     let i = lock();
     let code = i.pairing.as_ref().and_then(|(c, until)| until.checked_duration_since(Instant::now()).map(|d| (c.clone(), d.as_secs())));
-    let mut peers: Vec<PeerView> = i.peers.values().map(|p| PeerView { name: p.name.clone(), connected: p.connected }).collect();
+    let mut peers: Vec<PeerView> = i.peers.iter().map(|(id, p)| PeerView { id: hex(id), name: p.shown(), connected: p.connected }).collect();
     peers.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     View { running: RUNNING.load(Ordering::SeqCst), name: i.name.clone(), in_group: i.group.is_some(), code, peers, note: i.note.clone() }
 }
@@ -619,7 +841,7 @@ fn heard(b: &[u8], from: SocketAddr, gen: u64) -> Option<SocketAddr> {
         return None;
     }
     let me = i.me;
-    let p = i.peers.entry(a.id).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
+    let p = i.peers.entry(a.id).or_insert_with(|| Peer { name: "Computer".into(), nick: String::new(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
     p.addr = Some(addr);
     let first = *p.first_seen.get_or_insert_with(Instant::now);
     if !p.connected && !p.connecting && (me < a.id || first.elapsed() >= OTHER_WAY_AFTER) {
@@ -736,6 +958,11 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         if i.group.as_ref() != Some(&g) {
             return Err("not of this group any more".into());
         }
+        if i.removed.contains(&them) {
+            drop(i);
+            let _ = send_to(&conn, &Msg::Remove { id: hex(&them) });
+            return Err("taken out of the group".into());
+        }
         if i.conns.contains_key(&them) {
             return Err("already connected".into());
         }
@@ -743,12 +970,13 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
             return Err("too many computers".into());
         }
         i.conns.insert(them, conn.clone());
-        let p = i.peers.entry(them).or_insert_with(|| Peer { name: "Computer".into(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
+        let p = i.peers.entry(them).or_insert_with(|| Peer { name: "Computer".into(), nick: String::new(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
         p.addr = s.peer_addr().ok().map(|a| if initiator { a } else { SocketAddr::new(a.ip(), p.addr.map(|x| x.port()).unwrap_or(PORT)) });
         p.connected = true;
         p.pictures = pictures;
         p.pin = pin;
-        if !their_name.is_empty() {
+        // (a name given to it here and not yet told wins over the one it says)
+        if !their_name.is_empty() && p.nick.is_empty() {
             p.name = their_name.clone();
         }
         // (written while the state is held: two connections cannot write over each other, and
@@ -766,6 +994,19 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         let items = crate::history::summary().into_iter().filter(|h| shared(h.0)).collect();
         let unpinned = crate::history::unpinned().into_iter().filter(|u| shared(u.0)).collect();
         let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), pins: true, items, unpinned });
+    }
+    // A name given to it on this computer while it was away: it is told now.
+    let untold = lock().peers.get(&them).map(|p| p.nick.clone()).filter(|n| !n.is_empty());
+    if let Some(n) = untold {
+        if send_to(&conn, &Msg::Rename { id: hex(&them), name: n.clone() }).is_ok() {
+            told_name(&them, &n);
+        }
+    }
+    // The computers taken out of the group are named to it too: one that missed that does not
+    // let them back in either.
+    let gone: Vec<Id> = lock().removed.iter().copied().collect();
+    for id in gone {
+        let _ = send_to(&conn, &Msg::Remove { id: hex(&id) });
     }
     let mut caught_up = false;
 
@@ -833,6 +1074,8 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
             Some(Msg::Clip { text }) => received(text, &them),
             Some(Msg::Picture { png }) => received_picture(png, &them),
             Some(Msg::Pin { png }) => received_pin(png, &them),
+            Some(Msg::Rename { id, name }) => received_rename(&id, &name, &them),
+            Some(Msg::Remove { id }) => received_remove(&id, &them),
             Some(Msg::Ping) | None => {}
         }
     };
@@ -990,7 +1233,7 @@ fn received_picture(png: Vec<u8>, from: &Id) {
     };
     *LAST_PICTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((digest_bytes(&png), Instant::now()));
     log(&format!("a screenshot came from {} ({} x {}, {} bytes)", hex(from), img.w, img.h, png.len()));
-    let name = lock().peers.get(from).map(|p| p.name.clone()).unwrap_or_default();
+    let name = lock().peers.get(from).map(|p| p.shown()).unwrap_or_default();
     crate::history::add_image(&img, &png, Some(&name));
     if let Some(f) = DELIVER_PICTURE.get() {
         f(png);
@@ -1185,7 +1428,7 @@ fn received(text: String, from: &Id) {
     }
     *LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((digest(&t), Instant::now()));
     log(&format!("copied text came from {} ({} bytes)", hex(from), t.len()));
-    let name = lock().peers.get(from).map(|p| p.name.clone()).unwrap_or_default();
+    let name = lock().peers.get(from).map(|p| p.shown()).unwrap_or_default();
     crate::history::add(&t, Some(&name));
     if let Some(f) = DELIVER.get() {
         f(t);
@@ -1318,7 +1561,7 @@ fn pair_ask(addr: SocketAddr, code: &str, joining: u64, group: u64) -> Result<St
     i.group = Some(g);
     GROUP_GEN.fetch_add(1, Ordering::SeqCst);
     i.joinable.clear();
-    i.peers.insert(member, Peer { name: name.clone(), addr: Some(addr), connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
+    i.peers.insert(member, Peer { name: name.clone(), nick: String::new(), addr: Some(addr), connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
     persist(&i);
     drop(i);
     ANNOUNCE_NOW.store(true, Ordering::SeqCst);
@@ -1403,9 +1646,26 @@ pub fn test_main() {
         "leave" => leave(),
         _ => {}
     }
+    // (`SKYSHOT_SYNC_RENAME=name`: once another computer is connected, it is renamed so, on
+    // every computer of the group)
+    let mut to_rename = std::env::var("SKYSHOT_SYNC_RENAME").ok();
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(secs) {
         std::thread::sleep(Duration::from_millis(500));
+        // (`SKYSHOT_SYNC_REMOVE=1`: once another computer is connected, it is taken out)
+        if crate::test_env("SKYSHOT_SYNC_REMOVE").is_some() && to_rename.is_none() && !lock().conns.is_empty() && lock().removed.is_empty() {
+            std::thread::sleep(Duration::from_millis(500));
+            let id = lock().conns.keys().next().map(|k| hex(k));
+            if let Some(id) = id {
+                remove(&id);
+            }
+        }
+        if to_rename.is_some() && !lock().conns.is_empty() {
+            let id = lock().conns.keys().next().map(|k| hex(k));
+            if let (Some(id), Some(n)) = (id, to_rename.take()) {
+                rename(Some(&id), &n);
+            }
+        }
         // (the text to send goes once another computer is connected)
         if to_send.is_some() && !lock().conns.is_empty() {
             std::thread::sleep(Duration::from_millis(300));

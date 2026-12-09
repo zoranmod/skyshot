@@ -92,6 +92,11 @@ pub struct Config {
     pub history_pinned: bool,
     /// Where the pinned history window was last put (its top-left corner on the screen).
     pub history_pos: Option<[i32; 2]>,
+    /// The clipboard history shows copied text (its "Text" pill is on).
+    pub history_text: bool,
+    /// The clipboard history shows screenshots (its "Pictures" pill is on). With both pills
+    /// on it shows everything; one of them is always on.
+    pub history_pictures: bool,
     /// The edge a freeform area is given when it is copied, saved or pinned
     /// (`output::EDGES`): 0 none, 1 a white line, 2 the line and a soft shadow.
     pub cut_edge: u8,
@@ -252,6 +257,8 @@ impl Default for Config {
             stats: Stats::default(),
             history_pinned: false,
             history_pos: None,
+            history_text: true,
+            history_pictures: true,
             cut_edge: 0,
         }
     }

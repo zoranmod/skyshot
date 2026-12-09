@@ -205,6 +205,10 @@ pub fn selftest(path: &str) {
                     _ => {}
                 }
             }
+            // (`SKYSHOT_SELFTEST_SCALE`: drawn at that size, as the other renders)
+            if std::env::var_os("SKYSHOT_SELFTEST_SCALE").is_some() {
+                ov.set_scale(crate::selftest_scale());
+            }
             let s = ov.sel?;
             ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
             // (the toolbar's row and the tile of the tool in use, as they are once open)
@@ -224,6 +228,16 @@ pub fn selftest(path: &str) {
             // (room around the selection for the toolbar: more while it is shown turning)
             let room = if std::env::var_os("SKYSHOT_SELFTEST_TURN").is_some() { 130 } else { 0 };
             let (l, t) = ((s.l - 60 - room).max(0), (s.t - 70 - room).max(0));
+            // (`SKYSHOT_SELFTEST_BAR=file`: where each toolbar button is in the picture, and its
+            // tip, one "l t r b tip" a line; for the website's picture of the toolbar)
+            if let Some(f) = std::env::var_os("SKYSHOT_SELFTEST_BAR") {
+                let mut out = String::new();
+                for (b, r) in ov.layout().map(|bar| bar.items).unwrap_or_default().into_iter().chain(ov.row_layout().map(|row| row.items).unwrap_or_default()) {
+                    out.push_str(&format!("{} {} {} {} {}
+", r.l - l, r.t - t, r.r - l, r.b - t, ov.tip(b)));
+                }
+                let _ = std::fs::write(f, out);
+            }
             return output::crop(&full, l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + if ov.row_layout().is_some() { 160 } else { 110 } + room).min(ov.shot.h), &[]);
         }
         let (w, h) = (ov.shot.w.min(1400), ov.shot.h.min(900));

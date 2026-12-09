@@ -276,7 +276,7 @@ pub fn selftest(path: &str) {
         let s = GetDpiForSystem() as f32 / 96.0;
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
         let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
-        let Some(shot) = capture::capture_rect(300, 200, ww, wh, false) else { return };
+        let Some(shot) = crate::selftest_behind(300, 200, ww, wh) else { return };
         let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
         let Some(mut layer) = Layer::new(ww, wh) else { return };
         let view = View { mode, page, update, autostart: true, hover: if n == 0 { Some(Item::Primary) } else { None }, phase: 0.3 };

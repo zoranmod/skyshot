@@ -283,9 +283,15 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             // network, what was done with Skyshot here; the buttons stand at the tab's foot.
             let [up, net, done] = about_cards();
             cards.push([up, ABOUT_UP]);
-            let c = chip("Check now").max(chip("Checking") + 16.0);
-            it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - 36.0 - 10.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
-            it.push((Item::P(PItem::Toggle(UPDATES)), [cx, up, cw, ABOUT_UP]));
+            if crate::ui::store_copy() {
+                // (from the Store: no switch; the chip opens Skyshot's Store page)
+                let c = chip("Open Store") + 16.0;
+                it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
+            } else {
+                let c = chip("Check now").max(chip("Checking") + 16.0);
+                it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - 36.0 - 10.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
+                it.push((Item::P(PItem::Toggle(UPDATES)), [cx, up, cw, ABOUT_UP]));
+            }
             cards.push([net, ABOUT_NET]);
             cards.push([done, ABOUT_DONE]);
             // The buttons at the tab's foot, in one row that is as wide as the cards above it:
@@ -516,11 +522,20 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             draw_logo(&mut pm, u(cx + dx + 4.0), u(TOP + 4.0), 72.0 * s);
             big.push(("Skyshot".into(), cx + dx + 94.0, TOP + 12.0, 26.0, ink()));
             labels.push((concat!("Version ", env!("CARGO_PKG_VERSION"), " · free and open source (GPL-3.0)").into(), cx + dx + 94.0, TOP + 50.0, Font::Small, muted()));
-            let [_, net, done] = about_cards();
+            let [up, net, done] = about_cards();
+            if crate::ui::store_copy() {
+                labels.push(("Updates".into(), cx + dx + 12.0, up + 6.0, Font::Body, soft()));
+                labels.push(("The Microsoft Store keeps Skyshot up to date".into(), cx + dx + 12.0, up + 25.0, Font::Small, muted()));
+            }
             draw_icon(&mut pm, Icon::Info, u(cx + dx + 24.0), u(net + 22.0), 16.0 * s, muted());
             labels.push(("On the network".into(), cx + dx + 44.0, net + 10.0, Font::Body, soft()));
-            labels.push(("Skyshot asks GitHub for a newer version, and uses your local network".into(), cx + dx + 44.0, net + 32.0, Font::Small, muted()));
-            labels.push(("to find and pair your own computers. No account, no server.".into(), cx + dx + 44.0, net + 50.0, Font::Small, muted()));
+            let (l1, l2) = if crate::ui::store_copy() {
+                ("Skyshot uses your local network only to find and pair", "your own computers. No account, no server.")
+            } else {
+                ("Skyshot asks GitHub for a newer version, and uses your local network", "to find and pair your own computers. No account, no server.")
+            };
+            labels.push((l1.into(), cx + dx + 44.0, net + 32.0, Font::Small, muted()));
+            labels.push((l2.into(), cx + dx + 44.0, net + 50.0, Font::Small, muted()));
             // What was done with Skyshot on this computer: a number for each kind, side by
             // side, and since when; before anything was done, a line that says so.
             let st = crate::config::get().stats;
@@ -616,7 +631,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         draw_spinner(&mut pm, u(x + 14.0), u(y + h / 2.0), 5.0 * s, (t % 900) as f32 / 900.0 * std::f32::consts::TAU, (1.6 * s).max(1.0), ACCENT);
                         labels.push(("Checking".into(), x + 24.0, y + (h - th(Font::Small)) / 2.0, Font::Small, muted()));
                     } else {
-                        labels.push(("Check now".into(), x + (w - tw("Check now", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                        let label = if crate::ui::store_copy() { "Open Store" } else { "Check now" };
+                        labels.push((label.into(), x + (w - tw(label, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                     }
                 }
                 Item::P(PItem::Folder(i)) => {

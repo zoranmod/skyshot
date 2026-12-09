@@ -112,6 +112,10 @@ fn https_only(url: &str) -> Vec<&'static str> {
 
 /// Starts the looks Skyshot takes by itself: one a few seconds from now, then one a day.
 pub fn start() {
+    // (a Store copy is kept up to date by the Microsoft Store)
+    if crate::packaged() {
+        return;
+    }
     unsafe {
         SetTimer(crate::tray_hwnd(), T_FIRST, 5_000, None);
         SetTimer(crate::tray_hwnd(), T_DAILY, 24 * 3600 * 1000, None);
@@ -146,6 +150,13 @@ pub fn timer(id: usize) {
 /// Asks GitHub, on a thread of its own, what the latest release is. `manual` when the user
 /// asked for it in the panel: then the answer is always said, whatever it is.
 pub fn check(manual: bool) {
+    // (a Store copy: the Store's own page for it, where an update shows)
+    if crate::packaged() {
+        if manual {
+            crate::open_link(&format!("ms-windows-store://pdp/?productid={}", crate::STORE_ID));
+        }
+        return;
+    }
     if WIN.with(|w| w.borrow().is_some()) || LOOKING.swap(true, Ordering::SeqCst) {
         return;
     }
