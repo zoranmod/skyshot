@@ -47,6 +47,9 @@ has its own switch). Saved files and recordings are never sent.
 Download **Skyshot-Setup.exe** from the [latest release](https://github.com/zoranmod/skyshot/releases/latest)
 and open it. It installs into Program Files, adds a Start menu entry and starts with Windows.
 
+Or get it from the [Microsoft Store](https://apps.microsoft.com/detail/9PN854VZW66S): no warning when it is installed, and the Store
+keeps it up to date. It is free in the Store for now; the download here stays free.
+
 Windows may show a blue "Windows protected your PC" notice, because the program is not signed
 with a paid certificate. Choose **More info**, then **Run anyway**.
 
