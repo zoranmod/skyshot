@@ -69,4 +69,5 @@ make('2-panel', 'One key away.', 'Skyshot waits in the tray. Six actions, each w
 make('3-history', 'All you copied.', 'Text and screenshots, with small pictures. Pin the ones you use often.', 'Win+Alt+V', '', 'history', maxh=960)
 make('4-trim', 'Record it.', 'MP4 or GIF, with pause and stop. Then trim it to the part you want.', 'Ctrl+Print Screen', '', 'trim', maxw=1060)
 make('5-print', 'On paper.', 'Choose how the screenshot fits the sheet. See the result before printing.', 'Ctrl+P', '', 'print')
+make('7-toolbar', 'Every tool.', 'Draw, number, blur and hide private details. Then copy, save, print, pin or record.', 'Ctrl+Z', 'undoes it', 'toolbar', maxw=1120)
 make('6-settings', 'Your way.', 'Every shortcut can be your own. Dark, Light or OLED. No account, no upload.', '', '', 'settings2', maxh=980)

@@ -38,8 +38,13 @@ pub unsafe fn draw_cursor(dc: HDC, ox: i32, oy: i32) {
     }
 }
 
-/// Every monitor in one picture.
+/// Every monitor in one picture. (In test mode `SKYSHOT_SELFTEST_SCREEN=file.png`, a made-up
+/// picture, stands in for the screen: for pictures of the overlay that are published.)
 pub fn capture(with_cursor: bool) -> Option<Shot> {
+    if let Some(img) = crate::test_env("SKYSHOT_SELFTEST_SCREEN").and_then(|f| std::fs::read(f).ok()).and_then(|d| crate::output::decode_png(&d)) {
+        let (x, y) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+        return Some(Shot { x, y, w: img.w as i32, h: img.h as i32, px: img.px });
+    }
     unsafe {
         capture_rect(
             GetSystemMetrics(SM_XVIRTUALSCREEN),

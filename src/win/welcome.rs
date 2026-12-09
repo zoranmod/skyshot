@@ -230,7 +230,7 @@ enum Act {
     Close,
     Go(usize),
     /// Done on the last step: closes, and opens the Devices tab if that was asked for.
-    Finish(bool),
+    Finish,
     Do(Item),
     /// The window has hidden: the capture opens.
     Capture,
@@ -247,12 +247,8 @@ fn perform(act: Act) {
                 w.go(p);
             }
         }),
-        Act::Finish(devices) => {
-            close();
-            if devices {
-                settings::open(Some(crate::ui::settings::DEVICES_TAB));
-            }
-        }
+        // (Devices was opened when "Set up now" was clicked; finishing only closes)
+        Act::Finish => close(),
         Act::Capture => overlay::open(false),
         Act::Return => WIN.with(|c| {
             if let Some(w) = c.borrow_mut().as_mut() {
@@ -288,11 +284,18 @@ fn perform(act: Act) {
                 }),
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
-                Item::Devices(on) => WIN.with(|c| {
-                    if let Some(w) = c.borrow_mut().as_mut() {
-                        w.view.devices = on;
+                // ("Set up now" opens Devices at once, above the welcome, which stays where it
+                // was to be finished afterwards)
+                Item::Devices(on) => {
+                    WIN.with(|c| {
+                        if let Some(w) = c.borrow_mut().as_mut() {
+                            w.view.devices = on;
+                        }
+                    });
+                    if on {
+                        settings::open(Some(crate::ui::settings::DEVICES_TAB));
                     }
-                }),
+                }
                 _ => {}
             }
             refresh();
@@ -310,7 +313,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if p < 0 {
                 Act::None
             } else if p as usize >= pages().len() {
-                Act::Finish(w.view.devices)
+                Act::Finish
             } else {
                 Act::Go(p as usize)
             }

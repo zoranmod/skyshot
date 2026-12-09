@@ -80,3 +80,4 @@ In packaging/msix/store-pictures/, in this order (made by store-pictures.py):
 4. 4-trim.png: Record it.
 5. 5-print.png: On paper.
 6. 6-settings.png: Your way.
+7. 7-toolbar.png: Every tool. (added 9 Dec 2026; goes up with the next submission)

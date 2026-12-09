@@ -209,8 +209,12 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
             let (a, b) = (chip("Set up now") + 8.0, chip("Not now") + 8.0);
             out.push((Item::Devices(true), [P + cw - 12.0 - b - a, 92.0 + 12.0, a, 26.0]));
             out.push((Item::Devices(false), [P + cw - 12.0 - b, 92.0 + 12.0, b, 26.0]));
-            out.push((Item::P(PItem::Toggle(UPDATES)), [P, 142.0, cw, 48.0]));
-            out.push((Item::Guides, [P, 190.0, cw, ROW]));
+            if crate::ui::store_copy() {
+                out.push((Item::Guides, [P, 142.0, cw, ROW]));
+            } else {
+                out.push((Item::P(PItem::Toggle(UPDATES)), [P, 142.0, cw, 48.0]));
+                out.push((Item::Guides, [P, 190.0, cw, ROW]));
+            }
         }
         Page::Ready => {}
     }
@@ -431,7 +435,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
             }
             Page::Extras => {
-                card(&mut pm, 92.0, 50.0 + 48.0 + ROW);
+                // (a Store copy has no updates row: the Store keeps it up to date)
+                let updates_row = if crate::ui::store_copy() { 0.0 } else { 48.0 };
+                card(&mut pm, 92.0, 50.0 + updates_row + ROW);
                 // More than one computer: two chips, the chosen one coloured.
                 draw_icon(&mut pm, Icon::Monitor, u(P + dx + 24.0), u(92.0 + 25.0), 17.0 * s, muted());
                 labels.push(("Use Skyshot on more than one computer?".into(), P + dx + 44.0, 92.0 + 8.0, Font::Body, soft(), 255));
@@ -466,7 +472,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 // A small picture of the guide lines: they follow a pointer that wanders. They
                 // fade with their switch.
-                let (bx, by, bw_, bh) = (P + dx, 244.0, cw, 100.0);
+                let (bx, by, bw_, bh) = (P + dx, 196.0 + updates_row, cw, 100.0);
                 fill_rrect(&mut pm, u(bx), u(by), bw_ * s, bh * s, 10.0 * s, 0x000000, la(40));
                 stroke_rrect(&mut pm, u(bx), u(by), bw_ * s, bh * s, 10.0 * s, 1.0, layer(), la(18));
                 // (a few quiet shapes, as a page behind)
@@ -527,21 +533,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 big.push((title.into(), (W - bw(title, 22.0)) / 2.0 + dx, 80.0, 22.0, ink()));
                 let sub = if mac { "Click its icon for the panel and Settings." } else { "Right-click its icon for the panel and Settings." };
                 labels.push((sub.into(), (W - tw(sub, Font::Body)) / 2.0 + dx, 111.0, Font::Body, muted(), 255));
-                // (five rows: a little lower each than the panel's, so that they fit the page)
-                let (top, row) = (142.0, 40.0);
+                // (six rows: lower each than the panel's, so that they end well above the
+                // buttons at the foot)
+                let (top, row) = (136.0, 35.0);
                 card(&mut pm, top, ACTS.len() as f32 * row);
                 for (i, (name, what, icon, tint)) in ACTS.iter().enumerate() {
                     let y = top + i as f32 * row;
                     if i > 0 {
                         line(&mut pm, y);
                     }
-                    fill_rrect(&mut pm, u(P + dx + 12.0), u(y + 6.0), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
-                    draw_icon(&mut pm, *icon, u(P + dx + 26.0), u(y + 20.0), 16.0 * s, *tint);
-                    labels.push(((*name).into(), P + dx + 50.0, y + 3.0, Font::Body, soft(), 255));
-                    labels.push(((*what).into(), P + dx + 50.0, y + 21.0, Font::Small, muted(), 255));
+                    fill_rrect(&mut pm, u(P + dx + 12.0), u(y + 3.5), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
+                    draw_icon(&mut pm, *icon, u(P + dx + 26.0), u(y + 17.5), 16.0 * s, *tint);
+                    labels.push(((*name).into(), P + dx + 50.0, y + 1.0, Font::Body, soft(), 255));
+                    labels.push(((*what).into(), P + dx + 50.0, y + 18.5, Font::Small, muted(), 255));
                     if let Some(k) = keys.get(i) {
                         let kw = tw(k, Font::Small) + 16.0;
-                        let (x, ky) = (P + dx + cw - 12.0 - kw, y + 9.0);
+                        let (x, ky) = (P + dx + cw - 12.0 - kw, y + 6.5);
                         fill_rrect(&mut pm, u(x), u(ky), kw * s, 22.0 * s, 6.0 * s, layer(), la(18));
                         stroke_rrect(&mut pm, u(x), u(ky), kw * s, 22.0 * s, 6.0 * s, 1.0, layer(), la(24));
                         labels.push((k.clone(), x + 8.0, ky + (22.0 - th(Font::Small)) / 2.0, Font::Small, ink(), 255));
