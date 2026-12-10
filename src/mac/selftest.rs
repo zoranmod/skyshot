@@ -251,7 +251,45 @@ fn overlay(path: &str, sc: f32) {
                         ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
                     }
                 }
-                Some("palette") => ov.palette = true,
+                // (`palette`: "More colours" open; `custom hue saturation`: with its ring of hues;
+                // `recent rrggbb ...`: the colours under "Recent"; `colour rrggbb`: the colour in
+                // use; `part pick|custom|hue|sat|tone k`: the mouse on that part of the palette;
+                // `dropper dx dy`: the eyedropper out, there)
+                Some("palette") | Some("custom") => {
+                    ov.selftest_palette();
+                    if w[0] == "custom" {
+                        ov.palette_custom(true);
+                        if w.len() > 1 {
+                            (ov.pal_hue, ov.pal_sat) = (n(1), if w.len() > 2 { n(2) } else { 0.9 });
+                        }
+                        ov.selftest_palette();
+                    }
+                }
+                Some("recent") => ov.recent = w[1..].iter().filter_map(|v| u32::from_str_radix(v, 16).ok()).collect(),
+                Some("colour") => ov.color = w.get(1).and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(ov.color),
+                Some("part") => {
+                    if let Some(p) = ov.palette_parts() {
+                        let r = match w.get(1).copied() {
+                            Some("pick") => Some(p.pick),
+                            Some("custom") => Some(p.custom),
+                            Some("sat") => p.wheel.as_ref().map(|wh| wh.sat),
+                            Some("tone") => p.wheel.as_ref().and_then(|wh| wh.tones.get(n(2) as usize).map(|t| t.1)),
+                            Some("hue") => p.wheel.as_ref().map(|wh| {
+                                let (x, y) = (wh.cx, wh.cy - ((wh.r0 + wh.r1) / 2.0) as i32);
+                                crate::ui::overlay::R { l: x, t: y, r: x + 1, b: y + 1 }
+                            }),
+                            _ => None,
+                        };
+                        if let Some(r) = r {
+                            ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                        }
+                    }
+                }
+                Some("dropper") => {
+                    ov.palette = false;
+                    ov.dropper = true;
+                    ov.mouse_move(x, y);
+                }
                 Some("swatch") => {
                     if let Some(r) = ov.palette_layout().and_then(|(_, sw)| sw.get(n(1) as usize).map(|i| i.1)) {
                         ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);

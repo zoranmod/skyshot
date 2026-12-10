@@ -22,6 +22,8 @@ struct Host {
     /// The app that was in front, to hand the keyboard back to.
     before: Option<Retained<AnyObject>>,
     cross: Option<Retained<AnyObject>>,
+    /// The eyedropper of "Pick from screen" (made when first needed).
+    dropper: Option<Retained<AnyObject>>,
     /// The frame timer runs (the toolbar glides).
     ticking: bool,
     /// A button went down in the overlay and has not been let go: a drag may be going on.
@@ -107,7 +109,7 @@ pub fn open(video: bool) {
         msg_send![&*ws, frontmostApplication]
     };
     let cross = cross_cursor(scale);
-    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, ticking: false, held: false }));
+    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, dropper: None, ticking: false, held: false }));
     OV.with(|o| {
         if let Some(h) = o.borrow_mut().as_mut() {
             h.surface.show(true);
@@ -139,6 +141,19 @@ fn cross_cursor(scale: f32) -> Option<Retained<AnyObject>> {
     unsafe {
         let cur: Allocated<AnyObject> = msg_send![class!(NSCursor), alloc];
         let cur: Retained<AnyObject> = msg_send![cur, initWithImage: &*img, hotSpot: NSPoint::new(mid, mid)];
+        Some(cur)
+    }
+}
+
+/// The eyedropper of "Pick from screen" (see `overlay::colors::dropper_pixmap`) as the system's cursor,
+/// its hot spot at the tip.
+fn dropper_cursor(scale: f32) -> Option<Retained<AnyObject>> {
+    let (pix, hx, hy) = crate::ui::overlay::colors::dropper_pixmap(scale)?;
+    let (w, h) = (pix.width() as usize, pix.height() as usize);
+    let img = super::surface::image(pix.data(), w, h, scale as f64)?;
+    unsafe {
+        let cur: Allocated<AnyObject> = msg_send![class!(NSCursor), alloc];
+        let cur: Retained<AnyObject> = msg_send![cur, initWithImage: &*img, hotSpot: NSPoint::new(hx as f64 / scale as f64, hy as f64 / scale as f64)];
         Some(cur)
     }
 }
@@ -192,11 +207,15 @@ impl Host {
         }
     }
 
-    fn set_cursor(&self) {
+    fn set_cursor(&mut self) {
+        let c = self.ov.cursor();
+        if c == Cursor::Dropper && self.dropper.is_none() {
+            self.dropper = dropper_cursor(self.ov.scale);
+        }
         unsafe {
-            let c = self.ov.cursor();
             let cur: Retained<AnyObject> = match c {
-                // (the eyedropper of "Pick from screen" is the cross here until it has its own)
+                // (the eyedropper of "Pick from screen"; the cross stands in if it cannot be made)
+                Cursor::Dropper if self.dropper.is_some() => self.dropper.clone().unwrap(),
                 Cursor::Cross | Cursor::Dropper => match &self.cross {
                     Some(c) => c.clone(),
                     None => msg_send![class!(NSCursor), crosshairCursor],

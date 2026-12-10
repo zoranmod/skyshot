@@ -1239,6 +1239,72 @@ fn tests(args: &[String]) {
                 log(&format!("welcome test: closed: {}", !welcome::is_open()));
             });
         }
+        // `SKYSHOT_WELCOME_MENU_TEST=1` (with `--welcome 3`, the menu step): Tab and the arrows
+        // along the menu's tiles, a click on a look, Space on the favourite switch, then Tab to
+        // Next and Return; the log says the keyboard's place, the frames and the settings saved.
+        if test_env("SKYSHOT_WELCOME_MENU_TEST").is_some() {
+            use crate::ui::welcome::Item as WItem;
+            fn say(what: &str) {
+                let c = crate::config::get();
+                log(&format!(
+                    "welcome menu test: {what}: focus/frames {:?} step {:?} menu {} look {} focus {} fav {}",
+                    welcome::test_focus(),
+                    welcome::test_state().map(|s| s.0),
+                    c.capture_menu,
+                    c.menu_look,
+                    c.menu_focus,
+                    c.menu_fav
+                ));
+            }
+            later(2.0, || say("opened"));
+            later(2.3, || {
+                welcome::test_key(48, false);
+                say("Tab");
+            });
+            later(2.6, || {
+                welcome::test_key(124, false);
+                say("Right");
+            });
+            later(2.62, || say("a moment after Right"));
+            later(3.0, || {
+                welcome::test_key(124, false);
+                say("Right again");
+            });
+            later(3.4, || {
+                welcome::test_click(WItem::Look(1));
+                welcome::test_click(WItem::See(2));
+                say("Look 1 and See-through 2 clicked");
+            });
+            later(3.8, || {
+                // (Tab on to the favourite switch, then Space)
+                for _ in 0..12 {
+                    if welcome::test_focus().and_then(|f| f.0) == Some(WItem::Fav) {
+                        break;
+                    }
+                    welcome::test_key(48, false);
+                }
+                welcome::test_key(49, false);
+                say("Space on the favourite switch");
+            });
+            later(4.2, || {
+                welcome::test_key(48, true);
+                say("Shift+Tab");
+            });
+            later(4.6, || {
+                for _ in 0..12 {
+                    if welcome::test_focus().and_then(|f| f.0) == Some(WItem::Next) {
+                        break;
+                    }
+                    welcome::test_key(48, false);
+                }
+                welcome::test_key(36, false);
+            });
+            later(5.2, || say("Return on Next"));
+            later(5.6, || {
+                welcome::test_click(WItem::Close);
+                log(&format!("welcome menu test: closed: {}", !welcome::is_open()));
+            });
+        }
         // `SKYSHOT_OCR_TEST=1` (with `SKYSHOT_OCR_OUT=file`): the overlay opens, the middle of
         // the screen is selected, its text is read into the file; then the same selection is
         // pinned and the pinned picture closed.
