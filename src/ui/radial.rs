@@ -528,6 +528,14 @@ fn red(b: Btn) -> bool {
 }
 
 impl Ring {
+    /// One ring: the commands step out while a tool's options are open, and back after. (Called
+    /// wherever the options open or shut, not only when the pointer moves: a click or a rest on
+    /// a tool opens them with the hand still.)
+    fn step_out(&mut self, anim: bool) {
+        let out = self.kind == Kind::One && self.opts.is_some();
+        self.push.go(if out { 1.0 } else { 0.0 }, 0.28, anim);
+    }
+
     pub fn closing_is_none(&self) -> bool {
         self.closing.is_none()
     }
@@ -774,6 +782,7 @@ impl Overlay {
         if let Some(r) = self.ring.as_mut() {
             r.opts = Some(opts);
             r.dwell = None;
+            r.step_out(anim);
         }
     }
 
@@ -930,9 +939,7 @@ impl Overlay {
             self.palette = false;
         }
         // What glides after it: the arc of tools, the highlights, the far side.
-        // (one ring: the commands step out while a tool's options are open, and back after)
-        let out = r.kind == Kind::One && r.opts.is_some();
-        r.push.go(if out { 1.0 } else { 0.0 }, 0.28, anim);
+        r.step_out(anim);
         let tools_up = r.tools_up();
         r.sub.go(if tools_up { 1.0 } else { 0.0 }, if tools_up { SUB } else { SUB / 1.7 }, anim);
         let pointed = r.armed && !r.kb && r.dist > DEAD_OUT;
@@ -1292,6 +1299,10 @@ impl Overlay {
 
     /// One frame of the ring: its closing ends, a tool's options open after the pointer rested.
     pub fn ring_tick(&mut self) {
+        let anim = self.animate && !crate::ui::anim::reduced();
+        if let Some(r) = self.ring.as_mut() {
+            r.step_out(anim);
+        }
         let gone = if crate::ui::anim::reduced() { DISSOLVE } else { CLOSE };
         if self.ring.as_ref().and_then(|r| r.closing).map(|c| c.elapsed().as_secs_f32() >= gone).unwrap_or(false) {
             self.ring = None;

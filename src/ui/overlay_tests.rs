@@ -4007,3 +4007,21 @@ fn in_one_ring_the_commands_step_out_for_a_tools_options_and_still_work() {
     assert!(o.ring.as_ref().unwrap().opts.is_some(), "the options stay open");
     assert_eq!(click(&mut o, c.0, c.1), Action::Copy);
 }
+
+#[test]
+fn in_one_ring_the_commands_step_out_at_once_when_a_click_opens_the_options() {
+    let mut o = ring_ov(radial::Kind::One);
+    let before = o.ring_extent().unwrap();
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    // the click, and no move after it
+    o.lbutton_down(p.0, p.1);
+    o.lbutton_up(p.0, p.1);
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+    let after = o.ring_extent().unwrap();
+    assert!(after.w() > before.w(), "the commands stood out: {:?} -> {:?}", before, after);
+    // and Esc, still without a move, brings them back
+    o.key_down(Key::Esc, false, false);
+    assert_eq!(o.ring_extent().unwrap().w(), before.w());
+}
