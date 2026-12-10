@@ -1639,13 +1639,19 @@ impl Overlay {
         self.gate(a)
     }
 
-    pub fn rbutton_up(&mut self, x: i32, y: i32) {
+    /// The right button let go. Returns Close when nothing is chosen yet: a right-click before
+    /// any area is the quick way out, as Esc is (also over a window that is only lit up; a left
+    /// click takes that one).
+    pub fn rbutton_up(&mut self, x: i32, y: i32) -> Action {
         self.mouse = (x, y);
         // (the right button puts the eyedropper away)
         if self.dropper {
             self.dropper = false;
             self.refresh();
-            return;
+            return Action::None;
+        }
+        if matches!(self.drag, Drag::None) && self.sel.is_none() && self.shape.is_none() && self.menu.is_none() {
+            return Action::Close;
         }
         // With the round menu, right-click opens the ring, with the tool in use and its options
         // ready.
@@ -1658,7 +1664,7 @@ impl Overlay {
                 self.reopen_ring(x, y);
             }
             self.refresh();
-            return;
+            return Action::None;
         }
         if matches!(self.drag, Drag::None) {
             // On a window that is only lit up, the right click takes it first, so
@@ -1670,6 +1676,7 @@ impl Overlay {
             self.open_menu(x, y);
         }
         self.refresh();
+        Action::None
     }
 
     /// The mouse wheel: one step up or down changes the size.

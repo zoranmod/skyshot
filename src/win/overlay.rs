@@ -173,7 +173,9 @@ pub fn selftest(path: &str) {
                         ov.lbutton_down(n(1) as i32, n(2) as i32);
                         ov.lbutton_up(n(1) as i32, n(2) as i32);
                     }
-                    Some("rclick") => ov.rbutton_up(n(1) as i32, n(2) as i32),
+                    Some("rclick") => {
+                        ov.rbutton_up(n(1) as i32, n(2) as i32);
+                    }
                     // (`palette`: "More colours" open, on the round menu beside a tool's options;
                     // `custom hue saturation`: with its ring of hues; `recent rrggbb ...`: the
                     // colours under "Recent"; `colour rrggbb`: the colour in use; `swatch k` and
@@ -1075,8 +1077,7 @@ impl Host {
                 }
                 WM_RBUTTONUP => {
                     let (x, y) = xy(lp);
-                    self.ov.rbutton_up(x, y);
-                    (Some(0), Action::None)
+                    (Some(0), self.ov.rbutton_up(x, y))
                 }
                 WM_MOUSEWHEEL => {
                     let d = ((wp >> 16) & 0xffff) as i16;

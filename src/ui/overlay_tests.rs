@@ -2011,24 +2011,24 @@ fn a_click_beside_the_menu_closes_it_and_does_nothing_else() {
 }
 
 #[test]
-fn without_a_selection_only_full_screen_and_cancel_can_be_picked() {
+fn without_a_selection_a_right_click_closes() {
+    // (the quick way out, as Esc: before any area is chosen)
     let mut o = overlay_at(1.0);
-    o.rbutton_up(600, 400);
-    for (mi, _, _) in MENU {
-        assert_eq!(o.menu_enabled(mi), matches!(mi, Mi::Full | Mi::Cancel));
-    }
-    let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == Mi::Copy).unwrap().1;
-    assert!(click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2) == Action::None);
-}
-
-#[test]
-fn a_right_click_on_a_lit_window_takes_it_first() {
+    assert_eq!(o.rbutton_up(600, 400), Action::Close);
+    assert!(o.menu.is_none());
+    // also over a window that is only lit up (a left click takes that one)
     let win = R { l: 300, t: 200, r: 900, b: 700 };
     let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
     o.mouse_move(500, 400);
-    o.rbutton_up(500, 400);
-    assert_eq!(o.sel, Some(win));
-    assert!(o.menu_enabled(Mi::Copy));
+    assert_eq!(o.rbutton_up(500, 400), Action::Close);
+    assert_eq!(o.sel, None);
+}
+
+#[test]
+fn with_a_selection_a_right_click_still_opens_the_menu() {
+    let mut o = ov();
+    assert_eq!(o.rbutton_up(600, 400), Action::None);
+    assert!(o.menu.is_some());
 }
 
 #[test]

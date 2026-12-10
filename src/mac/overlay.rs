@@ -277,10 +277,7 @@ impl Host {
                 Action::None
             }
             Ev::MouseUp(x, y) => self.ov.lbutton_up(x, y),
-            Ev::RightUp(x, y) => {
-                self.ov.rbutton_up(x, y);
-                Action::None
-            }
+            Ev::RightUp(x, y) => self.ov.rbutton_up(x, y),
             Ev::Wheel(dy, precise) => {
                 // A wheel's notch is one step; a trackpad's fine movement adds up to steps.
                 self.wheel += if precise { dy / 12.0 } else { dy.signum() };

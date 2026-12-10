@@ -190,7 +190,9 @@ fn overlay(path: &str, sc: f32) {
                     ov.lbutton_down(x, y);
                     let _ = ov.lbutton_up(x, y);
                 }
-                Some("rclick") => ov.rbutton_up(x, y),
+                Some("rclick") => {
+                    ov.rbutton_up(x, y);
+                }
                 // (`drag dx1 dy1 dx2 dy2`: pressed at the one point, let go at the other)
                 Some("drag") => {
                     let (x2, y2) = (cx + u(n(3)), cy + u(n(4)));
