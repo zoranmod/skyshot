@@ -2,12 +2,13 @@
 //! switches, themes and folder do is what the tray panel's rows did (flyout.rs). Here: the
 //! window, the mouse and keys, "Try it now" (the welcome steps aside for one capture and comes
 //! back on the next step), and its motion: it fades in, a step slides in over the old one in
-//! the direction of travel, the lit dot travels, switches slide, the illustrations move.
+//! the direction of travel, the lit dot travels, switches slide, the illustrations move. The
+//! keys are worked out by the shared `ui::welcome::key` (Tab, the arrows, Space, Enter, Esc).
 
 use super::{flyout, overlay, rec, scroll, settings};
 use crate::glass::{self, Layer};
 use crate::ui::anim;
-use crate::ui::welcome::{draw, items, knob_targets, pages, Item, View, H, HEAD, M, W};
+use crate::ui::welcome::{draw, items, key, knob_targets, pages, pick, Item, Key, Press, View, H, HEAD, M, W};
 use crate::{capture, config, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -81,6 +82,10 @@ impl Win {
         }
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
+        // (the menu step's small pictures begin to move while they are drawn: asked again)
+        if !anim::reduced() {
+            moving |= self.view.moving();
+        }
         if self.cross < 1.0 {
             if let Some(old) = &self.old {
                 anim::blend_from(self.layer.bytes(), old, anim::ease_out(self.cross));
@@ -123,6 +128,8 @@ impl Win {
         self.view.time = 0.0;
         self.view.hover = None;
         self.view.warn = false;
+        // (the keyboard's place was on a part of the step that is gone)
+        self.view.focus = None;
         self.render();
     }
 
@@ -261,6 +268,7 @@ fn perform(act: Act) {
                 w.view.page = next;
                 w.view.dot = next as f32;
                 w.view.time = 0.0;
+                w.view.focus = None;
                 w.render();
                 unsafe {
                     ShowWindow(w.hwnd, SW_SHOW);
@@ -284,6 +292,10 @@ fn perform(act: Act) {
                 }),
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
+                // (the menu step's choices: saved at once, as Settings > Menu saves them)
+                Item::Menu(_) | Item::Look(_) | Item::See(_) | Item::Fav => {
+                    pick(item);
+                }
                 // ("Set up now" opens Devices at once, above the welcome, which stays where it
                 // was to be finished afterwards)
                 Item::Devices(on) => {
@@ -355,13 +367,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 None => Act::None,
             }),
             // Esc closes (as skipping everything would); Enter and the arrows go through the
-            // steps.
-            WM_KEYDOWN => match wp as u16 {
-                VK_ESCAPE => Some(Act::Close),
-                VK_RETURN | VK_RIGHT => Some(step(w, 1)),
-                VK_LEFT => Some(step(w, -1)),
-                _ => Some(Act::None),
-            },
+            // steps; Tab (Shift+Tab back) goes through the parts of a step, Space or Enter works
+            // the one reached, and on a row of choices the arrows take the one beside.
+            WM_KEYDOWN => {
+                let k = match wp as u16 {
+                    VK_ESCAPE => Some(Key::Esc),
+                    VK_TAB if GetKeyState(VK_SHIFT as i32) < 0 => Some(Key::BackTab),
+                    VK_TAB => Some(Key::Tab),
+                    VK_LEFT => Some(Key::Left),
+                    VK_RIGHT => Some(Key::Right),
+                    VK_RETURN => Some(Key::Enter),
+                    VK_SPACE => Some(Key::Space),
+                    _ => None,
+                };
+                let before = w.view.focus;
+                let press = k.map(|k| key(&mut w.view, w.s, k)).unwrap_or(Press::Nothing);
+                Some(match press {
+                    Press::Close => Act::Close,
+                    Press::Step(by) => step(w, by),
+                    Press::Do(item) => Act::Do(item),
+                    Press::Nothing => {
+                        if w.view.focus != before {
+                            w.render();
+                        }
+                        Act::None
+                    }
+                })
+            }
             WM_MOVE => {
                 (w.x, w.y) = (mx, my);
                 Some(Act::None)
@@ -419,13 +451,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// Renders one step of the welcome to a PNG without showing it (`skyshot --selftest-welcome
 /// file.png`; `SKYSHOT_WELCOME_PAGE` picks the step, `SKYSHOT_WELCOME_TIME` the moment of its
-/// illustration in seconds).
+/// illustration in seconds). For the menu step, in test mode: `SKYSHOT_WELCOME_HOVER` (0 to 2)
+/// is the tile the pointer is on, `SKYSHOT_WELCOME_FOCUS` (a number) how many times Tab was
+/// pressed; its small pictures move on the clock, so a moment of theirs is waited for.
 #[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
     let mut view = View::new();
     view.page = std::env::var("SKYSHOT_WELCOME_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(pages().len() - 1);
     view.dot = view.page as f32;
     view.time = std::env::var("SKYSHOT_WELCOME_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(100.0);
+    view.hover = crate::test_env("SKYSHOT_WELCOME_HOVER").and_then(|v| v.parse().ok()).map(Item::Menu);
+    for _ in 0..crate::test_env("SKYSHOT_WELCOME_FOCUS").and_then(|v| v.parse().ok()).unwrap_or(0usize) {
+        key(&mut view, 1.0, Key::Tab);
+    }
     unsafe {
         let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
@@ -434,6 +472,12 @@ pub fn selftest(path: &str) {
         let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
         let Some(mut layer) = Layer::new(ww, wh) else { return };
         draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
+        if view.current() == crate::ui::welcome::Page::Menu && view.time < 50.0 {
+            // (the first drawing started the picture's motion; this one shows that moment of it)
+            std::thread::sleep(std::time::Duration::from_secs_f32(view.time.clamp(0.0, 5.0)));
+            view.time += 0.001;
+            draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
+        }
         crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
     }
 }

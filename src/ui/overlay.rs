@@ -949,6 +949,64 @@ impl Overlay {
         o
     }
 
+    /// An overlay that is only looked at: the welcome draws its small pictures of the toolbar
+    /// and the rings with it, so that they are the program's own drawing and never fall behind
+    /// it. Over the made-up screen `shot`, with `sel` chosen and the pointer at `at`; `menu` as
+    /// `config.capture_menu`. It writes nothing to the settings and takes nothing that waits
+    /// for the next real capture.
+    ///
+    /// "Favourite under the pointer" needs a favourite, and nothing has been used yet on a
+    /// first start: with `look.fav` Copy stands for it.
+    pub fn preview(shot: Shot, scale: f32, sel: R, at: (i32, i32), menu: u8, look: radial::Look, animate: bool) -> Overlay {
+        use std::sync::atomic::Ordering::SeqCst;
+        // ("Copy text" or "Freeform area" may be waiting for the capture that opens next)
+        let (text, free) = (TEXT_NEXT.load(SeqCst), FREE_NEXT.load(SeqCst));
+        // (a ring is moved in from the edges of its screen with room for what may open on it;
+        // the small picture is a piece of a screen, not a whole one, so the ring stays where it
+        // is put. The toolbar keeps to the picture, as it keeps to a screen.)
+        let far = if menu == 0 { 0 } else { (400.0 * scale) as i32 };
+        let screen = R { l: -far, t: -far, r: shot.w + far, b: shot.h + far };
+        let mut o = Overlay::bare(shot, scale, false, Some(sel), Vec::new(), vec![screen], COLORS[0], 5.0);
+        TEXT_NEXT.store(text, SeqCst);
+        FREE_NEXT.store(free, SeqCst);
+        (o.text, o.free) = (false, false);
+        o.bar_side = None;
+        o.ring_kind = match menu {
+            1 => Some(radial::Kind::One),
+            2 => Some(radial::Kind::Two),
+            _ => None,
+        };
+        // (the real favourite and "Most used first" read the counts, and may write them)
+        o.look = radial::Look { fav: false, order: false, ..look };
+        o.animate = animate;
+        o.mouse = at;
+        if o.ring_kind.is_some() {
+            o.open_ring(at.0, at.1);
+            if look.fav {
+                o.ring_fav_made_up(Btn::Copy);
+            }
+        } else if look.fav {
+            // (as `sync` moves it for the real favourite)
+            let copy = o.layout_target().and_then(|bar| bar.items.iter().find(|(b, _)| *b == Btn::Copy).map(|(_, r)| (r.l + r.r) / 2));
+            if let Some(x) = copy {
+                o.bar_shift = at.0 - x;
+            }
+        }
+        o.refresh();
+        o
+    }
+
+    /// Where the middle of command `b` is, on the toolbar or on the ring (the made-up pointer
+    /// of the welcome's pictures goes there).
+    pub fn preview_spot(&self, b: Btn) -> Option<(i32, i32)> {
+        if let Some(r) = &self.ring {
+            let (i, mid) = (r.acts.iter().position(|a| *a == b)?, r.act_mid());
+            let a = r.act_angle(i).to_radians();
+            return Some((r.cx + (a.cos() * mid * self.scale).round() as i32, r.cy + (a.sin() * mid * self.scale).round() as i32));
+        }
+        self.layout_target().and_then(|bar| bar.items.iter().find(|(x, _)| *x == b).map(|(_, r)| ((r.l + r.r) / 2, (r.t + r.b) / 2)))
+    }
+
     fn bare(shot: Shot, scale: f32, video: bool, sel: Option<R>, wins: Vec<R>, monitors: Vec<R>, color: u32, width: f32) -> Overlay {
         Overlay {
             shot,

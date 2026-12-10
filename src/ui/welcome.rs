@@ -3,7 +3,9 @@
 //! (docs/DESIGN.md, "The first-run welcome"). The same on every system; the window, the mouse,
 //! the keys, "Try it now" and the Mac's permission checks are each system's own
 //! (src/win/welcome.rs). What a click on a switch, a theme or the folder does is what the
-//! panel's rows do: those parts are the panel's own items (`Item::P`).
+//! panel's rows do: those parts are the panel's own items (`Item::P`). The step "How should the
+//! menu look?" saves its choices as Settings > Menu does (`pick`), and its three small pictures
+//! are the program's own toolbar and rings (ui/preview.rs).
 
 // (the permission states are the Mac's; a system without the window yet uses none of this)
 #![allow(dead_code)]
@@ -13,6 +15,8 @@ use crate::glass;
 use crate::text::{self, Font};
 use crate::ui::anim::{ease_out, mix, spring};
 use crate::ui::panel::{self, fit, Item as PItem, ACTS, THEMES, TOGGLES, UPDATES};
+use crate::ui::preview;
+use crate::ui::settings::{FOCUSES, LOOKS, MENUS, MENU_SWITCHES};
 use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Transform};
 
 // Design units (multiplied by the display scaling).
@@ -27,6 +31,19 @@ const ROW: f32 = 42.0;
 /// The footer's buttons.
 const FOOT_Y: f32 = H - 54.0;
 const BTN_H: f32 = 32.0;
+/// The menu step: its three tiles (the picture in each, and the whole tile), the rows of
+/// chips under them and the row of the switch, and how wide a chip of each row is.
+const PIC_H: f32 = 80.0;
+const TILE_H: f32 = PIC_H + 46.0;
+const CHIPS_Y: f32 = 92.0 + TILE_H + 12.0;
+const CHIP_ROW: f32 = 36.0;
+const FAV_ROW: f32 = 44.0;
+const LOOK_CHIP: f32 = 84.0;
+const SEE_CHIP: f32 = 76.0;
+
+/// A step's time from which its pictures stand as at their end (the window gives 100 with
+/// less motion asked for, and so does a render of the step).
+const STILL: f32 = 50.0;
 
 /// Whether this system has the welcome window (src/win/welcome.rs, src/mac/welcome.rs).
 pub const HERE: bool = true;
@@ -37,6 +54,8 @@ pub enum Page {
     Yours,
     /// The Mac's permissions.
     Access,
+    /// "How should the menu look?": the toolbar, one ring or two, and their look.
+    Menu,
     Extras,
     Ready,
 }
@@ -45,9 +64,9 @@ pub enum Page {
 /// give.
 pub fn pages() -> &'static [Page] {
     if cfg!(target_os = "macos") {
-        &[Page::Hello, Page::Yours, Page::Access, Page::Extras, Page::Ready]
+        &[Page::Hello, Page::Yours, Page::Access, Page::Menu, Page::Extras, Page::Ready]
     } else {
-        &[Page::Hello, Page::Yours, Page::Extras, Page::Ready]
+        &[Page::Hello, Page::Yours, Page::Menu, Page::Extras, Page::Ready]
     }
 }
 
@@ -67,7 +86,7 @@ pub enum Access {
     NeedsRestart,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
     /// The × at the top right: closes the welcome, as skipping everything would.
     Close,
@@ -89,6 +108,13 @@ pub enum Item {
     OpenAccess(usize),
     /// "Restart" on a permission's row (Mac).
     Restart(usize),
+    /// What shows after an area is chosen: 0 the toolbar, 1 one ring, 2 two rings (`MENUS`).
+    Menu(u8),
+    /// The look of the menu (`LOOKS`), and how its far side goes see-through (`FOCUSES`).
+    Look(u8),
+    See(u8),
+    /// The "Favourite under the pointer" switch.
+    Fav,
 }
 
 /// What the window shows at this moment.
@@ -100,8 +126,8 @@ pub struct View {
     /// How far the hover highlight has faded in, 0 to 1.
     pub hover_a: f32,
     /// Where each switch's knob is, 0 (off) to 1 (on): start with the system, check for
-    /// updates, guide lines.
-    pub knobs: [f32; 3],
+    /// updates, guide lines, favourite under the pointer.
+    pub knobs: [f32; 4],
     /// How far the step's content is still shifted to the side (design units, signed): it
     /// slides in from the side it travels from.
     pub slide: f32,
@@ -118,11 +144,13 @@ pub struct View {
     /// Next was pressed on the permissions step without Screen Recording: the line that says
     /// so shows.
     pub warn: bool,
+    /// What the keyboard has reached with Tab (Space or Enter then works it), if anything.
+    pub focus: Option<Item>,
 }
 
 impl View {
     pub fn new() -> View {
-        View { page: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 3], pop: [0.0; 3], warn: false }
+        View { page: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 3], pop: [0.0; 3], warn: false, focus: None }
     }
 
     pub fn current(&self) -> Page {
@@ -138,23 +166,139 @@ impl View {
         match self.current() {
             Page::Hello => self.time < 1.6,
             Page::Extras | Page::Ready => true,
+            Page::Menu => preview::moving(),
             _ => false,
         }
     }
 }
 
-/// How the three switches stand now: start with the system, check for updates, guide lines.
-pub fn switches() -> [bool; 3] {
-    let t = panel::toggles();
-    [t[5], t[UPDATES], crate::config::get().guides]
+/// How the switches stand now: start with the system, check for updates, guide lines,
+/// favourite under the pointer.
+pub fn switches() -> [bool; 4] {
+    let (t, c) = (panel::toggles(), crate::config::get());
+    [t[5], t[UPDATES], c.guides, c.menu_fav]
 }
 
-pub fn knob_targets() -> [f32; 3] {
+pub fn knob_targets() -> [f32; 4] {
     switches().map(|on| if on { 1.0 } else { 0.0 })
 }
 
 fn skippable(p: Page) -> bool {
-    matches!(p, Page::Yours | Page::Access | Page::Extras)
+    matches!(p, Page::Yours | Page::Access | Page::Menu | Page::Extras)
+}
+
+/// A choice of the menu step is clicked (or worked by the keyboard): it is saved as Settings >
+/// Menu saves it, so the next capture, the first one too, opens with it. True when `item` was
+/// one of those choices.
+pub fn pick(item: Item) -> bool {
+    use crate::ui::settings::{pick_menu, toggle_menu_switch, Item as SItem};
+    match item {
+        Item::Menu(i) => pick_menu(SItem::Menu(i)),
+        Item::Look(i) => pick_menu(SItem::Look(i)),
+        Item::See(i) => pick_menu(SItem::Focus(i)),
+        Item::Fav => toggle_menu_switch(2),
+        _ => return false,
+    }
+    // (the chosen picture shows the change at once: asked here, before the window draws, so
+    // that the window already knows it has frames to give)
+    preview::play(crate::config::get().capture_menu.min(2));
+    true
+}
+
+/// What Tab goes through on the step shown: its own parts in their order, then Back, Skip and
+/// Next (not the x at the top: Esc is that).
+pub fn focusable(v: &View, s: f32) -> Vec<Item> {
+    let all: Vec<Item> = items(v, s).into_iter().map(|(i, _)| i).collect();
+    let foot = [Item::Back, Item::Skip, Item::Next];
+    let mut out: Vec<Item> = all.iter().copied().filter(|i| *i != Item::Close && !foot.contains(i)).collect();
+    out.extend(foot.into_iter().filter(|f| all.contains(f)));
+    out
+}
+
+/// The next part for Tab (Shift+Tab: the one before), round the step.
+pub fn focus_step(v: &View, s: f32, back: bool) -> Option<Item> {
+    let all = focusable(v, s);
+    if all.is_empty() {
+        return None;
+    }
+    let n = all.len();
+    let k = match (v.focus.and_then(|f| all.iter().position(|i| *i == f)), back) {
+        (None, false) => 0,
+        (None, true) => n - 1,
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+    };
+    Some(all[k])
+}
+
+/// With the keyboard on one of a row of choices (the menu's tiles, a row of chips, the
+/// themes): the choice beside it, `by` to the right (it stops at the row's ends). None
+/// anywhere else: there the arrows go through the steps.
+pub fn beside(v: &View, by: i32) -> Option<Item> {
+    let to = |i: usize, n: usize| (i as i32 + by).clamp(0, n as i32 - 1);
+    match v.focus? {
+        Item::Menu(i) => Some(Item::Menu(to(i as usize, MENUS.len()) as u8)),
+        Item::Look(i) => Some(Item::Look(to(i as usize, LOOKS.len()) as u8)),
+        Item::See(i) => Some(Item::See(to(i as usize, FOCUSES.len()) as u8)),
+        Item::P(PItem::Theme(i)) => Some(Item::P(PItem::Theme(to(i, THEMES.len()) as usize))),
+        _ => None,
+    }
+}
+
+/// The keys the welcome hears, as each system's window names them to `key`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Key {
+    Esc,
+    Tab,
+    /// Shift+Tab.
+    BackTab,
+    Left,
+    Right,
+    Enter,
+    Space,
+}
+
+/// What a key asks of the window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Press {
+    Nothing,
+    Close,
+    /// A step on (1) or back (-1), as Next and Back.
+    Step(i32),
+    /// As a click on that part.
+    Do(Item),
+}
+
+/// A key is pressed. Esc closes. Tab and Shift+Tab go through the parts of the step (the
+/// place moves in `v.focus`, and a ring is drawn round it); Space or Enter works the part
+/// reached, and with none reached Enter goes on. The arrows go through the steps, except on a
+/// row of choices, where they move to the choice beside and take it.
+pub fn key(v: &mut View, s: f32, k: Key) -> Press {
+    match k {
+        Key::Esc => Press::Close,
+        Key::Tab | Key::BackTab => {
+            v.focus = focus_step(v, s, k == Key::BackTab);
+            Press::Nothing
+        }
+        Key::Left | Key::Right => {
+            let by = if k == Key::Right { 1 } else { -1 };
+            match beside(v, by).filter(|_| v.focus.map(|f| focusable(v, s).contains(&f)).unwrap_or(false)) {
+                Some(item) if v.focus == Some(item) => Press::Nothing,
+                Some(item) => {
+                    v.focus = Some(item);
+                    Press::Do(item)
+                }
+                None => Press::Step(by),
+            }
+        }
+        Key::Enter | Key::Space => match v.focus.filter(|f| focusable(v, s).contains(f)) {
+            Some(Item::Next) | Some(Item::Skip) => Press::Step(1),
+            Some(Item::Back) => Press::Step(-1),
+            Some(item) => Press::Do(item),
+            None if k == Key::Enter => Press::Step(1),
+            None => Press::Nothing,
+        },
+    }
 }
 
 const NEXT_W: f32 = 92.0;
@@ -204,6 +348,20 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
                     Access::Granted => {}
                 }
             }
+        }
+        Page::Menu => {
+            let tw = (cw - 2.0 * 12.0) / 3.0;
+            for i in 0..MENUS.len() {
+                out.push((Item::Menu(i as u8), [P + i as f32 * (tw + 12.0), 92.0, tw, TILE_H]));
+            }
+            // (the chips of a row end at the card's right edge, as in Settings)
+            for (k, n, w) in [(0, LOOKS.len(), LOOK_CHIP), (1, FOCUSES.len(), SEE_CHIP)] {
+                for i in 0..n {
+                    let item = if k == 0 { Item::Look(i as u8) } else { Item::See(i as u8) };
+                    out.push((item, [P + cw - 12.0 - (n - i) as f32 * w, CHIPS_Y + k as f32 * CHIP_ROW + 6.0, w, CHIP_ROW - 12.0]));
+                }
+            }
+            out.push((Item::Fav, [P, CHIPS_Y + 2.0 * CHIP_ROW, cw, FAV_ROW]));
         }
         Page::Extras => {
             let (a, b) = (chip("Set up now") + 8.0, chip("Not now") + 8.0);
@@ -268,6 +426,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     buf.fill(0);
     let its = items(v, s);
     let page = v.current();
+    // (the small pictures of the menu step are kept only while that step shows)
+    if page != Page::Menu {
+        preview::leave();
+    }
     // Text is laid on afterwards: (text, x, y, font, colour, alpha), in design units.
     let mut labels: Vec<(String, f32, f32, Font, u32, u8)> = Vec::new();
     let mut big: Vec<(String, f32, f32, f32, u32)> = Vec::new();
@@ -326,6 +488,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let head = match page {
             Page::Yours => Some(("Make it yours", "Three things worth setting. All of them are in Settings later.")),
             Page::Access => Some(("Permissions", "macOS asks before an app may see the screen. Grant them in System Settings.")),
+            Page::Menu => Some(("How should the menu look?", "It shows once an area is chosen. You can change it later in Settings > Menu.")),
             Page::Extras => Some(("Extras", "Optional. Skip, and they stay as they are.")),
             _ => None,
         };
@@ -432,6 +595,66 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 if v.warn {
                     labels.push(("Skyshot cannot capture without Screen Recording. Press Next again to go on anyway.".into(), P + dx + 2.0, 92.0 + 3.0 * 62.0 + 12.0, Font::Small, 0xff9f0a, 255));
+                }
+            }
+            Page::Menu => {
+                let c = crate::config::get();
+                let chosen = c.capture_menu.min(2);
+                let over = match v.hover {
+                    Some(Item::Menu(i)) => Some(i),
+                    _ => None,
+                };
+                preview::sync(over, chosen, t, t >= STILL);
+                // The three choices: a tile each, with the program's own toolbar or ring over
+                // a made-up screen, and its name. The chosen one is lifted, as the themes are.
+                for i in 0..MENUS.len() {
+                    let item = Item::Menu(i as u8);
+                    let Some([x, y, w, h]) = rect_of(item) else { continue };
+                    let on = chosen as usize == i;
+                    let hot = hot_of(item);
+                    let y = if on { y - 4.0 } else { y - 2.0 * hot };
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 10.0 * s, layer(), la(13) + (la(10) as f32 * hot) as u8);
+                    if on {
+                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 10.0 * s, (1.5 * s).max(1.0), ACCENT, 255);
+                    } else {
+                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 10.0 * s, 1.0, layer(), la(20));
+                    }
+                    // (the picture lies on whole pixels: it is a picture, not a shape)
+                    let (px, py) = (u(x + 10.0).round(), u(y + 10.0).round());
+                    let (pw, ph) = (((w - 20.0) * s).round(), (PIC_H * s).round());
+                    preview::show(&mut pm, i as u8, px as i32, py as i32, pw as i32, ph as i32, 7.0 * s, s);
+                    stroke_rrect(&mut pm, px, py, pw, ph, 7.0 * s, 1.0, 0x808080, 90);
+                    labels.push((MENUS[i].into(), x + (w - tw(MENUS[i], Font::Small)) / 2.0, y + 10.0 + PIC_H + 8.0, Font::Small, if on { ink() } else { soft() }, 255));
+                }
+                // Under them, what matters most for any of the three: the look, the far side,
+                // the favourite. Rows as on Settings > Menu.
+                card(&mut pm, CHIPS_Y, 2.0 * CHIP_ROW + FAV_ROW);
+                for (k, (label, n, w)) in [("Look", LOOKS.len(), LOOK_CHIP), ("See-through", FOCUSES.len(), SEE_CHIP)].into_iter().enumerate() {
+                    let y = CHIPS_Y + k as f32 * CHIP_ROW;
+                    if k > 0 {
+                        line(&mut pm, y);
+                    }
+                    labels.push((label.into(), P + dx + 12.0, y + (CHIP_ROW - th(Font::Body)) / 2.0, Font::Body, soft(), 255));
+                    // (the track of the row's chips)
+                    fill_rrect(&mut pm, u(P + dx + cw - 12.0 - n as f32 * w - 2.0), u(y + 4.0), (n as f32 * w + 4.0) * s, (CHIP_ROW - 8.0) * s, 8.0 * s, layer(), la(18));
+                    for i in 0..n as u8 {
+                        let (item, on, name) = if k == 0 { (Item::Look(i), c.menu_look.min(1) == i, LOOKS[i as usize]) } else { (Item::See(i), c.menu_focus.min(3) == i, FOCUSES[i as usize]) };
+                        let Some([x, y, w, h]) = rect_of(item) else { continue };
+                        if on {
+                            fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
+                        } else {
+                            hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot_of(item), false, true, s);
+                        }
+                        labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { 0xffffff } else { soft() }, 255));
+                    }
+                }
+                if let Some([x, y, w, h]) = rect_of(Item::Fav) {
+                    line(&mut pm, y);
+                    hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot_of(Item::Fav), false, false, s);
+                    let (title, sub) = MENU_SWITCHES[2];
+                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, soft(), 255));
+                    labels.push((sub.into(), x + 12.0, y + 24.0, Font::Small, muted(), 255));
+                    switch(&mut pm, x, y, w, h, v.knobs[3]);
                 }
             }
             Page::Extras => {
@@ -555,6 +778,18 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             }
         }
 
+        // What the keyboard has reached: a ring round it (a lifted tile's ring is lifted too).
+        if let Some((item, [x, y, w, h])) = its.iter().find(|(i, _)| v.focus == Some(*i)) {
+            let lift = match item {
+                Item::Menu(i) if crate::config::get().capture_menu.min(2) == *i => 4.0,
+                Item::P(PItem::Theme(i)) if theme() as usize == *i => 4.0,
+                _ => 0.0,
+            };
+            // (the footer's buttons do not slide with the step)
+            let dx = if matches!(item, Item::Back | Item::Skip | Item::Next) { 0.0 } else { dx };
+            stroke_rrect(&mut pm, u(*x + dx - 2.0), u(*y - lift - 2.0), (w + 4.0) * s, (h + 4.0) * s, 9.0 * s, (2.0 * s).max(1.0), ACCENT, 230);
+        }
+
         // The footer: the step dots (the lit one is a pill that travels), Back, Skip, Next.
         let n = pages().len();
         let dot_x = |i: f32| P + 4.0 + i * 14.0;
@@ -593,5 +828,318 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     }
     for (t, x, y, px, rgb) in big {
         text::draw_px(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, &t, px * s, rgb);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::overlay::radial;
+
+    /// The welcome on its menu step, standing as at its end (nothing plays).
+    fn menu_view() -> View {
+        let mut v = View::new();
+        v.page = pages().iter().position(|p| *p == Page::Menu).expect("the menu step");
+        v.dot = v.page as f32;
+        v.time = 100.0;
+        v
+    }
+
+    fn rect(v: &View, s: f32, item: Item) -> [f32; 4] {
+        items(v, s).into_iter().find(|(i, _)| *i == item).unwrap_or_else(|| panic!("{item:?} is on the step")).1
+    }
+
+    /// The pixel at a point given in design units, as (b, g, r, a).
+    fn pixel(buf: &[u8], lw: i32, s: f32, x: f32, y: f32) -> [u8; 4] {
+        let (px, py) = (((M + x) * s).round() as i32, ((M + y) * s).round() as i32);
+        let i = ((py * lw + px) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    const ACCENT_PX: [u8; 4] = [0xff, 0x90, 0x4a, 0xff];
+
+    #[test]
+    fn the_menu_step_comes_before_the_extras_and_can_be_skipped() {
+        let p = pages();
+        let at = |x: Page| p.iter().position(|q| *q == x);
+        let menu = at(Page::Menu).expect("the menu step");
+        assert!(at(Page::Yours).unwrap() < menu && menu < at(Page::Extras).unwrap());
+        // (the Mac's permissions keep their place)
+        if let Some(a) = at(Page::Access) {
+            assert_eq!(a, 2);
+        }
+        let v = menu_view();
+        let its = items(&v, 1.0);
+        for want in [Item::Back, Item::Skip, Item::Next, Item::Close] {
+            assert!(its.iter().any(|(i, _)| *i == want), "{want:?}");
+        }
+    }
+
+    #[test]
+    fn a_choice_is_saved_as_settings_saves_it_and_the_capture_uses_it() {
+        let before = crate::config::get();
+        assert!(pick(Item::Menu(2)));
+        assert_eq!(crate::config::get().capture_menu, 2);
+        assert_eq!(radial::chosen(), Some(radial::Kind::Two));
+        assert!(pick(Item::Menu(1)));
+        assert_eq!(radial::chosen(), Some(radial::Kind::One));
+        assert!(pick(Item::Menu(0)));
+        assert_eq!(radial::chosen(), None);
+        assert!(pick(Item::Look(1)) && pick(Item::See(3)));
+        let fav = crate::config::get().menu_fav;
+        assert!(pick(Item::Fav));
+        let c = crate::config::get();
+        assert_eq!((c.menu_look, c.menu_focus, c.menu_fav), (1, 3, !fav));
+        let l = radial::look();
+        assert!(l.halo && l.focus == 3 && l.fav == !fav);
+        // (the switch on the step follows it)
+        assert_eq!(switches()[3], !fav);
+        // (what is no choice of this step is not taken)
+        assert!(!pick(Item::Next) && !pick(Item::Guides) && !pick(Item::Try));
+        assert_eq!(crate::config::get().capture_menu, 0);
+        crate::config::update(|c| (c.capture_menu, c.menu_look, c.menu_focus, c.menu_fav) = (before.capture_menu, before.menu_look, before.menu_focus, before.menu_fav));
+    }
+
+    #[test]
+    fn tab_goes_through_the_choices_then_back_skip_and_next() {
+        let mut v = menu_view();
+        let all = focusable(&v, 1.0);
+        assert_eq!(&all[..3], &[Item::Menu(0), Item::Menu(1), Item::Menu(2)]);
+        assert_eq!(&all[3..5], &[Item::Look(0), Item::Look(1)]);
+        assert_eq!(&all[5..9], &[Item::See(0), Item::See(1), Item::See(2), Item::See(3)]);
+        assert_eq!(&all[9..], &[Item::Fav, Item::Back, Item::Skip, Item::Next]);
+        assert!(!all.contains(&Item::Close));
+        for want in &all {
+            assert_eq!(key(&mut v, 1.0, Key::Tab), Press::Nothing);
+            assert_eq!(v.focus, Some(*want));
+        }
+        // (round, and back the other way)
+        key(&mut v, 1.0, Key::Tab);
+        assert_eq!(v.focus, Some(Item::Menu(0)));
+        key(&mut v, 1.0, Key::BackTab);
+        assert_eq!(v.focus, Some(Item::Next));
+        // Every other step has its parts and the footer too (the first has no Back or Skip).
+        for page in 0..pages().len() {
+            let mut v = View::new();
+            v.page = page;
+            let all = focusable(&v, 1.0);
+            assert_eq!(all.last(), Some(&Item::Next), "step {page}");
+            assert_eq!(all.contains(&Item::Back), page > 0, "step {page}");
+            let mut seen = Vec::new();
+            for _ in 0..all.len() {
+                key(&mut v, 1.0, Key::Tab);
+                seen.push(v.focus.unwrap());
+            }
+            assert_eq!(seen, all, "step {page}");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_picks_a_choice() {
+        let before = crate::config::get();
+        crate::config::update(|c| (c.capture_menu, c.menu_look, c.menu_focus, c.menu_fav) = (0, 0, 1, false));
+        // (as the window does with what a key asks)
+        let press = |v: &mut View, k: Key| {
+            let p = key(v, 1.0, k);
+            if let Press::Do(item) = p {
+                assert!(pick(item), "{item:?}");
+            }
+            p
+        };
+        let mut v = menu_view();
+        // With nothing reached the arrows and Enter go through the steps, Space does nothing.
+        assert_eq!(press(&mut v, Key::Right), Press::Step(1));
+        assert_eq!(press(&mut v, Key::Left), Press::Step(-1));
+        assert_eq!(press(&mut v, Key::Enter), Press::Step(1));
+        assert_eq!(press(&mut v, Key::Space), Press::Nothing);
+        assert_eq!(press(&mut v, Key::Esc), Press::Close);
+        assert_eq!(crate::config::get().capture_menu, 0);
+        // Tab reaches the first tile; the arrows take the one beside, and stop at the ends.
+        press(&mut v, Key::Tab);
+        assert_eq!(press(&mut v, Key::Right), Press::Do(Item::Menu(1)));
+        assert_eq!(crate::config::get().capture_menu, 1);
+        assert_eq!(press(&mut v, Key::Right), Press::Do(Item::Menu(2)));
+        assert_eq!(press(&mut v, Key::Right), Press::Nothing);
+        assert_eq!((v.focus, crate::config::get().capture_menu), (Some(Item::Menu(2)), 2));
+        assert_eq!(press(&mut v, Key::Left), Press::Do(Item::Menu(1)));
+        assert_eq!(crate::config::get().capture_menu, 1);
+        // Space and Enter take the tile reached.
+        press(&mut v, Key::BackTab);
+        assert_eq!(press(&mut v, Key::Space), Press::Do(Item::Menu(0)));
+        assert_eq!(crate::config::get().capture_menu, 0);
+        press(&mut v, Key::Tab);
+        press(&mut v, Key::Tab);
+        assert_eq!(press(&mut v, Key::Enter), Press::Do(Item::Menu(2)));
+        assert_eq!(radial::chosen(), Some(radial::Kind::Two));
+        // On to the look, the far side and the switch.
+        press(&mut v, Key::Tab);
+        assert_eq!(v.focus, Some(Item::Look(0)));
+        assert_eq!(press(&mut v, Key::Right), Press::Do(Item::Look(1)));
+        assert_eq!(crate::config::get().menu_look, 1);
+        press(&mut v, Key::Tab);
+        assert_eq!(v.focus, Some(Item::See(0)));
+        assert_eq!(press(&mut v, Key::Space), Press::Do(Item::See(0)));
+        assert_eq!(crate::config::get().menu_focus, 0);
+        for _ in 0..4 {
+            press(&mut v, Key::Tab);
+        }
+        assert_eq!(v.focus, Some(Item::Fav));
+        // (a switch is no row of choices: the arrows go through the steps there)
+        assert_eq!(press(&mut v, Key::Right), Press::Step(1));
+        assert_eq!(press(&mut v, Key::Space), Press::Do(Item::Fav));
+        assert!(crate::config::get().menu_fav);
+        // The footer: Back goes back, Skip and Next go on.
+        press(&mut v, Key::Tab);
+        assert_eq!(press(&mut v, Key::Enter), Press::Step(-1));
+        press(&mut v, Key::Tab);
+        assert_eq!(press(&mut v, Key::Space), Press::Step(1));
+        press(&mut v, Key::Tab);
+        assert_eq!(press(&mut v, Key::Enter), Press::Step(1));
+        // A place left over from another step means nothing on this one.
+        v.focus = Some(Item::Guides);
+        assert_eq!(press(&mut v, Key::Enter), Press::Step(1));
+        v.focus = Some(Item::P(PItem::Theme(0)));
+        assert_eq!(press(&mut v, Key::Right), Press::Step(1));
+        crate::config::update(|c| (c.capture_menu, c.menu_look, c.menu_focus, c.menu_fav) = (before.capture_menu, before.menu_look, before.menu_focus, before.menu_fav));
+    }
+
+    #[test]
+    fn the_themes_are_a_row_of_choices_for_the_arrows_too() {
+        let mut v = View::new();
+        v.page = pages().iter().position(|p| *p == Page::Yours).unwrap();
+        v.focus = Some(Item::P(PItem::Theme(0)));
+        assert_eq!(key(&mut v, 1.0, Key::Right), Press::Do(Item::P(PItem::Theme(1))));
+        assert_eq!(key(&mut v, 1.0, Key::Left), Press::Do(Item::P(PItem::Theme(0))));
+        assert_eq!(key(&mut v, 1.0, Key::Left), Press::Nothing);
+    }
+
+    #[test]
+    fn the_menu_step_lays_out_inside_the_window_at_every_scaling() {
+        for s in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let v = menu_view();
+            let its = items(&v, s);
+            let cw = W - 2.0 * P;
+            let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+            // Three tiles side by side, as wide as the content, 12 apart, their names inside.
+            let tiles: Vec<[f32; 4]> = (0..3).map(|i| rect(&v, s, Item::Menu(i))).collect();
+            assert!((tiles[0][0] - P).abs() < 0.01 && (tiles[2][0] + tiles[2][2] - (P + cw)).abs() < 0.01);
+            for i in 0..3 {
+                assert_eq!((tiles[i][1], tiles[i][3]), (92.0, TILE_H));
+                if i > 0 {
+                    assert!((tiles[i][0] - tiles[i - 1][0] - tiles[i - 1][2] - 12.0).abs() < 0.01);
+                }
+                assert!(tw(MENUS[i], Font::Small) <= tiles[i][2] - 20.0, "{} at {s}", MENUS[i]);
+            }
+            // (a lifted tile stays clear of the line above it)
+            assert!(92.0 - 4.0 >= 60.0 + text::measure("Ag", Font::Body, s).1 as f32 / s, "at {s}");
+            // The card under them ends well above the footer's buttons.
+            let foot = CHIPS_Y + 2.0 * CHIP_ROW + FAV_ROW;
+            assert!(CHIPS_Y >= 92.0 + TILE_H + 8.0 && foot <= FOOT_Y - 16.0, "{foot}");
+            // Each row of chips: inside its row, side by side, clear of the row's name.
+            for (k, name, n) in [(0u8, "Look", LOOKS.len()), (1, "See-through", FOCUSES.len())] {
+                let y = CHIPS_Y + k as f32 * CHIP_ROW;
+                let chips: Vec<[f32; 4]> = (0..n as u8).map(|i| rect(&v, s, if k == 0 { Item::Look(i) } else { Item::See(i) })).collect();
+                assert!(chips[0][0] >= P + 12.0 + tw(name, Font::Body) + 16.0, "{name} at {s}");
+                assert!((chips[n - 1][0] + chips[n - 1][2] - (P + cw - 12.0)).abs() < 0.01);
+                for (i, c) in chips.iter().enumerate() {
+                    assert!(c[1] >= y + 4.0 && c[1] + c[3] <= y + CHIP_ROW - 4.0);
+                    assert!((c[1] + c[3] / 2.0 - (y + CHIP_ROW / 2.0)).abs() < 0.01);
+                    if i > 0 {
+                        assert!((c[0] - chips[i - 1][0] - chips[i - 1][2]).abs() < 0.01);
+                    }
+                    let word = if k == 0 { LOOKS[i] } else { FOCUSES[i] };
+                    assert!(tw(word, Font::Small) <= c[2] - 8.0, "{word} at {s}");
+                }
+            }
+            // The switch's row, with its two lines clear of the switch.
+            let fav = rect(&v, s, Item::Fav);
+            assert_eq!((fav[0], fav[2], fav[1] + fav[3]), (P, cw, foot));
+            assert!(tw(MENU_SWITCHES[2].1, Font::Small) <= cw - 12.0 - 36.0 - 12.0 - 12.0, "at {s}");
+            // The title and the line under it fit across.
+            assert!(tw("It shows once an area is chosen. You can change it later in Settings > Menu.", Font::Body) <= cw - 2.0, "at {s}");
+            // Nothing lies on anything else, and everything is in the window.
+            for (i, (a, ra)) in its.iter().enumerate() {
+                assert!(ra[0] >= 0.0 && ra[1] >= 0.0 && ra[0] + ra[2] <= W && ra[1] + ra[3] <= H, "{a:?}");
+                for (b, rb) in &its[i + 1..] {
+                    let apart = ra[0] + ra[2] <= rb[0] + 0.01 || rb[0] + rb[2] <= ra[0] + 0.01 || ra[1] + ra[3] <= rb[1] + 0.01 || rb[1] + rb[3] <= ra[1] + 0.01;
+                    assert!(apart, "{a:?} on {b:?} at {s}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_step_is_drawn_in_every_theme() {
+        let before = (theme(), crate::config::get());
+        crate::config::update(|c| (c.capture_menu, c.menu_look, c.menu_focus, c.menu_fav) = (1, 0, 1, false));
+        for th in 0..3u8 {
+            for s in [1.0f32, 1.5] {
+                set_theme(th);
+                let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+                let mut buf = vec![0u8; (lw * lh * 4) as usize];
+                let mut v = menu_view();
+                v.knobs = knob_targets();
+                draw(&mut buf, lw, lh, s, &v, None);
+                if theme() != th {
+                    // (another test changed the theme meanwhile: this round shows nothing)
+                    continue;
+                }
+                // The three pictures are whole (nothing of the glass shows through them)...
+                let tiles: Vec<[f32; 4]> = (0..3).map(|i| rect(&v, s, Item::Menu(i))).collect();
+                let mut mids = Vec::new();
+                for (i, t) in tiles.iter().enumerate() {
+                    let lift = if i == 1 { 4.0 } else { 0.0 };
+                    for (fx, fy) in [(0.5, 0.5), (0.1, 0.2), (0.9, 0.8)] {
+                        let p = pixel(&buf, lw, s, t[0] + 10.0 + (t[2] - 20.0) * fx, t[1] - lift + 10.0 + PIC_H * fy);
+                        assert_eq!(p[3], 255, "picture {i}, theme {th}, at {s}");
+                    }
+                    // (...and each is a picture of something: its pixels are not all one colour)
+                    let row: Vec<[u8; 4]> = (0..40).map(|k| pixel(&buf, lw, s, t[0] + 12.0 + (t[2] - 24.0) * k as f32 / 39.0, t[1] - lift + 10.0 + PIC_H * 0.45)).collect();
+                    assert!(row.iter().any(|p| *p != row[0]), "picture {i} is flat, theme {th}");
+                    mids.push(row);
+                }
+                assert!(mids[0] != mids[1] && mids[1] != mids[2] && mids[0] != mids[2], "theme {th}");
+                // The chosen tile is lifted and outlined in the accent; the others are not.
+                let edge = |i: usize, lift: f32| pixel(&buf, lw, s, tiles[i][0] + tiles[i][2] / 2.0, tiles[i][1] - lift);
+                assert_eq!(edge(1, 4.0), ACCENT_PX, "theme {th} at {s}");
+                assert!(edge(0, 0.0) != ACCENT_PX && edge(2, 0.0) != ACCENT_PX);
+                // The chosen chips are filled with the accent, the others are not.
+                let corner = |item: Item| {
+                    let r = rect(&v, s, item);
+                    pixel(&buf, lw, s, r[0] + 7.0, r[1] + r[3] / 2.0)
+                };
+                assert_eq!(corner(Item::Look(0)), ACCENT_PX, "theme {th} at {s}");
+                assert_eq!(corner(Item::See(1)), ACCENT_PX, "theme {th} at {s}");
+                for other in [Item::Look(1), Item::See(0), Item::See(2), Item::See(3)] {
+                    assert!(corner(other) != ACCENT_PX, "{other:?}, theme {th}");
+                }
+                // The keyboard's ring shows round what it has reached.
+                let mut k = v.clone();
+                k.focus = Some(Item::See(3));
+                let mut ringed = vec![0u8; buf.len()];
+                draw(&mut ringed, lw, lh, s, &k, None);
+                let r = rect(&v, s, Item::See(3));
+                let (ring, plain) = (pixel(&ringed, lw, s, r[0] + r[2] / 2.0, r[1] - 1.0), pixel(&buf, lw, s, r[0] + r[2] / 2.0, r[1] - 1.0));
+                assert!(ring != plain && ring[0] > ring[2].saturating_add(60), "theme {th} at {s}: {ring:?} over {plain:?}");
+            }
+        }
+        set_theme(before.0);
+        crate::config::update(|c| (c.capture_menu, c.menu_look, c.menu_focus, c.menu_fav) = (before.1.capture_menu, before.1.menu_look, before.1.menu_focus, before.1.menu_fav));
+        preview::leave();
+    }
+
+    /// The other steps draw as before, and going to one of them lets the pictures go.
+    #[test]
+    fn every_step_draws() {
+        for page in 0..pages().len() {
+            let mut v = View::new();
+            v.page = page;
+            v.time = 100.0;
+            let (lw, lh) = ((W + 2.0 * M) as i32, (H + 2.0 * M) as i32);
+            let mut buf = vec![0u8; (lw * lh * 4) as usize];
+            draw(&mut buf, lw, lh, 1.0, &v, None);
+            assert!(buf.chunks_exact(4).any(|p| p[3] == 255), "step {page}");
+            assert!(!v.moving() || pages()[page] != Page::Menu, "a still menu step asks for no frames");
+        }
     }
 }

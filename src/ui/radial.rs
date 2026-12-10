@@ -500,6 +500,12 @@ impl Ring {
         g
     }
 
+    /// The middle of the band of commands, in units from the centre.
+    pub fn act_mid(&self) -> f32 {
+        let g = self.g();
+        (g.a0 + g.a1) / 2.0
+    }
+
     /// Where command `i` sits (degrees; -90 is the top).
     pub fn act_angle(&self, i: usize) -> f32 {
         -90.0 + i as f32 * 360.0 / self.acts.len().max(1) as f32
@@ -908,6 +914,15 @@ impl Overlay {
             }
         }
         self.palette = false;
+    }
+
+    /// For the welcome's pictures: `b` as the favourite of the open ring, lit as "Favourite
+    /// under the pointer" lights the most used command (nothing has been used yet there).
+    pub(super) fn ring_fav_made_up(&mut self, b: Btn) {
+        if let Some(r) = self.ring.as_mut() {
+            r.fav = r.acts.iter().position(|a| *a == b).map(Slot::Act);
+        }
+        self.ring_pick(Instant::now());
     }
 
     /// Whether the ring is open and taking the mouse (not fading out).

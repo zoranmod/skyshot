@@ -366,6 +366,13 @@ pub fn fresh() -> bool {
 }
 
 fn load() -> Config {
+    // (the unit tests run side by side, each on a thread with its own settings, but they write
+    // one file: a test that began while another had, say, a round menu chosen would start with
+    // it. Each starts from the usual settings.)
+    #[cfg(test)]
+    if true {
+        return Config::default();
+    }
     if !path().exists() {
         FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
     }
