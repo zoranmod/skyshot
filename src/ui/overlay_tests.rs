@@ -4025,3 +4025,141 @@ fn in_one_ring_the_commands_step_out_at_once_when_a_click_opens_the_options() {
     o.key_down(Key::Esc, false, false);
     assert_eq!(o.ring_extent().unwrap().w(), before.w());
 }
+
+#[test]
+fn in_one_ring_the_options_unfold_into_the_room_the_commands_make_and_fold_away_before_they_step_back() {
+    let mut o = ring_ov(radial::Kind::One);
+    o.animate = true;
+    std::thread::sleep(std::time::Duration::from_millis(480));
+    o.tick();
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("the pen's options");
+    // right after the click: the commands have hardly moved, and no options are drawn yet
+    let (a0, open, _) = o.ring.as_ref().unwrap().radii_now();
+    assert!(a0 < 110.0 && open.is_none(), "at the start: {a0} {open:?}");
+    // the pointer where a colour will lie does not mean the colour yet (a command still
+    // stands there)
+    let c = opts.segs.iter().find(|(b, _, _)| *b == Btn::Color(2)).copied().unwrap();
+    let on_colour = polar(&o, (c.1 + c.2) / 2.0, 117.0);
+    o.mouse_move(on_colour.0, on_colour.1);
+    assert!(!matches!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(_))));
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+    // all the way: the options never reach the commands, and both arrive within 0.4 s
+    let t0 = std::time::Instant::now();
+    let mut done = None;
+    while t0.elapsed().as_secs_f32() < 0.6 {
+        o.tick();
+        let (a0, open, _) = o.ring.as_ref().unwrap().radii_now();
+        if let Some(r1) = open {
+            assert!(r1 <= a0 - 4.9, "the options ({r1}) lie over the commands ({a0})");
+            if done.is_none() && r1 >= 136.9 && a0 >= 141.9 {
+                done = Some(t0.elapsed().as_secs_f32());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert!(done.map(|t| t < 0.42).unwrap_or(false), "open after {done:?}");
+    // (the pointer has not moved: now it means the colour under it)
+    assert!(matches!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(_))));
+    // Esc: the options fold away first, the commands still out; then the commands step back
+    o.key_down(Key::Esc, false, false);
+    let (a0, open, folding) = o.ring.as_ref().unwrap().radii_now();
+    assert!(o.ring.as_ref().unwrap().opts.is_none() && open.is_none());
+    assert!(a0 >= 141.9 && folding.is_some(), "at the start of closing: {a0} {folding:?}");
+    let t0 = std::time::Instant::now();
+    let mut done = None;
+    while t0.elapsed().as_secs_f32() < 0.6 {
+        o.tick();
+        let (a0, _, folding) = o.ring.as_ref().unwrap().radii_now();
+        if let Some(r1) = folding {
+            assert!(r1 <= a0 - 4.9, "the folding options ({r1}) lie over the commands ({a0})");
+            assert!(t0.elapsed().as_secs_f32() < 0.2, "they fold away quickly");
+        }
+        if done.is_none() && folding.is_none() && a0 <= 96.1 {
+            done = Some(t0.elapsed().as_secs_f32());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert!(done.map(|t| t < 0.42).unwrap_or(false), "shut after {done:?}");
+    // (the loop ran 0.6 s with the pointer at rest: Esc's options did not open again)
+    assert!(o.ring.as_ref().unwrap().opts.is_none(), "they stay shut");
+}
+
+#[test]
+fn in_one_ring_nothing_waits_when_nothing_is_animated() {
+    let mut o = ring_ov(radial::Kind::One);
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    assert_eq!(o.ring.as_ref().unwrap().radii_now(), (142.0, Some(137.0), None));
+    o.key_down(Key::Esc, false, false);
+    assert_eq!(o.ring.as_ref().unwrap().radii_now(), (96.0, None, None));
+    // the pointer still rests on the pen: its options do not open again by themselves
+    o.tick();
+    assert!(o.ring.as_ref().unwrap().opts.is_none());
+    // a click on it opens them again
+    click(&mut o, p.0, p.1);
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+}
+
+#[test]
+fn a_row_looked_at_ahead_is_gone_at_once_on_a_button_without_a_row_and_away_from_the_toolbar() {
+    let rest = |o: &mut Overlay, t: Tool| {
+        let p = spot(o, Btn::Tool(t));
+        o.mouse_move(p.0, p.1);
+        std::thread::sleep(std::time::Duration::from_millis(280));
+        o.tick();
+        assert_eq!(o.row_peek, Some(t));
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        o.tick();
+        assert!(o.row_layout().map(|r| r.open >= 1.0).unwrap_or(false), "the row is open");
+        p
+    };
+    // no tool in use: on Copy the row is gone with the same move
+    let mut o = ov();
+    o.animate = true;
+    rest(&mut o, Tool::Pen);
+    let c = spot(&o, Btn::Copy);
+    o.mouse_move(c.0, c.1);
+    assert_eq!(o.row_peek, None);
+    assert!(o.row_layout().is_none(), "no row glides shut beside Copy");
+    // and away from the toolbar and the row
+    rest(&mut o, Tool::Pen);
+    o.mouse_move(SEL.l + 50, SEL.t + 50);
+    assert_eq!(o.row_peek, None);
+    assert!(o.row_layout().is_none());
+    // on the way to the row it stays: half way from the tool to the far end of its row
+    let p = rest(&mut o, Tool::Pen);
+    let q = spot(&o, Btn::Slider);
+    o.mouse_move((p.0 + q.0) / 2, (p.1 + q.1) / 2);
+    assert_eq!(o.row_peek, Some(Tool::Pen));
+    o.mouse_move(q.0, q.1);
+    assert_eq!(o.row_peek, Some(Tool::Pen));
+    assert!(o.row_layout().map(|r| r.open >= 1.0).unwrap_or(false));
+    // past the row's far end is not on the way
+    let row = o.row_layout().unwrap().rect;
+    let far = if (row.r - p.0).abs() > (row.l - p.0).abs() { row.r + 40 } else { row.l - 40 };
+    let side = (far, (row.t + row.b) / 2);
+    assert!(o.layout().map(|b| !b.rect.has(side.0, side.1)).unwrap_or(true));
+    o.mouse_move(side.0, side.1);
+    assert_eq!(o.row_peek, None);
+    assert!(o.row_layout().is_none());
+    // a tool in use: its own row comes back, opening anew, not the other's row changing length
+    let s = spot(&o, Btn::Tool(Tool::Shape));
+    click(&mut o, s.0, s.1);
+    assert_eq!(o.tool, Tool::Shape);
+    rest(&mut o, Tool::Pen);
+    let c = spot(&o, Btn::Copy);
+    o.mouse_move(c.0, c.1);
+    assert_eq!(o.row_peek, None);
+    assert!(o.row_layout().map(|r| r.open < 0.5).unwrap_or(true), "the pen's row did not stay");
+    assert!(!o.row_len.busy(), "no row changes its length");
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    o.tick();
+    let row = o.row_layout().expect("the row of the tool in use");
+    assert!(row.open >= 1.0 && row.items.iter().any(|(b, _)| *b == Btn::Var(3)));
+}

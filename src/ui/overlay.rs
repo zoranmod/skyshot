@@ -874,6 +874,30 @@ pub enum Key {
 }
 
 
+/// Whether (x, y) lies on the way from `a` to `b`: inside the smallest shape without dents
+/// that holds both (every box part of the way from the one to the other, laid together).
+fn between(a: R, b: R, x: i32, y: i32) -> bool {
+    // (each side of the box `t` of the way along is a straight line in `t`, so each asks for
+    // a stretch of `t`; the point is inside when one `t` pleases all four)
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    // v0 + (v1 - v0) * t <= p
+    let mut at_most = |v0: i32, v1: i32, p: i32| {
+        let (c, k) = ((p - v0) as f32, (v1 - v0) as f32);
+        if k > 0.0 {
+            hi = hi.min(c / k);
+        } else if k < 0.0 {
+            lo = lo.max(c / k);
+        } else if c < 0.0 {
+            hi = -1.0;
+        }
+    };
+    at_most(a.l, b.l, x);
+    at_most(-a.r, -b.r, -x);
+    at_most(a.t, b.t, y);
+    at_most(-a.b, -b.b, -y);
+    lo <= hi
+}
+
 impl Overlay {
     /// A new overlay over `shot`. `monitors` are the screens in the shot's own coordinates,
     /// `wins` the windows on them, front to back.
@@ -1971,7 +1995,10 @@ impl Overlay {
     fn sync(&mut self) {
         let anim = self.animate && !crate::ui::anim::reduced();
         // A tool the pointer rests on opens its row after a moment (as on the ring), and the row
-        // stays while the pointer is on it; anywhere else it goes back to the tool in use.
+        // stays while the pointer is on it or on its way to it. Anywhere else, and on a button
+        // that has no row, it is gone at once: it was only a look ahead, and a row that lingers
+        // beside Copy or Save looks as if it belonged to them. The row of the tool in use then
+        // comes back as any row opens.
         if !self.ring_mode() && matches!(self.drag, Drag::None) && self.menu.is_none() && !self.palette {
             let (x, y) = self.mouse;
             let over_tool = self.layout().and_then(|bar| {
@@ -1981,16 +2008,15 @@ impl Overlay {
                 })
             });
             // (the row, and the way to it from the tool whose row it is: a slanted move from the
-            // tool down to the row keeps it)
-            let peek_btn = self.row_peek.and_then(|t| self.layout().and_then(|bar| bar.items.iter().find(|(b, _)| *b == Btn::Tool(t)).map(|(_, r)| *r)));
-            let over_row = self.row_layout().map(|r| {
-                let m = self.px(8.0);
-                let mut u = r.rect;
-                if let Some(t) = peek_btn {
-                    u = R { l: u.l.min(t.l), t: u.t.min(t.t), r: u.r.max(t.r), b: u.b.max(t.b) };
-                }
-                R { l: u.l - m, t: u.t - m, r: u.r + m, b: u.b + m }.has(x, y)
-            });
+            // tool to the row keeps it, and so does the toolbar's own edge between its buttons;
+            // a button without a row does not, wherever it lies)
+            let bar = self.layout();
+            let peek_btn = self.row_peek.and_then(|t| bar.as_ref().and_then(|bar| bar.items.iter().find(|(b, _)| *b == Btn::Tool(t)).map(|(_, r)| *r)));
+            let on_button = bar.as_ref().map(|bar| bar.items.iter().any(|(_, r)| r.has(x, y))).unwrap_or(false);
+            let on_bar = bar.as_ref().map(|bar| bar.rect.has(x, y)).unwrap_or(false);
+            let m = self.px(8.0);
+            let wide = |r: R| R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m };
+            let over_row = self.row_layout().map(|r| !on_button && (on_bar || wide(r.rect).has(x, y) || peek_btn.map(|t| between(wide(t), wide(r.rect), x, y)).unwrap_or(false)));
             if self.peek_blocked.is_some() && over_tool != self.peek_blocked {
                 self.peek_blocked = None;
             }
@@ -2017,8 +2043,10 @@ impl Overlay {
                 },
                 None => {
                     self.bar_dwell = None;
-                    if !over_row.unwrap_or(false) {
-                        self.row_peek = None;
+                    if !over_row.unwrap_or(false) && self.row_peek.take().is_some() {
+                        // (no gliding shut, and no gliding over into the row of the tool in
+                        // use: that one opens anew below)
+                        self.row_open = Glide::at(0.0);
                     }
                 }
             }

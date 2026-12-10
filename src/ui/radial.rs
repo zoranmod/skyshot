@@ -180,6 +180,15 @@ const DISSOLVE: f32 = 0.13;
 /// The ring of options: how far outside the last band it begins, and how thick it is (units).
 const OPT_GAP: f32 = 6.0;
 const OPT_W: f32 = 40.0;
+/// One ring, where a tool's options lie in the room the commands make by stepping out. Opening:
+/// the commands go first (`PUSH`), the options begin `OPT_WAIT` later and unfold over `SUB`,
+/// never further out than the room there is (0.38 s in all). Closing runs the other way: the
+/// options fold back into their tool over `FOLD`, and `BACK_WAIT` after they began the commands
+/// step back (0.35 s in all). Seconds.
+const PUSH: f32 = 0.28;
+const OPT_WAIT: f32 = 0.08;
+const FOLD: f32 = 0.14;
+const BACK_WAIT: f32 = 0.07;
 
 /// Something the pointer can light: a command, a drawing tool, a part of the ring of options.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -215,6 +224,9 @@ pub struct Ring {
     pub acts: Vec<Btn>,
     pub hover: Option<Slot>,
     pub opts: Option<Opts>,
+    /// Options just shut, still folding away: since when, and how far open they were (only
+    /// drawn; the pointer no longer means them).
+    gone: Option<(Opts, Instant, f32)>,
     /// Since when it opens (None: it is there at once) and since when it closes.
     since: Option<Instant>,
     closing: Option<Instant>,
@@ -241,6 +253,9 @@ pub struct Ring {
     pub sliding: bool,
     /// A tool the pointer rests on, and since when (its options open after `DWELL`).
     dwell: Option<(usize, Instant)>,
+    /// A tool whose options Esc just shut: resting on it does not open them again until the
+    /// pointer has left it (a click still does).
+    rested: Option<usize>,
     pub look: Look,
     /// The most used command, lit when the ring opens ("Favourite under pointer").
     pub fav: Option<Slot>,
@@ -435,6 +450,70 @@ impl Ring {
         (c0, c0 + OPT_W)
     }
 
+    /// How far a tool's options have unfolded, 0 to 1 (None: none are open).
+    fn opt_q(&self) -> Option<f32> {
+        self.opts.as_ref().map(|o| o.since.map(|s| (s.elapsed().as_secs_f32() / SUB).clamp(0.0, 1.0)).unwrap_or(1.0))
+    }
+
+    /// The options that fold away, and how far open they still are.
+    fn gone_q(&self) -> Option<(&Opts, f32)> {
+        self.gone.as_ref().map(|(o, at, q)| (o, q * (1.0 - at.elapsed().as_secs_f32() / FOLD).clamp(0.0, 1.0)))
+    }
+
+    /// The arc of options `o` as it is drawn when `q` of it has unfolded: from and to (degrees)
+    /// and its outer radius (units). With one ring it never reaches further than the commands
+    /// have stepped out, so the two never lie over each other; None while there is no room yet.
+    /// (What is drawn and what the pointer means both come from here.)
+    fn opt_arc(&self, o: &Opts, q: f32) -> Option<(f32, f32, f32)> {
+        let (c0, c1) = self.opt_radii();
+        let k = pop(q).min(1.04);
+        let a0 = o.from - 7.0 + (o.mid - o.span / 2.0 - (o.from - 7.0)) * k;
+        let a1 = o.from + 7.0 + (o.mid + o.span / 2.0 - (o.from + 7.0)) * k;
+        let mut r1 = c1 - 12.0 * (1.0 - ease_out(q / 0.67));
+        if self.kind == Kind::One {
+            // (the same gap to the commands as the tools keep when nothing is open)
+            let g = geo(Kind::One);
+            r1 = r1.min(self.g().a0 - (g.a0 - g.b1));
+            if r1 < c0 + 6.0 {
+                return None;
+            }
+        }
+        Some((a0, a1, r1))
+    }
+
+    /// How much of part `j` of the options shows when `q` of them has unfolded and their arc
+    /// reaches out to `r1`, 0 to 1: the parts come one after the other, and with one ring only
+    /// once the arc is wide enough to hold them.
+    fn opt_part(&self, j: usize, q: f32, r1: f32) -> f32 {
+        let l = ((q * SUB - 0.05 - j as f32 * 0.012) / 0.16).clamp(0.0, 1.0);
+        if self.kind == Kind::One {
+            let (c0, c1) = self.opt_radii();
+            l * ((r1 - (c0 + c1) / 2.0 - 4.0) / 8.0).clamp(0.0, 1.0)
+        } else {
+            l
+        }
+    }
+
+    /// For the tests: the inner edge of the commands, the outer edge of the open options and
+    /// that of options folding away, as drawn now (units; None: not drawn).
+    #[cfg(test)]
+    pub fn radii_now(&self) -> (f32, Option<f32>, Option<f32>) {
+        let open = self.opts.as_ref().zip(self.opt_q()).and_then(|(o, q)| self.opt_arc(o, q)).map(|a| a.2);
+        let folding = self.gone_q().and_then(|(o, q)| self.opt_arc(o, q)).map(|a| a.2);
+        (self.g().a0, open, folding)
+    }
+
+    /// Shuts the options: when animated they fold away (`gone`) instead of vanishing.
+    fn shut_opts(&mut self, anim: bool) -> Option<Opts> {
+        let q = self.opt_q();
+        let o = self.opts.take()?;
+        self.gone = match (anim, q) {
+            (true, Some(q)) if q > 0.0 => Some((o.clone(), Instant::now(), q)),
+            _ => None,
+        };
+        Some(o)
+    }
+
     /// How far out anything of it reaches now (units).
     fn reach(&self) -> f32 {
         let g = self.g();
@@ -460,6 +539,7 @@ impl Ring {
             || [&self.sub, &self.wedge, &self.wedge_on, &self.twedge, &self.twedge_on, &self.focus].iter().any(|g| g.busy())
             || self.opts.as_ref().and_then(|o| o.since).map(|s| s.elapsed().as_secs_f32() < SUB + 0.05).unwrap_or(false)
             || self.dwell.is_some()
+            || self.gone.is_some()
             || [&self.rim, &self.rim_on, &self.push].iter().any(|g| g.busy())
             || self.said.borrow().1.map(|s| s.elapsed().as_secs_f32() < 0.2).unwrap_or(false)
     }
@@ -532,8 +612,17 @@ impl Ring {
     /// wherever the options open or shut, not only when the pointer moves: a click or a rest on
     /// a tool opens them with the hand still.)
     fn step_out(&mut self, anim: bool) {
+        // (options that have folded away are forgotten)
+        if self.gone.as_ref().map(|(_, at, _)| !anim || at.elapsed().as_secs_f32() >= FOLD).unwrap_or(false) {
+            self.gone = None;
+        }
         let out = self.kind == Kind::One && self.opts.is_some();
-        self.push.go(if out { 1.0 } else { 0.0 }, 0.28, anim);
+        // (stepping back waits a moment for the options to fold out of the way; `ring_tick`
+        // asks again every frame)
+        if !out && self.gone.as_ref().map(|(_, at, _)| at.elapsed().as_secs_f32() < BACK_WAIT).unwrap_or(false) {
+            return;
+        }
+        self.push.go(if out { 1.0 } else { 0.0 }, PUSH, anim);
     }
 
     pub fn closing_is_none(&self) -> bool {
@@ -625,6 +714,8 @@ impl Overlay {
             fav: None,
             rim: Glide::at(-90.0),
             push: Glide::at(0.0),
+            gone: None,
+            rested: None,
             rim_on: Glide::at(0.0),
             said: std::cell::RefCell::new((String::new(), None)),
             words: std::cell::RefCell::new(Vec::new()),
@@ -778,8 +869,15 @@ impl Overlay {
             }
             a += w;
         }
-        let opts = Opts { tool, style, parent, segs, mid, from, span, since: anim.then(Instant::now) };
+        // (one ring: the commands step out first, the options follow into the room; less of a
+        // wait when the commands are part of the way out already)
+        let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
+        let opts = Opts { tool, style, parent, segs, mid, from, span, since: anim.then(|| Instant::now() + std::time::Duration::from_secs_f32(wait)) };
         if let Some(r) = self.ring.as_mut() {
+            // (options of another tool still open fold away meanwhile)
+            if r.opts.as_ref().map(|o| o.parent != parent).unwrap_or(false) {
+                r.shut_opts(anim);
+            }
             r.opts = Some(opts);
             r.dwell = None;
             r.step_out(anim);
@@ -817,12 +915,22 @@ impl Overlay {
             let mut decided = false;
             // The ring of options first: outside it, within its span.
             if let Some(o) = &r.opts {
-                let (c0, _) = r.opt_radii();
+                let (c0, c1) = r.opt_radii();
                 let within = turn(o.mid, ang).abs() <= o.span / 2.0 + 3.0;
-                // (one ring: the options lie between the tools and the commands, so only up to
-                // their outer edge)
-                let below = r.kind == Kind::Two || d < r.opt_radii().1 + 3.0;
-                if d > c0 - 3.0 && within && below {
+                // (one ring: the options lie between the tools and the commands and unfold as
+                // the commands make room, so only what of their arc is drawn now counts, and
+                // only a part that shows already)
+                let q = r.opt_q().unwrap_or(1.0);
+                let arc = r.opt_arc(o, q);
+                let (on_arc, below) = match (r.kind, arc) {
+                    (Kind::Two, _) => (within, true),
+                    (Kind::One, Some((a0, a1, r1))) => (turn((a0 + a1) / 2.0, ang).abs() <= (a1 - a0) / 2.0 + 3.0, d < r1 + 3.0),
+                    (Kind::One, None) => (false, false),
+                };
+                // (still unfolding, and the pointer is where they will lie, short of the
+                // commands as they stand now: it waits for them)
+                let coming = r.kind == Kind::One && q < 1.0 && within && d > c0 - 3.0 && d < (c1 + 3.0).min(g.a0 - 2.0);
+                if d > c0 - 3.0 && on_arc && below {
                     let k = o.segs.iter().position(|(_, a0, a1)| turn(*a0, ang) >= 0.0 && turn(*a1, ang) < 0.0).unwrap_or_else(|| {
                         let mut best = 0;
                         for (i, (_, a0, a1)) in o.segs.iter().enumerate() {
@@ -832,7 +940,11 @@ impl Overlay {
                         }
                         best
                     });
-                    hover = Some(Slot::Opt(k));
+                    if r.kind == Kind::Two || r.opt_part(k, q, arc.map(|a| a.2).unwrap_or(c1)) >= 0.05 {
+                        hover = Some(Slot::Opt(k));
+                    }
+                    decided = true;
+                } else if coming {
                     decided = true;
                 } else if within && matches!(before, Some(Slot::Opt(_)) | Some(Slot::Tool(_))) && d > (g.b0 + g.b1) / 2.0 + 2.0 && d < c0 - 3.0 {
                     // (on the way out from the tool to its options, under them: across the
@@ -912,8 +1024,11 @@ impl Overlay {
             r.hover = hover;
         }
         // A tool the pointer rests on opens its options after a moment.
+        if r.rested.is_some() && r.hover != r.rested.map(Slot::Tool) {
+            r.rested = None;
+        }
         match r.hover {
-            Some(Slot::Tool(k)) if want_tool(Tool::ALL[k]) && r.opts.as_ref().map(|o| o.parent != Some(k)).unwrap_or(true) => {
+            Some(Slot::Tool(k)) if r.rested != Some(k) && want_tool(Tool::ALL[k]) && r.opts.as_ref().map(|o| o.parent != Some(k)).unwrap_or(true) => {
                 if !matches!(r.dwell, Some((dk, _)) if dk == k) {
                     r.dwell = Some((k, now));
                 }
@@ -935,7 +1050,7 @@ impl Overlay {
             (Some(Slot::Act(_)), Some(_)) => r.kind == Kind::One,
         };
         if !keep_opts {
-            r.opts = None;
+            r.shut_opts(anim);
             self.palette = false;
         }
         // What glides after it: the arc of tools, the highlights, the far side.
@@ -1205,11 +1320,14 @@ impl Overlay {
                 // One ring at a time: the options, then the arc of tools, then the ring.
                 if self.palette {
                     self.palette = false;
-                } else if let Some(o) = r.opts.take() {
+                } else if let Some(o) = r.shut_opts(self.animate && !crate::ui::anim::reduced()) {
                     // (back to the tool the options belonged to, so the keys go on from it)
                     if matches!(r.hover, Some(Slot::Opt(_))) || r.hover.is_none() {
                         r.hover = o.parent.map(Slot::Tool);
                     }
+                    // (the pointer may still lie on that tool: they are not to open again by
+                    // themselves a moment later)
+                    r.rested = o.parent;
                 } else if r.kind == Kind::Two && matches!(r.hover, Some(Slot::Tool(_))) {
                     r.hover = mk.map(Slot::Act);
                 } else {
@@ -1230,7 +1348,7 @@ impl Overlay {
                     None => Slot::Act(if d > 0 { 0 } else { n - 1 }),
                 });
                 if !matches!(r.hover, Some(Slot::Opt(_))) {
-                    r.opts = None;
+                    r.shut_opts(self.animate && !crate::ui::anim::reduced());
                     self.palette = false;
                 }
             }
@@ -1259,9 +1377,10 @@ impl Overlay {
                     }
                     (false, Some(Slot::Opt(_))) => {
                         let p = r.opts.as_ref().and_then(|o| o.parent);
-                        r.opts = None;
+                        r.shut_opts(self.animate && !crate::ui::anim::reduced());
                         self.palette = false;
                         r.hover = p.map(Slot::Tool);
+                        r.rested = p;
                     }
                     (false, Some(Slot::Tool(t))) => r.hover = Some(Slot::Act(if r.kind == Kind::Two { mk.unwrap_or(0) } else { acts_at(r, r.tool_angle(t)) })),
                     _ => {}
@@ -1300,6 +1419,12 @@ impl Overlay {
     /// One frame of the ring: its closing ends, a tool's options open after the pointer rested.
     pub fn ring_tick(&mut self) {
         let anim = self.animate && !crate::ui::anim::reduced();
+        // (one ring: while the commands and the options move, what lies under a resting
+        // pointer changes, so it is asked again every frame)
+        let moving = self.ring.as_ref().map(|r| r.kind == Kind::One && r.closing.is_none() && !r.sliding && (r.push.busy() || r.gone.is_some() || r.opt_q().map(|q| q < 1.0).unwrap_or(false))).unwrap_or(false);
+        if moving {
+            self.ring_pick(Instant::now());
+        }
         if let Some(r) = self.ring.as_mut() {
             r.step_out(anim);
         }
@@ -1583,17 +1708,20 @@ impl Overlay {
         } else {
             None
         };
-        let opt_q = r.opts.as_ref().map(|o| o.since.map(|s| (s.elapsed().as_secs_f32() / SUB).clamp(0.0, 1.0)).unwrap_or(1.0));
-        let opt_arc = match (&r.opts, opt_q) {
-            (Some(o), Some(q)) => {
-                let (_, c1) = r.opt_radii();
-                let k = pop(q).min(1.04);
-                let a0 = o.from - 7.0 + (o.mid - o.span / 2.0 - (o.from - 7.0)) * k;
-                let a1 = o.from + 7.0 + (o.mid + o.span / 2.0 - (o.from + 7.0)) * k;
-                Some((a0, a1, c1 - 12.0 * (1.0 - ease_out(q / 0.67))))
+        // The options: those folding away first, then those open (each with how far it has
+        // unfolded, its arc as drawn now, and whether the pointer can mean it).
+        let opt_q = r.opt_q();
+        let mut opt_sets: Vec<(&Opts, f32, (f32, f32, f32), bool)> = Vec::new();
+        if let Some((o, q)) = r.gone_q() {
+            if let Some(arc) = r.opt_arc(o, q) {
+                opt_sets.push((o, q, arc, false));
             }
-            _ => None,
-        };
+        }
+        if let (Some(o), Some(q)) = (&r.opts, opt_q) {
+            if let Some(arc) = r.opt_arc(o, q) {
+                opt_sets.push((o, q, arc, true));
+            }
+        }
         let arc_glass = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32, o: f32| {
             for k in (1..=6).rev() {
                 let e = k as f32 * 2.0;
@@ -1612,9 +1740,9 @@ impl Overlay {
                 arc_glass(pm, g.b0, r1, a0, a1, (sub / 0.3).clamp(0.0, 1.0));
             }
         }
-        if let Some((a0, a1, r1)) = opt_arc {
+        for (_, _, (a0, a1, r1), _) in &opt_sets {
             let (c0, _) = r.opt_radii();
-            arc_glass(pm, c0, r1, a0, a1, 1.0);
+            arc_glass(pm, c0, *r1, *a0, *a1, 1.0);
         }
         // The lit command: on glass a tile with a glow that glides from one to the next; with
         // the halo look every command has its own outline, and the lit one fills and glows.
@@ -1680,9 +1808,9 @@ impl Overlay {
             let tw_on = r.twedge_on.val() * vis * if r.kind == Kind::Two { (sub / 0.4).clamp(0.0, 1.0) } else { 1.0 };
             tile_lit(pm, g.b0, g.b1, r.twedge.val() - g.tstep / 2.0, r.twedge.val() + g.tstep / 2.0, tw_on, false, true);
         }
-        if let (Some(o), Some(Slot::Opt(j)), Some(q)) = (&r.opts, r.hover, opt_q) {
+        if let (Some((o, q, _, true)), Some(Slot::Opt(j))) = (opt_sets.last(), r.hover) {
             if let Some((b, a0, a1)) = o.segs.get(j) {
-                if *b != Btn::Slider && q > 0.6 {
+                if *b != Btn::Slider && *q > 0.6 {
                     let (c0, c1) = r.opt_radii();
                     tile_lit(pm, c0, c1, *a0, *a1, 1.0, false, !look.halo);
                 }
@@ -1764,15 +1892,15 @@ impl Overlay {
             }
         }
         // The options: the variants, the colours as dots, the size as an arc with a knob.
-        if let (Some(o), Some(q)) = (&r.opts, opt_q) {
+        for (o, q, (_, _, r1), live) in &opt_sets {
             let (c0, c1) = r.opt_radii();
             let rm = (c0 + c1) / 2.0;
             for (j, (b, a0, a1)) in o.segs.iter().enumerate() {
-                let l = ((q * SUB - 0.05 - j as f32 * 0.012) / 0.16).clamp(0.0, 1.0);
+                let l = r.opt_part(j, *q, *r1);
                 if l < 0.05 {
                     continue;
                 }
-                let lit = r.hover == Some(Slot::Opt(j));
+                let lit = *live && r.hover == Some(Slot::Opt(j));
                 let (x, y) = place((a0 + a1) / 2.0, rm, l, false);
                 let s = 0.4 + 0.6 * pop(l);
                 match b {
