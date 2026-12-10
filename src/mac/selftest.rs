@@ -454,7 +454,18 @@ fn devices(path: &str, s: f32) {
 fn settings(path: &str, s: f32) {
     use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0, height: 0.0 };
+    // (`SKYSHOT_SETTINGS_HOVER`: the pointer on `tab N`, `close`, `guides`, `devices` or `link N`)
+    let hv = std::env::var("SKYSHOT_SETTINGS_HOVER").unwrap_or_default();
+    let hn = hv.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0usize);
+    let hover = match hv.split_whitespace().next() {
+        Some("tab") => Some(crate::ui::settings::Item::Tab(hn)),
+        Some("close") => Some(crate::ui::settings::Item::Close),
+        Some("guides") => Some(crate::ui::settings::Item::Guides),
+        Some("devices") => Some(crate::ui::settings::Item::OpenDevices),
+        Some("link") => Some(crate::ui::settings::Item::Link(hn)),
+        _ => None,
+    };
+    let view = View { tab: tab.min(TABS.len() - 1), hover, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0, height: 0.0 };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
@@ -488,6 +499,15 @@ fn welcome(path: &str, s: f32) {
         }
     }
     view.warn = std::env::var_os("SKYSHOT_WELCOME_WARN").is_some();
+    // (`SKYSHOT_WELCOME_HOVER`: the pointer on `next`, `back`, `close` or `try`)
+    view.hover = match std::env::var("SKYSHOT_WELCOME_HOVER").as_deref() {
+        Ok("next") => Some(crate::ui::welcome::Item::Next),
+        Ok("back") => Some(crate::ui::welcome::Item::Back),
+        Ok("close") => Some(crate::ui::welcome::Item::Close),
+        Ok("try") => Some(crate::ui::welcome::Item::Try),
+        _ => view.hover,
+    };
+    view.hover_a = 1.0;
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
