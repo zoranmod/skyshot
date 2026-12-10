@@ -90,7 +90,7 @@ pub enum Item {
     Far(u8),
     /// One of `MENU_SWITCHES`.
     MenuSw(u8),
-    /// "Capture with Skyshot" in the desktop's right-click menu (Windows, not the Store copy).
+    /// "Skyshot" (capture an area) in the desktop's right-click menu (Windows, not the Store copy).
     DesktopMenu,
 }
 

@@ -247,6 +247,8 @@ pub struct Ring {
     /// The light on the outer edge that follows the pointer: its angle and how much it shows.
     rim: Glide,
     rim_on: Glide,
+    /// How far the commands have stepped out for a tool's options (one ring), 0 to 1.
+    push: Glide,
     /// What the middle says, and since when (a new word slides in).
     said: std::cell::RefCell<(String, Option<Instant>)>,
     /// The names on the ring, drawn once (by word and size).
@@ -384,8 +386,16 @@ fn fast_angle(y: f32, x: f32) -> f32 {
 }
 
 impl Ring {
+    /// The radii now: with one ring, while a tool's options are open, the band of commands
+    /// stands further out and the options lie between it and the tools.
     fn g(&self) -> Geo {
-        geo(self.kind)
+        let mut g = geo(self.kind);
+        if self.kind == Kind::One {
+            let k = self.push.val() * (OPT_W + OPT_GAP);
+            g.a0 += k;
+            g.a1 += k;
+        }
+        g
     }
 
     /// Where command `i` sits (degrees; -90 is the top).
@@ -418,21 +428,24 @@ impl Ring {
 
     /// The radii of the ring of options (units).
     fn opt_radii(&self) -> (f32, f32) {
-        let g = self.g();
-        let c0 = if self.kind == Kind::Two { g.b1 } else { g.a1 } + OPT_GAP;
+        // (two rings: outside the arc of tools; one ring: right outside the band of tools, where
+        // the commands have made room)
+        let g = geo(self.kind);
+        let c0 = g.b1 + OPT_GAP;
         (c0, c0 + OPT_W)
     }
 
     /// How far out anything of it reaches now (units).
     fn reach(&self) -> f32 {
         let g = self.g();
+        let mut reach = g.a1;
         if self.opts.is_some() {
-            self.opt_radii().1
-        } else if self.kind == Kind::Two && self.sub.val() > 0.0 {
-            g.b1
-        } else {
-            g.a1
+            reach = reach.max(self.opt_radii().1);
         }
+        if self.kind == Kind::Two && self.sub.val() > 0.0 {
+            reach = reach.max(g.b1);
+        }
+        reach
     }
 
     /// How far the opening has come, in seconds (all of it when it is not animated).
@@ -447,7 +460,7 @@ impl Ring {
             || [&self.sub, &self.wedge, &self.wedge_on, &self.twedge, &self.twedge_on, &self.focus].iter().any(|g| g.busy())
             || self.opts.as_ref().and_then(|o| o.since).map(|s| s.elapsed().as_secs_f32() < SUB + 0.05).unwrap_or(false)
             || self.dwell.is_some()
-            || [&self.rim, &self.rim_on].iter().any(|g| g.busy())
+            || [&self.rim, &self.rim_on, &self.push].iter().any(|g| g.busy())
             || self.said.borrow().1.map(|s| s.elapsed().as_secs_f32() < 0.2).unwrap_or(false)
     }
 
@@ -603,6 +616,7 @@ impl Overlay {
             look,
             fav: None,
             rim: Glide::at(-90.0),
+            push: Glide::at(0.0),
             rim_on: Glide::at(0.0),
             said: std::cell::RefCell::new((String::new(), None)),
             words: std::cell::RefCell::new(Vec::new()),
@@ -613,7 +627,8 @@ impl Overlay {
             let rank = ranked();
             ring.fav = rank.iter().find_map(|n| ring.acts.iter().position(|b| *b != MARKUP && use_name(*b) == Some(n.as_str()))).map(Slot::Act);
         }
-        let edge = (g.a1 + 12.0) * sc;
+        // (one ring: with room for its commands to step out for a tool's options)
+        let edge = (g.a1 + 12.0 + if kind == Kind::One { OPT_W + OPT_GAP } else { 0.0 }) * sc;
         let (mut el, mut et, mut er, mut eb) = (edge, edge, edge, edge);
         if kind == Kind::Two {
             let (from, span) = (ring.tool_angle(0) - g.tstep / 2.0, ring.tool_span());
@@ -795,7 +810,10 @@ impl Overlay {
             if let Some(o) = &r.opts {
                 let (c0, _) = r.opt_radii();
                 let within = turn(o.mid, ang).abs() <= o.span / 2.0 + 3.0;
-                if d > c0 - 3.0 && within {
+                // (one ring: the options lie between the tools and the commands, so only up to
+                // their outer edge)
+                let below = r.kind == Kind::Two || d < r.opt_radii().1 + 3.0;
+                if d > c0 - 3.0 && within && below {
                     let k = o.segs.iter().position(|(_, a0, a1)| turn(*a0, ang) >= 0.0 && turn(*a1, ang) < 0.0).unwrap_or_else(|| {
                         let mut best = 0;
                         for (i, (_, a0, a1)) in o.segs.iter().enumerate() {
@@ -903,13 +921,18 @@ impl Overlay {
             (_, None) => true,
             (Some(Slot::Opt(_)), _) | (None, _) => true,
             (Some(Slot::Tool(k)), Some(o)) => o.parent == Some(k),
-            (Some(Slot::Act(_)), Some(_)) => false,
+            // (one ring: the commands stand outside the options and stay usable; the options
+            // stay open while they are used)
+            (Some(Slot::Act(_)), Some(_)) => r.kind == Kind::One,
         };
         if !keep_opts {
             r.opts = None;
             self.palette = false;
         }
         // What glides after it: the arc of tools, the highlights, the far side.
+        // (one ring: the commands step out while a tool's options are open, and back after)
+        let out = r.kind == Kind::One && r.opts.is_some();
+        r.push.go(if out { 1.0 } else { 0.0 }, 0.28, anim);
         let tools_up = r.tools_up();
         r.sub.go(if tools_up { 1.0 } else { 0.0 }, if tools_up { SUB } else { SUB / 1.7 }, anim);
         let pointed = r.armed && !r.kb && r.dist > DEAD_OUT;

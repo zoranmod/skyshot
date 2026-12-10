@@ -802,6 +802,14 @@ pub struct Overlay {
     palette_was: bool,
     /// The commands used in this capture: counted into the settings once, when it closes.
     uses: Vec<Btn>,
+    /// A tool on the toolbar the pointer rests on, and since when; and the tool whose row shows
+    /// after it rested there (its variants, colours and size, before it is in use), as the ring
+    /// opens a tool's options.
+    bar_dwell: Option<(Tool, std::time::Instant)>,
+    pub row_peek: Option<Tool>,
+    /// A tool just clicked (on, or off again): its row does not open by resting on it until the
+    /// pointer has left it.
+    peek_blocked: Option<Tool>,
 }
 
 impl Drop for Overlay {
@@ -965,6 +973,9 @@ impl Overlay {
             palette_since: None,
             palette_was: false,
             uses: Vec::new(),
+            bar_dwell: None,
+            row_peek: None,
+            peek_blocked: None,
         }
     }
 
@@ -1906,6 +1917,9 @@ impl Overlay {
     fn row_want(&self) -> Option<(Tool, u8)> {
         if self.words.is_some() || self.sel.is_none() {
             None
+        } else if let Some(t) = self.row_peek.filter(|_| !self.ring_mode()) {
+            // (a tool the pointer rested on shows its row before it is in use)
+            Some((t, t.style()))
         } else if self.tool != Tool::None {
             (self.tool.count() > 1 || self.tool.style() != 0).then_some((self.tool, self.tool.style()))
         } else if let Some(m) = self.selected.and_then(|i| self.marks.get(i)) {
@@ -1956,6 +1970,59 @@ impl Overlay {
     /// tile behind the tool in use, the highlight in the menu.
     fn sync(&mut self) {
         let anim = self.animate && !crate::ui::anim::reduced();
+        // A tool the pointer rests on opens its row after a moment (as on the ring), and the row
+        // stays while the pointer is on it; anywhere else it goes back to the tool in use.
+        if !self.ring_mode() && matches!(self.drag, Drag::None) && self.menu.is_none() && !self.palette {
+            let (x, y) = self.mouse;
+            let over_tool = self.layout().and_then(|bar| {
+                bar.items.iter().find_map(|(b, r)| match b {
+                    Btn::Tool(t) if r.has(x, y) && (t.count() > 1 || t.style() != 0) => Some(*t),
+                    _ => None,
+                })
+            });
+            // (the row, and the way to it from the tool whose row it is: a slanted move from the
+            // tool down to the row keeps it)
+            let peek_btn = self.row_peek.and_then(|t| self.layout().and_then(|bar| bar.items.iter().find(|(b, _)| *b == Btn::Tool(t)).map(|(_, r)| *r)));
+            let over_row = self.row_layout().map(|r| {
+                let m = self.px(8.0);
+                let mut u = r.rect;
+                if let Some(t) = peek_btn {
+                    u = R { l: u.l.min(t.l), t: u.t.min(t.t), r: u.r.max(t.r), b: u.b.max(t.b) };
+                }
+                R { l: u.l - m, t: u.t - m, r: u.r + m, b: u.b + m }.has(x, y)
+            });
+            if self.peek_blocked.is_some() && over_tool != self.peek_blocked {
+                self.peek_blocked = None;
+            }
+            let over_tool = over_tool.filter(|t| Some(*t) != self.peek_blocked);
+            match over_tool {
+                Some(t) if t == self.tool => {
+                    self.bar_dwell = None;
+                    self.row_peek = None;
+                }
+                Some(t) if self.row_peek == Some(t) => self.bar_dwell = None,
+                // (with nothing animated, at once)
+                Some(t) if !anim => {
+                    self.row_peek = Some(t);
+                    self.bar_dwell = None;
+                }
+                Some(t) => match self.bar_dwell {
+                    Some((dt, at)) if dt == t => {
+                        if at.elapsed().as_secs_f32() >= 0.25 {
+                            self.row_peek = Some(t);
+                            self.bar_dwell = None;
+                        }
+                    }
+                    _ => self.bar_dwell = Some((t, std::time::Instant::now())),
+                },
+                None => {
+                    self.bar_dwell = None;
+                    if !over_row.unwrap_or(false) {
+                        self.row_peek = None;
+                    }
+                }
+            }
+        }
         // The toolbar comes into being: it grows out from the point nearest the pointer; with
         // "Favourite under the pointer" it is moved along itself so the favourite is there.
         let shown = self.layout_target();
@@ -2932,6 +2999,9 @@ impl Overlay {
         match b {
             // A second click on the tool in use switches it off again.
             Btn::Tool(t) => {
+                self.row_peek = None;
+                self.bar_dwell = None;
+                self.peek_blocked = Some(t);
                 self.tool = if self.tool == t { Tool::None } else { t };
                 self.palette = false;
                 // (the size chosen for the pen must not change the blur drawn before it)
@@ -2940,6 +3010,7 @@ impl Overlay {
             // A variant: the tool draws it from now on (and at the next capture). What is
             // already drawn stays as it is, also the mark that is selected.
             Btn::Var(v) => {
+                self.row_peek = None;
                 let t = self.row_shown;
                 if t != Tool::None && v < t.count() {
                     self.vars[t.idx()] = v;
@@ -2952,8 +3023,20 @@ impl Overlay {
             }
             Btn::Scroll => return Action::Scroll,
             // The colour is for what is drawn next, and for the selected mark.
-            Btn::Color(i) => self.set_color(COLORS[i]),
+            Btn::Color(i) => {
+                self.set_color(COLORS[i]);
+                // (a colour from the row of a tool the pointer rested on puts that tool in use)
+                if let Some(t) = self.row_peek.take() {
+                    self.tool = t;
+                    self.selected = None;
+                }
+            }
             Btn::Slider => {
+                // (the size from the row of a tool the pointer rested on puts that tool in use)
+                if let Some(t) = self.row_peek.take() {
+                    self.tool = t;
+                    self.selected = None;
+                }
                 if self.selected.map(|i| i < self.marks.len()).unwrap_or(false) {
                     self.checkpoint();
                 }
@@ -3100,6 +3183,7 @@ impl Overlay {
             || self.row_hov_at.busy()
             || self.row_hov_on.busy()
             || within(self.palette_since, 0.2)
+            || self.bar_dwell.is_some()
     }
 
     /// One frame of whatever is moving.

@@ -3592,8 +3592,8 @@ fn in_one_ring_the_tools_are_the_inner_band_and_a_colour_starts_the_tool() {
     click(&mut o, p.0, p.1);
     let opts = o.ring.as_ref().unwrap().opts.clone().expect("the arrow's options opened");
     let green = opts.segs.iter().find(|(b, _, _)| *b == Btn::Color(2)).copied().unwrap();
-    // out across the commands to the green dot: passing over them changes nothing
-    let q = polar(&o, (green.1 + green.2) / 2.0, 166.0);
+    // out to the green dot, between the tools and the commands, which have stepped out
+    let q = polar(&o, (green.1 + green.2) / 2.0, 117.0);
     glide_to(&mut o, q);
     assert_eq!(o.ring.as_ref().unwrap().hover.map(|h| matches!(h, radial::Slot::Opt(_))), Some(true));
     click(&mut o, q.0, q.1);
@@ -3963,4 +3963,47 @@ fn the_ring_comes_back_after_drawing_with_a_tool_picked_from_it() {
     drag(&mut o, (300, 300), (500, 420));
     assert_eq!(o.marks.len(), 1);
     assert!(o.ring.as_ref().map(|r| r.closing_is_none()).unwrap_or(false), "the ring is back");
+}
+
+#[test]
+fn resting_on_a_tool_opens_its_row_and_a_variant_from_it_puts_it_in_use() {
+    let mut o = ov();
+    assert_eq!(o.tool, Tool::None);
+    let p = spot(&o, Btn::Tool(Tool::Shape));
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    assert_eq!(o.row_peek, Some(Tool::Shape), "the shapes' row is open");
+    assert!(o.row_layout().map(|r| r.items.iter().any(|(b, _)| *b == Btn::Var(3))).unwrap_or(false));
+    assert_eq!(o.tool, Tool::None, "nothing is in use yet");
+    // down into the row and the triangle
+    let q = spot(&o, Btn::Var(3));
+    o.mouse_move(p.0, q.1);
+    click(&mut o, q.0, q.1);
+    assert_eq!((o.tool, o.vars[Tool::Shape.idx()]), (Tool::Shape, 3));
+    assert_eq!(o.row_peek, None);
+    // the pointer leaving both goes back to the row of the tool in use
+    let r = spot(&o, Btn::Tool(Tool::Pen));
+    o.mouse_move(r.0, r.1);
+    o.mouse_move(r.0 + 1, r.1);
+    assert_eq!(o.row_peek, Some(Tool::Pen));
+    o.mouse_move(SEL.l + 50, SEL.t + 50);
+    assert_eq!(o.row_peek, None);
+}
+
+#[test]
+fn in_one_ring_the_commands_step_out_for_a_tools_options_and_still_work() {
+    let mut o = ring_ov(radial::Kind::One);
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+    // Copy now stands further out (its band was 96 to 140, now 142 to 186)
+    let i = o.ring.as_ref().unwrap().acts.iter().position(|b| *b == Btn::Copy).unwrap();
+    let ca = o.ring.as_ref().unwrap().act_angle(i);
+    let c = polar(&o, ca, 164.0);
+    o.mouse_move(c.0, c.1);
+    assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Act(i)));
+    assert!(o.ring.as_ref().unwrap().opts.is_some(), "the options stay open");
+    assert_eq!(click(&mut o, c.0, c.1), Action::Copy);
 }

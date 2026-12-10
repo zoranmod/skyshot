@@ -246,22 +246,29 @@ fn run_entry() -> bool {
 /// then a moment more for its fading: at most about a second and a half.
 fn wait_for_menu_gone() {
     unsafe {
-        let class = wide("#32768");
-        for _ in 0..50 {
-            let m = FindWindowW(class.as_ptr(), std::ptr::null());
-            if m.is_null() || IsWindowVisible(m) == 0 {
+        // (the menu itself, and the copy of the chosen item that Windows fades out on its own
+        // after a click: "SysFader")
+        let classes = [wide("#32768"), wide("SysFader")];
+        let shown = || classes.iter().any(|c| {
+            let m = FindWindowW(c.as_ptr(), std::ptr::null());
+            !m.is_null() && IsWindowVisible(m) != 0
+        });
+        // (a moment first: the fade starts as the menu goes)
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        for _ in 0..60 {
+            if !shown() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        std::thread::sleep(std::time::Duration::from_millis(220));
+        std::thread::sleep(std::time::Duration::from_millis(160));
     }
 }
 
-/// Where "Capture with Skyshot" is in the desktop's right-click menu.
+/// Where "Skyshot" (capture an area) is in the desktop's right-click menu.
 const DESKTOP_MENU_KEY: &str = "Software\\Classes\\DesktopBackground\\Shell\\SkyshotCapture";
 
-/// Puts "Capture with Skyshot", with Skyshot's icon, into the right-click menu of the desktop
+/// Puts "Skyshot" (capture an area), with Skyshot's icon, into the right-click menu of the desktop
 /// (on Windows 11 under "Show more options"), or takes it out. Its command is this program with
 /// `--capture`. (Not for the Store copy: its registry is its own, and Explorer would not see it.)
 pub fn desktop_menu(on: bool) {
@@ -276,7 +283,7 @@ pub fn desktop_menu(on: bool) {
             let n = name.map(wide);
             RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), n.as_ref().map(|n| n.as_ptr()).unwrap_or(std::ptr::null()), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
         };
-        set(DESKTOP_MENU_KEY, None, "Capture with Skyshot");
+        set(DESKTOP_MENU_KEY, None, "Skyshot");
         set(DESKTOP_MENU_KEY, Some("Icon"), &format!("\"{}\",0", exe.display()));
         set(&format!("{DESKTOP_MENU_KEY}\\command"), None, &format!("\"{}\" --capture", exe.display()));
     }
