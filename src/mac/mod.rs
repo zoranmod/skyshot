@@ -1145,6 +1145,23 @@ fn tests(args: &[String]) {
                 });
             });
         }
+        // `SKYSHOT_RING_TEST=1` (with the round menu and a kept area in the settings): the
+        // overlay opens with the ring and the mouse left still; the log says whether the ring
+        // finished opening by itself, then what Esc and Esc again did.
+        if test_env("SKYSHOT_RING_TEST").is_some() {
+            later(1.0, || {
+                log(&format!("ring test: before: open {} rec {} scroll {} allowed {} screen {}", overlay::is_open(), rec::active(), scroll::active(), capture::allowed(), overlay::grab_screen().map(|(s, _)| format!("{}x{}", s.w, s.h)).unwrap_or("none".into())));
+                overlay::open(false);
+                log(&format!("ring test: opened (open, moving, frames) {:?}", overlay::test_ring(false)));
+            });
+            later(2.0, || log(&format!("ring test: still mouse (open, moving, frames) {:?}", overlay::test_ring(false))));
+            later(2.5, || log(&format!("ring test: Esc (open, moving, frames) {:?}; overlay open {}", overlay::test_ring(true), overlay::is_open())));
+            later(3.5, || log(&format!("ring test: Esc again (open, moving, frames) {:?}; overlay open {}", overlay::test_ring(true), overlay::is_open())));
+            later(4.5, || {
+                overlay::test_close();
+                quit();
+            });
+        }
         if let Some(dir) = test_env("SKYSHOT_LIVE_TEST") {
             live_test(std::path::PathBuf::from(dir));
         }

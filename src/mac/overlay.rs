@@ -109,9 +109,15 @@ pub fn open(video: bool) {
     let cross = cross_cursor(scale);
     OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, ticking: false, held: false }));
     OV.with(|o| {
-        if let Some(h) = o.borrow().as_ref() {
+        if let Some(h) = o.borrow_mut().as_mut() {
             h.surface.show(true);
             h.set_cursor();
+            // (opened with an area already chosen, the round menu opens at once: its frames
+            // start now, not at the first movement of the mouse)
+            if h.ov.animating() && !h.ticking {
+                super::start_timer(super::Timer::OverlayFrame, 0.015);
+                h.ticking = true;
+            }
         }
     });
     // `SKYSHOT_BENCH=file` appends how long each step of opening took.
@@ -920,6 +926,23 @@ pub fn test_select(crop_to: &std::path::Path) {
             let _ = std::fs::write(crop_to, output::encode_png(&img).unwrap_or_default());
         }
     });
+}
+
+/// For the ring test: whether the round menu is open, still moving, and given frames; then
+/// `key` (Esc) pressed when asked, and what it asked for done.
+pub fn test_ring(key: bool) -> (bool, bool, bool) {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        if !key {
+            return Action::None;
+        }
+        let a = h.ov.key_down(crate::ui::overlay::Key::Esc, false, false);
+        h.invalidate();
+        a
+    });
+    perform(act);
+    OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.ring.is_some(), h.ov.ring.as_ref().map(|r| r.busy()).unwrap_or(false), h.ticking)).unwrap_or((false, false, false)))
 }
 
 /// For the live test: closes the overlay as Esc does.

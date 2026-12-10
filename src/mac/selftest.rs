@@ -166,6 +166,57 @@ fn overlay(path: &str, sc: f32) {
         ov.open_menu(s.l + u(470.0), s.t + u(150.0));
         ov.mouse = (s.l + u(520.0), s.t + u(150.0) + ov.px(55.0));
     }
+    // (`SKYSHOT_SELFTEST_RING="1; move dx dy; click dx dy; rclick dx dy; key esc|left|right|enter"`:
+    // the round menu with one or two rings, opened in the middle of the area, then the mouse and
+    // keys, in points from that middle; drawn still, everything at its end)
+    if let Ok(spec) = std::env::var("SKYSHOT_SELFTEST_RING") {
+        ov.animate = false;
+        let (cx, cy) = ((s.l + s.r) / 2, (s.t + s.b) / 2);
+        for part in spec.split(';') {
+            let w: Vec<&str> = part.split_whitespace().collect();
+            let n = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+            let (x, y) = (cx + u(n(1)), cy + u(n(2)));
+            use crate::ui::overlay::{radial::Kind, Key};
+            match w.first().copied() {
+                Some("1") | Some("2") => {
+                    ov.ring_kind = Some(if w[0] == "1" { Kind::One } else { Kind::Two });
+                    ov.mouse = (cx, cy);
+                    ov.open_ring(cx, cy);
+                }
+                Some("move") => ov.mouse_move(x, y),
+                Some("click") => {
+                    ov.mouse_move(x, y);
+                    ov.lbutton_down(x, y);
+                    let _ = ov.lbutton_up(x, y);
+                }
+                Some("rclick") => ov.rbutton_up(x, y),
+                Some("key") => {
+                    let k = match w.get(1).copied() {
+                        Some("esc") => Key::Esc,
+                        Some("left") => Key::Left,
+                        Some("right") => Key::Right,
+                        Some("up") => Key::Up,
+                        Some("down") => Key::Down,
+                        _ => Key::Enter,
+                    };
+                    let _ = ov.key_down(k, false, false);
+                }
+                _ => {}
+            }
+            // (each step at its end: a ring opening or turning is drawn as it ends up)
+            for _ in 0..200 {
+                if !ov.animating() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                ov.tick();
+            }
+        }
+        if let Some(f) = super::test_env("SKYSHOT_SELFTEST_RING_LOG") {
+            let r = ov.ring.as_ref();
+            let _ = std::fs::write(f, format!("ring {} tool {:?} palette {} extent {:?}\n", r.is_some(), ov.tool, ov.palette, ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
+        }
+    }
     let mut frame = vec![0u8; (w * h * 4) as usize];
     ov.compose(&mut frame, ov.bounds());
     save(path, w, h, frame);
