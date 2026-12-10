@@ -183,12 +183,17 @@ pub fn items_with(pw: i32, ph: i32, s: f32, send: bool) -> Vec<(Item, [f32; 4])>
     if (ph as f32) < b + 2.0 * pad {
         return out;
     }
+    let all: Vec<Item> = [Item::Close, Item::Save, Item::Copy, Item::Print, Item::Send]
+        .into_iter()
+        .filter(|it| (*it != Item::Print || crate::ui::print::PRINTS) && (*it != Item::Send || send))
+        .collect();
+    // (a picture too narrow for all of them keeps only the ×: buttons that drop away one by
+    // one as it is made smaller looked as if they jumped about)
+    let fits = |n: usize| pw as f32 - pad - b - (n as f32 - 1.0) * (b + gap) >= pad;
+    let shown = if fits(all.len()) { all.len() } else { 1 };
     let mut x = pw as f32 - pad - b;
-    for it in [Item::Close, Item::Save, Item::Copy, Item::Print, Item::Send] {
-        if it == Item::Print && !crate::ui::print::PRINTS {
-            continue;
-        }
-        if x < pad || (it == Item::Send && !send) {
+    for it in all.into_iter().take(shown) {
+        if x < pad {
             break;
         }
         out.push((it, [x, pad, b, b]));

@@ -117,6 +117,15 @@ impl Pin {
     fn zoom_quick(&mut self) {
         let (pw, ph) = self.size();
         let (dw, dh) = self.drawn;
+        // (at a zoom's first step the drawing loses its buttons and grip, so that they are not
+        // stretched with the picture; they come back with the proper drawing after it)
+        if self.quick.is_none() && self.over && dw > 0 && dh > 0 {
+            if let Some(layer) = self.layer.as_mut() {
+                let v = View { pm: &self.pm, zoom: self.zoom, over: false, hover: None, send: self.send };
+                let (lw, lh) = (layer.w, layer.h);
+                pin::draw_with(layer.bytes(), lw, lh, self.s, dw, dh, &v, self.clear);
+            }
+        }
         let Some(layer) = self.layer.as_mut() else { return self.show() };
         if dw <= 0 || dh <= 0 {
             return self.show();
