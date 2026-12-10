@@ -1175,6 +1175,26 @@ fn tests(args: &[String]) {
                 quit();
             });
         }
+        // `SKYSHOT_RCLICK_TEST=1` (with no kept area): the overlay opens and is right-clicked
+        // before an area is chosen (it closes, as Esc); then it opens again and the eyedropper
+        // is taken out (its pointer is made and asked for); the log says each.
+        if test_env("SKYSHOT_RCLICK_TEST").is_some() {
+            later(1.0, || {
+                overlay::open(false);
+                log(&format!("rclick test: opened {}", overlay::is_open()));
+            });
+            later(2.0, || {
+                let sel = overlay::test_rclick();
+                log(&format!("rclick test: area chosen before {sel}; open after the right-click {}", overlay::is_open()));
+            });
+            later(3.0, || overlay::open(false));
+            later(3.8, || log(&format!("rclick test: eyedropper (made, asked for) {:?}", overlay::test_dropper())));
+            later(5.5, || {
+                overlay::test_close();
+                log(&format!("rclick test: closed {}", !overlay::is_open()));
+                quit();
+            });
+        }
         // `SKYSHOT_SETTINGS_KEYS_TEST=1`: Settings on Capture, then by keyboard: Tab, Space
         // (the guide lines over and back), Tab, Shift+Tab, Shift+Tab (round to the last),
         // Ctrl+Tab (the next tab, nothing reached), Return with nothing reached; the log says

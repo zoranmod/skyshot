@@ -948,18 +948,36 @@ pub fn test_select(crop_to: &std::path::Path) {
 /// For the ring test: whether the round menu is open, still moving, and given frames; then
 /// `key` (Esc) pressed when asked, and what it asked for done.
 pub fn test_ring(key: bool) -> (bool, bool, bool) {
-    let act = OV.with(|o| {
-        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
-        let Some(h) = g.as_mut() else { return Action::None };
-        if !key {
-            return Action::None;
-        }
-        let a = h.ov.key_down(crate::ui::overlay::Key::Esc, false, false);
-        h.invalidate();
-        a
-    });
-    perform(act);
+    // (Esc as the system sends it, through the window's own events)
+    if key {
+        event(Ev::Key(super::surface::KeyEv { code: 53, chars: "\u{1b}".into(), plain: "\u{1b}".into(), cmd: false, shift: false, ctrl: false, opt: false }));
+    }
     OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.ring.is_some(), h.ov.ring.as_ref().map(|r| r.busy()).unwrap_or(false), h.ticking)).unwrap_or((false, false, false)))
+}
+
+/// For the live test: whether an area is chosen, then a right-click in the middle of the
+/// screen through the window's own events (as the system sends it).
+pub fn test_rclick() -> bool {
+    let at = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.sel.is_some(), (h.ov.bounds().r / 2, h.ov.bounds().b / 2))));
+    let Some((sel, (x, y))) = at else { return false };
+    event(Ev::RightUp(x, y));
+    sel
+}
+
+/// For the live test: the eyedropper taken out (as "Pick from screen" does), then whether its
+/// pointer was made and is the one the overlay asks for.
+pub fn test_dropper() -> (bool, bool) {
+    OV.with(|o| {
+        let mut g = o.borrow_mut();
+        let Some(h) = g.as_mut() else { return (false, false) };
+        h.ov.palette = false;
+        h.ov.dropper = true;
+        let (x, y) = (h.ov.bounds().r / 2, h.ov.bounds().b / 2);
+        h.ov.mouse_move(x, y);
+        h.invalidate();
+        h.set_cursor();
+        (h.dropper.is_some(), h.ov.cursor() == Cursor::Dropper)
+    })
 }
 
 /// For the live test: closes the overlay as Esc does.
