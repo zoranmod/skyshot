@@ -259,14 +259,14 @@ struct Dim {
 
 impl Overlay {
     fn pal_dim(&self) -> Dim {
-        let sc = self.scale;
-        let (pad, cell_h, pill_h, gap) = (self.px(10.0), self.px(30.0), self.px(26.0), self.px(6.0));
+        let sc = self.ui();
+        let (pad, cell_h, pill_h, gap) = (self.ux(10.0), self.ux(30.0), self.ux(26.0), self.ux(6.0));
         let line = text::measure("Recent", Font::Small, sc).1;
         // (a pill: its icon, its word, and room at both ends)
-        let pill = |word: &str, icon: f32| self.px(10.0) + self.px(icon) + self.px(5.0) + text::measure(word, Font::Small, sc).0 + self.px(12.0);
+        let pill = |word: &str, icon: f32| self.ux(10.0) + self.ux(icon) + self.ux(5.0) + text::measure(word, Font::Small, sc).0 + self.ux(12.0);
         let (pick, custom) = (pill("Pick from screen", 16.0), pill("Custom", 12.0));
         // (six dots across, at least as wide as the two pills side by side)
-        let cell_w = ((pick + gap + custom + PALETTE_COLS - 1) / PALETTE_COLS).max(self.px(30.0));
+        let cell_w = ((pick + gap + custom + PALETTE_COLS - 1) / PALETTE_COLS).max(self.ux(30.0));
         let inner = PALETTE_COLS * cell_w;
         let spare = inner - gap - pick - custom;
         Dim {
@@ -277,8 +277,8 @@ impl Overlay {
             gap,
             line,
             w: inner + 2 * pad,
-            h_dots: pad + 2 * cell_h + self.px(6.0) + line + self.px(2.0) + cell_h + self.px(8.0) + pill_h + pad,
-            h_ring: pad + 2 * self.px(60.0) + self.px(8.0) + self.px(16.0) + self.px(8.0) + pill_h + pad,
+            h_dots: pad + 2 * cell_h + self.ux(6.0) + line + self.ux(2.0) + cell_h + self.ux(8.0) + pill_h + pad,
+            h_ring: pad + 2 * self.ux(60.0) + self.ux(8.0) + self.ux(16.0) + self.ux(8.0) + pill_h + pad,
             pick_w: pick + spare / 2,
         }
     }
@@ -292,8 +292,8 @@ impl Overlay {
         let row = self.row_layout()?;
         let anchor = row.items.iter().find(|(b, _)| *b == Btn::Palette)?.1;
         let m = self.monitor_of(bar.rect);
-        let e = self.px(8.0);
-        let gap = self.px(10.0);
+        let e = self.ux(8.0);
+        let gap = self.ux(10.0);
         // (the toolbar and its row together)
         let u = R { l: bar.rect.l.min(row.rect.l), t: bar.rect.t.min(row.rect.t), r: bar.rect.r.max(row.rect.r), b: bar.rect.b.max(row.rect.b) };
         let from = ((anchor.l + anchor.r) as f32 / 2.0, (anchor.t + anchor.b) as f32 / 2.0);
@@ -304,7 +304,7 @@ impl Overlay {
             (false, _, true) => (0.0, 1.0),
             (false, _, false) => (0.0, -1.0),
         };
-        if let Some((x, y)) = panel_spot(w, h, from, prefer, &self.palette_keep(), gap as f32, m, e, self.scale * 2.0) {
+        if let Some((x, y)) = panel_spot(w, h, from, prefer, &self.palette_keep(), gap as f32, m, e, self.ui() * 2.0) {
             return Some((x, y, (y + h / 2) < from.1 as i32 && !bar.vertical));
         }
         // (no clear place on any side: where it always went, kept on the screen)
@@ -355,25 +355,25 @@ impl Overlay {
         let pills = rect.b - d.pad - d.pill_h;
         let pick = R { l: x + d.pad, t: pills, r: x + d.pad + d.pick_w, b: pills + d.pill_h };
         let custom = R { l: pick.r + d.gap, t: pills, r: rect.r - d.pad, b: pills + d.pill_h };
-        let label = (x + d.pad + self.px(4.0), y + d.pad + 2 * d.cell_h + self.px(6.0));
+        let label = (x + d.pad + self.ux(4.0), y + d.pad + 2 * d.cell_h + self.ux(6.0));
         let mut p = Pal { rect, dots: Vec::new(), empty: Vec::new(), label, pick, custom, wheel: None };
         if self.pal_custom {
-            let (cx, cy) = (x + d.w / 2, y + d.pad + self.px(60.0));
-            let sc = self.scale;
-            let (tw, th) = (self.px(15.0), self.px(20.0));
+            let (cx, cy) = (x + d.w / 2, y + d.pad + self.ux(60.0));
+            let sc = self.ui();
+            let (tw, th) = (self.ux(15.0), self.ux(20.0));
             let l0 = cx - (TONES.len() as i32 * tw) / 2;
-            let tones = TONES.iter().enumerate().map(|(i, l)| (hsl(self.pal_hue, self.pal_sat, *l), R { l: l0 + i as i32 * tw, t: cy - self.px(11.0), r: l0 + (i as i32 + 1) * tw, b: cy - self.px(11.0) + th })).collect();
+            let tones = TONES.iter().enumerate().map(|(i, l)| (hsl(self.pal_hue, self.pal_sat, *l), R { l: l0 + i as i32 * tw, t: cy - self.ux(11.0), r: l0 + (i as i32 + 1) * tw, b: cy - self.ux(11.0) + th })).collect();
             // (the slider keeps to the pills, the ring to the top: neither runs into the other
             // while the panel grows)
-            let sat = R { l: x + d.pad, t: pills - self.px(8.0) - self.px(16.0), r: rect.r - d.pad, b: pills - self.px(8.0) };
-            let k = self.px(8.0) as f32;
+            let sat = R { l: x + d.pad, t: pills - self.ux(8.0) - self.ux(16.0), r: rect.r - d.pad, b: pills - self.ux(8.0) };
+            let k = self.ux(8.0) as f32;
             p.wheel = Some(Wheel { cx, cy, r0: (46.0 * sc).round(), r1: (60.0 * sc).round(), disc: (41.0 * sc).round(), tones, sat, sat_x: (sat.l as f32 + k, sat.r as f32 - k) });
         } else {
             let cell = |col: i32, top: i32| R { l: x + d.pad + col * d.cell_w, t: top, r: x + d.pad + (col + 1) * d.cell_w, b: top + d.cell_h };
             for (i, c) in PALETTE.iter().enumerate() {
                 p.dots.push((*c, cell(i as i32 % PALETTE_COLS, y + d.pad + (i as i32 / PALETTE_COLS) * d.cell_h)));
             }
-            let top = label.1 + d.line + self.px(2.0);
+            let top = label.1 + d.line + self.ux(2.0);
             for i in 0..crate::config::RECENT_COLORS {
                 match self.recent.get(i) {
                     Some(c) => p.dots.push((*c, cell(i as i32, top))),
@@ -435,7 +435,7 @@ impl Overlay {
             self.pal_gone = None;
         }
         let parts = self.palette_parts();
-        let hot = parts.as_ref().and_then(|p| self.pal_hot(p).and_then(|h| p.tile(h, self.scale).map(|t| (h, t))));
+        let hot = parts.as_ref().and_then(|p| self.pal_hot(p).and_then(|h| p.tile(h, self.ui()).map(|t| (h, t))));
         match hot {
             Some((hit, (r, round))) => {
                 let (x, y) = ((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0);
@@ -469,7 +469,7 @@ impl Overlay {
             (Some(a), Some(b)) => Some(R { l: a.l.min(b.l), t: a.t.min(b.t), r: a.r.max(b.r), b: a.b.max(b.b) }),
             (a, b) => a.or(b),
         };
-        let m = self.px(50.0);
+        let m = self.ux(50.0);
         let grown = |r: R| R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m };
         let e = join(self.palette_parts().map(|p| grown(p.rect)), self.pal_gone.as_ref().map(|g| grown(g.1.rect)));
         join(e, self.loupe().map(|l| grown(l.whole)))
@@ -759,14 +759,14 @@ impl Overlay {
             }
             _ => return,
         };
-        let m = self.px(34.0);
+        let m = self.ux(34.0);
         let r = p.rect;
         ghost(pm, R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m }, shown, |pm| self.paint_palette(pm, &p, t));
     }
 
     /// The panel and all that is on it; `t` is how long it has been open, in seconds.
     fn paint_palette(&self, pm: &mut PixmapMut, p: &Pal, t: f32) {
-        let sc = self.scale;
+        let sc = self.ui();
         let (w, h) = (self.shot.w, self.shot.h);
         let r = p.rect;
         let live = self.palette;
@@ -799,16 +799,16 @@ impl Overlay {
             } else {
                 ink()
             };
-            let icon = self.px(if hit == PalHit::Pick { 16.0 } else { 12.0 });
+            let icon = self.ux(if hit == PalHit::Pick { 16.0 } else { 12.0 });
             let tw = text::measure(word, Font::Small, sc).0;
-            let x = pr.l + (pr.w() - icon - self.px(5.0) - tw) / 2;
+            let x = pr.l + (pr.w() - icon - self.ux(5.0) - tw) / 2;
             let cy = (pr.t + pr.b) as f32 / 2.0;
             if hit == PalHit::Pick {
                 draw_icon(pm, Icon::Dropper, x as f32 + icon as f32 / 2.0, cy, icon as f32, fg);
             } else {
                 draw_spectrum_dot(pm, x as f32 + icon as f32 / 2.0, cy, 5.5 * sc);
             }
-            text::draw(pm.data_mut(), w, h, x + icon + self.px(5.0), pr.t + (pr.h() - line) / 2, word, Font::Small, fg, 255, sc);
+            text::draw(pm.data_mut(), w, h, x + icon + self.ux(5.0), pr.t + (pr.h() - line) / 2, word, Font::Small, fg, 255, sc);
         }
         // What is above the pills comes in as the panel changes between the dots and the ring.
         let v = self.pal_view.val().clamp(0.0, 1.0);
@@ -873,10 +873,10 @@ impl Overlay {
             if let Some((_, first)) = wh.tones.first() {
                 let name = hue_name(self.pal_hue, self.pal_sat);
                 let nw = text::measure(name, Font::Small, sc).0;
-                text::draw(pm.data_mut(), w, h, wh.cx - nw / 2, first.t - line - self.px(1.0), name, Font::Small, muted(), 255, sc);
+                text::draw(pm.data_mut(), w, h, wh.cx - nw / 2, first.t - line - self.ux(1.0), name, Font::Small, muted(), 255, sc);
                 let hex = format!("#{:06X}", shown);
                 let hw = text::measure(&hex, Font::Small, sc).0;
-                text::draw(pm.data_mut(), w, h, wh.cx - hw / 2, first.b + self.px(1.0), &hex, Font::Small, ink(), 255, sc);
+                text::draw(pm.data_mut(), w, h, wh.cx - hw / 2, first.b + self.ux(1.0), &hex, Font::Small, ink(), 255, sc);
             }
             // The saturation: from grey to the full colour.
             let (x0, x1) = wh.sat_x;

@@ -325,20 +325,22 @@ pub fn event(ev: Ev) {
                 Act::None
             }
             // (the history's size: the number follows the pointer, and is written once let go)
-            Ev::MouseDown(x, y) if w.item_at(x, y) == Some(Item::HistoryMax) => {
+            Ev::MouseDown(x, y) if w.item_at(x, y).map(crate::ui::settings::is_slider).unwrap_or(false) => {
                 w.sliding = true;
-                crate::ui::settings::slide_history_max(&w.view, w.s, x as f32 / w.s - M);
+                if let Some(i) = w.item_at(x, y) {
+                    crate::ui::settings::slide_start(i, &w.view, w.s, x as f32 / w.s - M);
+                }
                 w.render();
                 Act::None
             }
             Ev::MouseMove(x, _) if w.sliding => {
-                crate::ui::settings::slide_history_max(&w.view, w.s, x as f32 / w.s - M);
+                crate::ui::settings::slide(&w.view, w.s, x as f32 / w.s - M);
                 w.render();
                 Act::None
             }
             Ev::MouseUp(..) | Ev::ResignKey if w.sliding => {
                 w.sliding = false;
-                crate::ui::settings::commit_history_max();
+                crate::ui::settings::commit_slide();
                 w.render();
                 Act::None
             }

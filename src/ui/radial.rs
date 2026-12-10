@@ -50,16 +50,23 @@ pub struct Look {
     /// The most used command is lit when it opens; the most used sit first.
     pub fav: bool,
     pub order: bool,
+    /// How big the toolbar and the rings are, 0.5 to 1.5 of their own size (Settings > Menu).
+    pub size: f32,
 }
 
 pub fn look() -> Look {
     let c = crate::config::get();
-    Look { halo: c.menu_look == 1, focus: c.menu_focus.min(3), far: c.menu_far.clamp(30, 95) as f32 / 100.0, labels: c.menu_labels, keys: c.menu_keys, fav: c.menu_fav, order: c.menu_order }
+    Look { halo: c.menu_look == 1, focus: c.menu_focus.min(3), far: c.menu_far.clamp(30, 95) as f32 / 100.0, labels: c.menu_labels, keys: c.menu_keys, fav: c.menu_fav, order: c.menu_order, size: size_of(c.menu_size) }
+}
+
+/// The size of the toolbar and the rings for a setting in per cent (kept within 50 to 150).
+pub fn size_of(per_cent: u16) -> f32 {
+    per_cent.clamp(50, 150) as f32 / 100.0
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { halo: false, focus: 1, far: 0.7, labels: false, keys: false, fav: false, order: false }
+        Look { halo: false, focus: 1, far: 0.7, labels: false, keys: false, fav: false, order: false, size: 1.0 }
     }
 }
 
@@ -912,7 +919,7 @@ impl Overlay {
         let look = self.look;
         let acts = by_use(self.ring_acts(kind), look.order);
         let g = geo(kind);
-        let sc = self.scale;
+        let sc = self.ui();
         let m = self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 });
         // How far it reaches each way: the band of commands, and with two rings the arc of tools
         // beside "Mark up" too.
@@ -1064,7 +1071,7 @@ impl Overlay {
     /// Whether (x, y) lies on the open ring.
     pub fn on_ring(&self, x: i32, y: i32) -> bool {
         let Some(r) = self.ring.as_ref().filter(|r| r.closing.is_none()) else { return false };
-        let sc = self.scale;
+        let sc = self.ui();
         let (dx, dy) = ((x - r.cx) as f32 / sc, (y - r.cy) as f32 / sc);
         r.has(dx.hypot(dy), dy.atan2(dx).to_degrees())
     }
@@ -1073,7 +1080,7 @@ impl Overlay {
     /// `parent` (or at the top, for the selected mark's colours and size).
     fn open_opts(&mut self, tool: Tool, style: u8, parent: Option<usize>) {
         let anim = self.animate && !crate::ui::anim::reduced();
-        let sc = self.scale;
+        let sc = self.ui();
         let Some(r) = self.ring.as_ref() else { return };
         let (c0, c1) = r.opt_radii();
         let rm = (c0 + c1) / 2.0;
@@ -1151,7 +1158,7 @@ impl Overlay {
     /// Works out what the pointer means on the ring, and moves what glides after it.
     fn ring_pick(&mut self, now: Instant) {
         let anim = self.animate && !crate::ui::anim::reduced();
-        let sc = self.scale;
+        let sc = self.ui();
         let (mx, my) = self.mouse;
         let want_tool = |t: Tool| t.count() > 1 || t.style() != 0;
         let Some(r) = self.ring.as_mut() else { return };
@@ -1542,7 +1549,7 @@ impl Overlay {
         self.mouse = (x, y);
         let sliding = self.ring.as_ref().map(|r| r.sliding).unwrap_or(false);
         if sliding {
-            let sc = self.scale;
+            let sc = self.ui();
             if let Some(r) = self.ring.as_mut() {
                 let (dx, dy) = ((x - r.cx) as f32 / sc, (y - r.cy) as f32 / sc);
                 r.ang = dy.atan2(dx).to_degrees();
@@ -1711,7 +1718,7 @@ impl Overlay {
     /// options, which stand outside the commands.
     pub(super) fn ring_keep(&self) -> Vec<Keep> {
         let Some(r) = self.ring.as_ref() else { return Vec::new() };
-        let sc = self.scale;
+        let sc = self.ui();
         let g = r.g();
         let (cx, cy) = (r.cx as f32, r.cy as f32);
         let mut v = vec![Keep::Disc(cx, cy, g.a1 * sc)];
@@ -1742,9 +1749,9 @@ impl Overlay {
         let a = ((a0 + a1) / 2.0).to_radians();
         {
             let m = self.monitor_of(R { l: r.cx, t: r.cy, r: r.cx + 1, b: r.cy + 1 });
-            let rm = (c0 + c1) / 2.0 * self.scale;
+            let rm = (c0 + c1) / 2.0 * self.ui();
             let from = (r.cx as f32 + a.cos() * rm, r.cy as f32 + a.sin() * rm);
-            if let Some((x, y)) = panel_spot(w, h, from, (a.cos(), a.sin()), &self.ring_keep(), 12.0 * self.scale, m, self.px(8.0), self.scale * 2.0) {
+            if let Some((x, y)) = panel_spot(w, h, from, (a.cos(), a.sin()), &self.ring_keep(), 12.0 * self.ui(), m, self.ux(8.0), self.ui() * 2.0) {
                 return Some((x, y, (y + h / 2) < from.1 as i32));
             }
         }
@@ -1754,14 +1761,14 @@ impl Overlay {
         // the commands next. (It used to go out from the dot, kept on the screen, over whatever
         // lay there, the options too.)
         let m = self.monitor_of(R { l: r.cx, t: r.cy, r: r.cx + 1, b: r.cy + 1 });
-        let e = self.px(8.0);
-        let rm = (c0 + c1) / 2.0 * self.scale;
+        let e = self.ux(8.0);
+        let rm = (c0 + c1) / 2.0 * self.ui();
         let dot = (r.cx as f32 + a.cos() * rm, r.cy as f32 + a.sin() * rm);
-        let dot_r = (c1 - c0) / 2.0 * self.scale + self.px(4.0) as f32;
+        let dot_r = (c1 - c0) / 2.0 * self.ui() + self.ux(4.0) as f32;
         let keep = self.ring_keep();
-        let opts = Keep::Arc(r.cx as f32, r.cy as f32, c0 * self.scale, c1 * self.scale, o.mid - o.span / 2.0, o.mid + o.span / 2.0);
+        let opts = Keep::Arc(r.cx as f32, r.cy as f32, c0 * self.ui(), c1 * self.ui(), o.mid - o.span / 2.0, o.mid + o.span / 2.0);
         let (lo_x, hi_x, lo_y, hi_y) = (m.l + e, (m.r - e - w).max(m.l + e), m.t + e, (m.b - e - h).max(m.t + e));
-        let step = self.px(12.0).max(4);
+        let step = self.ux(12.0).max(4);
         let mut best: Option<(f32, f32, (i32, i32))> = None;
         let mut y = lo_y;
         while y <= hi_y {
@@ -1799,7 +1806,7 @@ impl Overlay {
         let r = self.ring.as_ref()?;
         let g = r.g();
         let reach = r.reach().max(if r.kind == Kind::Two { g.b1 } else { g.a1 }) + 44.0;
-        let m = (reach * self.scale).ceil() as i32;
+        let m = (reach * self.ui()).ceil() as i32;
         Some(R { l: r.cx - m, t: r.cy - m, r: r.cx + m, b: r.cy + m })
     }
 
@@ -1853,7 +1860,7 @@ impl Overlay {
     pub fn draw_ring(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>) {
         let Some(r) = self.ring.as_ref() else { return };
         let Some(ext) = self.ring_extent() else { return };
-        let sc = self.scale;
+        let sc = self.ui();
         let g = r.g();
         let look = r.look;
         let (w, h) = (pm.width() as i32, pm.height() as i32);
@@ -2399,7 +2406,7 @@ impl Overlay {
 
     /// What the hub says, written in its middle; `words_a` of it shows.
     fn draw_hub_words(&self, pm: &mut PixmapMut, r: &Ring, words_a: f32, hub_r: f32) {
-        let sc = self.scale;
+        let sc = self.ui();
         let (w, h) = (pm.width() as i32, pm.height() as i32);
         let (cx, cy) = (r.cx as f32, r.cy as f32);
         let reduced = crate::ui::anim::reduced();
@@ -2418,14 +2425,14 @@ impl Overlay {
         let (name, font, sub_line) = hub_fit(&name, &sub_line, room, sc);
         let (nw, nh) = text::measure(&name, font, sc);
         let (sw_, sh) = text::measure(&sub_line, Font::Small, sc);
-        let total = nh + if sub_line.is_empty() { 0 } else { sh + self.px(1.0) };
+        let total = nh + if sub_line.is_empty() { 0 } else { sh + self.ux(1.0) };
         let top = (cy - total as f32 / 2.0).round() as i32 + lift;
         let lit_red = matches!(r.hover, Some(Slot::Act(i)) if r.acts[i] == Btn::Close);
         let idle = r.hover.is_none();
         let alpha = (words_a * 255.0) as u8;
         text::draw(pm.data_mut(), w, h, (cx - nw as f32 / 2.0).round() as i32, top, &name, font, if lit_red { RED } else if idle { muted() } else { ink() }, alpha, sc);
         if !sub_line.is_empty() {
-            text::draw(pm.data_mut(), w, h, (cx - sw_ as f32 / 2.0).round() as i32, top + nh + self.px(1.0), &sub_line, Font::Small, faint(), alpha, sc);
+            text::draw(pm.data_mut(), w, h, (cx - sw_ as f32 / 2.0).round() as i32, top + nh + self.ux(1.0), &sub_line, Font::Small, faint(), alpha, sc);
         }
     }
 
@@ -2442,7 +2449,7 @@ impl Overlay {
 
     /// One command's icon on the ring, `s` times its size, `alpha` of it showing.
     fn ring_icon(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>, b: Btn, x: f32, y: f32, s: f32, alpha: f32, lit: bool, hot: u32) {
-        let sc = self.scale;
+        let sc = self.ui();
         let icon = match b {
             MARKUP => Some(Icon::Pen),
             Btn::Copy => Some(Icon::Copy),
@@ -2475,14 +2482,9 @@ impl Overlay {
                 let half = (18.0 * sc * s).round() as i32;
                 let br = R { l: x.round() as i32 - half, t: y.round() as i32 - half, r: x.round() as i32 + half, b: y.round() as i32 + half };
                 let _ = &labels;
-                let (fw, fh) = (pm.width() as i32, pm.height() as i32);
+                // (its words, GIF, are written into the picture with it, so they fade with it)
                 ghost(pm, R { l: br.l - 4, t: br.t - 4, r: br.r + 4, b: br.b + 4 }, alpha, |pm| {
-                    let mut tmp = Vec::new();
-                    self.draw_item(pm, &mut tmp, b, br, s.min(1.2), false, None, lit);
-                    // (its words go on the picture at once, so they fade with it)
-                    for (t, x, y, font, rgb) in tmp {
-                        text::draw(pm.data_mut(), fw, fh, x, y, &t, font, rgb, 255, sc);
-                    }
+                    self.draw_item(pm, b, br, s.min(1.2), false, None, lit);
                 });
             }
         }

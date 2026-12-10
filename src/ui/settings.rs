@@ -79,6 +79,8 @@ pub enum Item {
     HistoryKeep,
     /// The slider for how many entries the clipboard history keeps (its track).
     HistoryMax,
+    /// The slider for the size of the toolbar and the round menu (its track), 50 to 150 %.
+    MenuSize,
     /// What shows after an area is chosen: 0 the toolbar, 1 the round menu with one ring, 2 with
     /// two (`MENUS`).
     Menu(u8),
@@ -224,10 +226,73 @@ pub fn commit_history_max() {
     }
 }
 
-/// The settings window is closing: a drag of the slider that was under way ends as if the
+/// The size of the toolbar and the round menu shown while its slider is dragged (0: it is
+/// not), in per cent; written once, when it is let go.
+static MENU_SLIDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Which slider the button went down on: 0 none, 1 the history's, 2 the menu's size.
+static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The smallest and largest size of the toolbar and the round menu, and the step between.
+pub const MENU_SIZE_MIN: u16 = 50;
+pub const MENU_SIZE_MAX: u16 = 150;
+const MENU_SIZE_STEP: f32 = 5.0;
+
+/// The size of the toolbar and the round menu the slider shows now, in per cent.
+pub fn menu_size_shown() -> u16 {
+    match MENU_SLIDING.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => crate::config::get().menu_size.clamp(MENU_SIZE_MIN, MENU_SIZE_MAX),
+        n => n as u16,
+    }
+}
+
+/// The size at `x` on its slider (design units); `track` is the rectangle of `Item::MenuSize`.
+/// Steps of 5 %, so 100 is easy to find again.
+pub fn menu_size_at(track: [f32; 4], x: f32) -> u16 {
+    let t = ((x - track[0] - SLIDER_PAD) / (track[2] - 2.0 * SLIDER_PAD).max(1.0)).clamp(0.0, 1.0);
+    let v = MENU_SIZE_MIN as f32 + t * (MENU_SIZE_MAX - MENU_SIZE_MIN) as f32;
+    ((v / MENU_SIZE_STEP).round() * MENU_SIZE_STEP) as u16
+}
+
+/// Whether `i` is a slider: pressed, it follows the pointer until let go (`slide_start`).
+pub fn is_slider(i: Item) -> bool {
+    matches!(i, Item::HistoryMax | Item::MenuSize)
+}
+
+/// The button went down on the slider `i` at `x`: it shows the value there.
+pub fn slide_start(i: Item, v: &View, s: f32, x: f32) {
+    HELD.store(if i == Item::MenuSize { 2 } else { 1 }, std::sync::atomic::Ordering::SeqCst);
+    slide(v, s, x);
+}
+
+/// The slider held follows the pointer to `x` (nothing is written yet).
+pub fn slide(v: &View, s: f32, x: f32) {
+    match HELD.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => slide_history_max(v, s, x),
+        2 => {
+            let mut still = v.clone();
+            still.slide = 0.0;
+            if let Some((_, track)) = items(&still, s).into_iter().find(|(i, _)| *i == Item::MenuSize) {
+                MENU_SLIDING.store(menu_size_at(track, x) as usize, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The slider is let go: what it shows is the setting now.
+pub fn commit_slide() {
+    HELD.store(0, std::sync::atomic::Ordering::SeqCst);
+    commit_history_max();
+    let n = MENU_SLIDING.swap(0, std::sync::atomic::Ordering::SeqCst) as u16;
+    if n != 0 && n != crate::config::get().menu_size {
+        crate::config::update(|c| c.menu_size = n);
+    }
+}
+
+/// The settings window is closing: a drag of a slider that was under way ends as if the
 /// button was let go (the number it showed must not stay on show without being the setting).
 pub fn end_slide() {
-    commit_history_max();
+    commit_slide();
 }
 
 /// The switch "Keep the clipboard history after a restart" is clicked.
@@ -258,7 +323,7 @@ pub struct View {
 /// What Tab goes through on the tab shown, in order: every switch, choice, button and link
 /// (not the tabs: Ctrl+Tab and the arrows go through those).
 pub fn focusable(v: &View, s: f32) -> Vec<Item> {
-    items(v, s).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Tab(_) | Item::Close | Item::HistoryMax)).collect()
+    items(v, s).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Tab(_) | Item::Close | Item::HistoryMax | Item::MenuSize)).collect()
 }
 
 /// The next part for Tab (Shift+Tab: the one before), round the tab.
@@ -370,8 +435,9 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             }
         }
         MENU_TAB => {
-            // What shows after an area is chosen, its look, the far side; then the switches.
-            cards.push([TOP, 4.0 * ROW]);
+            // What shows after an area is chosen, its look, the far side, its size; then the
+            // switches.
+            cards.push([TOP, 5.0 * ROW]);
             for (k, (_, n, chip)) in menu_rows().into_iter().enumerate() {
                 let y = TOP + k as f32 * ROW;
                 for i in 0..n {
@@ -384,7 +450,8 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
                     it.push((item, [cx + cw - 12.0 - (n - i) as f32 * chip, y + 8.0, chip, ROW - 16.0]));
                 }
             }
-            let y = TOP + 4.0 * ROW + GAP;
+            it.push((Item::MenuSize, [cx + cw - 12.0 - 190.0, TOP + 4.0 * ROW, 190.0, ROW]));
+            let y = TOP + 5.0 * ROW + GAP;
             cards.push([y, 4.0 * 44.0]);
             for i in 0..MENU_SWITCHES.len() {
                 it.push((Item::MenuSw(i as u8), [cx, y + i as f32 * 44.0, cw, 44.0]));
@@ -732,6 +799,21 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         labels.push((TOGGLES[*i].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     }
                     switch(&mut pm, x, y, w, h, v.knobs[*i]);
+                }
+                Item::MenuSize => {
+                    line(&mut pm, y);
+                    let n = menu_size_shown();
+                    labels.push(("Size".into(), cx + dx + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    let num = format!("{n} %");
+                    labels.push((num.clone(), x - 10.0 - tw(&num, Font::Body), y + (h - th(Font::Body)) / 2.0, Font::Body, ink()));
+                    let (x0, x1, cy) = (x + SLIDER_PAD, x + w - SLIDER_PAD, y + h / 2.0);
+                    let at = x0 + (x1 - x0) * (n - MENU_SIZE_MIN) as f32 / (MENU_SIZE_MAX - MENU_SIZE_MIN) as f32;
+                    fill_rrect(&mut pm, u(x0), u(cy - 2.0), (x1 - x0) * s, 4.0 * s, 2.0 * s, layer(), la(40));
+                    fill_rrect(&mut pm, u(x0), u(cy - 2.0), (at - x0).max(0.0) * s, 4.0 * s, 2.0 * s, ACCENT, 255);
+                    // (a small mark where 100 % is, the size it was made at)
+                    let mid = x0 + (x1 - x0) * (100 - MENU_SIZE_MIN) as f32 / (MENU_SIZE_MAX - MENU_SIZE_MIN) as f32;
+                    fill_rect(&mut pm, u(mid) - 0.5 * s, u(cy + 6.0), 1.0 * s, 4.0 * s, layer(), la(70));
+                    fill_circle(&mut pm, u(at), u(cy), (7.0 + 1.5 * hot) * s, 0xffffff, 255);
                 }
                 Item::HistoryKeep => {
                     row_light(&mut pm);

@@ -324,28 +324,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             // The slider: pressed anywhere on its track it goes there, and follows the pointer
             // until the button is let go (then the setting is written).
-            WM_LBUTTONDOWN if w.item_at(mx, my) == Some(Item::HistoryMax) => {
+            WM_LBUTTONDOWN if w.item_at(mx, my).map(crate::ui::settings::is_slider).unwrap_or(false) => {
                 w.sliding = true;
                 SetCapture(hwnd);
-                crate::ui::settings::slide_history_max(&w.view, w.s, mx as f32 / w.s - M);
+                if let Some(i) = w.item_at(mx, my) {
+                    crate::ui::settings::slide_start(i, &w.view, w.s, mx as f32 / w.s - M);
+                }
                 w.render();
                 Some(Act::None)
             }
             WM_MOUSEMOVE if w.sliding => {
-                crate::ui::settings::slide_history_max(&w.view, w.s, mx as f32 / w.s - M);
+                crate::ui::settings::slide(&w.view, w.s, mx as f32 / w.s - M);
                 w.render();
                 Some(Act::None)
             }
             WM_LBUTTONUP if w.sliding => {
                 w.sliding = false;
                 ReleaseCapture();
-                crate::ui::settings::commit_history_max();
+                crate::ui::settings::commit_slide();
                 w.render();
                 Some(Act::None)
             }
             WM_CAPTURECHANGED if w.sliding => {
                 w.sliding = false;
-                crate::ui::settings::commit_history_max();
+                crate::ui::settings::commit_slide();
                 w.render();
                 Some(Act::None)
             }

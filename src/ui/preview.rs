@@ -223,7 +223,9 @@ pub fn show(pm: &mut PixmapMut, which: u8, x: i32, y: i32, w: i32, h: i32, r: f3
     if w < 8 || h < 8 || which > 2 {
         return;
     }
-    let key = Key { w, h, theme: theme(), look: radial::look() };
+    // (the pictures show the menu at its own size, whatever size is chosen for it: they are
+    // small pictures of a fixed size, and the welcome does not offer the size)
+    let key = Key { w, h, theme: theme(), look: radial::Look { size: 1.0, ..radial::look() } };
     STATE.with(|st| {
         let mut st = st.borrow_mut();
         let i = which as usize;
@@ -278,7 +280,7 @@ pub fn moving() -> bool {
 /// chosen one again when its look is changed. With `still` (less motion asked for, or a
 /// render of the step as it ends) nothing plays.
 pub fn sync(hover: Option<u8>, chosen: u8, time: f32, still: bool) {
-    let now = Seen { hover, chosen, time, look: radial::look() };
+    let now = Seen { hover, chosen, time, look: radial::Look { size: 1.0, ..radial::look() } };
     let before = STATE.with(|st| st.borrow_mut().seen.replace(now));
     if still || reduced() {
         STATE.with(|st| {

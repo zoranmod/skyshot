@@ -4209,7 +4209,7 @@ fn every_look_of_the_ring_and_the_toolbar_is_drawn_without_trouble() {
                     let mut o = overlay_at(1.5);
                     o.animate = true;
                     o.ring_kind = kind;
-                    o.look = radial::Look { halo, focus, far: 0.5, labels, keys: labels, fav: false, order: false };
+                    o.look = radial::Look { halo, focus, far: 0.5, labels, keys: labels, fav: false, order: false, size: 1.0 };
                     select(&mut o, SEL);
                     o.mouse_move(SEL.r + 40, SEL.b + 30);
                     o.mouse_move(SEL.l + 100, SEL.b + 30);
@@ -5155,4 +5155,49 @@ fn on_a_tiny_screen_the_palette_covers_least_of_what_matters() {
             assert!(under * 4 <= all, "{what}: {under} of {all} options under the palette");
         }
     }
+}
+
+/// The size chosen in Settings > Menu makes the toolbar, its row, the colour panel and the
+/// rings smaller or larger together, and leaves the selection's own handles as they are.
+#[test]
+fn the_menus_size_scales_the_toolbar_and_the_rings_together() {
+    let measure = |k: f32, kind: Option<radial::Kind>| {
+        let mut o = ov();
+        o.look.size = k;
+        o.ring_kind = kind;
+        o.tool = Tool::Arrow;
+        o.palette = kind.is_none();
+        o.refresh();
+        match kind {
+            None => {
+                let bar = o.layout().unwrap().rect;
+                let row = o.row_layout().unwrap().rect;
+                let pal = o.palette_parts().unwrap().rect;
+                (bar.h() as f32, row.h() as f32, pal.w() as f32)
+            }
+            Some(_) => {
+                o.rbutton_up(600, 400);
+                let e = o.ring_extent().unwrap();
+                (e.w() as f32, 0.0, 0.0)
+            }
+        }
+    };
+    let (b1, r1, p1) = measure(1.0, None);
+    for k in [0.5f32, 0.8, 1.5] {
+        let (b, r, p) = measure(k, None);
+        assert!((b / b1 - k).abs() < 0.06 && (r / r1 - k).abs() < 0.06 && (p / p1 - k).abs() < 0.08, "toolbar at {k}: {b}/{b1}, {r}/{r1}, {p}/{p1}");
+    }
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let (e1, _, _) = measure(1.0, Some(kind));
+        let (e, _, _) = measure(0.6, Some(kind));
+        assert!((e / e1 - 0.6).abs() < 0.08, "{kind:?}: {e}/{e1}");
+    }
+    // the settings slider: 50 to 150 in steps of 5, from end to end of its track
+    let track = [100.0, 0.0, 190.0, 42.0];
+    assert_eq!(crate::ui::settings::menu_size_at(track, 0.0), 50);
+    assert_eq!(crate::ui::settings::menu_size_at(track, 400.0), 150);
+    assert_eq!(crate::ui::settings::menu_size_at(track, 195.0), 100);
+    assert_eq!(crate::ui::settings::menu_size_at(track, 140.0) % 5, 0);
+    assert_eq!(radial::size_of(20), 0.5);
+    assert_eq!(radial::size_of(400), 1.5);
 }

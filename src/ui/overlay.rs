@@ -1909,6 +1909,18 @@ impl Overlay {
         (v * self.scale).round() as i32
     }
 
+    /// The scale of the toolbar, its rows, the colour panel and the rings: the screen's, times
+    /// the size chosen for them in Settings > Menu. (The selection, its handles and labels, the
+    /// menus with words and the tooltips keep the screen's own.)
+    pub fn ui(&self) -> f32 {
+        self.scale * self.look.size
+    }
+
+    /// `v` units of the toolbar and the rings in pixels (see `ui`).
+    pub fn ux(&self, v: f32) -> i32 {
+        (v * self.ui()).round() as i32
+    }
+
     /// Which edges of the selection are under the mouse: 1 left, 2 right, 4 top, 8 bottom.
     pub fn edge_hit(&self, s: R, x: i32, y: i32) -> u8 {
         let out = self.px(7.0);
@@ -2335,7 +2347,7 @@ impl Overlay {
     /// The row's parts along it (each button's offset and length, the separators) and how
     /// long it is in all.
     fn row_parts(&self, tool: Tool, style: u8) -> (Vec<(Btn, i32, i32)>, Vec<i32>, i32) {
-        let (bs, cw, pad, sep) = (self.px(32.0), self.px(24.0), self.px(5.0), self.px(9.0));
+        let (bs, cw, pad, sep) = (self.ux(32.0), self.ux(24.0), self.ux(5.0), self.ux(9.0));
         let mut rel = Vec::new();
         let mut seps = Vec::new();
         let mut x = pad;
@@ -2362,8 +2374,8 @@ impl Overlay {
                 seps.push(x + sep / 2);
                 x += sep;
             }
-            rel.push((Btn::Slider, x, self.px(116.0)));
-            x += self.px(116.0);
+            rel.push((Btn::Slider, x, self.ux(116.0)));
+            x += self.ux(116.0);
         }
         (rel, seps, x + pad)
     }
@@ -2487,7 +2499,7 @@ impl Overlay {
             None => self.row_open.go(0.0, 0.13, anim),
         }
         if self.tool != Tool::None {
-            let at = (self.px(5.0) + self.px(13.0) + self.tool.idx() as i32 * self.px(32.0)) as f32;
+            let at = (self.ux(5.0) + self.ux(13.0) + self.tool.idx() as i32 * self.ux(32.0)) as f32;
             if self.pill_on.val() <= 0.0 {
                 self.pill = Glide::at(at);
             }
@@ -2615,14 +2627,14 @@ impl Overlay {
             return None;
         }
         let sel = self.sel?;
-        let (bs, pad, gap) = (self.px(32.0), self.px(5.0), self.px(6.0));
+        let (bs, pad, gap) = (self.ux(32.0), self.ux(5.0), self.ux(6.0));
         let (rel, seps_rel, full) = self.row_parts(self.row_shown, self.row_style);
         let long = (self.row_len.val().round() as i32).max(2 * pad);
         let thick = bs + 2 * pad;
         let off = (long - full) / 2;
         let m = self.monitor_of(bar.rect);
-        let e = self.px(4.0);
-        let slide = ((1.0 - open) * self.px(8.0) as f32).round() as i32;
+        let e = self.ux(4.0);
+        let slide = ((1.0 - open) * self.ux(8.0) as f32).round() as i32;
         let b = bar.rect;
         let (rect, items, seps): (R, Vec<(Btn, R)>, Vec<i32>) = if bar.vertical {
             let mut dir = if (b.l + b.r) / 2 >= (sel.l + sel.r) / 2 { 1 } else { -1 };
@@ -3542,8 +3554,8 @@ impl Overlay {
     fn side_near(&self, x: i32, y: i32) -> Option<Side> {
         let sel = self.sel?;
         let (long, thick) = self.bar_size();
-        let (gap, reach, inside) = (self.px(10.0), self.px(18.0), self.px(8.0));
-        let along = self.px(24.0);
+        let (gap, reach, inside) = (self.ux(10.0), self.ux(18.0), self.ux(8.0));
+        let along = self.ux(24.0);
         let mut best: Option<(i32, Side)> = None;
         for side in [Side::Below, Side::Above, Side::Right, Side::Left] {
             if self.side_place(side, sel, long, thick).is_none() {
@@ -3582,9 +3594,9 @@ impl Overlay {
 
     /// How long a toolbar of these groups is.
     fn bar_long(&self, groups: &[Vec<Btn>]) -> i32 {
-        let (bs, pad, sep) = (self.px(32.0), self.px(5.0), self.px(9.0));
+        let (bs, pad, sep) = (self.ux(32.0), self.ux(5.0), self.ux(9.0));
         let n: usize = groups.iter().map(|g| g.len()).sum();
-        pad + self.px(13.0) + n as i32 * bs + (groups.len() as i32 - 1) * sep + pad
+        pad + self.ux(13.0) + n as i32 * bs + (groups.len() as i32 - 1) * sep + pad
     }
 
     /// Whether the whole toolbar is too long for the selection's screen both lying and
@@ -3623,14 +3635,14 @@ impl Overlay {
 
     /// How long and how thick the toolbar is.
     fn bar_size(&self) -> (i32, i32) {
-        (self.bar_long(&self.groups()), self.px(32.0) + 2 * self.px(5.0))
+        (self.bar_long(&self.groups()), self.ux(32.0) + 2 * self.ux(5.0))
     }
 
     /// Where the toolbar stands at a side of the selection (its corner, and whether upright),
     /// centred on that side and kept on the screen; None when it has no room there.
     fn side_place(&self, side: Side, sel: R, long: i32, thick: i32) -> Option<(i32, i32, bool)> {
         let m = self.monitor_of(sel);
-        let (edge, gap) = (self.px(8.0), self.px(10.0));
+        let (edge, gap) = (self.ux(8.0), self.ux(10.0));
         let hx = ((sel.l + sel.r) / 2 - long / 2).min(m.r - long - edge).max(m.l + edge);
         let vy = ((sel.t + sel.b) / 2 - long / 2).min(m.b - long - edge).max(m.t + edge);
         let fits_upright = long + 2 * edge <= m.b - m.t;
@@ -3659,16 +3671,16 @@ impl Overlay {
         if matches!(self.drag, Drag::New { .. } | Drag::Lasso | Drag::Reshape { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
         }
-        let bs = self.px(32.0);
-        let pad = self.px(5.0);
-        let sep = self.px(9.0);
-        let gap = self.px(10.0);
+        let bs = self.ux(32.0);
+        let pad = self.ux(5.0);
+        let sep = self.ux(9.0);
+        let gap = self.ux(10.0);
         let groups = self.groups();
         // Along the bar: every button's offset and length, and the offsets of the separators.
         let mut rel: Vec<(Btn, i32, i32)> = Vec::new();
         let mut seps_rel = Vec::new();
         // (room at the near end for the grip the bar is dragged by)
-        let mut x = pad + self.px(13.0);
+        let mut x = pad + self.ux(13.0);
         for (gi, g) in groups.iter().enumerate() {
             if gi > 0 {
                 seps_rel.push(x + sep / 2);
@@ -3683,7 +3695,7 @@ impl Overlay {
         let thick = bs + 2 * pad;
 
         let m = self.monitor_of(sel);
-        let edge = self.px(8.0);
+        let edge = self.ux(8.0);
         let (bx, by, vertical) = match self.bar_pos {
             Some((x, y, vertical)) => {
                 let b = self.bounds();
@@ -4060,12 +4072,12 @@ impl Overlay {
     /// One button of the toolbar or of its row, `g` of its size (while the toolbar turns its
     /// items shrink away and pop back in).
     #[allow(clippy::too_many_arguments)]
-    fn draw_item(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>, b: Btn, br: R, g: f32, vertical: bool, hover: Option<Btn>, lit: bool) {
+    fn draw_item(&self, pm: &mut PixmapMut, b: Btn, br: R, g: f32, vertical: bool, hover: Option<Btn>, lit: bool) {
         // (gone: skipped; only at its size does it get its highlight, its label, its slider)
         if g < 0.04 {
             return;
         }
-        let sc = self.scale;
+        let sc = self.ui();
         let (x, y, bw_, bh_) = (br.l as f32, br.t as f32, br.w() as f32, br.h() as f32);
         let (cx, cy) = (x + bw_ / 2.0, y + bh_ / 2.0);
         let whole = g > 0.9;
@@ -4112,7 +4124,10 @@ impl Overlay {
                 let (fw, fh) = (gw as f32 + 8.0 * sc, gh as f32 + 2.0 * sc);
                 let c = if lit { lit_ink(true) } else { VIDEO };
                 stroke_rrect(pm, (cx - fw / 2.0).round(), (cy - fh / 2.0).round(), fw.round(), fh.round(), 4.0 * sc, (1.4 * sc).max(1.0), c, 255);
-                labels.push(("GIF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, c));
+                // (written here, at the toolbar's own size: the words gathered for later are
+                // written at the screen's, and a smaller toolbar left the word outside its frame)
+                let (pw_, ph_) = (pm.width() as i32, pm.height() as i32);
+                text::draw(pm.data_mut(), pw_, ph_, (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, "GIF", Font::Small, c, 255, sc);
             }
             Btn::Palette => {
                 // A dot of every hue, the size of the colour dots beside it. With a colour in
@@ -4443,6 +4458,8 @@ impl Overlay {
             }
 
             if let Some(bar) = self.layout() {
+                // (the toolbar, its row and their hover tiles are drawn at the size chosen for them)
+                let sc = self.ui();
                 let r = bar.rect;
                 // It grows out from the point nearest the pointer: the glass first, the buttons
                 // popping in after it, the nearest first.
@@ -4459,7 +4476,7 @@ impl Overlay {
                 let shown = if bar.vertical { R { l: r.l, t: r.t + gl as i32, r: r.r, b: r.t + gr as i32 } } else { R { l: r.l + gl as i32, t: r.t, r: r.l + gr as i32, b: r.b } };
                 let (bx, by, bw, bh) = (shown.l as f32, shown.t as f32, shown.w() as f32, shown.h() as f32);
                 // (what was there before: the far side of the bar is mixed back towards it)
-                let fade_box = R { l: (r.l - self.px(34.0)).max(0), t: (r.t - self.px(34.0)).max(0), r: (r.r + self.px(34.0)).min(w as i32), b: (r.b + self.px(40.0)).min(h as i32) };
+                let fade_box = R { l: (r.l - self.ux(34.0)).max(0), t: (r.t - self.ux(34.0)).max(0), r: (r.r + self.ux(34.0)).min(w as i32), b: (r.b + self.ux(40.0)).min(h as i32) };
                 let focus_on = self.look.focus != 0 && self.hov_on.val() > 0.004 && born.is_none();
                 let old = focus_on.then(|| radial::snapshot(&mut pm, fade_box));
                 let bd = glass::backdrop(pm.as_ref().data(), w, h, shown.l, shown.t, shown.w(), shown.h());
@@ -4494,7 +4511,7 @@ impl Overlay {
                 } else {
                     None
                 };
-                let (bs, pad) = (self.px(32.0) as f32, self.px(5.0) as f32);
+                let (bs, pad) = (self.ux(32.0) as f32, self.ux(5.0) as f32);
                 // The halo look: each group of buttons in a hairline outline; the one the pointer
                 // is in lights up.
                 if self.look.halo && born.is_none() {
@@ -4561,7 +4578,7 @@ impl Overlay {
                     };
                     let lit = lit_btn == Some(*b);
                     let g = g * if lit { 1.12 } else { 1.0 } * lens(mid + if bar.vertical { r.t } else { r.l } as f32);
-                    self.draw_item(&mut pm, &mut labels, *b, *br, g, bar.vertical, if lit_btn.is_some() { None } else { hover }, lit);
+                    self.draw_item(&mut pm, *b, *br, g, bar.vertical, if lit_btn.is_some() { None } else { hover }, lit);
                 }
                 // The far side of the bar goes see-through, by how far along it is from the
                 // pointer.
@@ -4578,7 +4595,7 @@ impl Overlay {
                 let row = self.row_layout();
                 if let Some(row) = &row {
                     let rr = row.rect;
-                    let m = self.px(26.0);
+                    let m = self.ux(26.0);
                     ghost(&mut pm, R { l: rr.l - m, t: rr.t - m, r: rr.r + m, b: rr.b + m }, row.open, |pm| {
                         let bd = glass::backdrop(pm.as_ref().data(), w, h, rr.l, rr.t, rr.w(), rr.h());
                         glass::panel(pm, bd.as_ref(), rr.l as f32, rr.t as f32, rr.w() as f32, rr.h() as f32, 12.0 * sc, sc, 160);
@@ -4603,7 +4620,7 @@ impl Overlay {
                             // (each pops in as the row opens, one after the other)
                             let g = radial_pop((row.open - k as f32 / n * 0.45) / 0.55);
                             let lit = hon > 0.5 && br.has(mx, my) && *b != Btn::Slider;
-                            self.draw_item(pm, &mut labels, *b, *br, g * if lit { 1.12 } else { 1.0 }, row.vertical, if lit { None } else { hover }, lit);
+                            self.draw_item(pm, *b, *br, g * if lit { 1.12 } else { 1.0 }, row.vertical, if lit { None } else { hover }, lit);
                         }
                     });
                 }

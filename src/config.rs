@@ -113,6 +113,9 @@ pub struct Config {
     pub menu_focus: u8,
     /// How solid the far side stays, in per cent (30 to 95).
     pub menu_far: u8,
+    /// How big the toolbar and the round menu are, in per cent of their own size (50 to 150):
+    /// their buttons, rows, the colour panel and the rings, together.
+    pub menu_size: u16,
     /// Names curved along the ring (under the toolbar's icons), and the shortcut in the middle.
     pub menu_labels: bool,
     pub menu_keys: bool,
@@ -295,6 +298,7 @@ impl Default for Config {
             menu_look: 0,
             menu_focus: 1,
             menu_far: 70,
+            menu_size: 100,
             menu_labels: false,
             menu_keys: false,
             menu_fav: false,
