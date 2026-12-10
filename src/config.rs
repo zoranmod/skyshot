@@ -125,6 +125,8 @@ pub struct Config {
     pub menu_uses: std::collections::BTreeMap<String, u32>,
     pub menu_ranked: Vec<String>,
     pub menu_ranked_day: u64,
+    /// "Capture with Skyshot" in the desktop's right-click menu (Windows; not the Store copy).
+    pub desktop_menu: bool,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -296,6 +298,7 @@ impl Default for Config {
             menu_uses: std::collections::BTreeMap::new(),
             menu_ranked: Vec::new(),
             menu_ranked_day: 0,
+            desktop_menu: false,
         }
     }
 }

@@ -413,6 +413,7 @@ pub fn uninstall() {
         return; // permission was declined: nothing is removed
     }
     crate::remove_run_entry();
+    crate::desktop_menu(false);
     let _ = std::fs::remove_file(user_shortcut());
     let _ = std::fs::remove_dir_all(env_dir("APPDATA").join("Skyshot"));
     if !in_program_files {

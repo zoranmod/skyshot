@@ -241,6 +241,30 @@ fn run_entry() -> bool {
     }
 }
 
+/// Where "Capture with Skyshot" is in the desktop's right-click menu.
+const DESKTOP_MENU_KEY: &str = "Software\\Classes\\DesktopBackground\\Shell\\SkyshotCapture";
+
+/// Puts "Capture with Skyshot", with Skyshot's icon, into the right-click menu of the desktop
+/// (on Windows 11 under "Show more options"), or takes it out. Its command is this program with
+/// `--capture`. (Not for the Store copy: its registry is its own, and Explorer would not see it.)
+pub fn desktop_menu(on: bool) {
+    unsafe {
+        RegDeleteTreeW(HKEY_CURRENT_USER, wide(DESKTOP_MENU_KEY).as_ptr());
+        if !on || packaged() {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        let set = |key: &str, name: Option<&str>, val: &str| {
+            let v = wide(val);
+            let n = name.map(wide);
+            RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), n.as_ref().map(|n| n.as_ptr()).unwrap_or(std::ptr::null()), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
+        };
+        set(DESKTOP_MENU_KEY, None, "Capture with Skyshot");
+        set(DESKTOP_MENU_KEY, Some("Icon"), &format!("\"{}\",0", exe.display()));
+        set(&format!("{DESKTOP_MENU_KEY}\\command"), None, &format!("\"{}\" --capture", exe.display()));
+    }
+}
+
 pub fn remove_run_entry() {
     unsafe {
         RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide("Skyshot").as_ptr());
@@ -846,7 +870,19 @@ pub fn run() {
         let checking = args.len() == 2 && args[1] == "--check-update";
         // `skyshot --shot-text`: as --shot, opened to copy text.
         let text_shot = args.len() == 2 && args[1] == "--shot-text";
-        let oneshot = checking || text_shot || (args.len() == 2 && args[1] == "--shot");
+        // `skyshot --capture` (the desktop's right-click menu): the Skyshot that runs captures an
+        // area, as its shortcut does; with none running, one capture as with --shot.
+        let capture = args.len() == 2 && args[1] == "--capture";
+        if capture {
+            let w = FindWindowW(wide("SkyshotTray").as_ptr(), std::ptr::null());
+            if !w.is_null() {
+                // (a moment for the menu to go from the screen before it is captured)
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                PostMessageW(w, WM_HOTKEY, crate::ui::panel::ACT_AREA + 1, 0);
+                return;
+            }
+        }
+        let oneshot = checking || text_shot || capture || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
 
         if !oneshot {
@@ -895,6 +931,10 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             }
         } else {
             // Earlier versions asked for autostart with a Run entry that Windows ignored: turn
+            // (the desktop's right-click entry follows this program, wherever it now is)
+            if config::get().desktop_menu {
+                desktop_menu(true);
+            }
             TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
             ICON.with(|i| i.set(make_icon(GetSystemMetrics(SM_CXSMICON).max(16) as u32)));
             add_icon();

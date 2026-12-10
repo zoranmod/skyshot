@@ -254,6 +254,8 @@ fn perform(act: Act) {
                 }
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
+                // (Windows only: never offered on a Mac)
+                Item::DesktopMenu => {}
                 Item::ResetKeys => {
                     flyout::end_capture();
                     // (all four together: if another app holds one of the defaults, the ones

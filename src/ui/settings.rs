@@ -44,7 +44,7 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the Menu tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 15;
+pub const SWITCHES: usize = 16;
 pub const LINKS: [(&str, &str); 3] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
@@ -90,7 +90,17 @@ pub enum Item {
     Far(u8),
     /// One of `MENU_SWITCHES`.
     MenuSw(u8),
+    /// "Capture with Skyshot" in the desktop's right-click menu (Windows, not the Store copy).
+    DesktopMenu,
 }
+
+/// Whether Settings offers the desktop's right-click entry (Windows, and not from the Store).
+pub fn offers_desktop_menu() -> bool {
+    cfg!(windows) && !crate::ui::store_copy()
+}
+
+/// The switch of the desktop's right-click entry, after the Menu tab's.
+pub const DESKTOP_SW: usize = 15;
 
 pub const LOOKS: [&str; 2] = ["Glass", "Halo"];
 pub const FOCUSES: [&str; 4] = ["Off", "Spotlight", "Near only", "Lens"];
@@ -270,7 +280,7 @@ pub fn shown_height(v: &View, s: f32) -> f32 {
 pub fn switches() -> [bool; SWITCHES] {
     let t = panel::toggles();
     let c = crate::config::get();
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, c.desktop_menu]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -321,12 +331,17 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + ROW, 190.0, ROW]));
         }
         1 => {
-            cards.push([TOP, 4.0 * ROW]);
+            // (with the desktop's right-click entry on offer, one row more)
+            let rows = if offers_desktop_menu() { 5.0 } else { 4.0 };
+            cards.push([TOP, rows * ROW]);
             it.push((Item::Guides, [cx, TOP, cw, ROW]));
             for (k, i) in [0usize, 2, 3].into_iter().enumerate() {
                 it.push((Item::P(PItem::Toggle(i)), [cx, TOP + (k + 1) as f32 * ROW, cw, ROW]));
             }
-            let y = TOP + 4.0 * ROW + GAP;
+            if offers_desktop_menu() {
+                it.push((Item::DesktopMenu, [cx, TOP + 4.0 * ROW, cw, ROW]));
+            }
+            let y = TOP + rows * ROW + GAP;
             cards.push([y, 2.0 * FOLD]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
@@ -732,6 +747,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     row_light(&mut pm);
                     labels.push(("Guide lines and a magnifier while selecting".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[GUIDES]);
+                }
+                Item::DesktopMenu => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    labels.push(("Capture from the desktop's right-click menu".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    switch(&mut pm, x, y, w, h, v.knobs[DESKTOP_SW]);
                 }
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) => {
                     let c = crate::config::get();
