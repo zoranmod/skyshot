@@ -117,6 +117,13 @@ impl Pin {
             return;
         }
         let (pw, ph) = self.size();
+        // (at a zoom's first step the drawing loses its buttons and grip, so that they are not
+        // stretched with the picture; they come back with the proper drawing after it)
+        if !self.surface.is_stretched() && self.over {
+            let v = View { pm: &self.pm, zoom: self.zoom, over: false, hover: None, send: self.send };
+            let (bw, bh) = (self.surface.w, self.surface.h);
+            pin::draw_with(&mut self.surface.buf, bw, bh, self.k as f32, pw, ph, &v, self.clear);
+        }
         let (mx, my) = pointer();
         let (fx, fy) = ((mx - self.x) * self.k / pw as f64, (my - self.y) * self.k / ph as f64);
         self.zoom = zoom;
@@ -682,6 +689,28 @@ pub fn test_drive() {
         let a: Option<f64> = PINS.with(|p| p.borrow().last().map(|p| unsafe { objc2::msg_send![&*p.surface.win, alphaValue] }));
         super::log(&format!("pin test: after 1.4 s the window shows {a:?}"));
     });
+    // (`SKYSHOT_PIN_QUICK_SHOTS=folder`: the drawing with the pointer on the picture (its
+    // buttons), and as it is stretched at a zoom's first step (without them), as PNGs)
+    if let Some(dir) = super::test_env("SKYSHOT_PIN_QUICK_SHOTS") {
+        super::later(1.45, move || {
+            let dir = std::path::PathBuf::from(dir);
+            let save = |p: &Pin, name: &str| {
+                let img = Image { w: p.surface.w as u32, h: p.surface.h as u32, px: p.surface.buf.clone() };
+                let _ = std::fs::write(dir.join(name), output::encode_png(&img).unwrap_or_default());
+            };
+            PINS.with(|pins| {
+                if let Some(p) = pins.borrow_mut().last_mut() {
+                    p.over = true;
+                    p.show();
+                    save(p, "pin-over.png");
+                    let z = pin::zoomed(p.zoom, true, p.img.w, p.img.h);
+                    p.zoom_quick(z);
+                    save(p, "pin-quick.png");
+                    super::log(&format!("pin test: a quick zoom's first step, stretched {}", p.surface.is_stretched()));
+                }
+            });
+        });
+    }
     super::later(1.5, || {
         let id = PINS.with(|p| p.borrow().last().map(|p| p.id));
         if let Some(id) = id {
