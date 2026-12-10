@@ -100,11 +100,10 @@ pub fn finished() {
             super::clip::share_picture(p.to_vec());
         }
     }
-    drop(img);
     let Some(path) = output::target(false, "Screenshot", "png", 0) else {
         // (the save dialog was cancelled: the page is still on the clipboard, if it got there)
         if copied {
-            crate::notify("Page copied", "");
+            super::thumb::show("Page copied", img);
         }
         return;
     };
@@ -124,7 +123,8 @@ pub fn finished() {
         } else {
             "Page saved"
         };
-        crate::notify(title, &path.to_string_lossy());
+        // (the card in the corner, as after any capture: the page, and what to do with it next)
+        super::thumb::show(title, img);
     } else {
         crate::notify("Skyshot", if copied { "The page was copied, but could not be saved." } else { "The page could not be saved." });
     }
