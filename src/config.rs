@@ -104,6 +104,27 @@ pub struct Config {
     /// with one ring (the drawing tools in an inner band), 2 the round menu with two rings
     /// (Mark up opens the drawing tools).
     pub capture_menu: u8,
+    /// The look of the round menu and the toolbar: 0 glass, 1 halo (hairline outlines that
+    /// light up).
+    pub menu_look: u8,
+    /// How the far side of the round menu (and the toolbar) goes see-through: 0 not at all,
+    /// 1 spotlight (it follows the pointer smoothly), 2 near only (the command pointed at and
+    /// its neighbours stay solid), 3 lens (as spotlight, and far commands shrink a little).
+    pub menu_focus: u8,
+    /// How solid the far side stays, in per cent (30 to 95).
+    pub menu_far: u8,
+    /// Names curved along the ring (under the toolbar's icons), and the shortcut in the middle.
+    pub menu_labels: bool,
+    pub menu_keys: bool,
+    /// The most used command is under the pointer when the menu opens (places never change).
+    pub menu_fav: bool,
+    /// The most used commands sit nearest the pointer (the order changes, at most once a day).
+    pub menu_order: bool,
+    /// How often each command of the menu was used (by name), and the order worked out from it
+    /// with the day it was worked out (days since 1970).
+    pub menu_uses: std::collections::BTreeMap<String, u32>,
+    pub menu_ranked: Vec<String>,
+    pub menu_ranked_day: u64,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -265,6 +286,16 @@ impl Default for Config {
             history_pictures: true,
             cut_edge: 0,
             capture_menu: 0,
+            menu_look: 0,
+            menu_focus: 1,
+            menu_far: 70,
+            menu_labels: false,
+            menu_keys: false,
+            menu_fav: false,
+            menu_order: false,
+            menu_uses: std::collections::BTreeMap::new(),
+            menu_ranked: Vec::new(),
+            menu_ranked_day: 0,
         }
     }
 }

@@ -377,6 +377,11 @@ impl Side {
 const BAR_GLIDE: f32 = 0.26;
 const BAR_TURN: f32 = 0.46;
 
+/// A damped spring as an easing, for what pops into place.
+fn radial_pop(x: f32) -> f32 {
+    radial::pop(x)
+}
+
 /// Arrives a little past its place and settles back (`over` says how far past).
 fn settle(x: f32, over: f32) -> f32 {
     let x = x.clamp(0.0, 1.0) - 1.0;
@@ -775,6 +780,20 @@ pub struct Overlay {
     /// The ring stepped aside for a move or a resize of the selection: it opens again where the
     /// button is let go.
     ring_back: bool,
+    /// How the round menu and the toolbar look (Settings > Capture), as they were when this
+    /// capture opened.
+    pub look: radial::Look,
+    /// The toolbar came into being: since when, and from where along it (it grows out from the
+    /// point nearest the pointer); whether it was there at the last look.
+    bar_born: Option<(std::time::Instant, f32)>,
+    bar_was: bool,
+    /// The highlight under the button the pointer is on: where along the bar, how much it shows,
+    /// and whether it is red (recording, Close).
+    hov_at: Glide,
+    hov_on: Glide,
+    hov_red: bool,
+    /// How far the toolbar was moved along itself so that the favourite is under the pointer.
+    bar_shift: i32,
 }
 
 /// The selection cursor: a white cross with a dark outline, clear on any background.
@@ -920,6 +939,13 @@ impl Overlay {
             ring_kind: radial::chosen(),
             ring: None,
             ring_back: false,
+            look: radial::look(),
+            bar_born: None,
+            bar_was: false,
+            hov_at: Glide::at(0.0),
+            hov_on: Glide::at(0.0),
+            hov_red: false,
+            bar_shift: 0,
         }
     }
 
@@ -1905,6 +1931,50 @@ impl Overlay {
     /// tile behind the tool in use, the highlight in the menu.
     fn sync(&mut self) {
         let anim = self.animate && !crate::ui::anim::reduced();
+        // The toolbar comes into being: it grows out from the point nearest the pointer; with
+        // "Favourite under the pointer" it is moved along itself so the favourite is there.
+        let shown = self.layout_target();
+        match &shown {
+            Some(bar) if !self.bar_was => {
+                if self.look.fav && self.bar_pos.is_none() {
+                    let rank = radial::ranked();
+                    let fav = rank.iter().find_map(|n| bar.items.iter().find(|(b, _)| radial::use_name(*b) == Some(n.as_str()) && !matches!(b, Btn::Tool(_))));
+                    if let Some((_, fr)) = fav {
+                        self.bar_shift = if bar.vertical { self.mouse.1 - (fr.t + fr.b) / 2 } else { self.mouse.0 - (fr.l + fr.r) / 2 };
+                    }
+                }
+                if anim {
+                    if let Some(bar) = self.layout_target() {
+                        let r = bar.rect;
+                        let along = if bar.vertical { (self.mouse.1 - r.t).clamp(0, r.h()) } else { (self.mouse.0 - r.l).clamp(0, r.w()) };
+                        self.bar_born = Some((std::time::Instant::now(), along as f32));
+                    }
+                }
+            }
+            None => {
+                self.bar_shift = 0;
+            }
+            _ => {}
+        }
+        self.bar_was = shown.is_some();
+        // The highlight under the button the pointer is on glides from one to the next.
+        let hovered = if matches!(self.drag, Drag::None) && self.menu.is_none() {
+            let (x, y) = self.mouse;
+            self.layout().and_then(|bar| bar.items.iter().find(|(_, r)| r.has(x, y)).map(|(b, r)| (*b, if bar.vertical { (r.t + r.b) as f32 / 2.0 } else { (r.l + r.r) as f32 / 2.0 })))
+        } else {
+            None
+        };
+        match hovered {
+            Some((b, at)) => {
+                if self.hov_on.val() < 0.04 {
+                    self.hov_at = Glide::at(at);
+                }
+                self.hov_at.go(at, 0.14, anim);
+                self.hov_on.go(1.0, 0.1, anim);
+                self.hov_red = matches!(b, Btn::Record | Btn::Gif | Btn::Close);
+            }
+            None => self.hov_on.go(0.0, 0.12, anim),
+        }
         match self.row_want() {
             Some((tool, style)) => {
                 let len = self.row_parts(tool, style).2 as f32;
@@ -2802,6 +2872,10 @@ impl Overlay {
     }
 
     pub fn click(&mut self, b: Btn) -> Action {
+        // (what is used most can come first: "Most used nearest the pointer")
+        if !matches!(b, Btn::Var(_) | Btn::Color(_) | Btn::Slider | Btn::Palette | Btn::Close) && !(matches!(b, Btn::Tool(t) if t == self.tool)) {
+            radial::used(b);
+        }
         match b {
             // A second click on the tool in use switches it off again.
             Btn::Tool(t) => {
@@ -2967,6 +3041,9 @@ impl Overlay {
             || within(self.dying.as_ref().map(|d| d.1), FADE)
             || within(self.menu_since, MENU_IN + 0.2)
             || self.ring.as_ref().map(|r| r.busy()).unwrap_or(false)
+            || self.hov_at.busy()
+            || self.hov_on.busy()
+            || within(self.bar_born.map(|b| b.0), 0.45)
     }
 
     /// One frame of whatever is moving.
@@ -3027,6 +3104,8 @@ impl Overlay {
         if !PRINTS {
             out.retain(|b| *b != Btn::Print);
         }
+        // ("Most used first": the most used of them at the front)
+        let out = radial::by_use(out, self.look.order);
         // (hiding private details sits with the tools: it lays blurs, as the blur tool does)
         let edit = if crate::ui::private::FINDS { vec![Btn::Private, Btn::Undo] } else { vec![Btn::Undo] };
         vec![Tool::ALL.iter().map(|t| Btn::Tool(*t)).collect(), edit, out, vec![Btn::Close]]
@@ -3120,6 +3199,14 @@ impl Overlay {
             }
         };
         let (bw, bh) = if vertical { (thick, long) } else { (long, thick) };
+        // (moved along itself so that the favourite is under the pointer, kept on the screen)
+        let (bx, by) = if self.bar_shift == 0 || self.bar_pos.is_some() {
+            (bx, by)
+        } else if vertical {
+            (bx, (by + self.bar_shift).min(m.b - bh - edge).max(m.t + edge))
+        } else {
+            ((bx + self.bar_shift).min(m.r - bw - edge).max(m.l + edge), by)
+        };
         Some(Bar {
             rect: R { l: bx, t: by, r: bx + bw, b: by + bh },
             items: rel
@@ -3461,7 +3548,7 @@ impl Overlay {
     /// One button of the toolbar or of its row, `g` of its size (while the toolbar turns its
     /// items shrink away and pop back in).
     #[allow(clippy::too_many_arguments)]
-    fn draw_item(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>, b: Btn, br: R, g: f32, vertical: bool, hover: Option<Btn>) {
+    fn draw_item(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>, b: Btn, br: R, g: f32, vertical: bool, hover: Option<Btn>, lit: bool) {
         // (gone: skipped; only at its size does it get its highlight, its label, its slider)
         if g < 0.04 {
             return;
@@ -3484,7 +3571,8 @@ impl Overlay {
         if whole && hover == Some(b) && b != Btn::Slider && !in_use {
             fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, layer(), la(20));
         }
-        let fg = if in_use { tool_ink() } else { ink() };
+        let hot = pick(0xffffff, 0x0d5be0, 0xffffff);
+        let fg = if lit { hot } else if in_use { tool_ink() } else { ink() };
         // (20 units: every line of an icon falls on whole pixels at 100 %)
         let isz = 20.0 * sc * g;
         match b {
@@ -3502,7 +3590,7 @@ impl Overlay {
             Btn::Pdf => draw_icon(pm, Icon::Pdf, cx, cy, isz, fg),
             Btn::Ocr => draw_icon(pm, Icon::Ocr, cx, cy, isz, fg),
             Btn::Pin => draw_icon(pm, Icon::Pin, cx, cy, isz, fg),
-            Btn::Record => draw_icon(pm, Icon::Video, cx, cy, isz, VIDEO),
+            Btn::Record => draw_icon(pm, Icon::Video, cx, cy, isz, if lit { 0xffffff } else { VIDEO }),
             Btn::Gif if !whole => fill_circle(pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
             Btn::Slider if !whole => fill_circle(pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
             Btn::Gif => {
@@ -3520,7 +3608,7 @@ impl Overlay {
                     stroke_circle(pm, cx, cy, 10.4 * sc, 1.5 * sc, self.color, 255);
                 }
             }
-            Btn::Close => draw_icon(pm, Icon::Close, cx, cy, isz, muted()),
+            Btn::Close => draw_icon(pm, Icon::Close, cx, cy, isz, if lit { 0xffffff } else { muted() }),
             Btn::Color(i) => {
                 let c = COLORS[i];
                 fill_circle(pm, cx, cy, 6.3 * sc * g, c, 255);
@@ -3831,10 +3919,32 @@ impl Overlay {
 
             if let Some(bar) = self.layout() {
                 let r = bar.rect;
-                let (bx, by, bw, bh) = (r.l as f32, r.t as f32, r.w() as f32, r.h() as f32);
-                let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
+                // It grows out from the point nearest the pointer: the glass first, the buttons
+                // popping in after it, the nearest first.
+                let born = self.bar_born.map(|(s, o)| (s.elapsed().as_secs_f32(), o)).filter(|(t, _)| *t < 0.45 && bar.grow.is_empty());
+                let long = if bar.vertical { r.h() } else { r.w() } as f32;
+                let thick = if bar.vertical { r.w() } else { r.h() } as f32;
+                let (gl, gr) = match born {
+                    Some((t, o)) => {
+                        let k = crate::ui::anim::ease_out(t / 0.25);
+                        ((o - thick / 2.0).max(0.0) * (1.0 - k), (o + thick / 2.0).min(long) + (long - (o + thick / 2.0).min(long)) * k)
+                    }
+                    None => (0.0, long),
+                };
+                let shown = if bar.vertical { R { l: r.l, t: r.t + gl as i32, r: r.r, b: r.t + gr as i32 } } else { R { l: r.l + gl as i32, t: r.t, r: r.l + gr as i32, b: r.b } };
+                let (bx, by, bw, bh) = (shown.l as f32, shown.t as f32, shown.w() as f32, shown.h() as f32);
+                // (what was there before: the far side of the bar is mixed back towards it)
+                let fade_box = R { l: (r.l - self.px(34.0)).max(0), t: (r.t - self.px(34.0)).max(0), r: (r.r + self.px(34.0)).min(w as i32), b: (r.b + self.px(40.0)).min(h as i32) };
+                let focus_on = self.look.focus != 0 && self.hov_on.val() > 0.004 && born.is_none();
+                let old = focus_on.then(|| radial::snapshot(&mut pm, fade_box));
+                let bd = glass::backdrop(pm.as_ref().data(), w, h, shown.l, shown.t, shown.w(), shown.h());
                 glass::panel(&mut pm, bd.as_ref(), bx, by, bw, bh, 12.0 * sc, sc, 160);
+                let inside = |q: f32| q >= gl - 1.0 && q <= gr + 1.0;
                 for sp in &bar.seps {
+                    let q = if bar.vertical { (*sp - r.t) as f32 } else { (*sp - r.l) as f32 };
+                    if !inside(q) || self.look.halo {
+                        continue;
+                    }
                     if bar.vertical {
                         fill_rect(&mut pm, bx + 11.0 * sc, *sp as f32, bw - 22.0 * sc, 1.0, layer(), la(26));
                     } else {
@@ -3842,11 +3952,13 @@ impl Overlay {
                     }
                 }
                 // Six dots at the near end: the place to drag the bar by.
-                for a in 0..2 {
-                    for c in 0..3 {
-                        let (along, across) = ((8.0 + a as f32 * 4.5) * sc, (c as f32 - 1.0) * 4.5 * sc);
-                        let (gx, gy) = if bar.vertical { (bx + bw / 2.0 + across, by + along) } else { (bx + along, by + bh / 2.0 + across) };
-                        fill_circle(&mut pm, gx, gy, 1.3 * sc, layer(), la(110));
+                if born.is_none() {
+                    for a in 0..2 {
+                        for c in 0..3 {
+                            let (along, across) = ((8.0 + a as f32 * 4.5) * sc, (c as f32 - 1.0) * 4.5 * sc);
+                            let (gx, gy) = if bar.vertical { (bx + bw / 2.0 + across, by + along) } else { (bx + along, by + bh / 2.0 + across) };
+                            fill_circle(&mut pm, gx, gy, 1.3 * sc, layer(), la(110));
+                        }
                     }
                 }
                 let sliding = matches!(self.drag, Drag::Slider);
@@ -3857,18 +3969,93 @@ impl Overlay {
                 } else {
                     None
                 };
+                let (bs, pad) = (self.px(32.0) as f32, self.px(5.0) as f32);
+                // The halo look: each group of buttons in a hairline outline; the one the pointer
+                // is in lights up.
+                if self.look.halo && born.is_none() {
+                    let mut groups: Vec<(f32, f32)> = Vec::new();
+                    let mut cuts: Vec<i32> = bar.seps.clone();
+                    cuts.push(i32::MAX);
+                    let mut gi = 0;
+                    for (_, br) in &bar.items {
+                        let a = if bar.vertical { br.t } else { br.l };
+                        while a > cuts[gi] {
+                            gi += 1;
+                        }
+                        let (s0, s1) = if bar.vertical { (br.t as f32, br.b as f32) } else { (br.l as f32, br.r as f32) };
+                        if groups.len() <= gi {
+                            groups.resize(gi + 1, (f32::MAX, f32::MIN));
+                        }
+                        groups[gi] = (groups[gi].0.min(s0), groups[gi].1.max(s1));
+                    }
+                    let hov_at = self.hov_at.val();
+                    for (s0, s1) in groups.into_iter().filter(|g| g.0 < g.1) {
+                        let (x, y, gw, gh) = if bar.vertical { (bx + pad - 2.0, s0 - 2.0, bs + 4.0, s1 - s0 + 4.0) } else { (s0 - 2.0, by + pad - 2.0, s1 - s0 + 4.0, bs + 4.0) };
+                        let lit = self.hov_on.val() > 0.05 && hov_at >= s0 && hov_at <= s1;
+                        if lit {
+                            let hl = if self.hov_red { RED } else { ACCENT };
+                            for (wd, a) in [(8.0, 8.0), (4.0, 16.0)] {
+                                if let Some(path) = rrect(x, y, gw, gh, 9.0 * sc) {
+                                    pm.stroke_path(&path, &paint(hl, (a * self.hov_on.val()) as u8), &tiny_skia::Stroke { width: wd * sc, ..Default::default() }, tiny_skia::Transform::identity(), None);
+                                }
+                            }
+                            stroke_rrect(&mut pm, x, y, gw, gh, 9.0 * sc, 1.0, hl, (200.0 * self.hov_on.val()) as u8);
+                        } else {
+                            stroke_rrect(&mut pm, x, y, gw, gh, 9.0 * sc, 1.0, layer(), la(46));
+                        }
+                    }
+                }
                 // The tool in use: a tile that slides from one tool to the next.
                 let on = self.pill_on.val();
-                if bar.grow.is_empty() && on > 0.01 {
-                    let (bs, pad, at) = (self.px(32.0) as f32, self.px(5.0) as f32, self.pill.val());
+                if bar.grow.is_empty() && on > 0.01 && born.is_none() {
+                    let at = self.pill.val();
                     let (x, y) = if bar.vertical { (bx + pad, by + at) } else { (bx + at, by + pad) };
                     fill_rrect(&mut pm, x + 1.0, y + 1.0, bs - 2.0, bs - 2.0, 8.0 * sc, ACCENT, (64.0 * on) as u8);
                     stroke_rrect(&mut pm, x + 1.0, y + 1.0, bs - 2.0, bs - 2.0, 8.0 * sc, 1.0, 0x97c0ff, (90.0 * on) as u8);
                 }
+                // The button the pointer is on: a tile with a glow that glides after it.
+                let hon = self.hov_on.val();
+                let lit_btn = if hon > 0.5 { hover.filter(|b| bar.items.iter().any(|(x, _)| x == b)) } else { None };
+                if hon > 0.01 && born.is_none() {
+                    let hl = if self.hov_red { RED } else { ACCENT };
+                    let at = self.hov_at.val();
+                    let (x, y) = if bar.vertical { (bx + pad + 1.0, at - bs / 2.0 + 1.0) } else { (at - bs / 2.0 + 1.0, by + pad + 1.0) };
+                    for (wd, a) in [(10.0, 6.0), (6.0, 11.0), (3.0, 20.0)] {
+                        if let Some(path) = rrect(x, y, bs - 2.0, bs - 2.0, 8.0 * sc) {
+                            pm.stroke_path(&path, &paint(hl, (a * hon) as u8), &tiny_skia::Stroke { width: wd * sc, ..Default::default() }, tiny_skia::Transform::identity(), None);
+                        }
+                    }
+                    fill_rrect(&mut pm, x, y, bs - 2.0, bs - 2.0, 8.0 * sc, hl, (110.0 * hon) as u8);
+                    stroke_rrect(&mut pm, x, y, bs - 2.0, bs - 2.0, 8.0 * sc, 1.0, if self.hov_red { 0xff8a80 } else { 0x97c0ff }, (150.0 * hon) as u8);
+                }
+                let lens = |q: f32| if self.look.focus == 3 && focus_on { 1.0 - self.hov_on.val() * 0.2 * (1.0 - radial::focus_alpha((q - self.hov_at.val()) / sc, 40.0, 200.0, 0.0, 1.0)) } else { 1.0 };
                 for (n, (b, br)) in bar.items.iter().enumerate() {
-                    // (while the bar turns: how large this item is drawn)
-                    let g = bar.grow.get(n).copied().unwrap_or(1.0);
-                    self.draw_item(&mut pm, &mut labels, *b, *br, g, bar.vertical, hover);
+                    // (while the bar turns: how large this item is drawn; while it is born: each
+                    // pops in after the glass has reached it)
+                    let mid = if bar.vertical { ((br.t + br.b) / 2 - r.t) as f32 } else { ((br.l + br.r) / 2 - r.l) as f32 };
+                    let g = match born {
+                        Some((t, o)) => {
+                            if !inside(mid) {
+                                continue;
+                            }
+                            radial_pop((t - 0.04 - (mid - o).abs() / long.max(1.0) * 0.16) / 0.2)
+                        }
+                        None => bar.grow.get(n).copied().unwrap_or(1.0),
+                    };
+                    let lit = lit_btn == Some(*b);
+                    let g = g * if lit { 1.12 } else { 1.0 } * lens(mid + if bar.vertical { r.t } else { r.l } as f32);
+                    self.draw_item(&mut pm, &mut labels, *b, *br, g, bar.vertical, if lit_btn.is_some() { None } else { hover }, lit);
+                }
+                // The far side of the bar goes see-through, by how far along it is from the
+                // pointer.
+                if let Some(old) = old {
+                    let (hold, fall, far) = match self.look.focus {
+                        2 => (48.0, 14.0, self.look.far),
+                        3 => (40.0, 200.0, self.look.far + (1.0 - self.look.far) * 0.33),
+                        _ => (40.0, 200.0, self.look.far),
+                    };
+                    let (at, s, vert) = (self.hov_at.val(), self.hov_on.val(), bar.vertical);
+                    radial::mix_back(&mut pm, &old, fade_box, |x, y| radial::focus_alpha((if vert { y } else { x } - at) / sc, hold, fall, far, s));
                 }
                 // The row beside it: the variants of the tool in use, the colours, the size.
                 let row = self.row_layout();
@@ -3886,7 +4073,7 @@ impl Overlay {
                             }
                         }
                         for (b, br) in &row.items {
-                            self.draw_item(pm, &mut labels, *b, *br, 1.0, row.vertical, hover);
+                            self.draw_item(pm, &mut labels, *b, *br, 1.0, row.vertical, hover, false);
                         }
                     });
                 }

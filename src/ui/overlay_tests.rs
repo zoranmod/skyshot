@@ -3716,3 +3716,100 @@ fn the_ring_is_drawn_without_trouble_at_every_scale_and_edge() {
         }
     }
 }
+
+#[test]
+fn the_far_side_fades_smoothly_down_to_its_floor() {
+    use radial::focus_alpha;
+    assert_eq!(focus_alpha(0.0, 30.0, 120.0, 0.7, 1.0), 1.0);
+    assert_eq!(focus_alpha(30.0, 30.0, 120.0, 0.7, 1.0), 1.0);
+    assert!((focus_alpha(180.0, 30.0, 120.0, 0.7, 1.0) - 0.7).abs() < 1e-6);
+    let mid = focus_alpha(90.0, 30.0, 120.0, 0.7, 1.0);
+    assert!(mid < 1.0 && mid > 0.7);
+    // with no strength, nothing fades
+    assert_eq!(focus_alpha(180.0, 30.0, 120.0, 0.3, 0.0), 1.0);
+}
+
+#[test]
+fn most_used_first_puts_the_used_commands_at_the_front_and_close_last() {
+    config::update(|c| {
+        c.menu_uses.clear();
+        c.menu_uses.insert("pin".into(), 9);
+        c.menu_uses.insert("save".into(), 4);
+        c.menu_ranked.clear();
+        c.menu_ranked_day = 0;
+    });
+    let v = radial::by_use(vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Close, Btn::Pdf], true);
+    assert_eq!(v, vec![Btn::Pin, Btn::Save, Btn::Copy, Btn::Pdf, Btn::Close]);
+    // off: as it is
+    assert_eq!(radial::by_use(vec![Btn::Copy, Btn::Close, Btn::Pin], false), vec![Btn::Copy, Btn::Close, Btn::Pin]);
+    // the order holds for the day, whatever is used meanwhile
+    config::update(|c| *c.menu_uses.get_mut("save").unwrap() = 99);
+    assert_eq!(radial::by_use(vec![Btn::Save, Btn::Pin], true), vec![Btn::Pin, Btn::Save]);
+    config::update(|c| {
+        c.menu_uses.clear();
+        c.menu_ranked.clear();
+        c.menu_ranked_day = 0;
+    });
+}
+
+#[test]
+fn the_favourite_waits_in_the_middle_and_a_click_there_runs_it() {
+    config::update(|c| {
+        c.menu_uses.clear();
+        c.menu_uses.insert("pin".into(), 5);
+        c.menu_ranked.clear();
+        c.menu_ranked_day = 0;
+    });
+    let mut o = overlay_at(1.0);
+    o.ring_kind = Some(radial::Kind::Two);
+    o.look.fav = true;
+    select(&mut o, SEL);
+    let r = o.ring.as_ref().unwrap();
+    let pin = r.acts.iter().position(|b| *b == Btn::Pin).unwrap();
+    assert_eq!(r.hover, Some(radial::Slot::Act(pin)), "the favourite is lit at once");
+    let c = (r.cx, r.cy);
+    assert_eq!(click(&mut o, c.0, c.1), Action::Pin);
+    config::update(|c| {
+        c.menu_uses.clear();
+        c.menu_ranked.clear();
+        c.menu_ranked_day = 0;
+    });
+}
+
+#[test]
+fn every_look_of_the_ring_and_the_toolbar_is_drawn_without_trouble() {
+    for halo in [false, true] {
+        for focus in 0..4u8 {
+            for labels in [false, true] {
+                for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+                    let mut o = overlay_at(1.5);
+                    o.animate = true;
+                    o.ring_kind = kind;
+                    o.look = radial::Look { halo, focus, far: 0.5, labels, keys: labels, fav: false, order: false };
+                    select(&mut o, SEL);
+                    o.mouse_move(SEL.r + 40, SEL.b + 30);
+                    o.mouse_move(SEL.l + 100, SEL.b + 30);
+                    let mut frame = vec![0u8; (SW * SH * 4) as usize];
+                    o.compose(&mut frame, o.bounds());
+                    o.tick();
+                    o.compose(&mut frame, o.bounds());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_toolbar_lights_the_button_under_the_pointer() {
+    let mut o = ov();
+    let p = spot(&o, Btn::Save);
+    o.mouse_move(p.0, p.1);
+    assert!(o.hov_on.val() > 0.9);
+    let bar = o.layout().unwrap();
+    let r = bar.items.iter().find(|(b, _)| *b == Btn::Save).unwrap().1;
+    assert_eq!(o.hov_at.val(), ((r.l + r.r) / 2) as f32);
+    // red for Close
+    let p = spot(&o, Btn::Close);
+    o.mouse_move(p.0, p.1);
+    assert!(o.hov_red);
+}

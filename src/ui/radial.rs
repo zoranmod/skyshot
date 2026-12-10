@@ -35,6 +35,111 @@ pub fn chosen() -> Option<Kind> {
     }
 }
 
+/// How the round menu and the toolbar look and behave (Settings > Capture), read when they open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    /// Hairline outlines that light up, instead of the gliding tile on plain glass.
+    pub halo: bool,
+    /// 0 off, 1 spotlight, 2 near only, 3 lens (`config.menu_focus`).
+    pub focus: u8,
+    /// How solid the far side stays, 0.3 to 0.95.
+    pub far: f32,
+    /// Names along the ring; the shortcut in the middle.
+    pub labels: bool,
+    pub keys: bool,
+    /// The most used command is lit when it opens; the most used sit first.
+    pub fav: bool,
+    pub order: bool,
+}
+
+pub fn look() -> Look {
+    let c = crate::config::get();
+    Look { halo: c.menu_look == 1, focus: c.menu_focus.min(3), far: c.menu_far.clamp(30, 95) as f32 / 100.0, labels: c.menu_labels, keys: c.menu_keys, fav: c.menu_fav, order: c.menu_order }
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look { halo: false, focus: 1, far: 0.7, labels: false, keys: false, fav: false, order: false }
+    }
+}
+
+/// How much of a thing shows, `d` (degrees round the ring, or units along the toolbar) away
+/// from where the pointer is: all of it within `hold`, then smoothly less over `fall`, down to
+/// `far` (with `strength` 0 all of it everywhere).
+pub fn focus_alpha(d: f32, hold: f32, fall: f32, far: f32, strength: f32) -> f32 {
+    let d = d.abs();
+    let plateau = if d <= hold {
+        1.0
+    } else if d >= hold + fall {
+        0.0
+    } else {
+        let x = (d - hold) / fall;
+        1.0 - x * x * (3.0 - 2.0 * x)
+    };
+    1.0 - strength * (1.0 - far) * (1.0 - plateau)
+}
+
+/// The name a command is counted under (for "most used").
+pub fn use_name(b: Btn) -> Option<&'static str> {
+    Some(match b {
+        Btn::Copy => "copy",
+        Btn::Save => "save",
+        Btn::Pin => "pin",
+        Btn::Pdf => "pdf",
+        Btn::Print => "print",
+        Btn::Undo => "undo",
+        Btn::Ocr => "ocr",
+        Btn::Private => "private",
+        Btn::Scroll => "page",
+        Btn::Record => "video",
+        Btn::Gif => "gif",
+        Btn::Tool(Tool::None) => "markup",
+        Btn::Tool(_) => "markup",
+        _ => return None,
+    })
+}
+
+/// One more use of `b` (from the ring, the toolbar or a key).
+pub fn used(b: Btn) {
+    if let Some(n) = use_name(b) {
+        crate::config::update(|c| *c.menu_uses.entry(n.to_string()).or_insert(0) += 1);
+    }
+}
+
+/// The commands by use, most used first: worked out again at most once a day, so that the
+/// places do not change under the hand from one capture to the next.
+pub fn ranked() -> Vec<String> {
+    let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86_400).unwrap_or(0);
+    let c = crate::config::get();
+    if c.menu_ranked_day == today && !c.menu_ranked.is_empty() {
+        return c.menu_ranked;
+    }
+    let mut v: Vec<(String, u32)> = c.menu_uses.into_iter().filter(|(_, n)| *n > 0).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let names: Vec<String> = v.into_iter().map(|(n, _)| n).collect();
+    if !names.is_empty() {
+        let keep = names.clone();
+        crate::config::update(|c| {
+            c.menu_ranked = keep;
+            c.menu_ranked_day = today;
+        });
+    }
+    names
+}
+
+/// The commands in the order the toolbar and the ring use: as they are, or the most used first
+/// (Close always last).
+pub fn by_use(mut v: Vec<Btn>, on: bool) -> Vec<Btn> {
+    if !on {
+        return v;
+    }
+    let rank = ranked();
+    let at = |b: &Btn| use_name(*b).and_then(|n| rank.iter().position(|x| x == n)).unwrap_or(usize::MAX);
+    // (a stable sort: what was never used keeps its own order, after the rest)
+    v.sort_by_key(|b| (*b == Btn::Close, at(b)));
+    v
+}
+
 /// The rings' radii, in units: the hub, the band of commands (a), the band or arc of tools (b);
 /// and how many degrees each tool takes.
 struct Geo {
@@ -63,9 +168,7 @@ const SWEEP: f32 = 0.25;
 const OPEN: f32 = 0.43;
 const SUB: f32 = 0.30;
 const DWELL: f32 = 0.25;
-const CLOSE: f32 = 0.16;
-/// How solid the far side of the ring stays (the owner chose 70 %).
-pub const FAR: f32 = 0.7;
+const CLOSE: f32 = 0.25;
 /// The ring of options: how far outside the last band it begins, and how thick it is (units).
 const OPT_GAP: f32 = 6.0;
 const OPT_W: f32 = 40.0;
@@ -130,6 +233,14 @@ pub struct Ring {
     pub sliding: bool,
     /// A tool the pointer rests on, and since when (its options open after `DWELL`).
     dwell: Option<(usize, Instant)>,
+    pub look: Look,
+    /// The most used command, lit when the ring opens ("Favourite under pointer").
+    pub fav: Option<Slot>,
+    /// The light on the outer edge that follows the pointer: its angle and how much it shows.
+    rim: Glide,
+    rim_on: Glide,
+    /// What the middle says, and since when (a new word slides in).
+    said: std::cell::RefCell<(String, Option<Instant>)>,
 }
 
 /// The shortest turn from `a` to `b`, in degrees (-180 to 180).
@@ -138,7 +249,7 @@ fn turn(a: f32, b: f32) -> f32 {
 }
 
 /// A damped spring as an easing, for what pops into place (about 11 % past it).
-fn pop(x: f32) -> f32 {
+pub fn pop(x: f32) -> f32 {
     if x >= 1.0 {
         return 1.0;
     }
@@ -187,33 +298,51 @@ fn band_path(cx: f32, cy: f32, r0: f32, r1: f32, a0: f32, a1: f32) -> Option<tin
 /// `c` and a gap of `gap` on each side that keeps its width outwards.
 fn tile_path(cx: f32, cy: f32, r0: f32, r1: f32, a0: f32, a1: f32, gap: f32, c: f32) -> Option<tiny_skia::Path> {
     let h = gap / 2.0;
-    // (the side edges are straight lines `h` off the radii at a0 and a1; the corners are cut
-    // where they meet the arcs, then rounded with a few points)
+    let c = c.min((r1 - r0) / 2.0 - 0.5).max(0.0);
+    // A point on the straight side edge `off` away from the radius at `a`, at distance `r`
+    // from the centre (the side edges keep the gap's width all the way out).
     let side = |a: f32, off: f32, r: f32| {
         let ar = a.to_radians();
         let l = (r * r - off * off).max(0.0).sqrt();
         (cx + l * ar.cos() - off * ar.sin(), cy + l * ar.sin() + off * ar.cos())
     };
-    let ang_at = |r: f32| ((h + c) / r).clamp(-1.0, 1.0).asin().to_degrees();
-    let (p1, p0) = (ang_at(r1 - c), ang_at(r0 + c));
-    if a1 - a0 <= 2.0 * p1.max(p0) {
-        return band_path(cx, cy, r0, r1, a0, a1);
+    let on = |r: f32, a: f32| {
+        let ar = a.to_radians();
+        (cx + r * ar.cos(), cy + r * ar.sin())
+    };
+    // where a corner's rounding begins along each arc (the angle of the side edge at that
+    // radius, plus the rounding)
+    let edge = |r: f32| (h / r).clamp(-1.0, 1.0).asin().to_degrees();
+    let (e1, e0) = (edge(r1), edge(r0));
+    let (k1, k0) = ((c / r1).to_degrees(), (c / r0.max(1.0)).to_degrees());
+    if a1 - a0 <= 2.0 * (e1 + k1).max(e0 + k0) + 0.5 {
+        return band_path(cx, cy, r0, r1, a0 + e1, a1 - e1);
     }
-    let mut pts: Vec<(f32, f32)> = Vec::new();
-    // outer arc
-    pts.extend(arc_pts(cx, cy, r1, a0 + p1, a1 - p1));
-    // corner to the side at a1, down the side, corner to the inner arc
-    pts.push(side(a1, -h, r1 - c * 0.3));
-    pts.push(side(a1, -h, r0 + c * 0.3));
-    // inner arc, backwards
-    pts.extend(arc_pts(cx, cy, r0, a1 - p0, a0 + p0));
-    pts.push(side(a0, h, r0 + c * 0.3));
-    pts.push(side(a0, h, r1 - c * 0.3));
     let mut pb = tiny_skia::PathBuilder::new();
-    pb.move_to(pts[0].0, pts[0].1);
-    for p in &pts[1..] {
+    let outer = arc_pts(cx, cy, r1, a0 + e1 + k1, a1 - e1 - k1);
+    pb.move_to(outer[0].0, outer[0].1);
+    for p in &outer[1..] {
         pb.line_to(p.0, p.1);
     }
+    // the outer corner at a1, down the side, the inner corner
+    let (kx, ky) = side(a1, -h, r1);
+    let (sx, sy) = side(a1, -h, r1 - c);
+    pb.quad_to(kx, ky, sx, sy);
+    let (sx, sy) = side(a1, -h, r0 + c);
+    pb.line_to(sx, sy);
+    let (kx, ky) = side(a1, -h, r0);
+    let (ex, ey) = on(r0, a1 - e0 - k0);
+    pb.quad_to(kx, ky, ex, ey);
+    for p in &arc_pts(cx, cy, r0, a1 - e0 - k0, a0 + e0 + k0)[1..] {
+        pb.line_to(p.0, p.1);
+    }
+    let (kx, ky) = side(a0, h, r0);
+    let (sx, sy) = side(a0, h, r0 + c);
+    pb.quad_to(kx, ky, sx, sy);
+    let (sx, sy) = side(a0, h, r1 - c);
+    pb.line_to(sx, sy);
+    let (kx, ky) = side(a0, h, r1);
+    pb.quad_to(kx, ky, outer[0].0, outer[0].1);
     pb.close();
     pb.finish()
 }
@@ -305,6 +434,8 @@ impl Ring {
             || [&self.sub, &self.wedge, &self.wedge_on, &self.twedge, &self.twedge_on, &self.focus].iter().any(|g| g.busy())
             || self.opts.as_ref().and_then(|o| o.since).map(|s| s.elapsed().as_secs_f32() < SUB + 0.05).unwrap_or(false)
             || self.dwell.is_some()
+            || [&self.rim, &self.rim_on].iter().any(|g| g.busy())
+            || self.said.borrow().1.map(|s| s.elapsed().as_secs_f32() < 0.2).unwrap_or(false)
     }
 
     /// Whether the point (units from the centre, angle in degrees) lies on the ring.
@@ -400,7 +531,8 @@ impl Overlay {
         if !self.ring_mode() || self.sel.is_none() {
             return;
         }
-        let acts = self.ring_acts(kind);
+        let look = self.look;
+        let acts = by_use(self.ring_acts(kind), look.order);
         let g = geo(kind);
         let sc = self.scale;
         let m = self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 });
@@ -429,7 +561,17 @@ impl Overlay {
             pressed: false,
             sliding: false,
             dwell: None,
+            look,
+            fav: None,
+            rim: Glide::at(-90.0),
+            rim_on: Glide::at(0.0),
+            said: std::cell::RefCell::new((String::new(), None)),
         };
+        // ("Favourite under pointer": the most used command is lit, the middle runs it)
+        if look.fav {
+            let rank = ranked();
+            ring.fav = rank.iter().find_map(|n| ring.acts.iter().position(|b| *b != MARKUP && use_name(*b) == Some(n.as_str()))).map(Slot::Act);
+        }
         let edge = (g.a1 + 12.0) * sc;
         let (mut el, mut et, mut er, mut eb) = (edge, edge, edge, edge);
         if kind == Kind::Two {
@@ -628,9 +770,10 @@ impl Overlay {
                 }
             }
             if !decided {
-                let dead = if before.is_some() { DEAD_OUT } else { DEAD_IN };
+                let dead = if before.is_some() && before != r.fav { DEAD_OUT } else { DEAD_IN };
                 if d < dead {
-                    hover = None;
+                    // (the empty middle; with "Favourite under pointer" it holds the favourite)
+                    hover = r.fav;
                 } else {
                     let mut i = ((ang + 90.0) / sec).round().rem_euclid(n as f32) as usize % n;
                     if let Some(Slot::Act(h)) = before {
@@ -717,9 +860,13 @@ impl Overlay {
         // What glides after it: the arc of tools, the highlights, the far side.
         let tools_up = r.tools_up();
         r.sub.go(if tools_up { 1.0 } else { 0.0 }, if tools_up { SUB } else { SUB / 1.7 }, anim);
+        let pointed = r.armed && !r.kb && r.dist > DEAD_OUT;
         match r.hover {
             Some(Slot::Act(i)) => {
-                let target = r.act_angle(i);
+                // (it leans a little towards the pointer within its command)
+                let sec = 360.0 / r.acts.len().max(1) as f32;
+                let lean = if pointed { turn(r.act_angle(i), r.ang).clamp(-sec / 2.0, sec / 2.0) * 0.2 } else { 0.0 };
+                let target = r.act_angle(i) + lean;
                 let cur = r.wedge.val();
                 if r.wedge_on.val() < 0.04 {
                     r.wedge = Glide::at(target);
@@ -753,8 +900,18 @@ impl Overlay {
             }
             _ => r.twedge_on.go(0.0, 0.12, anim),
         }
-        let on = r.hover.is_some() && (r.kb || r.dist > DEAD_OUT);
+        let on = r.look.focus != 0 && r.hover.is_some() && (r.kb || r.dist > DEAD_OUT);
         r.focus.go(if on { 1.0 } else { 0.0 }, 0.2, anim);
+        // The light on the edge follows the pointer itself.
+        if pointed {
+            let cur = r.rim.val();
+            if r.rim_on.val() < 0.04 {
+                r.rim = Glide::at(r.ang);
+            } else {
+                r.rim.go(cur + turn(cur, r.ang), 0.06, anim);
+            }
+        }
+        r.rim_on.go(if pointed && r.closing.is_none() { 1.0 } else { 0.0 }, 0.14, anim);
     }
 
     /// A tool's options open once the pointer has rested on it (`tick` calls this).
@@ -775,6 +932,7 @@ impl Overlay {
 
     /// The tool `t` is in use from now on: the rings close.
     fn ring_use_tool(&mut self, t: Tool) {
+        used(Btn::Tool(t));
         self.tool = t;
         self.palette = false;
         self.selected = None;
@@ -1107,6 +1265,16 @@ impl Overlay {
                     return ("Undo".into(), "nothing to undo".into());
                 }
                 let (n, s) = act_words(b, self.private_hidden());
+                // (the shortcut instead, with "Show shortcuts"; "most used" for the favourite
+                // that waits in the middle)
+                if r.fav == r.hover && r.dist <= DEAD_OUT && !r.kb {
+                    return (n.into(), "most used".into());
+                }
+                if r.look.keys {
+                    if let Some(k) = shortcut(b) {
+                        return (n.into(), crate::ui::keys(k));
+                    }
+                }
                 (n.into(), s.into())
             }
             Some(Slot::Tool(k)) => {
@@ -1148,15 +1316,24 @@ impl Overlay {
         let Some(ext) = self.ring_extent() else { return };
         let sc = self.scale;
         let g = r.g();
+        let look = r.look;
         let (w, h) = (pm.width() as i32, pm.height() as i32);
         let (cx, cy) = (r.cx as f32, r.cy as f32);
-        let p = if crate::ui::anim::reduced() { OPEN + 1.0 } else { r.opened() };
-        let closing = r.closing.map(|c| (c.elapsed().as_secs_f32() / CLOSE).clamp(0.0, 1.0)).unwrap_or(0.0);
-        let global = (1.0 - ease_out(closing)) * if crate::ui::anim::reduced() { 1.0 } else { 1.0 };
+        let reduced = crate::ui::anim::reduced();
+        // Opening runs forward; closing runs it backwards, faster (with less motion: a fade).
+        let p = match (reduced, r.closing) {
+            (true, _) => OPEN + 1.0,
+            (false, Some(c)) => (r.opened().min(OPEN) - c.elapsed().as_secs_f32() * 1.8).max(0.0),
+            (false, None) => r.opened(),
+        };
+        let global = match (reduced, r.closing) {
+            (true, Some(c)) => 1.0 - (c.elapsed().as_secs_f32() / CLOSE).clamp(0.0, 1.0),
+            _ => 1.0,
+        };
         let sw = ease_out(p / SWEEP);
         let sw_b = ease_out((p - 0.05) / SWEEP);
         let box_ = R { l: ext.l.clamp(0, w), t: ext.t.clamp(0, h), r: ext.r.clamp(0, w), b: ext.b.clamp(0, h) };
-        if box_.w() <= 0 || box_.h() <= 0 {
+        if box_.w() <= 0 || box_.h() <= 0 || p <= 0.0 {
             return;
         }
         // What was there before: the far side is mixed back towards it.
@@ -1168,40 +1345,56 @@ impl Overlay {
         }
         let bd = glass::backdrop(pm.as_ref().data(), w as usize, h as usize, box_.l, box_.t, box_.w(), box_.h());
         let (bx, by, bw, bh) = (box_.l as f32, box_.t as f32, box_.w() as f32, box_.h() as f32);
+        let id = tiny_skia::Transform::identity();
+        let fill = |pm: &mut PixmapMut, path: &tiny_skia::Path, rgb: u32, a: u8| pm.fill_path(path, &paint(rgb, a), tiny_skia::FillRule::Winding, id, None);
+        let stroke = |pm: &mut PixmapMut, path: &tiny_skia::Path, rgb: u32, a: u8, wd: f32| pm.stroke_path(path, &paint(rgb, a), &tiny_skia::Stroke { width: wd, line_cap: tiny_skia::LineCap::Round, ..Default::default() }, id, None);
+        let line_path = |pts: &[(f32, f32)]| {
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(pts[0].0, pts[0].1);
+            for q in &pts[1..] {
+                pb.line_to(q.0, q.1);
+            }
+            pb.finish()
+        };
+        // A sheen across the top of the glass, as light falls on it.
+        let sheen = |pm: &mut PixmapMut, path: &tiny_skia::Path, top: f32, height: f32| {
+            let stops = vec![tiny_skia::GradientStop::new(0.0, col(0xffffff, if theme() == 1 { 70 } else { 12 })), tiny_skia::GradientStop::new(0.4, col(0xffffff, 0))];
+            if let Some(sh) = tiny_skia::LinearGradient::new(tiny_skia::Point::from_xy(cx, top), tiny_skia::Point::from_xy(cx, top + height), stops, tiny_skia::SpreadMode::Pad, id) {
+                let mut pt = tiny_skia::Paint::default();
+                pt.anti_alias = true;
+                pt.shader = sh;
+                pm.fill_path(path, &pt, tiny_skia::FillRule::Winding, id, None);
+            }
+        };
         let glass_band = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32| {
             if let Some(path) = band_path(cx, cy, r0 * sc, r1 * sc, a0, a1) {
-                glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 160);
+                glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 168);
+                sheen(pm, &path, cy - r1 * sc, 2.0 * r1 * sc);
             }
         };
-        let hair = |pm: &mut PixmapMut, rad: f32, a0: f32, a1: f32, alpha: u8| {
+        let arc_line = |pm: &mut PixmapMut, rad: f32, a0: f32, a1: f32, rgb: u32, alpha: u8, wd: f32| {
             if a1 - a0 >= 359.9 {
-                stroke_circle(pm, cx, cy, rad * sc, 1.0, layer(), alpha);
+                stroke_circle(pm, cx, cy, rad * sc, wd, rgb, alpha);
             } else if a1 > a0 {
-                let pts = arc_pts(cx, cy, rad * sc, a0, a1);
-                let mut pb = tiny_skia::PathBuilder::new();
-                pb.move_to(pts[0].0, pts[0].1);
-                for q in &pts[1..] {
-                    pb.line_to(q.0, q.1);
-                }
-                if let Some(path) = pb.finish() {
-                    pm.stroke_path(&path, &paint(layer(), alpha), &tiny_skia::Stroke { width: 1.0, ..Default::default() }, tiny_skia::Transform::identity(), None);
+                if let Some(path) = line_path(&arc_pts(cx, cy, rad * sc, a0, a1)) {
+                    stroke(pm, &path, rgb, alpha, wd);
                 }
             }
         };
-        // A soft shadow under the outer band.
+        let hair = la(38);
+        // A deep, soft shadow under the ring (the hole shows the selection again).
         let shade = sw * sw;
         if shade > 0.01 {
-            for i in (1..=8).rev() {
-                let gg = i as f32 * 2.5;
-                let f = 1.0 - i as f32 / 9.0;
-                let a = (12.0 * f * f * shade).round().max(1.0) as u8;
+            for i in (1..=12).rev() {
+                let gg = i as f32 * 3.2;
+                let f = 1.0 - i as f32 / 13.0;
+                let a = (9.0 * f * f * shade).round().max(1.0) as u8;
                 let mut pb = tiny_skia::PathBuilder::new();
-                pb.push_circle(cx, cy + 9.0 * sc, (g.a1 + gg) * sc);
+                pb.push_circle(cx, cy + 14.0 * sc, (g.a1 - 8.0 + gg) * sc);
                 if let Some(path) = pb.finish() {
-                    pm.fill_path(&path, &paint(0x000000, a), tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                    fill(pm, &path, 0x000000, a);
                 }
             }
-            // (the shadow is under the band only: the hole shows the selection again)
             let inner = if r.kind == Kind::One { g.b0 } else { g.a0 } * sc - 1.0;
             let (il, it, ir, ib) = ((cx - inner).floor() as i32, (cy - inner).floor() as i32, (cx + inner).ceil() as i32, (cy + inner).ceil() as i32);
             for y in it.max(box_.t)..ib.min(box_.b) {
@@ -1215,113 +1408,204 @@ impl Overlay {
                 }
             }
         }
-        // The band of commands draws itself clockwise from the top; the inner band of tools
-        // (one ring) a moment after it.
-        let a_end = -90.0 + 374.0 * sw;
-        glass_band(pm, g.a0, g.a1, -90.0, a_end.min(270.0).max(-90.0));
-        hair(pm, g.a1 - 0.4, -90.0, a_end.min(270.0), la(40));
-        hair(pm, g.a0 + 0.4, -90.0, a_end.min(270.0), la(28));
-        if r.kind == Kind::One {
-            let b_end = (-90.0 + 374.0 * sw_b).min(270.0);
-            if b_end > -90.0 {
-                glass_band(pm, g.b0, g.b1, -90.0, b_end);
-                hair(pm, g.b1 - 0.4, -90.0, b_end, la(40));
-                hair(pm, g.b0 + 0.4, -90.0, b_end, la(28));
+        // The band of commands draws itself clockwise from the top, its edges with it; the
+        // inner band of tools (one ring) a moment after.
+        let a_end = (-90.0 + 374.0 * sw).min(270.0);
+        glass_band(pm, g.a0, g.a1, -90.0, a_end);
+        arc_line(pm, g.a1 - 0.4, -90.0, a_end, layer(), hair, 1.0);
+        arc_line(pm, g.a0 + 0.4, -90.0, a_end, layer(), hair, 1.0);
+        let b_end = (-90.0 + 374.0 * sw_b).min(270.0);
+        if r.kind == Kind::One && b_end > -90.0 {
+            glass_band(pm, g.b0, g.b1, -90.0, b_end);
+            arc_line(pm, g.b1 - 0.4, -90.0, b_end, layer(), hair, 1.0);
+            arc_line(pm, g.b0 + 0.4, -90.0, b_end, layer(), hair, 1.0);
+        }
+        let n = r.acts.len().max(1);
+        let sec = 360.0 / n as f32;
+        // Small ticks between the commands, each as the sweep passes it (glass).
+        if !look.halo {
+            for i in 0..n {
+                let a = r.act_angle(i) + sec / 2.0;
+                let k = ((sw * 360.0 - (sec / 2.0 + i as f32 * sec)) / 24.0).clamp(0.0, 1.0);
+                if k > 0.02 {
+                    let ar = a.to_radians();
+                    let pts = [(cx + ar.cos() * (g.a1 - 5.0) * sc, cy + ar.sin() * (g.a1 - 5.0) * sc), (cx + ar.cos() * (g.a1 - 2.0) * sc, cy + ar.sin() * (g.a1 - 2.0) * sc)];
+                    if let Some(path) = line_path(&pts) {
+                        stroke(pm, &path, layer(), (hair as f32 * k) as u8, 1.0);
+                    }
+                }
             }
         }
-        // Two rings: the arc of tools beside "Mark up", widening from it.
+        // While it draws itself, a glint runs ahead along its edge.
+        if r.closing.is_none() && p < SWEEP + 0.06 && !look.halo {
+            let o = (std::f32::consts::PI * (p / (SWEEP + 0.06)).clamp(0.0, 1.0)).sin().powf(0.7);
+            let head = -90.0 + 360.0 * sw;
+            for (wd, a) in [(7.0, 0.18), (4.0, 0.3), (1.5, 1.0)] {
+                arc_line(pm, g.a1 - 0.4, head - 16.0, head, if wd > 2.0 { ACCENT } else { 0xcfe2ff }, (255.0 * a * o) as u8, wd * sc.max(1.0));
+            }
+        }
+        // Two rings: the arc of tools beside "Mark up", widening from it, with its own shadow.
         let sub = r.sub.val();
-        if r.kind == Kind::Two && sub > 0.001 {
+        let tool_arc = if r.kind == Kind::Two && sub > 0.001 {
             let mid = r.markup().map(|m| r.act_angle(m)).unwrap_or(-90.0);
             let full = r.tool_span() + 6.0;
             let span = 16.0 + (full - 16.0) * pop(sub).min(1.04);
             let r1 = g.b1 - 14.0 * (1.0 - ease_out(sub / 0.67));
-            let (a0, a1) = (mid - span / 2.0, mid + span / 2.0);
-            if let Some(path) = tile_path(cx, cy, g.b0 * sc, r1 * sc, a0, a1, 0.0, 12.0 * sc) {
-                glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 160);
-                pm.stroke_path(&path, &paint(layer(), la(34)), &tiny_skia::Stroke { width: 1.0, ..Default::default() }, tiny_skia::Transform::identity(), None);
-            }
-        }
-        // The ring of options, unfolding from its tool.
+            Some((mid - span / 2.0, mid + span / 2.0, r1))
+        } else {
+            None
+        };
         let opt_q = r.opts.as_ref().map(|o| o.since.map(|s| (s.elapsed().as_secs_f32() / SUB).clamp(0.0, 1.0)).unwrap_or(1.0));
-        if let (Some(o), Some(q)) = (&r.opts, opt_q) {
-            let (c0, c1) = r.opt_radii();
-            let k = pop(q).min(1.04);
-            let (a0, a1) = (o.from - 7.0 + (o.mid - o.span / 2.0 - (o.from - 7.0)) * k, o.from + 7.0 + (o.mid + o.span / 2.0 - (o.from + 7.0)) * k);
-            let r1 = c1 - 12.0 * (1.0 - ease_out(q / 0.67));
-            if let Some(path) = tile_path(cx, cy, c0 * sc, r1 * sc, a0, a1, 0.0, 12.0 * sc) {
-                glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 160);
-                pm.stroke_path(&path, &paint(layer(), la(34)), &tiny_skia::Stroke { width: 1.0, ..Default::default() }, tiny_skia::Transform::identity(), None);
+        let opt_arc = match (&r.opts, opt_q) {
+            (Some(o), Some(q)) => {
+                let (_, c1) = r.opt_radii();
+                let k = pop(q).min(1.04);
+                let a0 = o.from - 7.0 + (o.mid - o.span / 2.0 - (o.from - 7.0)) * k;
+                let a1 = o.from + 7.0 + (o.mid + o.span / 2.0 - (o.from + 7.0)) * k;
+                Some((a0, a1, c1 - 12.0 * (1.0 - ease_out(q / 0.67))))
+            }
+            _ => None,
+        };
+        let arc_glass = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32, o: f32| {
+            for k in (1..=6).rev() {
+                let e = k as f32 * 2.0;
+                if let Some(path) = tile_path(cx, cy + 9.0 * sc, (r0 - e * 0.4) * sc, (r1 + e) * sc, a0 - e * 0.25, a1 + e * 0.25, 0.0, (12.0 + e) * sc) {
+                    fill(pm, &path, 0x000000, (6.0 * o) as u8);
+                }
+            }
+            if let Some(path) = tile_path(cx, cy, r0 * sc, r1 * sc, a0, a1, 0.0, 12.0 * sc) {
+                glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 168);
+                sheen(pm, &path, cy - r1 * sc, 2.0 * r1 * sc);
+                stroke(pm, &path, layer(), hair, 1.0);
+            }
+        };
+        if let Some((a0, a1, r1)) = tool_arc {
+            if !look.halo {
+                arc_glass(pm, g.b0, r1, a0, a1, (sub / 0.3).clamp(0.0, 1.0));
             }
         }
-        // The highlights: a rounded tile that glides from one command (or tool) to the next.
-        let hl = |pm: &mut PixmapMut, r0: f32, r1: f32, at: f32, wdeg: f32, on: f32, danger: bool| {
+        if let Some((a0, a1, r1)) = opt_arc {
+            let (c0, _) = r.opt_radii();
+            arc_glass(pm, c0, r1, a0, a1, 1.0);
+        }
+        // The lit command: on glass a tile with a glow that glides from one to the next; with
+        // the halo look every command has its own outline, and the lit one fills and glows.
+        let tile_lit = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32, on: f32, danger: bool, gradient: bool| {
             if on <= 0.01 {
                 return;
             }
-            let (fillc, edge) = if danger { (RED, 0xff8a80) } else { (ACCENT, 0x97c0ff) };
-            if let Some(path) = tile_path(cx, cy, (r0 + 3.0) * sc, (r1 - 3.0) * sc, at - wdeg / 2.0, at + wdeg / 2.0, 3.0 * sc, 8.0 * sc) {
-                pm.fill_path(&path, &paint(fillc, (78.0 * on) as u8), tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
-                pm.stroke_path(&path, &paint(edge, (120.0 * on) as u8), &tiny_skia::Stroke { width: 1.0, ..Default::default() }, tiny_skia::Transform::identity(), None);
+            let hl = if danger { RED } else { ACCENT };
+            let Some(path) = tile_path(cx, cy, (r0 + 3.0) * sc, (r1 - 3.0) * sc, a0, a1, 3.0 * sc, 8.0 * sc) else { return };
+            for (wd, a) in [(12.0, 5.0), (8.0, 9.0), (5.0, 14.0), (3.0, 22.0)] {
+                stroke(pm, &path, hl, (a * on) as u8, wd * sc);
             }
+            if gradient {
+                let stops = vec![tiny_skia::GradientStop::new(r0 / r1, col(hl, (0.12 * 255.0 * on) as u8)), tiny_skia::GradientStop::new(1.0, col(hl, (0.42 * 255.0 * on) as u8))];
+                if let Some(sh) = tiny_skia::RadialGradient::new(tiny_skia::Point::from_xy(cx, cy), tiny_skia::Point::from_xy(cx, cy), r1 * sc, stops, tiny_skia::SpreadMode::Pad, id) {
+                    let mut pt = tiny_skia::Paint::default();
+                    pt.anti_alias = true;
+                    pt.shader = sh;
+                    pm.fill_path(&path, &pt, tiny_skia::FillRule::Winding, id, None);
+                }
+            } else {
+                fill(pm, &path, hl, (0.3 * 255.0 * on) as u8);
+            }
+            stroke(pm, &path, hl, (0.65 * 255.0 * on) as u8, 1.0);
         };
-        let sec = 360.0 / r.acts.len().max(1) as f32;
         let vis = (p / 0.16).clamp(0.0, 1.0);
         let danger = matches!(r.hover, Some(Slot::Act(i)) if red(r.acts[i]));
-        hl(pm, g.a0, g.a1, r.wedge.val(), sec, r.wedge_on.val() * vis, danger);
-        let tw_on = r.twedge_on.val() * vis * if r.kind == Kind::Two { (sub / 0.4).clamp(0.0, 1.0) } else { 1.0 };
-        hl(pm, g.b0, g.b1, r.twedge.val(), g.tstep, tw_on, false);
+        if look.halo {
+            // every command's outline, drawing itself as the sweep passes
+            for i in 0..n {
+                let a = r.act_angle(i);
+                let k = ((sw * 360.0 - i as f32 * sec) / (sec * 1.5)).clamp(0.0, 1.0);
+                if k <= 0.02 {
+                    continue;
+                }
+                let lit = r.hover == Some(Slot::Act(i)) || (r.kind == Kind::Two && Some(i) == r.markup() && matches!(r.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))));
+                if let Some(path) = tile_path(cx, cy, (g.a0 + 3.0) * sc, (g.a1 - 3.0) * sc, a - sec / 2.0, a + sec / 2.0, 3.0 * sc, 7.0 * sc) {
+                    stroke(pm, &path, layer(), (la(46) as f32 * k) as u8, 1.0);
+                }
+                if lit {
+                    tile_lit(pm, g.a0, g.a1, a - sec / 2.0, a + sec / 2.0, vis, red(r.acts[i]), false);
+                }
+            }
+            if r.kind == Kind::One || tool_arc.is_some() {
+                let tk = if r.kind == Kind::Two { (sub / 0.4).clamp(0.0, 1.0) } else { ((sw_b * 360.0) / 360.0).clamp(0.0, 1.0) };
+                for k in 0..Tool::ALL.len() {
+                    let a = r.tool_angle(k);
+                    let span = g.tstep * if r.kind == Kind::Two { pop(sub).min(1.0) } else { 1.0 };
+                    if let Some(path) = tile_path(cx, cy, (g.b0 + 3.0) * sc, (g.b1 - 3.0) * sc, a - span / 2.0, a + span / 2.0, 3.0 * sc, 7.0 * sc) {
+                        if r.kind == Kind::Two {
+                            glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 168);
+                        }
+                        stroke(pm, &path, layer(), (la(46) as f32 * tk) as u8, 1.0);
+                    }
+                    let lit = r.hover == Some(Slot::Tool(k)) || r.opts.as_ref().map(|o| o.parent == Some(k)).unwrap_or(false);
+                    if lit {
+                        tile_lit(pm, g.b0, g.b1, a - g.tstep / 2.0, a + g.tstep / 2.0, vis * tk, false, false);
+                    }
+                }
+            }
+        } else {
+            tile_lit(pm, g.a0, g.a1, r.wedge.val() - sec / 2.0, r.wedge.val() + sec / 2.0, r.wedge_on.val() * vis, danger, true);
+            let tw_on = r.twedge_on.val() * vis * if r.kind == Kind::Two { (sub / 0.4).clamp(0.0, 1.0) } else { 1.0 };
+            tile_lit(pm, g.b0, g.b1, r.twedge.val() - g.tstep / 2.0, r.twedge.val() + g.tstep / 2.0, tw_on, false, true);
+        }
         if let (Some(o), Some(Slot::Opt(j)), Some(q)) = (&r.opts, r.hover, opt_q) {
             if let Some((b, a0, a1)) = o.segs.get(j) {
                 if *b != Btn::Slider && q > 0.6 {
                     let (c0, c1) = r.opt_radii();
-                    hl(pm, c0, c1, (a0 + a1) / 2.0, a1 - a0, 1.0, false);
+                    tile_lit(pm, c0, c1, *a0, *a1, 1.0, false, !look.halo);
                 }
             }
         }
-        // The icons: each pops in a moment after the ring has passed it.
+        // The light on the outer edge, where the pointer is.
+        let rim_on = r.rim_on.val() * vis;
+        if rim_on > 0.01 && !look.halo {
+            let hl = if danger { RED } else { ACCENT };
+            let at = r.rim.val();
+            for s in 0..16 {
+                let (a0, a1) = (at - 24.0 + s as f32 * 3.0, at - 24.0 + (s + 1) as f32 * 3.0);
+                let k = 1.0 - ((s as f32 + 0.5) - 8.0).abs() / 8.0;
+                arc_line(pm, g.a1 - 1.0, a0, a1, hl, (230.0 * k * rim_on) as u8, 1.5 * sc.max(1.0));
+                arc_line(pm, g.a1 - 3.0, a0, a1, hl, (60.0 * k * rim_on) as u8, 4.0 * sc.max(1.0));
+            }
+        }
+        // The icons: each pops in, sliding out from the middle, a moment after the ring has
+        // passed it; the others are quieter while one is lit; with the lens look far ones are
+        // smaller.
         let hot = pick(0xffffff, 0x0d5be0, 0xffffff);
-        let n = r.acts.len().max(1);
-        let icon_at = |a: f32, rad: f32| {
-            let ar = a.to_radians();
-            (cx + ar.cos() * rad * sc, cy + ar.sin() * rad * sc)
-        };
+        let any = r.hover.is_some() && (r.kb || r.dist > DEAD_OUT || r.hover == r.fav);
+        let centre_ang = self.focus_centre(r);
+        let lens = |a: f32| if look.focus == 3 { 1.0 - r.focus.val() * 0.2 * (1.0 - focus_alpha(turn(centre_ang, a), 30.0, 120.0, 0.0, 1.0)) } else { 1.0 };
+        let icon_r = |r0: f32, r1: f32| if look.labels { r0 + (r1 - r0 - 14.0) / 2.0 } else { (r0 + r1) / 2.0 };
         let item_l = |i: usize| ((p - 0.04 - i as f32 * 0.16 / (n as f32 - 1.0).max(1.0)) / 0.2).clamp(0.0, 1.0);
-        let put = |pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>, b: Btn, x: f32, y: f32, l: f32, lit: bool, red_ink: bool| {
-            if l < 0.05 {
-                return;
-            }
-            let s = (0.35 + 0.65 * pop(l)) * if lit { 1.15 } else { 1.0 };
-            let half = (16.0 * sc).round() as i32;
-            let br = R { l: x.round() as i32 - half, t: y.round() as i32 - half, r: x.round() as i32 + half, b: y.round() as i32 + half };
-            match b {
-                MARKUP => draw_icon(pm, Icon::Pen, x, y, 20.0 * sc * s, if lit { hot } else { ink() }),
-                Btn::Close => draw_icon(pm, Icon::Close, x, y, 20.0 * sc * s, if lit { 0xffffff } else if red_ink { RED } else { muted() }),
-                Btn::Copy | Btn::Save | Btn::Pin | Btn::Pdf | Btn::Print | Btn::Ocr | Btn::Scroll if lit => {
-                    let icon = match b {
-                        Btn::Copy => Icon::Copy,
-                        Btn::Save => Icon::Save,
-                        Btn::Pin => Icon::Pin,
-                        Btn::Pdf => Icon::Pdf,
-                        Btn::Print => Icon::Print,
-                        Btn::Ocr => Icon::Ocr,
-                        _ => Icon::Scroll,
-                    };
-                    draw_icon(pm, icon, x, y, 20.0 * sc * s, hot)
-                }
-                _ => self.draw_item(pm, labels, b, br, s.min(1.15), false, None),
-            }
+        let place = |a: f32, rad: f32, l: f32, lit: bool| {
+            let ar = a.to_radians();
+            let out = rad + if lit { 2.0 } else { 0.0 } - 10.0 * (1.0 - ease_out(l));
+            (cx + ar.cos() * out * sc, cy + ar.sin() * out * sc)
         };
+        let quiet = |lit: bool| if any && !lit { 0.58 } else { 1.0 };
+        let mut names: Vec<(String, f32, f32)> = Vec::new();
         for (i, b) in r.acts.iter().enumerate() {
-            let (x, y) = icon_at(r.act_angle(i), (g.a0 + g.a1) / 2.0);
+            let a = r.act_angle(i);
+            let l = item_l(i);
+            if l < 0.05 {
+                continue;
+            }
             let lit = r.hover == Some(Slot::Act(i)) || (*b == MARKUP && r.kind == Kind::Two && matches!(r.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))));
-            // (Close is red only when lit; recording keeps its colour)
-            put(pm, labels, *b, x, y, item_l(i), lit, false);
+            let (x, y) = place(a, icon_r(g.a0, g.a1), l, lit);
+            let s = (0.35 + 0.65 * pop(l)) * if lit { 1.2 } else { 1.0 } * lens(a);
+            let alpha = (l * 3.2).min(1.0) * quiet(lit);
+            self.ring_icon(pm, labels, *b, x, y, s, alpha, lit, hot);
+            if look.labels {
+                if let Some(nm) = short_name(*b) {
+                    names.push((nm.to_string(), a, g.a1 - 7.0));
+                }
+            }
         }
-        let tools_shown = match r.kind {
-            Kind::One => true,
-            Kind::Two => sub > 0.02,
-        };
+        let tools_shown = r.kind == Kind::One || sub > 0.02;
         if tools_shown {
             for (k, t) in Tool::ALL.iter().enumerate() {
                 let a = r.tool_angle(k);
@@ -1329,14 +1613,18 @@ impl Overlay {
                     Kind::One => ((p - 0.09 - k as f32 * 0.02) / 0.19).clamp(0.0, 1.0),
                     Kind::Two => ((sub * SUB - 0.05 - (k as f32 - 3.0).abs() * 0.022) / 0.18).clamp(0.0, 1.0),
                 };
-                let (x, y) = icon_at(a, (g.b0 + g.b1) / 2.0);
-                let lit = r.hover == Some(Slot::Tool(k)) || r.opts.as_ref().map(|o| o.parent == Some(k)).unwrap_or(false);
                 if l < 0.05 {
                     continue;
                 }
-                let s = (0.4 + 0.6 * pop(l)) * if lit { 1.15 } else { 1.0 };
+                let lit = r.hover == Some(Slot::Tool(k)) || r.opts.as_ref().map(|o| o.parent == Some(k)).unwrap_or(false);
+                let (x, y) = place(a, icon_r(g.b0, g.b1), l, lit);
+                let s = (0.4 + 0.6 * pop(l)) * if lit { 1.18 } else { 1.0 } * lens(a);
                 let fg = if lit { hot } else if *t == self.tool { tool_ink() } else { ink() };
-                draw_icon(pm, t.var(self.vars[t.idx()]).0, x, y, 19.0 * sc * s, fg);
+                let alpha = (l * 3.2).min(1.0) * quiet(lit);
+                icon_alpha(pm, t.var(self.vars[t.idx()]).0, x, y, 19.0 * sc * s, fg, alpha);
+                if look.labels {
+                    names.push((tool_words(*t).0.split(' ').next().unwrap_or("").to_string(), a, g.b1 - 7.0));
+                }
             }
         }
         // The options: the variants, the colours as dots, the size as an arc with a knob.
@@ -1349,21 +1637,21 @@ impl Overlay {
                     continue;
                 }
                 let lit = r.hover == Some(Slot::Opt(j));
-                let (x, y) = icon_at((a0 + a1) / 2.0, rm);
+                let (x, y) = place((a0 + a1) / 2.0, rm, l, false);
                 let s = 0.4 + 0.6 * pop(l);
                 match b {
                     Btn::Var(v) => {
                         let cur = self.vars[o.tool.idx()] == *v;
                         if cur && !lit {
                             if let Some(path) = tile_path(cx, cy, (c0 + 3.0) * sc, (c1 - 3.0) * sc, *a0, *a1, 3.0 * sc, 8.0 * sc) {
-                                pm.fill_path(&path, &paint(layer(), la(30)), tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                                fill(pm, &path, layer(), la(30));
                             }
                         }
-                        draw_icon(pm, o.tool.var(*v).0, x, y, 18.0 * sc * s * if lit { 1.12 } else { 1.0 }, if lit { hot } else { ink() });
+                        icon_alpha(pm, o.tool.var(*v).0, x, y, 18.0 * sc * s * if lit { 1.15 } else { 1.0 }, if lit { hot } else { ink() }, (l * 3.2).min(1.0));
                     }
                     Btn::Color(i) => {
                         let c = COLORS[*i];
-                        let rad = 6.5 * sc * s * if lit { 1.2 } else { 1.0 };
+                        let rad = 6.5 * sc * s * if lit { 1.25 } else { 1.0 };
                         fill_circle(pm, x, y, rad, c, 255);
                         stroke_circle(pm, x, y, rad, 1.0, layer(), la(70));
                         if c == self.color {
@@ -1371,7 +1659,7 @@ impl Overlay {
                         }
                     }
                     Btn::Palette => {
-                        draw_color_wheel(pm, x, y, 7.6 * sc * s);
+                        draw_color_wheel(pm, x, y, 7.6 * sc * s * if lit { 1.2 } else { 1.0 });
                         if !COLORS.contains(&self.color) {
                             stroke_circle(pm, x, y, 10.4 * sc, 1.5 * sc, self.color, 255);
                         }
@@ -1381,27 +1669,11 @@ impl Overlay {
                         let (s0, s1) = (a0 + pad, a1 - pad);
                         let f = (self.width - 1.0) / (SIZE_MAX - 1.0);
                         let at = s0 + (s1 - s0) * f;
-                        let track = arc_pts(cx, cy, rm * sc, s0, s1);
-                        let mut pb = tiny_skia::PathBuilder::new();
-                        pb.move_to(track[0].0, track[0].1);
-                        for pt in &track[1..] {
-                            pb.line_to(pt.0, pt.1);
-                        }
-                        let st = tiny_skia::Stroke { width: 4.0 * sc, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
-                        if let Some(path) = pb.finish() {
-                            pm.stroke_path(&path, &paint(layer(), la(46)), &st, tiny_skia::Transform::identity(), None);
-                        }
-                        let fillp = arc_pts(cx, cy, rm * sc, s0, at.max(s0 + 0.5));
-                        let mut pb = tiny_skia::PathBuilder::new();
-                        pb.move_to(fillp[0].0, fillp[0].1);
-                        for pt in &fillp[1..] {
-                            pb.line_to(pt.0, pt.1);
-                        }
-                        if let Some(path) = pb.finish() {
-                            pm.stroke_path(&path, &paint(ACCENT, 255), &st, tiny_skia::Transform::identity(), None);
-                        }
-                        let (kx, ky) = icon_at(at, rm);
-                        let kr = (5.5 + 3.0 * f) * sc * if lit || r.sliding { 1.12 } else { 1.0 };
+                        arc_line(pm, rm, s0, s1, layer(), la(46), 4.0 * sc);
+                        arc_line(pm, rm, s0, at.max(s0 + 0.5), ACCENT, 255, 4.0 * sc);
+                        let ar = at.to_radians();
+                        let (kx, ky) = (cx + ar.cos() * rm * sc, cy + ar.sin() * rm * sc);
+                        let kr = (5.5 + 3.0 * f) * sc * if lit || r.sliding { 1.15 } else { 1.0 };
                         fill_circle(pm, kx, ky, kr + 1.0, 0x000000, 70);
                         fill_circle(pm, kx, ky, kr, 0xffffff, 255);
                     }
@@ -1410,30 +1682,18 @@ impl Overlay {
             }
         }
         // The far side goes see-through: the band away from the pointer is mixed back towards
-        // what was under it (down to `FAR`), smoothly round the ring. (And all of it while the
-        // ring fades out.)
-        let focus = r.focus.val() * if r.closing.is_some() { 0.0 } else { 1.0 };
-        let centre = match (r.kb, r.hover) {
-            (true, Some(Slot::Act(i))) => r.act_angle(i),
-            (true, Some(Slot::Tool(k))) => r.tool_angle(k),
-            (true, Some(Slot::Opt(j))) => r.opts.as_ref().and_then(|o| o.segs.get(j)).map(|s| (s.1 + s.2) / 2.0).unwrap_or(r.ang),
-            _ => r.ang,
-        };
+        // what was under it, smoothly round the ring. (All of it while it fades out.)
+        let focus = if r.closing.is_some() { 0.0 } else { r.focus.val() };
         let hub_r = g.hub * sc;
         if focus > 0.004 || global < 0.996 {
+            let (hold, fall, far) = match look.focus {
+                2 => (1.5 * sec, 0.45 * sec, look.far),
+                3 => (30.0, 120.0, look.far + (1.0 - look.far) * 0.33),
+                _ => (30.0, 120.0, look.far),
+            };
             let mut lut = [0u16; 360];
             for (k, v) in lut.iter_mut().enumerate() {
-                let d = turn(centre, k as f32 - 180.0).abs();
-                let (hold, fall) = (30.0, 120.0);
-                let plateau = if d <= hold {
-                    1.0
-                } else if d >= hold + fall {
-                    0.0
-                } else {
-                    let x = (d - hold) / fall;
-                    1.0 - x * x * (3.0 - 2.0 * x)
-                };
-                let a = (1.0 - focus * (1.0 - FAR) * (1.0 - plateau)) * global;
+                let a = focus_alpha(turn(centre_ang, k as f32 - 180.0), hold, fall, far, focus) * global;
                 *v = (a.clamp(0.0, 1.0) * 256.0) as u16;
             }
             let g256 = (global.clamp(0.0, 1.0) * 256.0) as u32;
@@ -1449,12 +1709,7 @@ impl Overlay {
                     if d == s {
                         continue;
                     }
-                    let k = if fx * fx + fy * fy <= hub_r * hub_r {
-                        g256
-                    } else {
-                        let ang = fast_angle(fy, fx);
-                        lut[((ang + 180.0) as usize).min(359)] as u32
-                    };
+                    let k = if fx * fx + fy * fy <= hub_r * hub_r { g256 } else { lut[((fast_angle(fy, fx) + 180.0) as usize).min(359)] as u32 };
                     if k >= 256 {
                         continue;
                     }
@@ -1464,36 +1719,203 @@ impl Overlay {
                 }
             }
         }
-        // The hub: a disc of glass that pops in, with what is lit written in it.
-        if closing > 0.0 {
-            return;
-        }
+        // The hub: a disc of glass that pops in, with what is lit written in it (a new word
+        // slides up into place).
         let k = 0.55 + 0.45 * pop(p / 0.24);
         let hr = hub_r * k;
-        if p > 0.0 {
-            let mut pb = tiny_skia::PathBuilder::new();
-            pb.push_circle(cx, cy, hr);
-            if let Some(path) = pb.finish() {
-                glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 175);
-            }
-            stroke_circle(pm, cx, cy, hr, 1.0, layer(), la(40));
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.push_circle(cx, cy, hr);
+        if let Some(path) = pb.finish() {
+            glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 175);
+            sheen(pm, &path, cy - hr, 2.0 * hr);
         }
-        if p < 0.11 {
+        stroke_circle(pm, cx, cy, hr, 1.0, layer(), hair);
+        if r.closing.is_some() || p < 0.11 {
             return;
         }
-        let (name, sub) = self.hub_words(r);
+        // (the names: small capitals near the outer edge of each command)
+        let px = 8.0 * sc;
+        for (nm, a, rad) in names {
+            // Letter by letter along the edge, centred on the command: left to right over the
+            // top and the bottom, top to bottom down the sides (never backwards).
+            let nm = nm.to_uppercase();
+            let rr = rad * sc;
+            let adv: Vec<f32> = nm.chars().map(|ch| text::measure_px(&ch.to_string(), px).0 as f32 + 0.6 * sc).collect();
+            let total: f32 = adv.iter().sum();
+            let ar = a.to_radians();
+            let (tx, ty) = (-ar.sin(), ar.cos());
+            let dir = if ar.sin().abs() > 0.26 { tx.signum() } else { ty.signum() };
+            let mut along = -total / 2.0;
+            for (ch, wd) in nm.chars().zip(&adv) {
+                let at = (a + dir * ((along + wd / 2.0) / rr).to_degrees()).to_radians();
+                let s = ch.to_string();
+                let (cw, ch_h) = text::measure_px(&s, px);
+                let (x, y) = (cx + at.cos() * rr, cy + at.sin() * rr);
+                text::draw_px(pm.data_mut(), w, h, (x - cw as f32 / 2.0).round() as i32, (y - ch_h as f32 / 2.0).round() as i32, &s, px, muted());
+                along += wd;
+            }
+        }
+        let (name, sub_line) = self.hub_words(r);
+        let swap = {
+            let mut said = r.said.borrow_mut();
+            if said.0 != name {
+                *said = (name.clone(), (!reduced && self.animate).then(Instant::now));
+            }
+            said.1.map(|s| ease_out(s.elapsed().as_secs_f32() / 0.17)).unwrap_or(1.0)
+        };
+        let lift = ((1.0 - swap) * 4.0 * sc).round() as i32;
         let room = (2.0 * hub_r - 12.0 * sc) as i32;
-        let font = if text::measure(&name, Font::Body, sc).0 <= room { Font::Body } else { Font::Small };
+        let font = if text::measure(&name, Font::Strong, sc).0 <= room { Font::Strong } else { Font::Small };
         let (nw, nh) = text::measure(&name, font, sc);
-        let (sw_, sh) = text::measure(&sub, Font::Small, sc);
-        let total = nh + if sub.is_empty() { 0 } else { sh + self.px(1.0) };
-        let top = (cy - total as f32 / 2.0).round() as i32;
+        let (sw_, sh) = text::measure(&sub_line, Font::Small, sc);
+        let total = nh + if sub_line.is_empty() { 0 } else { sh + self.px(1.0) };
+        let top = (cy - total as f32 / 2.0).round() as i32 + lift;
         let lit_red = matches!(r.hover, Some(Slot::Act(i)) if r.acts[i] == Btn::Close);
-        labels.push((name, (cx - nw as f32 / 2.0).round() as i32, top, font, if lit_red { RED } else { ink() }));
-        if !sub.is_empty() {
-            labels.push((sub, (cx - sw_ as f32 / 2.0).round() as i32, top + nh + self.px(1.0), Font::Small, muted()));
+        let idle = r.hover.is_none();
+        labels.push((name, (cx - nw as f32 / 2.0).round() as i32, top, font, if lit_red { RED } else if idle { muted() } else { ink() }));
+        if !sub_line.is_empty() {
+            labels.push((sub_line, (cx - sw_ as f32 / 2.0).round() as i32, top + nh + self.px(1.0), Font::Small, faint()));
         }
     }
+
+    /// Where the far side is measured from: the pointer, or what the keyboard has lit.
+    fn focus_centre(&self, r: &Ring) -> f32 {
+        let near = r.look.focus == 2;
+        match (r.kb || near || (r.hover.is_some() && r.hover == r.fav && r.dist <= DEAD_OUT), r.hover) {
+            (true, Some(Slot::Act(i))) => if near { r.wedge.val() } else { r.act_angle(i) },
+            (true, Some(Slot::Tool(k))) => r.tool_angle(k),
+            (true, Some(Slot::Opt(j))) => r.opts.as_ref().and_then(|o| o.segs.get(j)).map(|s| (s.1 + s.2) / 2.0).unwrap_or(r.ang),
+            _ => r.ang,
+        }
+    }
+
+    /// One command's icon on the ring, `s` times its size, `alpha` of it showing.
+    fn ring_icon(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>, b: Btn, x: f32, y: f32, s: f32, alpha: f32, lit: bool, hot: u32) {
+        let sc = self.scale;
+        let icon = match b {
+            MARKUP => Some(Icon::Pen),
+            Btn::Copy => Some(Icon::Copy),
+            Btn::Save => Some(Icon::Save),
+            Btn::Pin => Some(Icon::Pin),
+            Btn::Pdf => Some(Icon::Pdf),
+            Btn::Print => Some(Icon::Print),
+            Btn::Ocr => Some(Icon::Ocr),
+            Btn::Scroll => Some(Icon::Scroll),
+            Btn::Close => Some(Icon::Close),
+            Btn::Undo => Some(Icon::Undo),
+            Btn::Private => Some(if self.private_hidden() { Icon::Eye } else { Icon::Private }),
+            Btn::Record => Some(Icon::Video),
+            _ => None,
+        };
+        let fg = match b {
+            Btn::Close if lit => 0xffffff,
+            Btn::Close => muted(),
+            Btn::Record if !lit => VIDEO,
+            Btn::Undo if !self.can_undo() => dimmed(),
+            _ if lit => hot,
+            _ => ink(),
+        };
+        match icon {
+            Some(i) => icon_alpha(pm, i, x, y, 20.0 * sc * s, fg, alpha),
+            None => {
+                let half = (18.0 * sc * s).round() as i32;
+                let br = R { l: x.round() as i32 - half, t: y.round() as i32 - half, r: x.round() as i32 + half, b: y.round() as i32 + half };
+                let mut tmp = Vec::new();
+                ghost(pm, R { l: br.l - 4, t: br.t - 4, r: br.r + 4, b: br.b + 4 }, alpha, |pm| self.draw_item(pm, &mut tmp, b, br, s.min(1.2), false, None, lit));
+                if alpha > 0.5 {
+                    labels.extend(tmp);
+                }
+            }
+        }
+    }
+}
+
+/// The fixed key of a command, as Settings > Shortcuts lists them.
+pub fn shortcut(b: Btn) -> Option<&'static str> {
+    Some(match b {
+        Btn::Copy => "Ctrl+C",
+        Btn::Save => "Ctrl+S",
+        Btn::Print if PRINTS => "Ctrl+P",
+        Btn::Pdf => if PRINTS { "Ctrl+Shift+P" } else { "Ctrl+P" },
+        Btn::Private => "Ctrl+H",
+        Btn::Ocr => "Ctrl+T",
+        Btn::Pin => "Ctrl+F",
+        Btn::Scroll => "Ctrl+L",
+        Btn::Record => "Ctrl+R",
+        Btn::Gif => "Ctrl+G",
+        Btn::Undo => "Ctrl+Z",
+        Btn::Close => "Esc",
+        _ => return None,
+    })
+}
+
+/// A copy of the pixels in `r` (kept on the picture), to mix back towards later.
+pub fn snapshot(pm: &mut PixmapMut, r: R) -> Vec<u8> {
+    let w = pm.width() as i32;
+    let row = (r.w().max(0) * 4) as usize;
+    let mut old = Vec::with_capacity(row * r.h().max(0) as usize);
+    for y in r.t..r.b {
+        let a = ((y * w + r.l) * 4) as usize;
+        old.extend_from_slice(&pm.data_mut()[a..a + row]);
+    }
+    old
+}
+
+/// Mixes each pixel of `r` back towards `old` (its `snapshot`): `f(x, y)` says how much of the
+/// new one stays (1: all of it).
+pub fn mix_back(pm: &mut PixmapMut, old: &[u8], r: R, f: impl Fn(f32, f32) -> f32) {
+    let w = pm.width() as i32;
+    let row = (r.w().max(0) * 4) as usize;
+    let data = pm.data_mut();
+    for y in r.t..r.b {
+        let a = ((y * w + r.l) * 4) as usize;
+        let o = ((y - r.t) as usize) * row;
+        for x in 0..r.w() {
+            let i = (x * 4) as usize;
+            let (d, s) = (&mut data[a + i..a + i + 4], &old[o + i..o + i + 4]);
+            if d == s {
+                continue;
+            }
+            let k = (f((r.l + x) as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0) * 256.0) as u32;
+            if k >= 256 {
+                continue;
+            }
+            for c in 0..4 {
+                d[c] = ((d[c] as u32 * k + s[c] as u32 * (256 - k)) >> 8) as u8;
+            }
+        }
+    }
+}
+
+/// An icon with only `alpha` of it showing.
+fn icon_alpha(pm: &mut PixmapMut, icon: Icon, x: f32, y: f32, size: f32, rgb: u32, alpha: f32) {
+    if alpha >= 0.99 {
+        draw_icon(pm, icon, x, y, size, rgb);
+        return;
+    }
+    let m = (size * 0.8).ceil() as i32 + 2;
+    let r = R { l: x as i32 - m, t: y as i32 - m, r: x as i32 + m, b: y as i32 + m };
+    ghost(pm, r, alpha, |pm| draw_icon(pm, icon, x, y, size, rgb));
+}
+
+/// A command's name on the ring (with "Labels on the ring").
+fn short_name(b: Btn) -> Option<&'static str> {
+    Some(match b {
+        Btn::Copy => "Copy",
+        Btn::Save => "Save",
+        Btn::Pin => "Pin",
+        Btn::Pdf => "PDF",
+        Btn::Print => "Print",
+        MARKUP => "Mark up",
+        Btn::Undo => "Undo",
+        Btn::Ocr => "Text",
+        Btn::Private => "Hide",
+        Btn::Scroll => "Page",
+        Btn::Record => "Video",
+        Btn::Gif => "GIF",
+        Btn::Close => "Close",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

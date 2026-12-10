@@ -28,8 +28,10 @@ const ROW: f32 = 42.0;
 const FOLD: f32 = 50.0;
 const GAP: f32 = 12.0;
 
-pub const TABS: [(&str, Icon); 5] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
-pub const DEVICES_TAB: usize = 3;
+pub const TABS: [(&str, Icon); 6] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Menu", Icon::Spot), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
+pub const DEVICES_TAB: usize = 4;
+/// The tab of the round menu and the toolbar's look.
+pub const MENU_TAB: usize = 2;
 /// The switch for the guide lines (after the panel's six).
 pub const GUIDES: usize = 6;
 /// The two switches of sharing, on the Devices tab while in a group.
@@ -40,7 +42,9 @@ pub const SHARE_PICTURES: usize = 8;
 pub const HISTORY_KEEP: usize = 9;
 /// "Show pictures pinned from my other computers", on the Devices tab while in a group.
 pub const SHARE_PINS: usize = 10;
-pub const SWITCHES: usize = 11;
+/// The four switches of the Menu tab (`MENU_SWITCHES`), after the rest.
+pub const MENU_SW: usize = 11;
+pub const SWITCHES: usize = 15;
 pub const LINKS: [(&str, &str); 3] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
@@ -78,12 +82,37 @@ pub enum Item {
     /// What shows after an area is chosen: 0 the toolbar, 1 the round menu with one ring, 2 with
     /// two (`MENUS`).
     Menu(u8),
+    /// The look of the menu and the toolbar (`LOOKS`).
+    Look(u8),
+    /// How the far side goes see-through (`FOCUSES`).
+    Focus(u8),
+    /// How solid the far side stays (`FARS`).
+    Far(u8),
+    /// One of `MENU_SWITCHES`.
+    MenuSw(u8),
 }
+
+pub const LOOKS: [&str; 2] = ["Glass", "Halo"];
+pub const FOCUSES: [&str; 4] = ["Off", "Spotlight", "Near only", "Lens"];
+pub const FARS: [u8; 5] = [50, 60, 70, 80, 90];
+pub const MENU_SWITCHES: [(&str, &str); 4] = [
+    ("Names on the ring", "Small names beside the icons"),
+    ("Shortcuts in the middle", "The key of what is pointed at"),
+    ("Favourite under the pointer", "The most used command is ready; places never change"),
+    ("Most used first", "Reordered by use, at most once a day"),
+];
 
 /// The choices for what shows after an area is chosen (`config.capture_menu`).
 pub const MENUS: [&str; 3] = ["Toolbar", "One ring", "Two rings"];
-/// How wide each of them is (design units).
+/// How wide each of them is (design units), and the chips of the other rows.
 const MENU_CHIP: f32 = 84.0;
+const FOCUS_CHIP: f32 = 76.0;
+const FAR_CHIP: f32 = 52.0;
+
+/// The rows of chips on the Menu tab: their label, how many chips, how wide each is.
+fn menu_rows() -> [(&'static str, usize, f32); 4] {
+    [("After choosing an area", MENUS.len(), MENU_CHIP), ("Look", LOOKS.len(), MENU_CHIP), ("See-through", FOCUSES.len(), FOCUS_CHIP), ("Far side stays", FARS.len(), FAR_CHIP)]
+}
 
 /// The number the slider shows while it is being dragged (0: it is not): the settings are
 /// written once, when it is let go.
@@ -216,7 +245,28 @@ pub fn shown_height(v: &View, s: f32) -> f32 {
 pub fn switches() -> [bool; SWITCHES] {
     let t = panel::toggles();
     let c = crate::config::get();
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order]
+}
+
+/// A switch of the Menu tab is clicked.
+pub fn toggle_menu_switch(i: u8) {
+    crate::config::update(|c| match i {
+        0 => c.menu_labels = !c.menu_labels,
+        1 => c.menu_keys = !c.menu_keys,
+        2 => c.menu_fav = !c.menu_fav,
+        _ => c.menu_order = !c.menu_order,
+    });
+}
+
+/// A chip of the Menu tab is clicked.
+pub fn pick_menu(item: Item) {
+    crate::config::update(|c| match item {
+        Item::Menu(i) => c.capture_menu = i.min(2),
+        Item::Look(i) => c.menu_look = i.min(1),
+        Item::Focus(i) => c.menu_focus = i.min(3),
+        Item::Far(i) => c.menu_far = FARS[(i as usize).min(FARS.len() - 1)],
+        _ => {}
+    });
 }
 
 /// The content's left edge and width.
@@ -251,20 +301,35 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             for (k, i) in [0usize, 2, 3].into_iter().enumerate() {
                 it.push((Item::P(PItem::Toggle(i)), [cx, TOP + (k + 1) as f32 * ROW, cw, ROW]));
             }
-            // What shows after an area is chosen: the toolbar or the round menu.
             let y = TOP + 4.0 * ROW + GAP;
-            cards.push([y, ROW]);
-            for i in 0..MENUS.len() {
-                it.push((Item::Menu(i as u8), [cx + cw - 12.0 - (MENUS.len() - i) as f32 * MENU_CHIP, y + 8.0, MENU_CHIP, ROW - 16.0]));
-            }
-            let y = y + ROW + GAP;
             cards.push([y, 2.0 * FOLD]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
                 it.push((Item::P(PItem::Folder(i)), [cx, y + i as f32 * FOLD, cw, FOLD]));
             }
         }
-        2 => {
+        MENU_TAB => {
+            // What shows after an area is chosen, its look, the far side; then the switches.
+            cards.push([TOP, 4.0 * ROW]);
+            for (k, (_, n, chip)) in menu_rows().into_iter().enumerate() {
+                let y = TOP + k as f32 * ROW;
+                for i in 0..n {
+                    let item = match k {
+                        0 => Item::Menu(i as u8),
+                        1 => Item::Look(i as u8),
+                        2 => Item::Focus(i as u8),
+                        _ => Item::Far(i as u8),
+                    };
+                    it.push((item, [cx + cw - 12.0 - (n - i) as f32 * chip, y + 8.0, chip, ROW - 16.0]));
+                }
+            }
+            let y = TOP + 4.0 * ROW + GAP;
+            cards.push([y, 4.0 * 44.0]);
+            for i in 0..MENU_SWITCHES.len() {
+                it.push((Item::MenuSw(i as u8), [cx, y + i as f32 * 44.0, cw, 44.0]));
+            }
+        }
+        3 => {
             let n = panel::shortcut_acts().count() as f32;
             cards.push([TOP, n * KEY_ROW]);
             for (i, k) in panel::key_labels().iter().enumerate() {
@@ -277,7 +342,7 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             let [y, h] = fixed_keys();
             cards.push([y, h]);
         }
-        3 => {
+        4 => {
             let n = crate::sync::view();
             let rows = if n.in_group { (1 + n.peers.len()).min(5) } else { 2 };
             cards.push([TOP, rows as f32 * 38.0 + 8.0]);
@@ -488,13 +553,18 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             labels.push(("Theme".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
             fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - THEMES.len() as f32 * 60.0 - 2.0), u(y + 6.0), (THEMES.len() as f32 * 60.0 + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
         }
-        if v.tab == 1 {
-            // (the row of the round menu: its label and the track of its segments)
-            let y = TOP + 4.0 * ROW + GAP;
-            labels.push(("After choosing an area".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
-            fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - MENUS.len() as f32 * MENU_CHIP - 2.0), u(y + 6.0), (MENUS.len() as f32 * MENU_CHIP + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
+        if v.tab == MENU_TAB {
+            // (the rows of chips: each one's label and the track of its segments)
+            for (k, (label, n, chip)) in menu_rows().into_iter().enumerate() {
+                let y = TOP + k as f32 * ROW;
+                if k > 0 {
+                    line(&mut pm, y);
+                }
+                labels.push((label.into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
+                fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - n as f32 * chip - 2.0), u(y + 6.0), (n as f32 * chip + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
+            }
         }
-        if v.tab == 2 {
+        if v.tab == 3 {
             for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
                 let y = TOP + i as f32 * KEY_ROW;
                 line(&mut pm, y);
@@ -517,7 +587,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push((k, x + col - 14.0 - kw, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, soft()));
             }
         }
-        if v.tab == 3 {
+        if v.tab == 4 {
             if sync.in_group {
                 let mut rows: Vec<(String, &str, bool)> = vec![(sync.name.clone(), "This computer", true)];
                 rows.extend(sync.peers.iter().map(|p| (p.name.clone(), if p.connected { "Connected" } else { "Not connected" }, p.connected)));
@@ -538,7 +608,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push(("In a group, what you copy goes to your other computers".into(), cx + dx + 52.0, TOP + 43.0, Font::Small, muted()));
             }
         }
-        if v.tab == 4 {
+        if v.tab == 5 {
             draw_logo(&mut pm, u(cx + dx + 4.0), u(TOP + 4.0), 72.0 * s);
             big.push(("Skyshot".into(), cx + dx + 94.0, TOP + 12.0, 26.0, ink()));
             labels.push((concat!("Version ", env!("CARGO_PKG_VERSION"), " · free and open source (GPL-3.0)").into(), cx + dx + 94.0, TOP + 50.0, Font::Small, muted()));
@@ -635,15 +705,34 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push(("Guide lines and a magnifier while selecting".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[GUIDES]);
                 }
-                Item::Menu(i) => {
-                    let chosen = crate::config::get().capture_menu.min(2) == *i;
+                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) => {
+                    let c = crate::config::get();
+                    let (chosen, name) = match item {
+                        Item::Menu(i) => (c.capture_menu.min(2) == *i, MENUS[*i as usize].to_string()),
+                        Item::Look(i) => (c.menu_look.min(1) == *i, LOOKS[*i as usize].to_string()),
+                        Item::Focus(i) => (c.menu_focus.min(3) == *i, FOCUSES[*i as usize].to_string()),
+                        Item::Far(i) => {
+                            let v = FARS[*i as usize];
+                            // (the stored value, or the nearest chip to it)
+                            let near = FARS.iter().min_by_key(|f| (**f as i32 - c.menu_far as i32).abs()).copied() == Some(v);
+                            (near, format!("{v} %"))
+                        }
+                        _ => (false, String::new()),
+                    };
                     if chosen {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
                     } else if hot > 0.0 {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), (la(26) as f32 * hot) as u8);
                     }
-                    let name = MENUS[*i as usize];
-                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                    labels.push((name.clone(), x + (w - tw(&name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
+                Item::MenuSw(i) => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    let (title, sub) = MENU_SWITCHES[*i as usize];
+                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    labels.push((sub.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    switch(&mut pm, x, y, w, h, v.knobs[MENU_SW + *i as usize]);
                 }
                 Item::P(PItem::Theme(i)) => {
                     let chosen = theme() as usize == *i;
@@ -775,7 +864,7 @@ mod tests {
 
     #[test]
     fn checking_for_updates_is_on_the_about_tab_and_everything_there_is_inside() {
-        let v = View { tab: 4, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+        let v = View { tab: 5, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
         let (cards, its) = build(&v, 1.0);
         let switch = its.iter().find(|(i, _)| *i == Item::P(PItem::Toggle(UPDATES))).expect("the switch").1;
         let now = its.iter().find(|(i, _)| *i == Item::P(PItem::CheckNow)).expect("Check now").1;
@@ -844,7 +933,7 @@ mod tests {
 
     #[test]
     fn the_shortcuts_tab_lists_every_shortcut_inside_the_window() {
-        let v = View { tab: 2, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+        let v = View { tab: 3, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
         let its = items(&v, 1.0);
         let keys: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::P(PItem::Key(_)))).map(|(_, r)| *r).collect();
         assert_eq!(keys.len(), crate::config::HOTKEYS);

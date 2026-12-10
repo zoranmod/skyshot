@@ -231,7 +231,8 @@ pub fn selftest(path: &str) {
                 ov.set_scale(crate::selftest_scale());
             }
             let s = ov.sel?;
-            if ov.ring.is_none() {
+            // (the mouse where the spec left it, if it moved it)
+            if !spec.split(';').any(|p| matches!(p.split_whitespace().next(), Some("move" | "click" | "rclick"))) {
                 ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
             }
             // (the toolbar's row and the tile of the tool in use, as they are once open)
@@ -262,9 +263,18 @@ pub fn selftest(path: &str) {
                 let _ = std::fs::write(f, out);
             }
             let (mut l, mut t, mut rr, mut bb) = (l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + if ov.row_layout().is_some() { 160 } else { 110 } + room).min(ov.shot.h));
-            // (and all of the round menu)
+            // (and all of the round menu, and all of the toolbar)
+            if let Some(bar) = ov.layout() {
+                let e = bar.rect;
+                (l, t, rr, bb) = (l.min((e.l - 20).max(0)), t.min((e.t - 20).max(0)), rr.max((e.r + 20).min(ov.shot.w)), bb.max((e.b + 70).min(ov.shot.h)));
+            }
             if let Some(e) = ov.ring_extent() {
                 (l, t, rr, bb) = (l.min(e.l.max(0)), t.min(e.t.max(0)), rr.max(e.r.min(ov.shot.w)), bb.max(e.b.min(ov.shot.h)));
+            }
+            // (`SKYSHOT_SELFTEST_ORIGIN=file`: where the picture's corner is on the screen, so a
+            // check can compare it with the made-up screen it was drawn over)
+            if let Some(f) = crate::test_env("SKYSHOT_SELFTEST_ORIGIN") {
+                let _ = std::fs::write(f, format!("{l} {t}"));
             }
             return output::crop(&full, l, t, rr, bb, &[]);
         }
