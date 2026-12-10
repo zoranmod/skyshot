@@ -4259,3 +4259,83 @@ fn a_row_looked_at_ahead_is_gone_at_once_on_a_button_without_a_row_and_away_from
     let row = o.row_layout().expect("the row of the tool in use");
     assert!(row.open >= 1.0 && row.items.iter().any(|(b, _)| *b == Btn::Var(3)));
 }
+
+/// A press made before the overlay was there, as the window that listened meanwhile hands it on.
+fn caught(down: (i32, i32), path: &[(i32, i32)], up: Option<(i32, i32)>) -> Carried {
+    let mut p = Carried::press(down.0, down.1, false, false, false);
+    for m in path {
+        p.moved(m.0, m.1);
+    }
+    if let Some(u) = up {
+        p.up(u.0, u.1);
+    }
+    p
+}
+
+#[test]
+fn a_drag_begun_before_the_overlay_was_there_goes_on_in_it() {
+    let mut o = overlay_at(1.0);
+    let p = caught((SEL.l, SEL.t), &[(SEL.l + 40, SEL.t + 30), (SEL.l + 300, SEL.t + 200)], None);
+    assert!(p.held && p.now == (SEL.l + 300, SEL.t + 200));
+    assert_eq!(o.carry(p), Action::None);
+    // the area is under way from where the button went down to where the mouse is now
+    assert!(matches!(o.drag, Drag::New { .. }));
+    assert_eq!(o.sel, Some(R { l: SEL.l, t: SEL.t, r: SEL.l + 300, b: SEL.t + 200 }));
+    assert!(o.layout().is_none(), "no toolbar while the area is dragged");
+    // and the rest of the drag, which the overlay's own window now sees, ends it as any other
+    o.mouse_move(SEL.r, SEL.b);
+    o.lbutton_up(SEL.r, SEL.b);
+    assert_eq!(o.sel, Some(SEL));
+    assert!(matches!(o.drag, Drag::None) && o.layout().is_some());
+}
+
+#[test]
+fn a_press_held_still_before_the_overlay_was_there_is_a_drag_about_to_begin() {
+    let mut o = overlay_at(1.0);
+    assert_eq!(o.carry(caught((SEL.l, SEL.t), &[], None)), Action::None);
+    o.mouse_move(SEL.r, SEL.b);
+    o.lbutton_up(SEL.r, SEL.b);
+    assert_eq!(o.sel, Some(SEL));
+}
+
+#[test]
+fn a_click_made_before_the_overlay_was_there_takes_the_window_under_it() {
+    let win = R { l: 300, t: 200, r: 900, b: 700 };
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+    assert_eq!(o.carry(caught((500, 400), &[], Some((500, 400)))), Action::None);
+    assert_eq!(o.sel, Some(win));
+    assert!(matches!(o.drag, Drag::None));
+    // on nothing, it selects nothing, as a click does
+    let mut o = overlay_at(1.0);
+    o.carry(caught((500, 400), &[], Some((500, 400))));
+    assert!(o.sel.is_none() && o.layout().is_none());
+}
+
+#[test]
+fn a_whole_drag_made_before_the_overlay_was_there_is_the_selection() {
+    let mut o = overlay_at(1.0);
+    let p = caught((SEL.l, SEL.t), &[(SEL.l + 90, SEL.t + 90)], Some((SEL.r, SEL.b)));
+    assert!(!p.held);
+    assert_eq!(o.carry(p), Action::None);
+    assert_eq!(o.sel, Some(SEL));
+    assert!(matches!(o.drag, Drag::None) && o.layout().is_some());
+}
+
+#[test]
+fn only_the_first_press_is_carried_over() {
+    // let go, the listener takes nothing more in: a second press waits for the overlay
+    let mut p = caught((100, 100), &[], Some((180, 160)));
+    p.moved(700, 700);
+    p.up(710, 710);
+    assert_eq!((p.down, p.now, p.held), ((100, 100), (180, 160), false));
+}
+
+#[test]
+fn ctrl_held_at_a_carried_press_copies_the_area_at_once() {
+    let mut o = overlay_at(1.0);
+    let mut p = Carried::press(SEL.l, SEL.t, false, true, false);
+    p.moved(SEL.l + 50, SEL.t + 50);
+    p.up(SEL.r, SEL.b);
+    assert_eq!(o.carry(p), Action::Copy);
+    assert_eq!(o.sel, Some(SEL));
+}

@@ -90,11 +90,13 @@ pub enum Item {
     Far(u8),
     /// One of `MENU_SWITCHES`.
     MenuSw(u8),
-    /// "Skyshot" (capture an area) in the desktop's right-click menu (Windows, not the Store copy).
+    /// "Skyshot" (capture an area) in the right-click menu of the desktop and of the background of
+    /// folders (Windows, not the Store copy).
     DesktopMenu,
 }
 
-/// Whether Settings offers the desktop's right-click entry (Windows, and not from the Store).
+/// Whether Settings offers the right-click entry of the desktop and folders (Windows, and not
+/// from the Store: a Store copy's registry is its own, and Explorer would not see the entry).
 pub fn offers_desktop_menu() -> bool {
     cfg!(windows) && !crate::ui::store_copy()
 }
@@ -751,7 +753,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::DesktopMenu => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push(("Capture from the desktop's right-click menu".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    labels.push(("Skyshot in the right-click menu of the desktop and folders".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[DESKTOP_SW]);
                 }
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) => {

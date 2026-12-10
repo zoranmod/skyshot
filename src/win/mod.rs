@@ -9,6 +9,7 @@ pub mod files;
 pub mod history;
 pub mod flyout;
 pub mod layer;
+pub mod menucap;
 pub mod ocr;
 pub mod overlay;
 pub mod pick;
@@ -249,9 +250,39 @@ const MENU_PLAIN_MS: u64 = 220;
 
 /// How long `--capture` still has to wait, `since` ms after it was started: until the fade of
 /// the chosen item is over when Windows shows one (`fades`), else the short wait.
-fn menu_wait_left(since: u64, fades: bool) -> u64 {
+pub fn menu_wait_left(since: u64, fades: bool) -> u64 {
     (if fades { MENU_FADE_MS } else { MENU_PLAIN_MS }).saturating_sub(since)
 }
+
+/// Whether a menu's window is still on the screen ("#32768"; "SysFader" is the fading copy of
+/// Explorer's own toolbar menus).
+pub fn menu_shown() -> bool {
+    unsafe {
+        ["#32768", "SysFader"].iter().any(|c| {
+            let m = FindWindowW(wide(c).as_ptr(), std::ptr::null());
+            !m.is_null() && IsWindowVisible(m) != 0
+        })
+    }
+}
+
+/// Whether Windows fades the chosen item of a menu out after the click (both switches: all
+/// effects, and this one. Not told: it fades, as Windows does unless it is switched off).
+pub fn menu_fades() -> bool {
+    let on = |what: u32| unsafe {
+        let mut v: BOOL = 1;
+        SystemParametersInfoW(what, 0, &mut v as *mut BOOL as *mut _, 0) == 0 || v != 0
+    };
+    on(SPI_GETUIEFFECTS) && on(SPI_GETSELECTIONFADE)
+}
+
+/// The message with which `--capture` hands over to the Skyshot that runs, and what that one
+/// answers: an older Skyshot, which does not know the message, answers 0, and is asked the old
+/// way. The message carries how long ago the `--capture` was started, ms.
+fn menu_capture_msg() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| unsafe { RegisterWindowMessageW(wide("SkyshotMenuCapture").as_ptr()) })
+}
+const MENU_CAPTURE_TAKEN: usize = 0x5C5;
 
 /// How long ago this process was started, ms (None: Windows would not say).
 fn since_started() -> Option<u64> {
@@ -282,30 +313,23 @@ fn since_started() -> Option<u64> {
 /// as it can be: what starting up took is not waited for twice. With the fade switched off
 /// (Performance Options, "Fade out menu items after clicking") only the short wait is left.
 /// The shortcut and the tray never come here.
-fn wait_for_menu_gone() {
+///
+/// This is the wait all in one piece, with nothing listening to the mouse meanwhile: for an
+/// older Skyshot that is still running, and should the listening window not come up. Otherwise
+/// menucap.rs waits the same time, tick by tick, behind a window that takes the mouse.
+pub fn wait_for_menu_gone() {
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     unsafe {
         let began = std::time::Instant::now();
         let ms = |n: u64| std::thread::sleep(std::time::Duration::from_millis(n));
-        let classes = [wide("#32768"), wide("SysFader")];
-        let shown = || classes.iter().any(|c| {
-            let m = FindWindowW(c.as_ptr(), std::ptr::null());
-            !m.is_null() && IsWindowVisible(m) != 0
-        });
         // (at most about a second and a half, should a menu of another program stay open)
         for _ in 0..50 {
-            if !shown() {
+            if !menu_shown() {
                 break;
             }
             ms(30);
         }
-        // (both switches: all effects, and this one. Not told: it fades, as Windows does unless
-        // it is switched off)
-        let on = |what: u32| {
-            let mut v: BOOL = 1;
-            SystemParametersInfoW(what, 0, &mut v as *mut BOOL as *mut _, 0) == 0 || v != 0
-        };
-        let fades = on(SPI_GETUIEFFECTS) && on(SPI_GETSELECTIONFADE);
+        let fades = menu_fades();
         // (the process's age not told: counted from here, which only waits longer)
         let since = since_started().unwrap_or(0).max(began.elapsed().as_millis() as u64);
         ms(menu_wait_left(since, fades));
@@ -316,27 +340,45 @@ fn wait_for_menu_gone() {
     }
 }
 
-/// Where "Skyshot" (capture an area) is in the desktop's right-click menu.
-const DESKTOP_MENU_KEY: &str = "Software\\Classes\\DesktopBackground\\Shell\\SkyshotCapture";
+/// Where "Skyshot" (capture an area) is in the right-click menus (under HKEY_CURRENT_USER): of
+/// the desktop, of the empty part of a folder in Explorer, and of the empty part of a drive.
+/// All of them are put in and taken out together, by the one switch in Settings.
+pub const MENU_KEYS: [&str; 3] = [
+    "Software\\Classes\\DesktopBackground\\Shell\\SkyshotCapture",
+    "Software\\Classes\\Directory\\Background\\shell\\SkyshotCapture",
+    "Software\\Classes\\Drive\\Background\\shell\\SkyshotCapture",
+];
+
+/// What is written for one of `MENU_KEYS` and a program: each a key, the value's name (None:
+/// the key's own value) and the value. The name shown, Skyshot's icon, and the command, which
+/// is the program with `--capture`.
+pub fn menu_entry(key: &str, exe: &str) -> [(String, Option<&'static str>, String); 3] {
+    [
+        (key.to_string(), None, "Skyshot".to_string()),
+        (key.to_string(), Some("Icon"), format!("\"{exe}\",0")),
+        (format!("{key}\\command"), None, format!("\"{exe}\" --capture")),
+    ]
+}
 
 /// Puts "Skyshot" (capture an area), with Skyshot's icon, into the right-click menu of the desktop
-/// (on Windows 11 under "Show more options"), or takes it out. Its command is this program with
-/// `--capture`. (Not for the Store copy: its registry is its own, and Explorer would not see it.)
+/// and of the background of folders (on Windows 11 under "Show more options"), or takes it out
+/// of all of them. (Not for the Store copy: its registry is its own, and Explorer would not see
+/// it.) The name is kept from when only the desktop had the entry.
 pub fn desktop_menu(on: bool) {
     unsafe {
-        RegDeleteTreeW(HKEY_CURRENT_USER, wide(DESKTOP_MENU_KEY).as_ptr());
+        for key in MENU_KEYS {
+            RegDeleteTreeW(HKEY_CURRENT_USER, wide(key).as_ptr());
+        }
         if !on || packaged() {
             return;
         }
         let Ok(exe) = std::env::current_exe() else { return };
-        let set = |key: &str, name: Option<&str>, val: &str| {
-            let v = wide(val);
+        let exe = exe.display().to_string();
+        for (key, name, val) in MENU_KEYS.iter().flat_map(|k| menu_entry(k, &exe)) {
+            let v = wide(&val);
             let n = name.map(wide);
-            RegSetKeyValueW(HKEY_CURRENT_USER, wide(key).as_ptr(), n.as_ref().map(|n| n.as_ptr()).unwrap_or(std::ptr::null()), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
-        };
-        set(DESKTOP_MENU_KEY, None, "Skyshot");
-        set(DESKTOP_MENU_KEY, Some("Icon"), &format!("\"{}\",0", exe.display()));
-        set(&format!("{DESKTOP_MENU_KEY}\\command"), None, &format!("\"{}\" --capture", exe.display()));
+            RegSetKeyValueW(HKEY_CURRENT_USER, wide(&key).as_ptr(), n.as_ref().map(|n| n.as_ptr()).unwrap_or(std::ptr::null()), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
+        }
     }
 }
 
@@ -652,7 +694,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // One-shot mode: quit when the overlay, a recording, the last note and the pinned
         // pictures are all gone.
         WM_TIMER if wp == 99 => {
-            if !overlay::is_open() && !rec::active() && !scroll::active() && !toast::is_open() && !thumb::is_open() && !update::busy() && pin::count() == 0 {
+            if !overlay::is_open() && !menucap::active() && !rec::active() && !scroll::active() && !toast::is_open() && !thumb::is_open() && !update::busy() && pin::count() == 0 {
                 PostQuitMessage(0);
             }
             0
@@ -666,6 +708,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         m if m != 0 && m == TASKBAR_CREATED.with(|t| t.get()) => {
             add_icon();
             0
+        }
+        // "Skyshot" was chosen in a right-click menu (`--capture`, which waits for this
+        // answer and ends): an area is captured once that menu is off the screen, the mouse
+        // heard meanwhile (menucap.rs). While recording it stops the recording, as a
+        // shortcut does.
+        m if m != 0 && m == menu_capture_msg() => {
+            if rec::active() {
+                rec::stop();
+            } else {
+                flyout::close();
+                menucap::start(wp as u64);
+            }
+            MENU_CAPTURE_TAKEN as LRESULT
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -945,17 +1000,31 @@ pub fn run() {
         let checking = args.len() == 2 && args[1] == "--check-update";
         // `skyshot --shot-text`: as --shot, opened to copy text.
         let text_shot = args.len() == 2 && args[1] == "--shot-text";
-        // `skyshot --capture` (the desktop's right-click menu): the Skyshot that runs captures an
-        // area, as its shortcut does; with none running, one capture as with --shot.
+        // `skyshot --capture` (the right-click menu of the desktop or a folder): the Skyshot that
+        // runs captures an area; with none running, this one does, once, as with --shot. Either
+        // way the menu is waited out behind a window that hears the mouse (menucap.rs), and
+        // that window has to be in the process that captures: so this one hands over at once,
+        // saying how old it is (the menu's fade is counted from its start), and ends.
         let capture = args.len() == 2 && args[1] == "--capture";
         if capture {
             let w = FindWindowW(wide("SkyshotTray").as_ptr(), std::ptr::null());
             if !w.is_null() {
-                wait_for_menu_gone();
-                PostMessageW(w, WM_HOTKEY, crate::ui::panel::ACT_AREA + 1, 0);
+                // (Explorer started this process, so it may bring a window to the front: that
+                // right is passed on to the Skyshot that opens the overlay)
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(w, &mut pid);
+                AllowSetForegroundWindow(pid);
+                let mut answer = 0usize;
+                let sent = SendMessageTimeoutW(w, menu_capture_msg(), since_started().unwrap_or(0) as usize, 0, SMTO_ABORTIFHUNG, 2000, &mut answer) != 0;
+                // An older Skyshot is still running (this file was replaced under it): it does
+                // not know the message, and is asked as before, after the wait in one piece.
+                // (No answer at all: it hangs, or is busy and will come to the message.)
+                if sent && answer != MENU_CAPTURE_TAKEN {
+                    wait_for_menu_gone();
+                    PostMessageW(w, WM_HOTKEY, crate::ui::panel::ACT_AREA + 1, 0);
+                }
                 return;
             }
-            wait_for_menu_gone();
         }
         let oneshot = checking || text_shot || capture || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
@@ -995,6 +1064,12 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
         if checking {
             update::check(true);
             SetTimer(hwnd, 99, 200, None);
+        } else if capture {
+            // (it ends by the timer below when nothing came of it: Esc, or no picture)
+            menucap::start(since_started().unwrap_or(0));
+            if !menucap::active() && !overlay::is_open() {
+                return;
+            }
         } else if oneshot {
             if text_shot {
                 overlay::open_text();
@@ -1006,7 +1081,8 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             }
         } else {
             // Earlier versions asked for autostart with a Run entry that Windows ignored: turn
-            // (the desktop's right-click entry follows this program, wherever it now is)
+            // (the right-click entries, of the desktop and of folders, follow this program,
+            // wherever it now is; a PC that had only the desktop's gets the others here)
             if config::get().desktop_menu {
                 desktop_menu(true);
             }
@@ -1064,5 +1140,35 @@ mod tests {
         // and Windows tells how old this process is: not long
         let age = since_started().expect("the process's age");
         assert!(age < 600_000, "{age}");
+    }
+
+    #[test]
+    fn the_right_click_entry_is_on_the_desktop_and_on_the_background_of_folders_and_drives() {
+        let has = |part: &str| MENU_KEYS.iter().filter(|k| k.contains(part)).count();
+        assert_eq!(MENU_KEYS.len(), 3);
+        assert_eq!((has("\\DesktopBackground\\"), has("\\Directory\\Background\\"), has("\\Drive\\Background\\")), (1, 1, 1));
+        for (i, key) in MENU_KEYS.iter().enumerate() {
+            // this user's own classes, a verb of Skyshot's own under "shell": taking the key
+            // out takes nothing of anyone else's along
+            assert!(key.starts_with("Software\\Classes\\"), "{key}");
+            assert!(key.to_lowercase().ends_with("\\shell\\skyshotcapture"), "{key}");
+            assert!(MENU_KEYS.iter().skip(i + 1).all(|k| !k.eq_ignore_ascii_case(key)));
+            // the same name, icon and command everywhere
+            let e = menu_entry(key, "C:\\Program Files\\Skyshot\\skyshot.exe");
+            assert_eq!(e[0], (key.to_string(), None, "Skyshot".to_string()));
+            assert_eq!(e[1], (key.to_string(), Some("Icon"), "\"C:\\Program Files\\Skyshot\\skyshot.exe\",0".to_string()));
+            assert_eq!(e[2], (format!("{key}\\command"), None, "\"C:\\Program Files\\Skyshot\\skyshot.exe\" --capture".to_string()));
+        }
+        // the desktop's entry is where it was: a PC that has it keeps it, and removal finds it
+        assert_eq!(MENU_KEYS[0], "Software\\Classes\\DesktopBackground\\Shell\\SkyshotCapture");
+    }
+
+    #[test]
+    fn the_message_from_the_menu_is_one_of_its_own() {
+        // (a registered message: no older Skyshot takes it for one of its own, and answers 0)
+        let m = menu_capture_msg();
+        assert!((0xC000..=0xFFFF).contains(&m), "{m:#x}");
+        assert_eq!(m, menu_capture_msg());
+        assert_ne!(MENU_CAPTURE_TAKEN, 0);
     }
 }

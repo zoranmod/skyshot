@@ -426,6 +426,45 @@ pub enum Drag {
     Bar { dx: i32, dy: i32 },
 }
 
+/// A press of the left button made while the overlay was not there yet. Opened from the
+/// right-click menu of the desktop or a folder, Skyshot first waits for that menu to be off
+/// the screen; whoever starts dragging in that time is heard by a window that only listens,
+/// and the overlay then begins with this: where the button went down, where the mouse is now,
+/// and whether the button is still held. Points in the overlay's pixels.
+#[cfg_attr(not(windows), allow(dead_code))] // (only Windows opens the overlay from a menu)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Carried {
+    pub down: (i32, i32),
+    pub now: (i32, i32),
+    pub held: bool,
+    /// Shift, Ctrl and Alt as they were when the button went down.
+    pub shift: bool,
+    pub cmd: bool,
+    pub alt: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Carried {
+    /// The button went down at a point.
+    pub fn press(x: i32, y: i32, shift: bool, cmd: bool, alt: bool) -> Carried {
+        Carried { down: (x, y), now: (x, y), held: true, shift, cmd, alt }
+    }
+
+    /// The mouse moved. After the button was let go nothing more is taken in: one click or
+    /// one drag is carried over, and what follows it waits for the overlay.
+    pub fn moved(&mut self, x: i32, y: i32) {
+        if self.held {
+            self.now = (x, y);
+        }
+    }
+
+    /// The button was let go.
+    pub fn up(&mut self, x: i32, y: i32) {
+        self.moved(x, y);
+        self.held = false;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
     None,
@@ -1153,6 +1192,26 @@ impl Overlay {
         self.pending = Action::None;
         self.pick_from = None;
         self.refresh();
+    }
+
+    /// Takes over a press of the left button that was made before the overlay was there (see
+    /// `Carried`): the overlay goes on as if it had seen the press itself. Held still, the drag
+    /// is under way and the system's window passes on what the mouse does next; let go already,
+    /// it was a click or a short drag, and what that asks for is returned.
+    #[cfg_attr(not(windows), allow(dead_code))] // (only Windows opens the overlay from a menu)
+    pub fn carry(&mut self, p: Carried) -> Action {
+        (self.shift, self.cmd, self.alt) = (p.shift, p.cmd, p.alt);
+        self.mouse_move(p.down.0, p.down.1);
+        self.lbutton_down(p.down.0, p.down.1);
+        // (Alt counts at the press only, as each system's window sets it)
+        self.alt = false;
+        if p.now != p.down {
+            self.mouse_move(p.now.0, p.now.1);
+        }
+        if p.held {
+            return Action::None;
+        }
+        self.lbutton_up(p.now.0, p.now.1)
     }
 
     /// The middle button went down: an area dragged with it is copied at once.

@@ -125,7 +125,8 @@ pub struct Config {
     pub menu_uses: std::collections::BTreeMap<String, u32>,
     pub menu_ranked: Vec<String>,
     pub menu_ranked_day: u64,
-    /// "Skyshot" (capture an area) in the desktop's right-click menu (Windows; not the Store copy).
+    /// "Skyshot" (capture an area) in the right-click menu of the desktop and of folders (Windows;
+    /// not the Store copy). The name is from when only the desktop had it.
     pub desktop_menu: bool,
 }
 

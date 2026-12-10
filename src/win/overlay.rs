@@ -2,7 +2,7 @@
 //! shared overlay draws (ui/overlay.rs) and passes it the mouse and the keyboard.
 
 use crate::capture::{self, Shot};
-use crate::ui::overlay::{cross_pixmap, Action, Cursor, Key, Overlay, R, COLORS};
+use crate::ui::overlay::{cross_pixmap, Action, Carried, Cursor, Key, Overlay, R, COLORS};
 use crate::draw::*;
 use crate::{config, output, wide};
 use std::cell::{Cell, RefCell};
@@ -61,7 +61,7 @@ thread_local! {
 }
 
 /// The selection cursor: a white cross with a dark outline, clear on any background.
-fn cross_cursor(scale: f32) -> HCURSOR {
+pub(super) fn cross_cursor(scale: f32) -> HCURSOR {
     let (s0, cur) = CROSS.with(|c| c.get());
     if !cur.is_null() && (s0 - scale).abs() < 0.001 {
         return cur;
@@ -154,6 +154,13 @@ pub fn selftest(path: &str) {
                         ov.lbutton_up(n(1) as i32, n(2) as i32);
                     }
                     Some("rclick") => ov.rbutton_up(n(1) as i32, n(2) as i32),
+                    // (`carry x1 y1 x2 y2`: a press made at one point before the overlay was
+                    // there, the mouse now at the other and the button still held)
+                    Some("carry") => {
+                        let mut p = Carried::press(n(1) as i32, n(2) as i32, false, false, false);
+                        p.moved(n(3) as i32, n(4) as i32);
+                        ov.carry(p);
+                    }
                     // (`drag x1 y1 x2 y2`: the mouse pressed at one point and let go at the other)
                     Some("drag") => {
                         let (a, z) = ((n(1) as i32, n(2) as i32), (n(3) as i32, n(4) as i32));
@@ -335,12 +342,25 @@ pub fn open_text() {
 }
 
 pub fn open(video: bool) {
+    open_with(video, false, None);
+}
+
+/// Opens the overlay from the right-click menu of the desktop or a folder, once that menu is off
+/// the screen (menucap.rs). `press`: what the left button did meanwhile, in screen pixels; the
+/// overlay goes on with it, so that an area begun too early is still the area dragged.
+pub fn open_from_menu(press: Option<Carried>) {
+    open_with(false, true, press);
+}
+
+fn open_with(video: bool, menu: bool, press: Option<Carried>) {
     if is_open() || crate::rec::active() || crate::scroll::active() {
         return;
     }
     let cfg = config::get();
     let t0 = std::time::Instant::now();
-    let Some(shot) = capture::capture(cfg.capture_cursor && !video) else { return };
+    // (from the menu, the pointer is not drawn into the picture: while waiting it was the
+    // selection cross of the window that listened, not the pointer the user had)
+    let Some(shot) = capture::capture(cfg.capture_cursor && !video && !menu) else { return };
     let t_capture = t0.elapsed();
     unsafe {
         let hinst = GetModuleHandleW(null_mut());
@@ -419,6 +439,13 @@ pub fn open(video: bool) {
         if let Some((x, y)) = crate::test_env("SKYSHOT_OPENED_AT").and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?)))) {
             ov.opened_at = Some((x - ov.shot.x, y - ov.shot.y));
         }
+        // A press made before the overlay was there: taken over before the first frame, so
+        // that the area being dragged is in it.
+        let carried = press.map(|mut p| {
+            p.down = (p.down.0 - ov.shot.x, p.down.1 - ov.shot.y);
+            p.now = (p.now.0 - ov.shot.x, p.now.1 - ov.shot.y);
+            (p.held, ov.carry(p))
+        });
         let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, half: 0 };
         super::fade::sample_motion();
         host.ov.animate = true;
@@ -435,6 +462,16 @@ pub fn open(video: bool) {
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
+        match carried {
+            // The button is still down: the rest of the drag, and its end, come to this window
+            // wherever the mouse goes (as after a press of its own).
+            Some((true, _)) => {
+                SetCapture(hwnd);
+            }
+            // Let go already: what the click or the drag asked for.
+            Some((false, act)) => perform(hwnd, act),
+            None => {}
+        }
         // `SKYSHOT_BENCH=file` appends how long each step of opening took.
         if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
             use std::io::Write;
