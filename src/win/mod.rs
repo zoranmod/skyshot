@@ -241,6 +241,23 @@ fn run_entry() -> bool {
     }
 }
 
+/// Waits until the right-click menu that started `--capture` is off the screen (Explorer starts
+/// the command while the menu still fades away, and the capture took it in, lit, as a window),
+/// then a moment more for its fading: at most about a second and a half.
+fn wait_for_menu_gone() {
+    unsafe {
+        let class = wide("#32768");
+        for _ in 0..50 {
+            let m = FindWindowW(class.as_ptr(), std::ptr::null());
+            if m.is_null() || IsWindowVisible(m) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(220));
+    }
+}
+
 /// Where "Capture with Skyshot" is in the desktop's right-click menu.
 const DESKTOP_MENU_KEY: &str = "Software\\Classes\\DesktopBackground\\Shell\\SkyshotCapture";
 
@@ -876,11 +893,11 @@ pub fn run() {
         if capture {
             let w = FindWindowW(wide("SkyshotTray").as_ptr(), std::ptr::null());
             if !w.is_null() {
-                // (a moment for the menu to go from the screen before it is captured)
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                wait_for_menu_gone();
                 PostMessageW(w, WM_HOTKEY, crate::ui::panel::ACT_AREA + 1, 0);
                 return;
             }
+            wait_for_menu_gone();
         }
         let oneshot = checking || text_shot || capture || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
