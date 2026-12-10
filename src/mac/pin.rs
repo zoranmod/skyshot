@@ -621,8 +621,8 @@ pub fn event(id: u32, ev: Ev) {
             Ev::Magnify(m) => {
                 // A pinch: larger or smaller by as much as the fingers moved, about the pointer,
                 // within the wheel's limits.
-                let least = (48.0 / p.img.w.min(p.img.h).max(1) as f32).min(1.0);
-                let zoom = (p.zoom * (1.0 + m.max(-0.9)) as f32).clamp(pin::ZOOM_MIN.max(least).min(1.0), pin::ZOOM_MAX);
+                // (as small as the wheel takes it: down to 200 pixels across, `least_zoom`)
+                let zoom = (p.zoom * (1.0 + m.max(-0.9)) as f32).clamp(pin::least_zoom(p.img.w, p.img.h), pin::ZOOM_MAX);
                 p.zoom_quick(zoom);
                 Act::None
             }
