@@ -962,10 +962,14 @@ impl Overlay {
         let edge = (g.a1 + 12.0 + if kind == Kind::One { OPT_W + OPT_GAP } else { 0.0 }) * sc;
         let (mut el, mut et, mut er, mut eb) = (edge, edge, edge, edge);
         if kind == Kind::Two {
+            // (the arc of tools, and outside it the options a tool opens, which reach further
+            // and a little to either side: kept on the screen too, where there is room, or on a
+            // small screen they and the palette above them ran off its edge)
             let (from, span) = (ring.tool_angle(0) - g.tstep / 2.0, ring.tool_span());
-            for i in 0..=20 {
-                let a = (from + span * i as f32 / 20.0).to_radians();
-                let (ex, ey) = (a.cos() * (g.b1 + 14.0) * sc, a.sin() * (g.b1 + 14.0) * sc);
+            let out = g.b1 + OPT_GAP + OPT_W + 10.0;
+            for i in 0..=24 {
+                let a = (from - 30.0 + (span + 60.0) * i as f32 / 24.0).to_radians();
+                let (ex, ey) = (a.cos() * out * sc, a.sin() * out * sc);
                 (er, el, eb, et) = (er.max(ex), el.max(-ex), eb.max(ey), et.max(-ey));
             }
         }
@@ -1744,14 +1748,50 @@ impl Overlay {
                 return Some((x, y, (y + h / 2) < from.1 as i32));
             }
         }
-        // (no clear place on any side: out from the dot, kept on the screen, as it always went)
-        let dist = c1 * self.scale + self.px(14.0) as f32 + (w.max(h) as f32) / 2.0;
-        let (mx, my) = (r.cx as f32 + a.cos() * dist, r.cy as f32 + a.sin() * dist);
+        // No clear place on any side: a screen too small for the ring with its options and the
+        // palette together. Then the place that covers least of what matters: never the dot
+        // that opened it, the tool's options (what is being chosen from) as little as can be,
+        // the commands next. (It used to go out from the dot, kept on the screen, over whatever
+        // lay there, the options too.)
         let m = self.monitor_of(R { l: r.cx, t: r.cy, r: r.cx + 1, b: r.cy + 1 });
         let e = self.px(8.0);
-        let x = (mx.round() as i32 - w / 2).min(m.r - w - e).max(m.l + e);
-        let y = (my.round() as i32 - h / 2).min(m.b - h - e).max(m.t + e);
-        Some((x, y, false))
+        let rm = (c0 + c1) / 2.0 * self.scale;
+        let dot = (r.cx as f32 + a.cos() * rm, r.cy as f32 + a.sin() * rm);
+        let dot_r = (c1 - c0) / 2.0 * self.scale + self.px(4.0) as f32;
+        let keep = self.ring_keep();
+        let opts = Keep::Arc(r.cx as f32, r.cy as f32, c0 * self.scale, c1 * self.scale, o.mid - o.span / 2.0, o.mid + o.span / 2.0);
+        let (lo_x, hi_x, lo_y, hi_y) = (m.l + e, (m.r - e - w).max(m.l + e), m.t + e, (m.b - e - h).max(m.t + e));
+        let step = self.px(12.0).max(4);
+        let mut best: Option<(f32, f32, (i32, i32))> = None;
+        let mut y = lo_y;
+        while y <= hi_y {
+            let mut x = lo_x;
+            while x <= hi_x {
+                let covers_dot = dot.0 + dot_r > x as f32 && dot.0 - dot_r < (x + w) as f32 && dot.1 + dot_r > y as f32 && dot.1 - dot_r < (y + h) as f32;
+                if !covers_dot {
+                    // (what it covers, by points over it: an option counts four times a command)
+                    let mut cost = 0.0;
+                    for i in 0..8 {
+                        for j in 0..6 {
+                            let (px, py) = (x as f32 + (i as f32 + 0.5) * w as f32 / 8.0, y as f32 + (j as f32 + 0.5) * h as f32 / 6.0);
+                            if opts.meets(px, py, px + 1.0, py + 1.0) {
+                                cost += 4.0;
+                            } else if keep.iter().any(|k| k.meets(px, py, px + 1.0, py + 1.0)) {
+                                cost += 1.0;
+                            }
+                        }
+                    }
+                    let near = ((x + w / 2) as f32 - dot.0).hypot((y + h / 2) as f32 - dot.1);
+                    if best.map(|(c, n, _)| cost < c || (cost == c && near < n)).unwrap_or(true) {
+                        best = Some((cost, near, (x, y)));
+                    }
+                }
+                x += step;
+            }
+            y += step;
+        }
+        let (x, y) = best.map(|b| b.2).unwrap_or((lo_x, lo_y));
+        Some((x, y, (y + h / 2) < dot.1 as i32))
     }
 
     /// What the ring covers, for repainting.
@@ -2168,7 +2208,10 @@ impl Overlay {
             glyphs.push(Glyph::Act(*b, x, y, s, alpha, lit));
             if look.labels {
                 if let Some(nm) = short_name(*b) {
-                    names.push((nm.to_string(), a, g.a1 - NAME_IN, alpha));
+                    // (a name shows as much as its icon, and a command that cannot be used now
+                    // is as faint in its name as in its icon: Undo with nothing to undo)
+                    let off = *b == Btn::Undo && !self.can_undo();
+                    names.push((nm.to_string(), a, g.a1 - NAME_IN, if off { alpha.min(GLYPH_OFF) } else { alpha }));
                 }
             }
         }

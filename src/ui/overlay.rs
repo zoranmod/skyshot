@@ -2066,6 +2066,19 @@ impl Overlay {
         if m == Mi::Edge {
             self.menu = open;
         }
+        // (from the list under "More", a command that keeps no marks and has not yet said so
+        // keeps the list open: the warning shows beside its row, and a second click on that
+        // row goes on. Closed, the list's button had to be clicked again first, and that click
+        // took the warning back, so it was said again)
+        let warns = match a {
+            Action::Scroll => Some(Btn::Scroll),
+            Action::Record => Some(Btn::Record),
+            Action::Gif => Some(Btn::Gif),
+            _ => None,
+        };
+        if more && !self.marks.is_empty() && warns.is_some() && self.warned != warns {
+            self.menu = open;
+        }
         // (from the list under "More" it counts as a use, as the button would)
         if more {
             if let Some(b) = [Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif].into_iter().find(|b| mi_of(*b) == Some(m)) {
@@ -4606,6 +4619,22 @@ impl Overlay {
                         crate::ui::keys(self.tip(b))
                     };
                     let (pw, ph) = self.pill_size(&txt);
+                    // (a warning about a command in the list under "More": beside its row there,
+                    // since the toolbar has no button for it)
+                    let listed = (self.warned == Some(b) && self.more_open())
+                        .then(|| self.menu_layout())
+                        .flatten()
+                        .and_then(|(list, items)| mi_of(b).and_then(|mi| items.into_iter().find(|(m, _)| *m == mi)).map(|(_, rr)| (list, rr)));
+                    if let Some((list, rr)) = listed {
+                        let m = self.monitor_of(list);
+                        let mut tx = list.r + self.px(8.0);
+                        if tx + pw > m.r - self.px(4.0) {
+                            tx = list.l - self.px(8.0) - pw;
+                        }
+                        let ty = ((rr.t + rr.b) / 2 - ph / 2).min(m.b - ph - self.px(4.0)).max(m.t + self.px(4.0));
+                        let (lx, ly) = self.pill(&mut pm, &txt, tx.max(m.l + self.px(4.0)), ty);
+                        labels.push((txt, lx, ly, Font::Small, ink()));
+                    } else {
                     let in_row = row.as_ref().and_then(|rw| rw.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r));
                     let br = in_row.or_else(|| bar.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r)).unwrap_or(r);
                     // (clear of the toolbar and of its row)
@@ -4631,6 +4660,7 @@ impl Overlay {
                     if !txt.is_empty() {
                         let (lx, ly) = self.pill(&mut pm, &txt, tx, ty);
                         labels.push((txt, lx, ly, Font::Small, ink()));
+                    }
                     }
                 }
             }

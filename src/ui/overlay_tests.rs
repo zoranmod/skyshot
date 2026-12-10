@@ -5090,3 +5090,69 @@ fn the_ring_that_comes_back_after_a_mark_fades_in_at_once() {
         assert!(!o.ring.as_ref().unwrap().busy(), "{kind:?}: still moving after 260 ms");
     }
 }
+
+/// From the list under "More", a recording with marks placed says once that the marks are not
+/// kept, with the list still open, and a second click on the same row goes on. (Closed, the
+/// list's button had to be clicked again, which took the warning back: it was said again.)
+#[test]
+fn from_the_list_under_more_a_recording_warns_once_and_then_goes_on() {
+    let (w, h) = (1280, 720);
+    let screen = R { l: 0, t: 0, r: w, b: h };
+    for (mi, act, btn) in [(Mi::Record, Action::Record, Btn::Record), (Mi::Gif, Action::Gif, Btn::Gif), (Mi::Scroll, Action::Scroll, Btn::Scroll)] {
+        let shot = Shot { x: 0, y: 0, w, h, px: vec![40; (w * h * 4) as usize] };
+        let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![screen], COLORS[0], 5.0);
+        select(&mut o, R { l: 200, t: 100, r: 900, b: 400 });
+        o.marks.push(Mark::Rect { l: 250.0, t: 150.0, r: 400.0, b: 300.0, color: COLORS[0], width: 4.0 });
+        press(&mut o, Btn::More);
+        let row = |o: &Overlay| o.menu_layout().and_then(|(_, rows)| rows.into_iter().find(|(m, _)| *m == mi)).map(|(_, r)| mid(r)).expect("the row");
+        let at = row(&o);
+        o.mouse_move(at.0, at.1);
+        assert!(click(&mut o, at.0, at.1) == Action::None, "{btn:?}: the first click only warns");
+        assert_eq!(o.warned, Some(btn));
+        assert!(o.more_open(), "{btn:?}: the list stays open");
+        let mut f = vec![0u8; (w * h * 4) as usize];
+        o.compose(&mut f, screen);
+        let at = row(&o);
+        assert!(click(&mut o, at.0, at.1) == act, "{btn:?}: the second click goes on");
+        assert_eq!(o.warned, None);
+    }
+}
+
+/// A screen too small for the ring with its options and the palette together (1280 by 720 at
+/// 200 %): the palette still never covers the dot that opened it, and covers as few of the
+/// options as the screen allows (at most a quarter of them).
+#[test]
+fn on_a_tiny_screen_the_palette_covers_least_of_what_matters() {
+    let (w, h) = (1280, 720);
+    let screen = R { l: 0, t: 0, r: w, b: h };
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        for corner in 0..4 {
+            let shot = Shot { x: 0, y: 0, w, h, px: vec![40; (w * h * 4) as usize] };
+            let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![screen], COLORS[0], 5.0);
+            o.ring_kind = Some(kind);
+            let sel = [R { l: 20, t: 20, r: 620, b: 320 }, R { l: 660, t: 20, r: 1260, b: 320 }, R { l: 20, t: 400, r: 620, b: 700 }, R { l: 660, t: 400, r: 1260, b: 700 }][corner];
+            select(&mut o, sel);
+            o.tool = Tool::Arrow;
+            let at = [(sel.l + 5, sel.t + 5), (sel.r - 5, sel.t + 5), (sel.l + 5, sel.b - 5), (sel.r - 5, sel.b - 5)][corner];
+            o.rbutton_up(at.0, at.1);
+            o.palette = true;
+            o.refresh();
+            let what = format!("{kind:?} in corner {corner}");
+            let Some(p) = o.palette_parts().map(|p| p.rect) else { panic!("no palette: {what}") };
+            assert!(inside(p, screen), "{what}: {p:?} is off the screen");
+            let r = o.ring.as_ref().unwrap();
+            let opts = r.opts.as_ref().expect("the options are open");
+            let opt_mid = if kind == radial::Kind::One { 117.0 } else { 208.0 };
+            let (mut under, mut all) = (0, 0);
+            for (b, a0, a1) in &opts.segs {
+                let (x, y) = polar(&o, (a0 + a1) / 2.0, opt_mid);
+                if *b == Btn::Palette {
+                    assert!(!p.has(x, y), "{what}: the palette covers its own dot");
+                }
+                all += 1;
+                under += p.has(x, y) as i32;
+            }
+            assert!(under * 4 <= all, "{what}: {under} of {all} options under the palette");
+        }
+    }
+}
