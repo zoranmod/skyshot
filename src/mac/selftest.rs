@@ -166,7 +166,8 @@ fn overlay(path: &str, sc: f32) {
         ov.open_menu(s.l + u(470.0), s.t + u(150.0));
         ov.mouse = (s.l + u(520.0), s.t + u(150.0) + ov.px(55.0));
     }
-    // (`SKYSHOT_SELFTEST_RING="1; move dx dy; click dx dy; rclick dx dy; key esc|left|right|enter"`:
+    // (`SKYSHOT_SELFTEST_RING="1; move dx dy; click dx dy; rclick dx dy; key esc|left|right|enter"`,
+    // and the commands below:
     // the round menu with one or two rings, opened in the middle of the area, then the mouse and
     // keys, in points from that middle; drawn still, everything at its end)
     if let Ok(spec) = std::env::var("SKYSHOT_SELFTEST_RING") {
@@ -190,6 +191,32 @@ fn overlay(path: &str, sc: f32) {
                     let _ = ov.lbutton_up(x, y);
                 }
                 Some("rclick") => ov.rbutton_up(x, y),
+                // (`tool i v`: the tool `i` of `Tool::ALL` taken, with its variant `v`; `row k`
+                // and `swatch k`: the mouse on the row's button `k` or the palette's colour `k`;
+                // `palette`: the palette opened; `menu`: the text menu opened at the middle)
+                Some("tool") => {
+                    let t = crate::ui::overlay::Tool::ALL[(n(1) as usize).min(6)];
+                    ov.vars[t.idx()] = (n(2) as u8).min(t.count() - 1);
+                    ov.tool = t;
+                    ov.selected = None;
+                    // (the toolbar's tile and row as they are once open)
+                    ov.refresh();
+                }
+                Some("row") => {
+                    if let Some(r) = ov.row_layout().and_then(|row| row.items.get(n(1) as usize).map(|i| i.1)) {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
+                Some("palette") => ov.palette = true,
+                Some("swatch") => {
+                    if let Some(r) = ov.palette_layout().and_then(|(_, sw)| sw.get(n(1) as usize).map(|i| i.1)) {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
+                Some("menu") => {
+                    ov.open_menu(cx, cy);
+                    ov.mouse_move(cx + u(40.0), cy + ov.px(55.0));
+                }
                 Some("key") => {
                     let k = match w.get(1).copied() {
                         Some("esc") => Key::Esc,
