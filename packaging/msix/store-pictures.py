@@ -1,7 +1,7 @@
 """Makes the Microsoft Store pictures (1920 x 1080) from the site's pictures, all of made-up content.
 
 python packaging/msix/store-pictures.py <repo> <out folder>. src-settings2.png in the out folder is the
-Shortcuts tab: SKYSHOT_SETTINGS_TAB=2 SKYSHOT_SELFTEST_SCALE=2 SKYSHOT_SELFTEST_ALPHA=1
+Menu tab: SKYSHOT_SETTINGS_TAB=2 SKYSHOT_SELFTEST_SCALE=2 SKYSHOT_SELFTEST_ALPHA=1
 SKYSHOT_SELFTEST_BEHIND=<a made-up PNG of the size it asks for> skyshot --selftest-settings src-settings2.png
 """
 import sys, os
@@ -70,4 +70,5 @@ make('3-history', 'All you copied.', 'Text and screenshots, with small pictures.
 make('4-trim', 'Record it.', 'MP4 or GIF, with pause and stop. Then trim it to the part you want.', 'Ctrl+Print Screen', '', 'trim', maxw=1060)
 make('5-print', 'On paper.', 'Choose how the screenshot fits the sheet. See the result before printing.', 'Ctrl+P', '', 'print')
 make('7-toolbar', 'Every tool.', 'Draw, number, blur and hide private details. Then copy, save, print, pin or record.', 'Ctrl+Z', 'undoes it', 'toolbar', maxw=1120)
-make('6-settings', 'Your way.', 'Every shortcut can be your own. Dark, Light or OLED. No account, no upload.', '', '', 'settings2', maxh=980)
+make('6-settings', 'Your way.', 'Toolbar or round menu, Glass or Halo, your own shortcuts. Dark, Light or OLED.', '', '', 'settings2', maxh=980)
+make('8-ring', 'Or a ring.', 'Every command around the pointer. Move towards one and click; a tool opens its shapes, colours and size.', 'Right-click', 'brings it back', 'ring', maxw=1120)

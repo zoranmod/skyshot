@@ -20,6 +20,7 @@ CAPTURE
 
 MARK IT UP
 • Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur, with a size slider and a palette.
+• The toolbar under your selection, or a round menu around the pointer: move towards a command and click. Mark up opens the drawing tools, a tool its shapes, colours and size. Glass or Halo look, your choice.
 • Everything placed can be selected, moved, reshaped, recoloured or deleted.
 • Hide private details: one key blurs every e-mail address, phone number, card number and IBAN in the picture. The text is read on your computer.
 
@@ -57,6 +58,7 @@ Fast screenshots and screen recording from the tray: press Print Screen, drag, m
 10. Clipboard history with pictures and pinned entries
 11. Share what you copy between your computers on your local network, no account
 12. No account, no upload, no telemetry; open source (GPLv3)
+13. A round menu around the pointer instead of the toolbar, if you like: every command a short move away
 
 ## Keywords (up to 7)
 
@@ -81,3 +83,4 @@ In packaging/msix/store-pictures/, in this order (made by store-pictures.py):
 5. 5-print.png: On paper.
 6. 6-settings.png: Your way.
 7. 7-toolbar.png: Every tool. (added 9 Dec 2026; goes up with the next submission)
+8. 8-ring.png: Or a round menu. (added 10 Dec 2026; goes up with the next submission; 6-settings.png now shows Settings > Menu)

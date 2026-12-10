@@ -32,7 +32,7 @@
 ---
 
 Fast screenshots and screen recording for Windows 10 and 11 and for macOS, in one small program
-(about 2 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
+(about 3 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
 want, mark it up, and copy or save.
 
 Free and open source (GPL-3.0). No account, no upload: your pictures and recordings stay on your
@@ -95,8 +95,13 @@ Applications to the Bin.
 
 The toolbar under a selection, button by button, is on the [website](https://zoranmod.github.io/skyshot/#toolbar).
 
+<p align="center">
+  <img src="site/assets/ring.webp" width="720" alt="The round menu instead of the toolbar: a ring of glass around the pointer with every command; Mark up has opened an arc of the drawing tools, Shapes a further ring of its shapes, the colours and the size; the green dot is lit and the middle says Green, colour">
+</p>
+
 | | |
 |---|---|
+| **Round menu** | Settings > Menu > After choosing an area: the toolbar, or a ring around the pointer with every command (one ring, the drawing tools in an inner band; or two, where Mark up opens them). Move towards a command and it lights up; click, or let go of a button you pressed on the ring. A tool opens one more ring with its variants, the colours and the size. Right-click brings the ring back with the tool you use ready. Glass or Halo look; the far side of the ring (and of the toolbar) goes see-through as you choose; names on the ring, shortcuts in the middle, your favourite under the pointer, or the most used first. |
 | **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. Drag with the middle mouse button, or with Ctrl held (Cmd on a Mac), and the area is copied the moment you let go. A magnifier beside the pointer shows the pixels around it, where it is and its colour (C copies the colour). Clicked the tray icon by mistake? Click the same spot again and the capture closes. |
 | **Mark it up** | Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur. A slider (or the mouse wheel) sets the size, a palette the colour. Anything already placed can be selected, moved, reshaped, recoloured or deleted, and it all travels with the frame when you move it. |
 | **Copy or save** | Ctrl+C copies, Ctrl+S saves a lossless PNG as `Screenshot 1.png`, `Screenshot 2.png`, ... in your folder. |

@@ -210,6 +210,16 @@ pub fn lit_colors(danger: bool) -> (u32, u32, f32) {
     }
 }
 
+/// The colour of an icon on a lit tile: white on the dark themes; on the light one, where the
+/// tile is pale, a deep blue (a deep red on a red tile).
+pub fn lit_ink(danger: bool) -> u32 {
+    match (theme() == 1, danger) {
+        (true, true) => 0xb3261e,
+        (true, false) => 0x0d5be0,
+        _ => 0xffffff,
+    }
+}
+
 /// The tile under what is in use (the tool, its variant): the accent, quieter than the hover tile.
 pub fn in_use_tile(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, on: f32) {
     let (hl, edge, k) = lit_colors(false);

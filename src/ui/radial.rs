@@ -1631,7 +1631,7 @@ impl Overlay {
         // The icons: each pops in, sliding out from the middle, a moment after the ring has
         // passed it; the others are quieter while one is lit; with the lens look far ones are
         // smaller.
-        let hot = pick(0xffffff, 0x0d5be0, 0xffffff);
+        let hot = lit_ink(false);
         let any = r.hover.is_some() && (r.kb || r.dist > DEAD_OUT || r.hover == r.fav);
         let centre_ang = self.focus_centre(r);
         let lens = |a: f32| if look.focus == 3 { 1.0 - r.focus.val() * 0.2 * (1.0 - focus_alpha(turn(centre_ang, a), 30.0, 120.0, 0.0, 1.0)) } else { 1.0 };
@@ -1882,9 +1882,9 @@ impl Overlay {
             _ => None,
         };
         let fg = match b {
-            Btn::Close if lit => 0xffffff,
+            Btn::Close if lit => lit_ink(true),
             Btn::Close => muted(),
-            Btn::Record | Btn::Gif if lit => 0xffffff,
+            Btn::Record | Btn::Gif if lit => lit_ink(true),
             Btn::Record => VIDEO,
             Btn::Undo if !self.can_undo() => dimmed(),
             _ if lit => hot,

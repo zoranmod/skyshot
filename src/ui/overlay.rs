@@ -3627,7 +3627,7 @@ impl Overlay {
         if whole && hover == Some(b) && b != Btn::Slider && !in_use {
             fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, layer(), la(20));
         }
-        let hot = pick(0xffffff, 0x0d5be0, 0xffffff);
+        let hot = lit_ink(false);
         let fg = if lit { hot } else if in_use || chosen { tool_ink() } else { ink() };
         // (20 units: every line of an icon falls on whole pixels at 100 %)
         let isz = 20.0 * sc * g;
@@ -3646,14 +3646,14 @@ impl Overlay {
             Btn::Pdf => draw_icon(pm, Icon::Pdf, cx, cy, isz, fg),
             Btn::Ocr => draw_icon(pm, Icon::Ocr, cx, cy, isz, fg),
             Btn::Pin => draw_icon(pm, Icon::Pin, cx, cy, isz, fg),
-            Btn::Record => draw_icon(pm, Icon::Video, cx, cy, isz, if lit { 0xffffff } else { VIDEO }),
+            Btn::Record => draw_icon(pm, Icon::Video, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
             Btn::Gif if !whole => fill_circle(pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
             Btn::Slider if !whole => fill_circle(pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
             Btn::Gif => {
                 // The word itself in a small frame, in the recording colour.
                 let (gw, gh) = text::measure("GIF", Font::Small, sc);
                 let (fw, fh) = (gw as f32 + 8.0 * sc, gh as f32 + 2.0 * sc);
-                let c = if lit { 0xffffff } else { VIDEO };
+                let c = if lit { lit_ink(true) } else { VIDEO };
                 stroke_rrect(pm, (cx - fw / 2.0).round(), (cy - fh / 2.0).round(), fw.round(), fh.round(), 4.0 * sc, (1.4 * sc).max(1.0), c, 255);
                 labels.push(("GIF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, c));
             }
@@ -3665,7 +3665,7 @@ impl Overlay {
                     stroke_circle(pm, cx, cy, 10.4 * sc, 1.5 * sc, self.color, 255);
                 }
             }
-            Btn::Close => draw_icon(pm, Icon::Close, cx, cy, isz, if lit { 0xffffff } else { muted() }),
+            Btn::Close => draw_icon(pm, Icon::Close, cx, cy, isz, if lit { lit_ink(true) } else { muted() }),
             Btn::Color(i) => {
                 let c = COLORS[i];
                 fill_circle(pm, cx, cy, 6.3 * sc * g, c, 255);
