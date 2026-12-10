@@ -85,6 +85,31 @@ impl Pin {
         (M * self.s).round() as i32
     }
 
+    /// The pointer is on the picture now (asked of the system, not told by a message).
+    fn pointer_on(&self) -> bool {
+        let (pw, ph) = self.size();
+        let mut at: POINT = unsafe { zeroed() };
+        unsafe { GetCursorPos(&mut at) };
+        at.x >= self.x && at.x < self.x + pw && at.y >= self.y && at.y < self.y + ph
+    }
+
+    /// The pointer is on the picture: it shows whole, and Windows is asked to say when the
+    /// pointer leaves.
+    fn pointer_came(&mut self) {
+        if !self.over {
+            self.send = !crate::sync::pin_targets().is_empty();
+            self.over = true;
+            self.fade_to(1.0, 0.0);
+        }
+        unsafe {
+            let mut t: TRACKMOUSEEVENT = zeroed();
+            t.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+            t.dwFlags = TME_LEAVE;
+            t.hwndTrack = self.hwnd;
+            TrackMouseEvent(&mut t);
+        }
+    }
+
     /// Draws the picture and puts it on the screen where it stands.
     fn show(&mut self) {
         let (pw, ph) = self.size();
@@ -449,7 +474,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_TIMER if wp == SETTLE_TIMER => {
                 KillTimer(hwnd, SETTLE_TIMER);
-                if p.quick.is_some() {
+                // (the zoom came to rest: where the pointer really is decides whether the pin
+                // shows whole, not a leave that the window's change of size brought)
+                if p.pointer_on() {
+                    p.pointer_came();
+                }
+                if p.quick.is_some() || p.over {
                     p.show();
                 }
                 Some((0, Act::None))
@@ -535,6 +565,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some((0, Act::None))
             }
             WM_MOUSELEAVE => {
+                // (zooming changes the window's size under a pointer that has not moved, and
+                // Windows may say it left: it did not, and the pin stays whole)
+                if p.pointer_on() {
+                    p.pointer_came();
+                    return Some((0, Act::None));
+                }
                 if p.drag.is_none() && p.resize.is_none() {
                     p.over = false;
                     p.hover = None;
@@ -612,6 +648,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 let notches = delta as f32 / 120.0;
                 let (sx, sy) = point(lp);
+                // (the wheel turns over the picture: the pointer is on it, whatever was said)
+                p.pointer_came();
                 let zoom = pin::zoomed_by(p.zoom, notches, p.img.w, p.img.h);
                 if zoom != p.zoom {
                     let (fx, fy) = ((sx - p.x) as f32 / pw as f32, (sy - p.y) as f32 / ph as f32);
