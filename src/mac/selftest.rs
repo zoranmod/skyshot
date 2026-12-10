@@ -243,6 +243,12 @@ fn overlay(path: &str, sc: f32) {
                         }
                     }
                 }
+                // (`bitem i`: the mouse on the toolbar's button `i`, whatever it is)
+                Some("bitem") => {
+                    if let Some(r) = ov.layout().and_then(|bar| bar.items.get(n(1) as usize).map(|i| i.1)) {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
                 Some("palette") => ov.palette = true,
                 Some("swatch") => {
                     if let Some(r) = ov.palette_layout().and_then(|(_, sw)| sw.get(n(1) as usize).map(|i| i.1)) {
