@@ -191,6 +191,15 @@ fn overlay(path: &str, sc: f32) {
                     let _ = ov.lbutton_up(x, y);
                 }
                 Some("rclick") => ov.rbutton_up(x, y),
+                // (`drag dx1 dy1 dx2 dy2`: pressed at the one point, let go at the other)
+                Some("drag") => {
+                    let (x2, y2) = (cx + u(n(3)), cy + u(n(4)));
+                    ov.mouse_move(x, y);
+                    ov.lbutton_down(x, y);
+                    ov.mouse_move((x + x2) / 2, (y + y2) / 2);
+                    ov.mouse_move(x2, y2);
+                    let _ = ov.lbutton_up(x2, y2);
+                }
                 // (`tool i v`: the tool `i` of `Tool::ALL` taken, with its variant `v`; `row k`
                 // and `swatch k`: the mouse on the row's button `k` or the palette's colour `k`;
                 // `palette`: the palette opened; `menu`: the text menu opened at the middle)
@@ -241,7 +250,7 @@ fn overlay(path: &str, sc: f32) {
         }
         if let Some(f) = super::test_env("SKYSHOT_SELFTEST_RING_LOG") {
             let r = ov.ring.as_ref();
-            let _ = std::fs::write(f, format!("ring {} tool {:?} palette {} extent {:?}\n", r.is_some(), ov.tool, ov.palette, ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
+            let _ = std::fs::write(f, format!("ring {} tool {:?} palette {} marks {} extent {:?}\n", r.is_some(), ov.tool, ov.palette, ov.marks.len(), ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
         }
     }
     let mut frame = vec![0u8; (w * h * 4) as usize];
