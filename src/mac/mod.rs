@@ -1053,6 +1053,11 @@ pub fn start_in_place() {
         start_sharing();
     }
     clip::start();
+    // (a settings file that could not be read was kept aside: the user is told)
+    for name in crate::config::take_set_aside() {
+        log(&format!("settings: {name} could not be read, kept as {name}.bad"));
+        crate::notify("Settings could not be read", &format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));
+    }
     tests(&args);
 }
 
