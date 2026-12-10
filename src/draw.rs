@@ -187,17 +187,34 @@ pub fn hover_tile(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, on
     if on <= 0.01 || w <= 0.0 || h <= 0.0 {
         return;
     }
-    let (hl, edge) = if danger { (RED, 0xff8a80) } else { (ACCENT, 0x97c0ff) };
+    let (hl, edge, k) = lit_colors(danger);
     let glow: &[(f32, f32)] = if strong { &[(10.0, 6.0), (6.0, 11.0), (3.0, 20.0)] } else { &[(7.0, 5.0), (3.5, 10.0)] };
     if let Some(path) = rrect(x, y, w, h, r) {
         for (wd, a) in glow {
             pm.stroke_path(&path, &paint(hl, (a * on) as u8), &Stroke { width: wd * sc, ..Default::default() }, Transform::identity(), None);
         }
     }
-    // (a light theme needs less of the colour for the same weight)
-    let fill = if strong { 110.0 } else { 52.0 } * if theme() == 1 { 0.7 } else { 1.0 };
+    let fill = if strong { 110.0 } else { 52.0 } * k;
     fill_rrect(pm, x, y, w, h, r, hl, (fill * on) as u8);
-    stroke_rrect(pm, x, y, w, h, r, 1.0, if theme() == 1 { hl } else { edge }, ((if strong { 150.0 } else { 110.0 }) * on) as u8);
+    stroke_rrect(pm, x, y, w, h, r, 1.0, edge, ((if strong { 150.0 } else { 110.0 }) * on) as u8);
+}
+
+/// The colours of a lit or in-use tile in the current theme: the colour, its edge, and how much
+/// of the colour a fill takes (a light theme needs less of it for the same weight).
+pub fn lit_colors(danger: bool) -> (u32, u32, f32) {
+    let hl = if danger { RED } else { ACCENT };
+    if theme() == 1 {
+        (hl, hl, 0.7)
+    } else {
+        (hl, if danger { 0xff8a80 } else { 0x97c0ff }, 1.0)
+    }
+}
+
+/// The tile under what is in use (the tool, its variant): the accent, quieter than the hover tile.
+pub fn in_use_tile(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, on: f32) {
+    let (hl, edge, k) = lit_colors(false);
+    fill_rrect(pm, x, y, w, h, r, hl, (64.0 * k * on) as u8);
+    stroke_rrect(pm, x, y, w, h, r, 1.0, edge, (90.0 * on) as u8);
 }
 
 pub fn fill_rect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, rgb: u32, a: u8) {

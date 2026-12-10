@@ -450,7 +450,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Renders one tab of the window to a PNG without showing it (`skyshot --selftest-settings
-/// file.png`; `SKYSHOT_SETTINGS_TAB` picks the tab, 0 to 4).
+/// file.png`; `SKYSHOT_SETTINGS_TAB` picks the tab, 0 to 5).
 #[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);

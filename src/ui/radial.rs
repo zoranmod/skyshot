@@ -99,10 +99,16 @@ pub fn use_name(b: Btn) -> Option<&'static str> {
     })
 }
 
-/// One more use of `b` (from the ring, the toolbar or a key).
-pub fn used(b: Btn) {
-    if let Some(n) = use_name(b) {
-        crate::config::update(|c| *c.menu_uses.entry(n.to_string()).or_insert(0) += 1);
+/// The uses of a capture (from the ring and the toolbar), counted into the settings at once:
+/// one write when the capture closes, not one for every click.
+pub fn used_all(uses: &[Btn]) {
+    let names: Vec<&str> = uses.iter().filter_map(|b| use_name(*b)).collect();
+    if !names.is_empty() {
+        crate::config::update(|c| {
+            for n in names {
+                *c.menu_uses.entry(n.to_string()).or_insert(0) += 1;
+            }
+        });
     }
 }
 
@@ -241,6 +247,8 @@ pub struct Ring {
     rim_on: Glide,
     /// What the middle says, and since when (a new word slides in).
     said: std::cell::RefCell<(String, Option<Instant>)>,
+    /// The names on the ring, drawn once (by word and size).
+    words: std::cell::RefCell<Vec<(String, u32, tiny_skia::Pixmap)>>,
 }
 
 /// The shortest turn from `a` to `b`, in degrees (-180 to 180).
@@ -501,7 +509,32 @@ fn red(b: Btn) -> bool {
     matches!(b, Btn::Record | Btn::Gif | Btn::Close)
 }
 
+impl Ring {
+    pub fn closing_is_none(&self) -> bool {
+        self.closing.is_none()
+    }
+
+    /// A name on the ring as a picture, made once and kept.
+    fn word(&self, s: &str, px: f32) -> Option<tiny_skia::Pixmap> {
+        let key = (px * 10.0) as u32;
+        let mut words = self.words.borrow_mut();
+        if let Some((_, _, p)) = words.iter().find(|(w, k, _)| w == s && *k == key) {
+            return Some(p.clone());
+        }
+        let p = word_pixmap(s, px, muted())?;
+        words.push((s.to_string(), key, p.clone()));
+        Some(p)
+    }
+}
+
 impl Overlay {
+    /// One more use of `b`, counted when the capture closes ("Most used").
+    pub fn count_use(&mut self, b: Btn) {
+        if use_name(b).is_some() {
+            self.uses.push(b);
+        }
+    }
+
     /// Whether the round menu takes the toolbar's place now (not while recording, copying text,
     /// or with words read: those keep their small toolbar).
     pub fn ring_mode(&self) -> bool {
@@ -566,6 +599,7 @@ impl Overlay {
             rim: Glide::at(-90.0),
             rim_on: Glide::at(0.0),
             said: std::cell::RefCell::new((String::new(), None)),
+            words: std::cell::RefCell::new(Vec::new()),
         };
         // ("Favourite under pointer": the most used command is lit, the middle runs it)
         if look.fav {
@@ -739,6 +773,8 @@ impl Overlay {
         if r.kb && ((mx - r.origin.0).abs() > 4 || (my - r.origin.1).abs() > 4) {
             r.kb = false;
         }
+        // (the pointer is cutting across a command on its way to a tool: wait, as below)
+        let mut cornering = false;
         if r.armed && !r.kb {
             r.ang = ang;
             r.dist = d;
@@ -821,9 +857,15 @@ impl Overlay {
                                 // pointer cuts across a neighbour: it waits a moment before the
                                 // neighbour takes over and the arc shuts.
                                 match r.dwell {
-                                    Some((di, at)) if di == 1000 + i && at.elapsed().as_secs_f32() >= 0.13 => hover = Some(Slot::Act(i)),
-                                    Some((di, _)) if di == 1000 + i => {}
-                                    _ => r.dwell = Some((1000 + i, now)),
+                                    Some((di, at)) if di == 1000 + i && at.elapsed().as_secs_f32() >= 0.13 => {
+                                        hover = Some(Slot::Act(i));
+                                        r.dwell = None;
+                                    }
+                                    Some((di, _)) if di == 1000 + i => cornering = true,
+                                    _ => {
+                                        r.dwell = Some((1000 + i, now));
+                                        cornering = true;
+                                    }
                                 }
                             } else {
                                 hover = Some(Slot::Act(i));
@@ -841,8 +883,9 @@ impl Overlay {
                     r.dwell = Some((k, now));
                 }
             }
+            // (nothing to wait for: no tool rested on, no corner being cut)
             _ => {
-                if matches!(r.dwell, Some((dk, _)) if dk < 1000) {
+                if !cornering {
                     r.dwell = None;
                 }
             }
@@ -856,6 +899,7 @@ impl Overlay {
         };
         if !keep_opts {
             r.opts = None;
+            self.palette = false;
         }
         // What glides after it: the arc of tools, the highlights, the far side.
         let tools_up = r.tools_up();
@@ -931,8 +975,8 @@ impl Overlay {
     }
 
     /// The tool `t` is in use from now on: the rings close.
-    fn ring_use_tool(&mut self, t: Tool) {
-        used(Btn::Tool(t));
+    pub fn ring_use_tool(&mut self, t: Tool) {
+        self.count_use(Btn::Tool(t));
         self.tool = t;
         self.palette = false;
         self.selected = None;
@@ -1041,7 +1085,10 @@ impl Overlay {
         let pad = (10.0 / ((c0 + c1) / 2.0)).to_degrees();
         let a = o.mid + turn(o.mid, r.ang);
         let f = ((a - a0 - pad) / (a1 - a0 - 2.0 * pad).max(1.0)).clamp(0.0, 1.0);
+        // (a drag of the size says a size outright, as the toolbar's slider does)
+        let was = std::mem::replace(&mut self.drag, Drag::Slider);
         self.set_size(1.0 + f * (SIZE_MAX - 1.0));
+        self.drag = was;
     }
 
     /// The button went down on the ring.
@@ -1142,6 +1189,7 @@ impl Overlay {
                 });
                 if !matches!(r.hover, Some(Slot::Opt(_))) {
                     r.opts = None;
+                    self.palette = false;
                 }
             }
             Key::Down | Key::Up => {
@@ -1170,6 +1218,7 @@ impl Overlay {
                     (false, Some(Slot::Opt(_))) => {
                         let p = r.opts.as_ref().and_then(|o| o.parent);
                         r.opts = None;
+                        self.palette = false;
                         r.hover = p.map(Slot::Tool);
                     }
                     (false, Some(Slot::Tool(t))) => r.hover = Some(Slot::Act(if r.kind == Kind::Two { mk.unwrap_or(0) } else { acts_at(r, r.tool_angle(t)) })),
@@ -1259,7 +1308,7 @@ impl Overlay {
             Some(Slot::Act(i)) => {
                 let b = r.acts[i];
                 if self.warned == Some(b) {
-                    return ("Marks are not kept".into(), "click again to go on".into());
+                    return ("No marks kept".into(), "click again".into());
                 }
                 if b == Btn::Undo && !self.can_undo() {
                     return ("Undo".into(), "nothing to undo".into());
@@ -1385,15 +1434,22 @@ impl Overlay {
         // A deep, soft shadow under the ring (the hole shows the selection again).
         let shade = sw * sw;
         if shade > 0.01 {
-            for i in (1..=12).rev() {
-                let gg = i as f32 * 3.2;
-                let f = 1.0 - i as f32 / 13.0;
-                let a = (9.0 * f * f * shade).round().max(1.0) as u8;
-                let mut pb = tiny_skia::PathBuilder::new();
-                pb.push_circle(cx, cy + 14.0 * sc, (g.a1 - 8.0 + gg) * sc);
-                if let Some(path) = pb.finish() {
-                    fill(pm, &path, 0x000000, a);
-                }
+            // (one soft gradient: deep under the band, gone 38 units beyond it)
+            let (sy, r_out) = (cy + 14.0 * sc, (g.a1 + 30.0) * sc);
+            let edge = ((g.a1 - 8.0) * sc / r_out).clamp(0.0, 0.99);
+            let stops = vec![
+                tiny_skia::GradientStop::new(0.0, col(0x000000, (110.0 * shade) as u8)),
+                tiny_skia::GradientStop::new(edge, col(0x000000, (110.0 * shade) as u8)),
+                tiny_skia::GradientStop::new(edge + (1.0 - edge) * 0.45, col(0x000000, (34.0 * shade) as u8)),
+                tiny_skia::GradientStop::new(1.0, col(0x000000, 0)),
+            ];
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_circle(cx, sy, r_out);
+            if let (Some(path), Some(sh)) = (pb.finish(), tiny_skia::RadialGradient::new(tiny_skia::Point::from_xy(cx, sy), tiny_skia::Point::from_xy(cx, sy), r_out, stops, tiny_skia::SpreadMode::Pad, id)) {
+                let mut pt = tiny_skia::Paint::default();
+                pt.anti_alias = true;
+                pt.shader = sh;
+                pm.fill_path(&path, &pt, tiny_skia::FillRule::Winding, id, None);
             }
             let inner = if r.kind == Kind::One { g.b0 } else { g.a0 } * sc - 1.0;
             let (il, it, ir, ib) = ((cx - inner).floor() as i32, (cy - inner).floor() as i32, (cx + inner).ceil() as i32, (cy + inner).ceil() as i32);
@@ -1494,13 +1550,13 @@ impl Overlay {
             if on <= 0.01 {
                 return;
             }
-            let hl = if danger { RED } else { ACCENT };
+            let (hl, edge, kk) = lit_colors(danger);
             let Some(path) = tile_path(cx, cy, (r0 + 3.0) * sc, (r1 - 3.0) * sc, a0, a1, 3.0 * sc, 8.0 * sc) else { return };
             for (wd, a) in [(12.0, 5.0), (8.0, 9.0), (5.0, 14.0), (3.0, 22.0)] {
                 stroke(pm, &path, hl, (a * on) as u8, wd * sc);
             }
             if gradient {
-                let stops = vec![tiny_skia::GradientStop::new(r0 / r1, col(hl, (0.12 * 255.0 * on) as u8)), tiny_skia::GradientStop::new(1.0, col(hl, (0.42 * 255.0 * on) as u8))];
+                let stops = vec![tiny_skia::GradientStop::new(r0 / r1, col(hl, (0.12 * 255.0 * on * kk) as u8)), tiny_skia::GradientStop::new(1.0, col(hl, (0.42 * 255.0 * on * kk) as u8))];
                 if let Some(sh) = tiny_skia::RadialGradient::new(tiny_skia::Point::from_xy(cx, cy), tiny_skia::Point::from_xy(cx, cy), r1 * sc, stops, tiny_skia::SpreadMode::Pad, id) {
                     let mut pt = tiny_skia::Paint::default();
                     pt.anti_alias = true;
@@ -1508,9 +1564,9 @@ impl Overlay {
                     pm.fill_path(&path, &pt, tiny_skia::FillRule::Winding, id, None);
                 }
             } else {
-                fill(pm, &path, hl, (0.3 * 255.0 * on) as u8);
+                fill(pm, &path, hl, (0.3 * 255.0 * on * kk) as u8);
             }
-            stroke(pm, &path, hl, (0.65 * 255.0 * on) as u8, 1.0);
+            stroke(pm, &path, edge, (0.65 * 255.0 * on) as u8, 1.0);
         };
         let vis = (p / 0.16).clamp(0.0, 1.0);
         let danger = matches!(r.hover, Some(Slot::Act(i)) if red(r.acts[i]));
@@ -1622,14 +1678,15 @@ impl Overlay {
                 // (the tool in use: the blue tile of what is in use, as on the toolbar)
                 if *t == self.tool && !lit && l > 0.5 {
                     if let Some(path) = tile_path(cx, cy, (g.b0 + 3.0) * sc, (g.b1 - 3.0) * sc, a - g.tstep / 2.0, a + g.tstep / 2.0, 3.0 * sc, 8.0 * sc) {
-                        fill(pm, &path, ACCENT, 64);
-                        stroke(pm, &path, 0x97c0ff, 90, 1.0);
+                        let (hl, edge, kk) = lit_colors(false);
+                        fill(pm, &path, hl, (64.0 * kk) as u8);
+                        stroke(pm, &path, edge, 90, 1.0);
                     }
                 }
                 let fg = if lit { hot } else if *t == self.tool { tool_ink() } else { ink() };
                 let alpha = (l * 3.2).min(1.0) * quiet(lit);
                 icon_alpha(pm, t.var(self.vars[t.idx()]).0, x, y, 19.0 * sc * s, fg, alpha);
-                if look.labels {
+                if look.labels && (r.kind == Kind::One || sub > 0.92) {
                     names.push((tool_words(*t).0.split(' ').next().unwrap_or("").to_string(), a, g.b1 - 7.0));
                 }
             }
@@ -1652,8 +1709,9 @@ impl Overlay {
                         // (the variant in use: the blue tile of what is in use, as on the toolbar)
                         if cur && !lit {
                             if let Some(path) = tile_path(cx, cy, (c0 + 3.0) * sc, (c1 - 3.0) * sc, *a0, *a1, 3.0 * sc, 8.0 * sc) {
-                                fill(pm, &path, ACCENT, 64);
-                                stroke(pm, &path, 0x97c0ff, 90, 1.0);
+                                let (hl, edge, kk) = lit_colors(false);
+                                fill(pm, &path, hl, (64.0 * kk) as u8);
+                                stroke(pm, &path, edge, 90, 1.0);
                             }
                         }
                         icon_alpha(pm, o.tool.var(*v).0, x, y, 18.0 * sc * s * if lit { 1.15 } else { 1.0 }, if lit { hot } else if cur { tool_ink() } else { ink() }, (l * 3.2).min(1.0));
@@ -1689,6 +1747,22 @@ impl Overlay {
                     _ => {}
                 }
             }
+        }
+        // (the names: small capitals near the outer edge of each command, before the far side
+        // fades, so they fade with their icons)
+        let px = 8.0 * sc;
+        let names = if p < 0.2 { Vec::new() } else { names };
+        for (nm, a, rad) in names {
+            // The whole word, turned to lie along the edge: reading clockwise over the top and
+            // down the right, the other way along the bottom, so it is never upside down.
+            let Some(word) = r.word(&nm.to_uppercase(), px) else { continue };
+            let ar = a.to_radians();
+            let (x, y) = (cx + ar.cos() * rad * sc, cy + ar.sin() * rad * sc);
+            let turn_by = if ar.sin() > 0.05 { a - 90.0 } else { a + 90.0 };
+            let (ww, wh) = (word.width() as f32, word.height() as f32);
+            let t = tiny_skia::Transform::from_translate(x - ww / 2.0, y - wh / 2.0).post_concat(tiny_skia::Transform::from_rotate_at(turn_by, x, y));
+            let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+            pm.draw_pixmap(0, 0, word.as_ref(), &paint, t, None);
         }
         // The far side goes see-through: the band away from the pointer is mixed back towards
         // what was under it, smoothly round the ring. (All of it while it fades out.)
@@ -1742,20 +1816,6 @@ impl Overlay {
         if r.closing.is_some() || p < 0.11 {
             return;
         }
-        // (the names: small capitals near the outer edge of each command)
-        let px = 8.0 * sc;
-        for (nm, a, rad) in names {
-            // The whole word, turned to lie along the edge: reading clockwise over the top and
-            // down the right, the other way along the bottom, so it is never upside down.
-            let Some(word) = word_pixmap(&nm.to_uppercase(), px, muted()) else { continue };
-            let ar = a.to_radians();
-            let (x, y) = (cx + ar.cos() * rad * sc, cy + ar.sin() * rad * sc);
-            let turn_by = if ar.sin() > 0.05 { a - 90.0 } else { a + 90.0 };
-            let (ww, wh) = (word.width() as f32, word.height() as f32);
-            let t = tiny_skia::Transform::from_translate(x - ww / 2.0, y - wh / 2.0).post_concat(tiny_skia::Transform::from_rotate_at(turn_by, x, y));
-            let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-            pm.draw_pixmap(0, 0, word.as_ref(), &paint, t, None);
-        }
         let (name, sub_line) = self.hub_words(r);
         let swap = {
             let mut said = r.said.borrow_mut();
@@ -1767,6 +1827,19 @@ impl Overlay {
         let lift = ((1.0 - swap) * 4.0 * sc).round() as i32;
         let room = (2.0 * hub_r - 12.0 * sc) as i32;
         let font = if text::measure(&name, Font::Strong, sc).0 <= room { Font::Strong } else { Font::Small };
+        // (kept inside the middle: shortened with an ellipsis when still too wide)
+        let fit = |s: String, f: Font| {
+            if text::measure(&s, f, sc).0 <= room {
+                return s;
+            }
+            let mut cs: Vec<char> = s.chars().collect();
+            while !cs.is_empty() && text::measure(&format!("{}…", cs.iter().collect::<String>().trim_end()), f, sc).0 > room {
+                cs.pop();
+            }
+            format!("{}…", cs.iter().collect::<String>().trim_end())
+        };
+        let name = fit(name, font);
+        let sub_line = fit(sub_line, Font::Small);
         let (nw, nh) = text::measure(&name, font, sc);
         let (sw_, sh) = text::measure(&sub_line, Font::Small, sc);
         let total = nh + if sub_line.is_empty() { 0 } else { sh + self.px(1.0) };
@@ -1811,7 +1884,8 @@ impl Overlay {
         let fg = match b {
             Btn::Close if lit => 0xffffff,
             Btn::Close => muted(),
-            Btn::Record if !lit => VIDEO,
+            Btn::Record | Btn::Gif if lit => 0xffffff,
+            Btn::Record => VIDEO,
             Btn::Undo if !self.can_undo() => dimmed(),
             _ if lit => hot,
             _ => ink(),
@@ -1821,11 +1895,16 @@ impl Overlay {
             None => {
                 let half = (18.0 * sc * s).round() as i32;
                 let br = R { l: x.round() as i32 - half, t: y.round() as i32 - half, r: x.round() as i32 + half, b: y.round() as i32 + half };
-                let mut tmp = Vec::new();
-                ghost(pm, R { l: br.l - 4, t: br.t - 4, r: br.r + 4, b: br.b + 4 }, alpha, |pm| self.draw_item(pm, &mut tmp, b, br, s.min(1.2), false, None, lit));
-                if alpha > 0.5 {
-                    labels.extend(tmp);
-                }
+                let _ = &labels;
+                let (fw, fh) = (pm.width() as i32, pm.height() as i32);
+                ghost(pm, R { l: br.l - 4, t: br.t - 4, r: br.r + 4, b: br.b + 4 }, alpha, |pm| {
+                    let mut tmp = Vec::new();
+                    self.draw_item(pm, &mut tmp, b, br, s.min(1.2), false, None, lit);
+                    // (its words go on the picture at once, so they fade with it)
+                    for (t, x, y, font, rgb) in tmp {
+                        text::draw(pm.data_mut(), fw, fh, x, y, &t, font, rgb, 255, sc);
+                    }
+                });
             }
         }
     }

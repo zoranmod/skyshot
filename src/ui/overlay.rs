@@ -800,6 +800,14 @@ pub struct Overlay {
     /// Since when the palette is open (it fades and grows in), and whether it was at the last look.
     palette_since: Option<std::time::Instant>,
     palette_was: bool,
+    /// The commands used in this capture: counted into the settings once, when it closes.
+    uses: Vec<Btn>,
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        radial::used_all(&self.uses);
+    }
 }
 
 /// The selection cursor: a white cross with a dark outline, clear on any background.
@@ -956,6 +964,7 @@ impl Overlay {
             row_hov_on: Glide::at(0.0),
             palette_since: None,
             palette_was: false,
+            uses: Vec::new(),
         }
     }
 
@@ -1345,7 +1354,7 @@ impl Overlay {
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
-        if self.ring_live() && matches!(self.drag, Drag::None) && self.pick_from.is_none() {
+        if self.ring_live() && matches!(self.drag, Drag::None) && self.pick_from.is_none() && !self.palette_layout().map(|(r, _)| r.has(x, y)).unwrap_or(false) {
             self.ring_moved(x, y);
             self.refresh();
             return;
@@ -2457,6 +2466,13 @@ impl Overlay {
             self.palette = false;
             if let Some(c) = hit {
                 self.set_color(c);
+                // (on the round menu a colour from the palette starts the tool, as a dot does)
+                if self.ring_live() {
+                    match self.ring.as_ref().and_then(|r| r.opts.as_ref()).map(|o| o.tool) {
+                        Some(t) if t != Tool::None => self.ring_use_tool(t),
+                        _ => self.close_ring(),
+                    }
+                }
                 return Action::None;
             }
             if self.bar_hit(x, y).0 == Some(Btn::Palette) {
@@ -2905,7 +2921,7 @@ impl Overlay {
     pub fn click(&mut self, b: Btn) -> Action {
         // (what is used most can come first: "Most used nearest the pointer")
         if !matches!(b, Btn::Var(_) | Btn::Color(_) | Btn::Slider | Btn::Palette | Btn::Close) && !(matches!(b, Btn::Tool(t) if t == self.tool)) {
-            radial::used(b);
+            self.count_use(b);
         }
         match b {
             // A second click on the tool in use switches it off again.
@@ -3403,6 +3419,11 @@ impl Overlay {
         }
         self.scale = scale;
         self.bar_from = None;
+        // (an open ring is laid out again for this scaling, kept on its screen)
+        if let Some((x, y)) = self.ring.as_ref().filter(|r| r.closing_is_none()).map(|r| (r.cx, r.cy)) {
+            self.ring = None;
+            self.open_ring(x, y);
+        }
         // (the selected mark's size is said anew in this scaling's steps: the next step of the
         // wheel starts from the mark as it is, and a step up makes it larger)
         if let Some(i) = self.selected.filter(|i| *i < self.marks.len()) {
@@ -3598,8 +3619,7 @@ impl Overlay {
             // (no highlights on an item that is still arriving)
         } else if chosen {
             // (the variant in use: the same blue tile as the tool in use on the toolbar)
-            fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, ACCENT, 64);
-            stroke_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, 1.0, 0x97c0ff, 90);
+            in_use_tile(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, 1.0);
         } else if main {
             fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, VIDEO, 60);
             stroke_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, 1.0, VIDEO, 110);
@@ -3633,8 +3653,9 @@ impl Overlay {
                 // The word itself in a small frame, in the recording colour.
                 let (gw, gh) = text::measure("GIF", Font::Small, sc);
                 let (fw, fh) = (gw as f32 + 8.0 * sc, gh as f32 + 2.0 * sc);
-                stroke_rrect(pm, (cx - fw / 2.0).round(), (cy - fh / 2.0).round(), fw.round(), fh.round(), 4.0 * sc, (1.4 * sc).max(1.0), VIDEO, 255);
-                labels.push(("GIF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, VIDEO));
+                let c = if lit { 0xffffff } else { VIDEO };
+                stroke_rrect(pm, (cx - fw / 2.0).round(), (cy - fh / 2.0).round(), fw.round(), fh.round(), 4.0 * sc, (1.4 * sc).max(1.0), c, 255);
+                labels.push(("GIF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, c));
             }
             Btn::Palette => {
                 // A small colour wheel for "more colours"; a ring in the colour in use when
@@ -4046,23 +4067,15 @@ impl Overlay {
                 if bar.grow.is_empty() && on > 0.01 && born.is_none() {
                     let at = self.pill.val();
                     let (x, y) = if bar.vertical { (bx + pad, by + at) } else { (bx + at, by + pad) };
-                    fill_rrect(&mut pm, x + 1.0, y + 1.0, bs - 2.0, bs - 2.0, 8.0 * sc, ACCENT, (64.0 * on) as u8);
-                    stroke_rrect(&mut pm, x + 1.0, y + 1.0, bs - 2.0, bs - 2.0, 8.0 * sc, 1.0, 0x97c0ff, (90.0 * on) as u8);
+                    in_use_tile(&mut pm, x + 1.0, y + 1.0, bs - 2.0, bs - 2.0, 8.0 * sc, on);
                 }
                 // The button the pointer is on: a tile with a glow that glides after it.
                 let hon = self.hov_on.val();
                 let lit_btn = if hon > 0.5 { hover.filter(|b| bar.items.iter().any(|(x, _)| x == b)) } else { None };
                 if hon > 0.01 && born.is_none() {
-                    let hl = if self.hov_red { RED } else { ACCENT };
                     let at = self.hov_at.val();
                     let (x, y) = if bar.vertical { (bx + pad + 1.0, at - bs / 2.0 + 1.0) } else { (at - bs / 2.0 + 1.0, by + pad + 1.0) };
-                    for (wd, a) in [(10.0, 6.0), (6.0, 11.0), (3.0, 20.0)] {
-                        if let Some(path) = rrect(x, y, bs - 2.0, bs - 2.0, 8.0 * sc) {
-                            pm.stroke_path(&path, &paint(hl, (a * hon) as u8), &tiny_skia::Stroke { width: wd * sc, ..Default::default() }, tiny_skia::Transform::identity(), None);
-                        }
-                    }
-                    fill_rrect(&mut pm, x, y, bs - 2.0, bs - 2.0, 8.0 * sc, hl, (110.0 * hon) as u8);
-                    stroke_rrect(&mut pm, x, y, bs - 2.0, bs - 2.0, 8.0 * sc, 1.0, if self.hov_red { 0xff8a80 } else { 0x97c0ff }, (150.0 * hon) as u8);
+                    hover_tile(&mut pm, x, y, bs - 2.0, bs - 2.0, 8.0 * sc, hon, self.hov_red, true, sc);
                 }
                 let lens = |q: f32| if self.look.focus == 3 && focus_on { 1.0 - self.hov_on.val() * 0.2 * (1.0 - radial::focus_alpha((q - self.hov_at.val()) / sc, 40.0, 200.0, 0.0, 1.0)) } else { 1.0 };
                 for (n, (b, br)) in bar.items.iter().enumerate() {
@@ -4114,13 +4127,7 @@ impl Overlay {
                             let at = self.row_hov_at.val();
                             let size = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(_, r)| if row.vertical { r.h() } else { r.w() } as f32).unwrap_or(32.0 * sc);
                             let (x, y, tw_, th_) = if row.vertical { (rr.l as f32 + 5.0 * sc + 1.0, at - size / 2.0 + 1.0, 32.0 * sc - 2.0, size - 2.0) } else { (at - size / 2.0 + 1.0, rr.t as f32 + 5.0 * sc + 1.0, size - 2.0, 32.0 * sc - 2.0) };
-                            for (wd, a) in [(10.0, 6.0), (6.0, 11.0), (3.0, 20.0)] {
-                                if let Some(path) = rrect(x, y, tw_, th_, 8.0 * sc) {
-                                    pm.stroke_path(&path, &paint(ACCENT, (a * hon) as u8), &tiny_skia::Stroke { width: wd * sc, ..Default::default() }, tiny_skia::Transform::identity(), None);
-                                }
-                            }
-                            fill_rrect(pm, x, y, tw_, th_, 8.0 * sc, ACCENT, (110.0 * hon) as u8);
-                            stroke_rrect(pm, x, y, tw_, th_, 8.0 * sc, 1.0, 0x97c0ff, (150.0 * hon) as u8);
+                            hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, false, true, sc);
                         }
                         let n = row.items.len().max(1) as f32;
                         let (mx, my) = self.mouse;
