@@ -1412,6 +1412,10 @@ fn tests(args: &[String]) {
                 log(&format!("pin send test: after Esc, open {}", pick::is_open()));
             });
         }
+        // `SKYSHOT_PIN_HOVER_TEST=file.png`: whole or resting while zooming (see pin.rs).
+        if test_env("SKYSHOT_PIN_HOVER_TEST").is_some() {
+            later(1.0, pin::test_hover);
+        }
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {
             later(1.0, pin::test_drive);
