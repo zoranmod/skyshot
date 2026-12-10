@@ -110,19 +110,12 @@ pub fn finished() {
     // (written whole or not at all: a picture that is replaced survives a full disk)
     let ok = png.map(|d| crate::config::write_safely(&path, &d)).unwrap_or(false);
     if ok {
-        // (a page taller than the limit is cut there: say so, or it looks like a fault)
+        // (a page cut at the height limit, or stopped early, says so: else it looks like a
+        // fault. Short, to fit the card's strip.)
         let part = PART.swap(false, Ordering::SeqCst);
-        let title = if CUT.swap(false, Ordering::SeqCst) {
-            "Saved up to the height limit"
-        } else if STOPPED.swap(false, Ordering::SeqCst) {
-            "Saved up to where you stopped"
-        } else if part {
-            "Saved part of the page"
-        } else if copied {
-            "Page saved and copied"
-        } else {
-            "Page saved"
-        };
+        let cut = CUT.swap(false, Ordering::SeqCst);
+        let stopped = STOPPED.swap(false, Ordering::SeqCst);
+        let title = if cut || stopped || part { "Part saved" } else { "Page saved" };
         // (the card in the corner, as after any capture: the page, and what to do with it next)
         super::thumb::show(title, img);
     } else {
