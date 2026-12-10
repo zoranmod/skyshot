@@ -31,7 +31,7 @@ PackageVersion: $version
 MinimumOSVersion: 10.0.17763.0
 InstallerType: exe
 Scope: machine
-ElevationRequirement: elevatesSelf
+ElevationRequirement: elevationRequired
 InstallModes:
 - silent
 - silentWithProgress
