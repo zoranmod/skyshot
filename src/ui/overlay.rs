@@ -10,37 +10,13 @@ use crate::ui::anim::Glide;
 use tiny_skia::PixmapMut;
 
 
-/// The colours on the toolbar itself. White and the rest are in the palette.
+/// The colours on the toolbar itself. White and the rest are in the palette (`colors::PALETTE`,
+/// which has these five among its twelve).
 pub const COLORS: [u32; 5] = [0xff3b30, 0xffcc00, 0x34c759, 0x0a84ff, 0x111111];
 /// The size setting (line thickness, text height) runs from 1 to 30.
 pub const SIZE_MAX: f32 = 30.0;
 pub const VIDEO: u32 = 0xff6b81;
-pub const PALETTE_COLS: i32 = 10;
-
-/// The colours of the palette: a row of greys, then five rows of ten hues from light to dark.
-pub fn palette_colors() -> Vec<u32> {
-    fn hsl(h: f32, s: f32, l: f32) -> u32 {
-        let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-        let m = l - c / 2.0;
-        let (r, g, b) = match (h / 60.0) as i32 {
-            0 => (c, x, 0.0),
-            1 => (x, c, 0.0),
-            2 => (0.0, c, x),
-            3 => (0.0, x, c),
-            4 => (x, 0.0, c),
-            _ => (c, 0.0, x),
-        };
-        let q = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u32;
-        (q(r) << 16) | (q(g) << 8) | q(b)
-    }
-    let mut v: Vec<u32> = (0..PALETTE_COLS).map(|i| hsl(0.0, 0.0, 1.0 - i as f32 / (PALETTE_COLS - 1) as f32)).collect();
-    let hues = [0.0, 24.0, 45.0, 80.0, 135.0, 170.0, 195.0, 215.0, 265.0, 320.0];
-    for l in [0.78, 0.64, 0.52, 0.40, 0.28] {
-        v.extend(hues.iter().map(|h| hsl(*h, 0.92, l)));
-    }
-    v
-}
+pub use colors::{Pal, PalHit};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct R {
@@ -746,8 +722,22 @@ pub struct Overlay {
     pub privates: Vec<(f32, f32, f32, f32)>,
     /// The mark as it was when a move of it began.
     pub drag_orig: Option<Mark>,
-    /// The palette with more colours is open.
+    /// The palette with more colours is open (ui/colors.rs).
     pub palette: bool,
+    /// "Custom" is open in it: the ring of hues stands where the dots were.
+    pub pal_custom: bool,
+    /// The hue (degrees) and the saturation (0 to 1) the ring and its five tones show.
+    pub pal_hue: f32,
+    pub pal_sat: f32,
+    /// What the arrow keys have reached in the palette.
+    pub pal_focus: Option<PalHit>,
+    /// The ring's handle or the saturation's knob is held by the mouse.
+    pub pal_drag: Option<PalHit>,
+    /// "Pick from screen": the pointer is an eyedropper, and the next click on the picture
+    /// takes the colour of the captured pixel under it.
+    pub dropper: bool,
+    /// The custom colours used lately, the newest first (`config.recent_colors`).
+    pub recent: Vec<u32>,
     /// The variant each tool draws (by `Tool::idx`): the one chosen last, kept for the next
     /// capture too (`config.vars`).
     pub vars: [u8; 7],
@@ -839,6 +829,18 @@ pub struct Overlay {
     /// Since when the palette is open (it fades and grows in), and whether it was at the last look.
     palette_since: Option<std::time::Instant>,
     palette_was: bool,
+    /// How far the palette has changed from the dots (0) to the ring of hues (1).
+    pal_view: Glide,
+    /// The glowing tile under what is pointed at in the palette: its middle, how much it
+    /// shows, what it is under, and its size and rounding.
+    pal_hov_x: Glide,
+    pal_hov_y: Glide,
+    pal_hov_on: Glide,
+    pal_hov: Option<PalHit>,
+    pal_hov_box: (f32, f32, f32),
+    /// The palette as it stood at the last look, and the one that is fading away since it closed.
+    pal_last: Option<Pal>,
+    pal_gone: Option<(std::time::Instant, Pal)>,
     /// The commands used in this capture: counted into the settings once, when it closes.
     uses: Vec<Btn>,
     /// A tool on the toolbar the pointer rests on, and since when; and the tool whose row shows
@@ -895,6 +897,8 @@ pub enum Cursor {
     SizeNS,
     SizeNWSE,
     SizeNESW,
+    /// The eyedropper of "Pick from screen" (`colors::dropper_pixmap`).
+    Dropper,
 }
 
 /// A key press, as far as the overlay cares.
@@ -1047,6 +1051,19 @@ impl Overlay {
             privates: Vec::new(),
             drag_orig: None,
             palette: false,
+            pal_custom: false,
+            pal_hue: 212.0,
+            pal_sat: 0.9,
+            pal_focus: None,
+            pal_drag: None,
+            dropper: false,
+            recent: {
+                let mut v: Vec<u32> = Vec::new();
+                for c in crate::config::get().recent_colors.iter().rev() {
+                    crate::config::recent_color(&mut v, *c);
+                }
+                v
+            },
             vars: {
                 let mut v = crate::config::get().vars;
                 for t in Tool::ALL {
@@ -1093,6 +1110,14 @@ impl Overlay {
             row_hov_on: Glide::at(0.0),
             palette_since: None,
             palette_was: false,
+            pal_view: Glide::at(0.0),
+            pal_hov_x: Glide::at(0.0),
+            pal_hov_y: Glide::at(0.0),
+            pal_hov_on: Glide::at(0.0),
+            pal_hov: None,
+            pal_hov_box: (0.0, 0.0, 0.0),
+            pal_last: None,
+            pal_gone: None,
             uses: Vec::new(),
             bar_dwell: None,
             row_peek: None,
@@ -1301,6 +1326,11 @@ impl Overlay {
             return;
         }
         self.mouse = (x, y);
+        // (the eyedropper: this click takes the colour under it and nothing else)
+        if self.dropper_down(x, y) {
+            self.refresh();
+            return;
+        }
         // (with Ctrl held, or Cmd on a Mac: the area dragged is copied at once)
         if self.cmd && self.quick_begin(x, y, false) {
             self.refresh();
@@ -1506,6 +1536,11 @@ impl Overlay {
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        // (the ring of hues or its slider is held: the mouse is theirs wherever it goes)
+        if self.pal_moved(x, y) {
+            self.refresh();
+            return;
+        }
         if self.ring_live() && matches!(self.drag, Drag::None) && self.pick_from.is_none() && !self.palette_layout().map(|(r, _)| r.has(x, y)).unwrap_or(false) {
             self.ring_moved(x, y);
             self.refresh();
@@ -1525,7 +1560,7 @@ impl Overlay {
         }
         self.moved(x, y);
         // With no button down, nothing changes until the mouse reaches something new.
-        if !matches!(self.drag, Drag::None) || self.palette || self.hover_key() != self.prev_key || self.guides() {
+        if !matches!(self.drag, Drag::None) || self.palette || self.dropper || self.hover_key() != self.prev_key || self.guides() {
             self.refresh();
         }
     }
@@ -1540,6 +1575,11 @@ impl Overlay {
                 return self.quick_end(before, x, y);
             }
             None => {}
+        }
+        if self.pal_up() {
+            self.mouse = (x, y);
+            self.refresh();
+            return Action::None;
         }
         if self.ring.as_ref().map(|r| r.pressed).unwrap_or(false) {
             let a = self.ring_up(x, y);
@@ -1601,6 +1641,12 @@ impl Overlay {
 
     pub fn rbutton_up(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        // (the right button puts the eyedropper away)
+        if self.dropper {
+            self.dropper = false;
+            self.refresh();
+            return;
+        }
         // With the round menu, right-click opens the ring, with the tool in use and its options
         // ready.
         if self.ring_mode() && matches!(self.drag, Drag::None) {
@@ -1665,6 +1711,12 @@ impl Overlay {
             self.commit_text();
             self.refresh();
         }
+        // (the open palette and the eyedropper take the arrows, Enter and Esc first)
+        if !cmd && (self.palette || self.dropper) {
+            if let Some(a) = self.palette_key(k, shift) {
+                return a;
+            }
+        }
         if self.ring_live() && !cmd {
             if let Some(a) = self.ring_key(k) {
                 return a;
@@ -1715,11 +1767,7 @@ impl Overlay {
                 return Action::None;
             }
         }
-        if k == Key::Esc && self.palette {
-            self.palette = false;
-            self.refresh();
-            Action::None
-        } else if k == Key::Esc {
+        if k == Key::Esc {
             if self.menu.take().is_some() {
                 self.refresh();
                 Action::None
@@ -1803,7 +1851,7 @@ impl Overlay {
     /// Whether the guide lines show: dashed lines across the whole screen through the pointer,
     /// while an area is being chosen (before there is a selection, and while one is dragged).
     pub fn guides(&self) -> bool {
-        self.menu.is_none() && !self.palette && (self.sel.is_none() || matches!(self.drag, Drag::New { .. } | Drag::Lasso)) && crate::config::get().guides
+        self.menu.is_none() && !self.palette && !self.dropper && (self.sel.is_none() || matches!(self.drag, Drag::New { .. } | Drag::Lasso)) && crate::config::get().guides
     }
 
     pub fn bounds(&self) -> R {
@@ -2265,10 +2313,7 @@ impl Overlay {
             }
             None => self.row_hov_on.go(0.0, 0.12, anim),
         }
-        if self.palette && !self.palette_was {
-            self.palette_since = anim.then(std::time::Instant::now);
-        }
-        self.palette_was = self.palette;
+        self.pal_sync(anim);
     }
 
     /// The mark at `idx` was just drawn: it settles into its form.
@@ -2470,58 +2515,6 @@ impl Overlay {
         Some(Mark::BlurShape { l, t, r, b, k: strength(self.width, self.scale), pts })
     }
 
-    /// The palette: its panel and every swatch, beyond the row it is opened from (or on the
-    /// other side of the toolbar when there is no room).
-    pub fn palette_layout(&self) -> Option<(R, Vec<(u32, R)>)> {
-        if !self.palette {
-            return None;
-        }
-        if self.ring_mode() {
-            return self.ring_palette_layout();
-        }
-        let bar = self.layout()?;
-        let row = self.row_layout()?;
-        let anchor = row.items.iter().find(|(b, _)| *b == Btn::Palette)?.1;
-        let (cell, pad) = (self.px(24.0), self.px(8.0));
-        let colors = palette_colors();
-        let rows = (colors.len() as i32 + PALETTE_COLS - 1) / PALETTE_COLS;
-        let (w, h) = (PALETTE_COLS * cell + 2 * pad, rows * cell + 2 * pad);
-        let m = self.monitor_of(bar.rect);
-        let e = self.px(8.0);
-        let gap = self.px(10.0);
-        // (the toolbar and its row together)
-        let u = R { l: bar.rect.l.min(row.rect.l), t: bar.rect.t.min(row.rect.t), r: bar.rect.r.max(row.rect.r), b: bar.rect.b.max(row.rect.b) };
-        let (x, y) = if bar.vertical {
-            let outer = row.rect.l > bar.rect.l;
-            let mut x = if outer { u.r + gap } else { u.l - gap - w };
-            if x + w > m.r - e {
-                x = u.l - gap - w;
-            } else if x < m.l + e {
-                x = u.r + gap;
-            }
-            (x, ((anchor.t + anchor.b) / 2 - h / 2).min(m.b - h - e).max(m.t + e))
-        } else {
-            let x = ((anchor.l + anchor.r) / 2 - w / 2).min(m.r - w - e).max(m.l + e);
-            let outer = row.rect.t > bar.rect.t;
-            let mut y = if outer { u.b + gap } else { u.t - gap - h };
-            if y + h > m.b - e {
-                y = u.t - gap - h;
-            } else if y < m.t + e {
-                y = u.b + gap;
-            }
-            (x, y)
-        };
-        let swatches = colors
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let (cx, cy) = (x + pad + (i as i32 % PALETTE_COLS) * cell, y + pad + (i as i32 / PALETTE_COLS) * cell);
-                (c, R { l: cx, t: cy, r: cx + cell, b: cy + cell })
-            })
-            .collect();
-        Some((R { l: x, t: y, r: x + w, b: y + h }, swatches))
-    }
-
     pub fn win_at(&self, x: i32, y: i32) -> Option<R> {
         self.wins.iter().copied().find(|r| r.has(x, y))
     }
@@ -2601,10 +2594,16 @@ impl Overlay {
             Drag::Slider => return Cursor::Hand,
             Drag::None => {}
         }
-        if let Some((r, swatches)) = self.palette_layout() {
-            if r.has(x, y) {
-                return if swatches.iter().any(|(_, s)| s.has(x, y)) { Cursor::Hand } else { Cursor::Arrow };
+        if matches!(self.pal_drag, Some(_)) {
+            return Cursor::Hand;
+        }
+        if let Some(p) = self.palette_parts() {
+            if p.rect.has(x, y) {
+                return if p.hit(x, y).is_some() { Cursor::Hand } else { Cursor::Arrow };
             }
+        }
+        if self.dropping() {
+            return Cursor::Dropper;
         }
         let (btn, on_bar) = self.bar_hit(x, y);
         if btn.is_some() {
@@ -2679,28 +2678,9 @@ impl Overlay {
                 _ => Action::None,
             };
         }
-        if let Some((_, swatches)) = self.palette_layout() {
-            // A swatch sets the colour; a click anywhere else just closes the palette.
-            let hit = swatches.into_iter().find(|(_, r)| r.has(x, y)).map(|(c, _)| c);
-            self.palette = false;
-            if let Some(c) = hit {
-                self.set_color(c);
-                // (on the round menu a colour from the palette starts the tool, as a dot does)
-                if self.ring_live() {
-                    match self.ring.as_ref().and_then(|r| r.opts.as_ref()).map(|o| o.tool) {
-                        Some(t) if t != Tool::None => self.ring_use_tool(t),
-                        _ => self.close_ring(),
-                    }
-                }
-                return Action::None;
-            }
-            if self.bar_hit(x, y).0 == Some(Btn::Palette) {
-                return Action::None;
-            }
-            // (outside the selection the click only closes the palette: it used to start a
-            // new selection there and throw the old one away)
-            if !self.sel.map(|s| s.has(x, y)).unwrap_or(false) && !self.bar_hit(x, y).1 {
-                return Action::None;
+        if self.palette {
+            if let Some(a) = self.palette_down(x, y) {
+                return a;
             }
         }
         let (btn, on_bar) = self.bar_hit(x, y);
@@ -3329,6 +3309,7 @@ impl Overlay {
             || self.row_hov_at.busy()
             || self.row_hov_on.busy()
             || within(self.palette_since, 0.2)
+            || self.pal_busy()
             || self.bar_dwell.is_some()
     }
 
@@ -3616,8 +3597,8 @@ impl Overlay {
         if let Some((r, _)) = self.menu_layout() {
             add(r, self.px(50.0));
         }
-        if let Some((r, _)) = self.palette_layout() {
-            add(r, self.px(50.0));
+        if let Some(r) = self.pal_extent() {
+            add(r, 0);
         }
         if let Some(row) = self.row_layout() {
             add(row.rect, self.px(60.0));
@@ -3853,7 +3834,7 @@ impl Overlay {
         let main = b == Btn::Record && self.video;
         if !whole {
             // (no highlights on an item that is still arriving)
-        } else if chosen {
+        } else if chosen || (b == Btn::Palette && self.palette) {
             // (the variant in use: the same blue tile as the tool in use on the toolbar)
             in_use_tile(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, 1.0);
         } else if main {
@@ -3894,11 +3875,11 @@ impl Overlay {
                 labels.push(("GIF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, c));
             }
             Btn::Palette => {
-                // A small colour wheel for "more colours"; a ring in the colour in use when
-                // that colour came from the palette.
-                draw_color_wheel(pm, cx, cy, 7.6 * sc * g);
+                // A dot of every hue, the size of the colour dots beside it; with the ring of
+                // the colour in use when that colour is none of theirs.
+                draw_spectrum_dot(pm, cx, cy, 6.3 * sc * g);
                 if whole && !COLORS.contains(&self.color) {
-                    stroke_circle(pm, cx, cy, 10.4 * sc, 1.5 * sc, self.color, 255);
+                    stroke_circle(pm, cx, cy, 9.2 * sc, 1.5 * sc, ink(), 255);
                 }
             }
             Btn::Close => draw_icon(pm, Icon::Close, cx, cy, isz, if lit { lit_ink(true) } else { muted() }),
@@ -4416,43 +4397,6 @@ impl Overlay {
                 }
             }
             self.draw_ring(&mut pm, &mut labels);
-            if let Some((r, swatches)) = self.palette_layout() {
-                // It fades in, its swatches arriving row by row; the one pointed at grows a
-                // little and glows.
-                let t = self.palette_since.map(|s| s.elapsed().as_secs_f32()).unwrap_or(1.0);
-                let shown = crate::ui::anim::ease_out(t / 0.16);
-                let m = self.px(30.0);
-                let rows = swatches.last().map(|(_, s)| s.t).unwrap_or(r.t);
-                ghost(&mut pm, R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m }, shown, |pm| {
-                    let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
-                    glass::panel(pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 10.0 * sc, sc, 160);
-                    let g = (2.5 * sc).round();
-                    for (c, sr) in &swatches {
-                        let k = radial_pop((t - 0.02 - (sr.t - r.t) as f32 / (rows - r.t).max(1) as f32 * 0.08) / 0.16);
-                        if k < 0.05 {
-                            continue;
-                        }
-                        let hot = sr.has(self.mouse.0, self.mouse.1);
-                        let grow = if hot { 1.0 + 0.18 * k } else { k };
-                        let full = sr.w() as f32 - 2.0 * g;
-                        let sw_ = full * grow;
-                        let (x, y) = (sr.l as f32 + g + (full - sw_) / 2.0, sr.t as f32 + g + (full - sw_) / 2.0);
-                        if hot {
-                            for (wd, a) in [(8.0, 10.0), (4.0, 22.0)] {
-                                if let Some(path) = rrect(x - g, y - g, sw_ + 2.0 * g, sw_ + 2.0 * g, 7.0 * sc) {
-                                    pm.stroke_path(&path, &paint(*c, a as u8), &tiny_skia::Stroke { width: wd * sc, ..Default::default() }, tiny_skia::Transform::identity(), None);
-                                }
-                            }
-                        }
-                        fill_rrect(pm, x, y, sw_, sw_, 5.0 * sc, *c, 255);
-                        stroke_rrect(pm, x, y, sw_, sw_, 5.0 * sc, 1.0, layer(), la(40));
-                        // The colour in use, and the one under the mouse, get a white ring.
-                        if *c == self.color || hot {
-                            stroke_rrect(pm, x - g, y - g, sw_ + 2.0 * g, sw_ + 2.0 * g, 7.0 * sc, (1.5 * sc).max(1.0), ink(), 255);
-                        }
-                    }
-                });
-            }
         }
         // The text so far goes on now, so that the menu covers it (the size label used to show
         // through the menu's first row).
@@ -4461,6 +4405,9 @@ impl Overlay {
         }
         {
             let Some(mut pm) = PixmapMut::from_bytes(frame, w as u32, h as u32) else { return };
+            // (the palette and the eyedropper's loupe lie over that text, and write their own)
+            self.draw_palette(&mut pm);
+            self.draw_dropper(&mut pm);
             if let Some((r, items)) = self.menu_layout() {
                 // It fades in, its rows arriving one after the other, and a highlight follows
                 // the mouse down them.
@@ -4541,6 +4488,8 @@ impl Overlay {
 }
 #[path = "radial.rs"]
 pub mod radial;
+#[path = "colors.rs"]
+pub mod colors;
 
 #[cfg(test)]
 #[path = "overlay_tests.rs"]

@@ -196,7 +196,8 @@ impl Host {
         unsafe {
             let c = self.ov.cursor();
             let cur: Retained<AnyObject> = match c {
-                Cursor::Cross => match &self.cross {
+                // (the eyedropper of "Pick from screen" is the cross here until it has its own)
+                Cursor::Cross | Cursor::Dropper => match &self.cross {
                     Some(c) => c.clone(),
                     None => msg_send![class!(NSCursor), crosshairCursor],
                 },

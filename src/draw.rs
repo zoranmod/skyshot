@@ -1248,6 +1248,8 @@ pub enum Icon {
     Ocr,
     /// A loop drawn by hand, with its rope's end: a freeform area.
     Lasso,
+    /// An eyedropper: takes a colour from the picture.
+    Dropper,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1348,6 +1350,22 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.cubic_to(17.0, 11.6, 13.6, 13.6, 9.6, 13.8);
             pb.move_to(8.2, 12.2);
             pb.cubic_to(6.2, 13.8, 6.4, 15.6, 8.0, 17.0);
+        }
+        Icon::Dropper => {
+            // Slanted, its point at the lower left: the tube, the collar across it, the bulb.
+            pb.move_to(4.0, 16.0);
+            pb.line_to(4.6, 13.2);
+            pb.line_to(10.6, 7.2);
+            pb.line_to(12.8, 9.4);
+            pb.line_to(6.8, 15.4);
+            pb.close();
+            pb.move_to(9.4, 5.8);
+            pb.line_to(14.2, 10.6);
+            pb.move_to(11.8, 6.0);
+            pb.line_to(13.2, 4.6);
+            pb.cubic_to(14.0, 3.8, 15.4, 3.8, 16.2, 4.6);
+            pb.cubic_to(17.0, 5.4, 17.0, 6.8, 16.2, 7.6);
+            pb.line_to(14.8, 9.0);
         }
         Icon::Monitor => {
             if let Some(p) = rrect(2.5, 3.5, 15.0, 10.5, 2.0) {
@@ -1787,33 +1805,87 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
     }
 }
 
-/// A hexagonal colour wheel: six hues around, lighter towards a white middle.
-pub fn draw_color_wheel(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32) {
-    // (clockwise from the top-right corner, as on a colour picker)
-    let hues = [0x2f6bff, 0xe23bd0, 0xff3b30, 0xffd60a, 0x34c759, 0x32d6e6];
-    let corner = |i: usize, rad: f32| {
-        let a = (-60.0 + 60.0 * i as f32).to_radians();
-        (cx + rad * a.cos(), cy + rad * a.sin())
+/// A colour from its hue (degrees), saturation and lightness (0 to 1 each).
+pub fn hsl(h: f32, s: f32, l: f32) -> u32 {
+    let h = h.rem_euclid(360.0);
+    let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
     };
-    let light = |c: u32, t: f32| {
-        let mix = |v: u32| (v as f32 + (255.0 - v as f32) * t) as u32;
-        (mix((c >> 16) & 0xff) << 16) | (mix((c >> 8) & 0xff) << 8) | mix(c & 0xff)
+    let q = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (q(r) << 16) | (q(g) << 8) | q(b)
+}
+
+/// The hue (degrees), saturation and lightness of a colour.
+pub fn to_hsl(rgb: u32) -> (f32, f32, f32) {
+    let (r, g, b) = (((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0);
+    let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (hi + lo) / 2.0;
+    let d = hi - lo;
+    if d < 1e-4 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-4);
+    let h = if hi == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if hi == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
     };
-    // Two rings of wedges, each a touch oversized so no seam shows between neighbours.
-    for (rad, t) in [(r, 0.0), (r * 0.62, 0.45)] {
-        for i in 0..6 {
-            let (a, b) = (corner(i, rad * 1.02), corner((i + 1) % 6, rad * 1.02));
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx, cy);
-            pb.line_to(a.0, a.1);
-            pb.line_to(b.0, b.1);
-            pb.close();
-            if let Some(p) = pb.finish() {
-                pm.fill_path(&p, &paint(light(hues[i], t), 255), FillRule::Winding, Transform::identity(), None);
+    (h * 60.0, s.min(1.0), l)
+}
+
+/// The hue a point lies at on a ring of hues round (cx, cy): red at the top, then clockwise
+/// through yellow, green, blue and back. The drawing (`hue_ring`) and the picking share it.
+pub fn hue_at(dx: f32, dy: f32) -> f32 {
+    (dy.atan2(dx).to_degrees() + 90.0).rem_euclid(360.0)
+}
+
+/// A ring of every hue between the radii `r0` and `r1` (a full disc with `r0` 0), smooth at
+/// its edges; `white` of the middle of a disc is mixed towards white (a colour wheel in
+/// small). tiny-skia has no gradient that goes round, so each pixel is worked out here.
+pub fn hue_ring(pm: &mut PixmapMut, cx: f32, cy: f32, r0: f32, r1: f32, white: f32) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let (x0, x1) = (((cx - r1).floor() as i32 - 1).max(0), ((cx + r1).ceil() as i32 + 1).min(w));
+    let (y0, y1) = (((cy - r1).floor() as i32 - 1).max(0), ((cy + r1).ceil() as i32 + 1).min(h));
+    let data = pm.data_mut();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let d = (dx * dx + dy * dy).sqrt();
+            let mut cover = (r1 - d + 0.5).clamp(0.0, 1.0);
+            if r0 > 0.0 {
+                cover *= (d - r0 + 0.5).clamp(0.0, 1.0);
+            }
+            if cover <= 0.0 {
+                continue;
+            }
+            let k = white * (1.0 - d / r1.max(0.01)).clamp(0.0, 1.0);
+            let c = hsl(hue_at(dx, dy), 0.92, 0.54 + 0.46 * k);
+            let i = ((y * w + x) * 4) as usize;
+            // (the buffer is BGRA)
+            for (j, v) in [c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, 255].into_iter().enumerate() {
+                let old = data[i + j] as f32;
+                data[i + j] = (old + (v as f32 - old) * cover).round() as u8;
             }
         }
     }
-    fill_circle(pm, cx, cy, r * 0.26, 0xffffff, 235);
+}
+
+/// The dot of "More colours": every hue round a small disc, paler towards its middle, with
+/// the same thin rim as the colour dots beside it.
+pub fn draw_spectrum_dot(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32) {
+    hue_ring(pm, cx, cy, 0.0, r, 0.75);
+    stroke_circle(pm, cx, cy, r, 1.0, layer(), la(70));
 }
 
 /// The Skyshot mark (see icon.rs) in a square of `s` at (x, y).

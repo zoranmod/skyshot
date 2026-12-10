@@ -428,9 +428,16 @@ macro_rules! place_tests {
                 press(&mut o, Btn::Palette);
                 let (r, swatches) = o.palette_layout().expect("the palette");
                 assert!(inside(r, SCREEN), "{} {} {} {}", r.l, r.t, r.r, r.b);
-                assert_eq!(swatches.len(), 60);
+                assert_eq!(swatches.len(), 12);
                 assert!(swatches.iter().all(|(_, s)| inside(*s, r)));
                 assert!(apart(r, o.layout().unwrap().rect) && apart(r, o.row_layout().unwrap().rect));
+                // (and with the ring of hues, which is taller)
+                o.palette_custom(true);
+                let p = o.palette_parts().expect("the palette");
+                let wh = p.wheel.as_ref().expect("the ring of hues");
+                assert!(inside(p.rect, SCREEN), "{:?}", p.rect);
+                assert!(inside(wh.sat, p.rect) && inside(p.pick, p.rect) && inside(p.custom, p.rect));
+                assert!(apart(p.rect, o.layout().unwrap().rect) && apart(p.rect, o.row_layout().unwrap().rect));
             }
 
             #[test]
@@ -907,10 +914,14 @@ fn a_colour_from_the_palette_is_set_and_the_palette_closes() {
     let mut o = ov();
     press(&mut o, Btn::Tool(Tool::Arrow));
     press(&mut o, Btn::Palette);
-    let (c, r) = o.palette_layout().unwrap().1[37];
+    let (c, r) = o.palette_layout().unwrap().1[9];
     click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2);
     assert_eq!(o.color, c);
+    assert_eq!(c, colors::PALETTE[9]);
     assert!(!o.palette && o.palette_layout().is_none());
+    // (one of the palette's own twelve is not a custom colour: "Recent" stays as it was)
+    assert!(o.recent.is_empty());
+    assert_eq!(o.tool, Tool::Arrow);
 }
 
 #[test]
@@ -927,11 +938,424 @@ fn a_click_beside_the_palette_closes_it() {
 }
 
 #[test]
-fn the_palette_has_sixty_colours_all_different() {
-    let c = palette_colors();
-    assert_eq!(c.len(), 60);
-    assert_eq!(c.iter().collect::<std::collections::HashSet<_>>().len(), 60);
+fn the_palette_has_twelve_colours_and_the_rows_five_are_among_them() {
+    let c = colors::PALETTE;
+    assert_eq!(c.iter().collect::<std::collections::HashSet<_>>().len(), 12);
     assert!(c.iter().all(|v| *v <= 0xffffff));
+    assert!(COLORS.iter().all(|q| c.contains(q)), "a colour of the row is not the palette's");
+    // white, grey and near-black first; then the hues in the order of the rainbow, brown last
+    assert_eq!(c[0], 0xffffff);
+    let hues: Vec<f32> = c[3..11].iter().map(|v| to_hsl(*v).0).collect();
+    assert!(hues.windows(2).all(|w| w[0] < w[1]), "{hues:?}");
+}
+
+/// The palette open on the toolbar's row, at a scaling.
+fn palette_at(scale: f32) -> Overlay {
+    let mut o = overlay_at(scale);
+    select(&mut o, SEL);
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    press(&mut o, Btn::Palette);
+    assert!(o.palette, "the palette did not open");
+    o
+}
+
+fn mid(r: R) -> (i32, i32) {
+    ((r.l + r.r) / 2, (r.t + r.b) / 2)
+}
+
+/// The colour of the frame's pixel at (x, y).
+fn pixel(f: &[u8], x: i32, y: i32) -> u32 {
+    let i = ((y * SW + x) * 4) as usize;
+    (f[i + 2] as u32) << 16 | (f[i + 1] as u32) << 8 | f[i] as u32
+}
+
+/// The colour of the made-up screen's pixel at (x, y) (see `shot`).
+fn screen_pixel(x: i32, y: i32) -> u32 {
+    let i = y * SW + x;
+    (((i * 7) % 239) as u32) << 16 | ((i / SW % 241) as u32) << 8 | (i % 251) as u32
+}
+
+#[test]
+fn the_palette_is_two_rows_of_six_dots_a_recent_row_and_two_pills_at_every_scaling() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let mut o = palette_at(scale);
+        o.recent = vec![0x7a5cff, 0x2f6f4f];
+        let p = o.palette_parts().unwrap();
+        assert_eq!((p.dots.len(), p.empty.len()), (14, 4), "twelve colours, two recent, four places free");
+        assert!(p.wheel.is_none());
+        // the twelve: two rows of six, each row level and evenly spaced
+        for row in 0..2 {
+            let cells: Vec<R> = p.dots[row * 6..row * 6 + 6].iter().map(|d| d.1).collect();
+            assert!(cells.iter().all(|c| c.t == cells[0].t && c.b == cells[0].b && c.w() == cells[0].w()));
+            assert!(cells.windows(2).all(|w| w[0].r == w[1].l));
+        }
+        assert_eq!(p.dots[6].1.t, p.dots[0].1.b);
+        // the recent row lies under them with its word between, in the same columns
+        assert!(p.label.1 >= p.dots[6].1.b && p.dots[12].1.t > p.label.1);
+        assert_eq!((p.dots[12].1.l, p.dots[13].1.l, p.empty[0].l), (p.dots[0].1.l, p.dots[1].1.l, p.dots[2].1.l));
+        // the pills side by side under everything, all inside the panel, nothing over anything
+        assert!(p.pick.t >= p.dots[12].1.b && p.pick.t == p.custom.t && p.pick.r < p.custom.l);
+        let mut all: Vec<R> = p.dots.iter().map(|d| d.1).chain(p.empty.iter().copied()).collect();
+        all.extend([p.pick, p.custom]);
+        assert!(all.iter().all(|r| inside(*r, p.rect)), "scale {scale}");
+        for (i, a) in all.iter().enumerate() {
+            assert!(all[i + 1..].iter().all(|b| apart(*a, *b)), "scale {scale}");
+        }
+        // every part is hit over the whole of its box and nowhere else
+        for (i, (_, r)) in p.dots.iter().enumerate() {
+            for (x, y) in [(r.l, r.t), (r.r - 1, r.b - 1), mid(*r)] {
+                assert_eq!(p.hit(x, y), Some(PalHit::Dot(i)));
+            }
+            // (the glowing tile keeps inside the dot's cell)
+            assert!(inside(p.tile(PalHit::Dot(i), scale).unwrap().0, *r));
+        }
+        assert_eq!(p.hit(p.pick.l, p.pick.t), Some(PalHit::Pick));
+        assert_eq!(p.hit(p.custom.r - 1, p.custom.b - 1), Some(PalHit::Custom));
+        assert_eq!(p.hit(p.pick.r, p.pick.t), None, "between the pills");
+        assert_eq!(p.hit(p.label.0, p.label.1), None, "the word is no button");
+        assert_eq!(p.hit(mid(p.empty[0]).0, mid(p.empty[0]).1), None, "a free place is no button");
+        assert_eq!(p.hit(p.rect.l - 1, p.rect.t), None);
+        // what is drawn is where the mouse finds it: each dot's colour in the middle of its cell
+        let f = frame(&o);
+        for (c, r) in &p.dots {
+            let (x, y) = mid(*r);
+            assert_eq!(pixel(&f, x, y), *c, "scale {scale}");
+        }
+        // a click on the panel between its parts changes nothing and leaves it open
+        let before = o.color;
+        click(&mut o, p.label.0, p.label.1);
+        assert!(o.palette && o.color == before);
+    }
+}
+
+#[test]
+fn the_eyedropper_takes_the_captured_pixel_under_the_pointer_at_a_scaling_of_two() {
+    let mut o = palette_at(2.0);
+    let p = o.palette_parts().unwrap();
+    let (x, y) = mid(p.pick);
+    assert_eq!(click(&mut o, x, y), Action::None);
+    assert!(o.dropper && !o.palette, "Pick from screen did not put the eyedropper out");
+    // over the picture the pointer is the eyedropper, over the toolbar the toolbar's hand
+    let at = (SEL.l + 333, SEL.t + 77);
+    o.mouse_move(at.0, at.1);
+    assert!(o.cursor() == Cursor::Dropper);
+    let bar = mid(o.layout().unwrap().items[1].1);
+    o.mouse_move(bar.0, bar.1);
+    assert!(o.cursor() == Cursor::Hand && o.loupe().is_none());
+    o.mouse_move(at.0, at.1);
+    // the loupe: on the screen, clear of the pointer, its middle cell the pixel under the pointer
+    let l = o.loupe().expect("the loupe");
+    assert!(inside(l.whole, SCREEN) && !l.whole.has(at.0, at.1));
+    assert_eq!(l.cell, 16, "a pixel shows eight units large");
+    assert_eq!(o.loupe_pixel(&l, l.cx, l.cy), at);
+    assert_eq!(o.loupe_pixel(&l, l.cx - 1, l.cy - 1), at);
+    assert_eq!(o.loupe_pixel(&l, l.cx + l.cell / 2, l.cy), (at.0 + 1, at.1));
+    assert_eq!(o.loupe_pixel(&l, l.cx - l.cell / 2 - 1, l.cy - l.cell / 2 - 1), (at.0 - 1, at.1 - 1));
+    // and it is drawn so: the captured pixels, not the dimmed or marked picture
+    let f = frame(&o);
+    assert_eq!(pixel(&f, l.cx + 3, l.cy - 3), screen_pixel(at.0, at.1));
+    assert_eq!(pixel(&f, l.cx + l.cell, l.cy + 2 * l.cell), screen_pixel(at.0 + 1, at.1 + 2));
+    // a click takes that pixel's colour: it is the colour now and the first under "Recent";
+    // the tool stays in use and the click itself drew nothing
+    assert_eq!(click(&mut o, at.0, at.1), Action::None);
+    assert_eq!(o.color, screen_pixel(at.0, at.1));
+    assert_eq!(o.recent, vec![screen_pixel(at.0, at.1)]);
+    assert!(!o.dropper && o.tool == Tool::Arrow && o.marks.is_empty() && o.sel == Some(SEL));
+    assert!(o.cursor() != Cursor::Dropper && o.loupe().is_none());
+    drag(&mut o, (450, 300), (700, 450));
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.color == screen_pixel(at.0, at.1)));
+    // outside the selection too: the whole captured screen can be picked from
+    press(&mut o, Btn::Palette);
+    let p = o.palette_parts().unwrap();
+    click(&mut o, mid(p.pick).0, mid(p.pick).1);
+    click(&mut o, 31, 17);
+    assert_eq!(o.color, screen_pixel(31, 17));
+    assert_eq!(o.sel, Some(SEL), "picking a colour beside the selection threw it away");
+    assert_eq!(o.recent, vec![screen_pixel(31, 17), screen_pixel(at.0, at.1)]);
+}
+
+#[test]
+fn esc_and_the_right_button_put_the_eyedropper_away() {
+    for esc in [true, false] {
+        let mut o = palette_at(1.0);
+        let before = o.color;
+        let p = o.palette_parts().unwrap();
+        click(&mut o, mid(p.pick).0, mid(p.pick).1);
+        o.mouse_move(SEL.l + 50, SEL.t + 50);
+        assert!(o.dropper);
+        if esc {
+            assert_eq!(o.key_down(Key::Esc, false, false), Action::None, "Esc closed the capture");
+        } else {
+            o.rbutton_up(SEL.l + 50, SEL.t + 50);
+            assert!(o.menu.is_none(), "the right button opened the menu");
+        }
+        assert!(!o.dropper && o.color == before && o.recent.is_empty() && o.tool == Tool::Arrow);
+        // (Esc once more closes as always)
+        assert_eq!(o.key_down(Key::Esc, false, false), Action::Close);
+    }
+}
+
+#[test]
+fn recent_colours_are_kept_once_each_the_newest_first_and_saved() {
+    let mut o = palette_at(1.0);
+    for c in [0x123456, 0x234567, 0x123456, colors::PALETTE[4], 0x345678] {
+        o.remember_color(c);
+    }
+    assert_eq!(o.recent, vec![0x345678, 0x123456, 0x234567], "twice the same, or one of the palette's own");
+    for c in 0..7 {
+        o.remember_color(0x500000 + c);
+    }
+    assert_eq!(o.recent.len(), 6);
+    assert_eq!(o.recent[0], 0x500006);
+    assert_eq!(config::get().recent_colors, o.recent, "not saved");
+    // the next capture has them, and shows them as dots that pick
+    let mut o = palette_at(1.0);
+    assert_eq!(o.recent[0], 0x500006);
+    let p = o.palette_parts().unwrap();
+    assert_eq!((p.dots.len(), p.empty.len()), (18, 0));
+    let (c, r) = p.dots[12 + 3];
+    assert_eq!(c, 0x500003);
+    click(&mut o, mid(r).0, mid(r).1);
+    assert_eq!(o.color, 0x500003);
+    // (used again, it comes first and is still there once)
+    assert_eq!(o.recent, vec![0x500003, 0x500006, 0x500005, 0x500004, 0x500002, 0x500001]);
+}
+
+#[test]
+fn the_ring_of_hues_follows_a_drag_and_a_tone_of_it_is_picked() {
+    for scale in [1.0, 2.0] {
+        let mut o = palette_at(scale);
+        let p = o.palette_parts().unwrap();
+        click(&mut o, mid(p.custom).0, mid(p.custom).1);
+        let p = o.palette_parts().unwrap();
+        let wh = p.wheel.clone().expect("Custom did not open the ring of hues");
+        assert!(o.palette && p.dots.is_empty());
+        assert!(inside(p.rect, SCREEN) && inside(wh.sat, p.rect) && wh.tones.iter().all(|t| inside(t.1, p.rect)));
+        // the ring is hit between its radii and nowhere else; the tones lie inside its disc
+        let on = |deg: f32, rad: f32| {
+            let a = (deg - 90.0).to_radians();
+            ((wh.cx as f32 + a.cos() * rad).floor() as i32, (wh.cy as f32 + a.sin() * rad).floor() as i32)
+        };
+        let rm = (wh.r0 + wh.r1) / 2.0;
+        for deg in (0..360).step_by(15) {
+            let (x, y) = on(deg as f32, rm);
+            assert_eq!(p.hit(x, y), Some(PalHit::Hue));
+            assert_ne!(p.hit(on(deg as f32, wh.r1 + 2.0).0, on(deg as f32, wh.r1 + 2.0).1), Some(PalHit::Hue));
+            assert_ne!(p.hit(on(deg as f32, wh.r0 - 2.0).0, on(deg as f32, wh.r0 - 2.0).1), Some(PalHit::Hue));
+        }
+        assert!(wh.tones.iter().all(|(_, r)| [(r.l, r.t), (r.r, r.t), (r.l, r.b), (r.r, r.b)].iter().all(|(x, y)| ((*x - wh.cx) as f32).hypot((*y - wh.cy) as f32) < wh.disc)));
+        // the ring as drawn has the hue the mouse would get there (away from the handle)
+        o.pal_hue = 0.0;
+        o.mouse_move(p.rect.l + 2, p.rect.t + 2);
+        let f = frame(&o);
+        for deg in (45..330).step_by(15) {
+            let (x, y) = on(deg as f32, rm);
+            let (h, s, _) = to_hsl(pixel(&f, x, y));
+            assert!(s > 0.7 && (h - deg as f32).abs() < 4.0, "at {deg} degrees the ring shows hue {h}");
+        }
+        // pressed on the ring, the hue is the one there; dragged, it follows, also off the panel
+        let (x, y) = on(120.0, rm);
+        o.mouse_move(x, y);
+        o.lbutton_down(x, y);
+        assert!((o.pal_hue - 120.0).abs() < 2.0, "{}", o.pal_hue);
+        let far = on(240.0, wh.r1 * 4.0);
+        o.mouse_move(far.0, far.1);
+        assert!((o.pal_hue - 240.0).abs() < 1.0, "{}", o.pal_hue);
+        assert!(o.cursor() == Cursor::Hand);
+        assert_eq!(o.lbutton_up(far.0, far.1), Action::None);
+        assert!(o.palette && o.sel == Some(SEL) && o.marks.is_empty(), "the drag on the ring did something else too");
+        // the saturation: its left end is grey
+        let (x0, x1) = wh.sat_x;
+        let ym = (wh.sat.t + wh.sat.b) / 2;
+        drag(&mut o, (x1 as i32, ym), (x0 as i32 - 30, ym));
+        assert_eq!(o.pal_sat, 0.0);
+        assert!(o.palette_parts().unwrap().wheel.unwrap().tones.iter().all(|(c, _)| to_hsl(*c).1 < 0.01));
+        click(&mut o, ((x0 + x1) / 2.0) as i32, ym);
+        assert!((o.pal_sat - 0.5).abs() < 0.02, "{}", o.pal_sat);
+        // five tones of that hue, lighter to darker; a click on one picks it
+        let tones = o.palette_parts().unwrap().wheel.unwrap().tones;
+        assert_eq!(tones.len(), 5);
+        assert!(tones.windows(2).all(|w| to_hsl(w[0].0).2 > to_hsl(w[1].0).2));
+        assert!(tones.iter().all(|(c, _)| (to_hsl(*c).0 - o.pal_hue).abs() < 3.0));
+        let (c, r) = tones[1];
+        assert_eq!(c, hsl(o.pal_hue, o.pal_sat, colors::TONES[1]));
+        click(&mut o, mid(r).0, mid(r).1);
+        assert_eq!(o.color, c);
+        assert_eq!(o.recent.first(), Some(&c), "the custom colour is not under Recent");
+        assert!(!o.palette && o.tool == Tool::Arrow);
+        // opened again it starts with the dots, and Custom starts at the colour in use
+        press(&mut o, Btn::Palette);
+        let p = o.palette_parts().unwrap();
+        assert!(p.wheel.is_none() && p.dots.len() == 13);
+        click(&mut o, mid(p.custom).0, mid(p.custom).1);
+        assert!((o.pal_hue - to_hsl(c).0).abs() < 1.0 && (o.pal_sat - to_hsl(c).1).abs() < 0.02);
+        // (and Custom once more goes back to the dots)
+        let p = o.palette_parts().unwrap();
+        click(&mut o, mid(p.custom).0, mid(p.custom).1);
+        assert!(o.palette && o.palette_parts().unwrap().wheel.is_none());
+    }
+}
+
+#[test]
+fn the_arrows_go_through_the_palette_enter_picks_and_esc_closes() {
+    let mut o = palette_at(1.0);
+    let sel = o.sel;
+    // the first arrow starts at the colour in use (red, the fourth); then they go dot by dot
+    assert_eq!(o.key_down(Key::Right, false, false), Action::None);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(3)));
+    o.key_down(Key::Right, false, false);
+    o.key_down(Key::Down, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(10)));
+    o.key_down(Key::Up, false, false);
+    o.key_down(Key::Up, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(4)), "up from the top row stays there");
+    for _ in 0..9 {
+        o.key_down(Key::Right, false, false);
+    }
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(5)), "right from the last of a row stays there");
+    assert_eq!(o.sel, sel, "the arrows moved the selection behind the palette");
+    // what the keys reached is lit as what the mouse points at
+    let p = o.palette_parts().unwrap();
+    let lit = frame(&o);
+    let (r, _) = p.tile(PalHit::Dot(5), 1.0).unwrap();
+    o.pal_focus = None;
+    o.refresh();
+    assert_ne!(pixel(&lit, r.l + 3, r.t + 3), pixel(&frame(&o), r.l + 3, r.t + 3), "no tile under the dot the keys reached");
+    o.pal_focus = Some(PalHit::Dot(5));
+    // Enter picks it
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::None);
+    assert_eq!(o.color, colors::PALETTE[5]);
+    assert!(!o.palette);
+    // with nothing reached, Enter is the capture's own; Esc closes the palette, not the capture
+    press(&mut o, Btn::Palette);
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert!(!o.palette && o.sel == sel);
+    press(&mut o, Btn::Palette);
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::Copy);
+    // down past the dots: the recent row when it has any, then the pills
+    let mut o = palette_at(1.0);
+    o.recent = vec![0x7a5cff];
+    o.key_down(Key::Down, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(3)));
+    o.key_down(Key::Down, false, false);
+    o.key_down(Key::Down, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(12)), "the one recent colour");
+    o.key_down(Key::Down, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Pick));
+    o.key_down(Key::Right, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Custom));
+    // Enter on Custom opens the ring; up from the pills: the saturation, the tones, the ring
+    o.key_down(Key::Enter, false, false);
+    assert!(o.palette && o.pal_custom && o.pal_focus == Some(PalHit::Custom));
+    o.key_down(Key::Up, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Sat));
+    (o.pal_hue, o.pal_sat) = (100.0, 0.5);
+    o.key_down(Key::Left, false, false);
+    assert!((o.pal_sat - 0.4).abs() < 0.001);
+    o.key_down(Key::Up, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Tone(2)));
+    o.key_down(Key::Right, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Tone(3)));
+    o.key_down(Key::Up, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Hue));
+    o.key_down(Key::Right, false, false);
+    o.key_down(Key::Right, false, true);
+    assert!((o.pal_hue - 107.0).abs() < 0.001, "six degrees a step, one with Shift: {}", o.pal_hue);
+    // Enter on a tone picks it
+    o.key_down(Key::Down, false, false);
+    o.key_down(Key::Left, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Tone(1)));
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::None);
+    assert_eq!(o.color, hsl(107.0, 0.4, colors::TONES[1]));
+    assert_eq!(o.recent[0], o.color);
+    assert!(!o.palette);
+    // Enter on "Pick from screen" puts the eyedropper out
+    press(&mut o, Btn::Palette);
+    o.pal_focus = Some(PalHit::Pick);
+    o.key_down(Key::Enter, false, false);
+    assert!(o.dropper && !o.palette);
+}
+
+#[test]
+fn the_round_menu_has_the_same_palette_and_a_colour_from_it_starts_the_tool() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        for scale in [1.0, 2.0] {
+            let mut o = overlay_at(scale);
+            o.ring_kind = Some(kind);
+            select(&mut o, SEL);
+            o.tool = Tool::Pen;
+            o.selftest_palette();
+            let p = o.palette_parts().expect("the palette beside the ring");
+            assert!(inside(p.rect, SCREEN) && p.dots.len() >= 12 && inside(p.pick, p.rect) && inside(p.custom, p.rect));
+            // the keys are the palette's while it is open, not the ring's
+            o.key_down(Key::Right, false, false);
+            assert_eq!(o.pal_focus, Some(PalHit::Dot(3)));
+            // the ring of hues opens in it, and a drag on it that leaves the panel is still its own
+            click(&mut o, mid(p.custom).0, mid(p.custom).1);
+            let p = o.palette_parts().unwrap();
+            let wh = p.wheel.clone().expect("the ring of hues");
+            assert!(inside(p.rect, SCREEN) && o.ring_live());
+            let top = (wh.cx, wh.cy - ((wh.r0 + wh.r1) / 2.0) as i32);
+            o.mouse_move(top.0, top.1);
+            o.lbutton_down(top.0, top.1);
+            let ring_middle = o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+            o.mouse_move(ring_middle.0, ring_middle.1);
+            o.lbutton_up(ring_middle.0, ring_middle.1);
+            assert!(o.palette && o.pal_custom && o.ring_live(), "the drag on the ring of hues went to the round menu");
+            // a tone picks: the colour is set and kept, the tool is in use, the menu goes
+            let (c, r) = o.palette_parts().unwrap().wheel.unwrap().tones[3];
+            click(&mut o, mid(r).0, mid(r).1);
+            assert_eq!((o.color, o.recent.first().copied()), (c, Some(c)));
+            assert!(!o.palette && !o.ring_live() && o.tool == Tool::Pen);
+            // Pick from screen: the menu steps away, the click takes the captured pixel
+            o.selftest_palette();
+            let p = o.palette_parts().unwrap();
+            click(&mut o, mid(p.pick).0, mid(p.pick).1);
+            assert!(o.dropper && !o.palette && !o.ring_live());
+            click(&mut o, SEL.l + 40, SEL.t + 60);
+            assert_eq!(o.color, screen_pixel(SEL.l + 40, SEL.t + 60));
+            assert!(o.tool == Tool::Pen && o.marks.is_empty() && !o.ring_live());
+        }
+    }
+}
+
+#[test]
+fn the_palette_fades_away_when_it_closes_and_only_with_frames() {
+    let mut o = palette_at(1.0);
+    let open = o.palette_parts().unwrap().rect;
+    o.key_down(Key::Esc, false, false);
+    assert!(!o.animating() || o.bar_dwell.is_some(), "without frames nothing is left to move");
+    assert_eq!(frame(&o), {
+        let mut again = ov();
+        press(&mut again, Btn::Tool(Tool::Arrow));
+        again.mouse_move(o.mouse.0, o.mouse.1);
+        frame(&again)
+    });
+    // with frames: it is still drawn, fading, for a moment, and that part is painted again
+    let mut o = palette_at(1.0);
+    o.animate = true;
+    o.refresh();
+    o.key_down(Key::Esc, false, false);
+    assert!(o.animating());
+    let e = o.extent().unwrap();
+    assert!(inside(open, e), "the fading panel is not painted again");
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    o.tick();
+    let gone = frame(&o);
+    o.animate = false;
+    assert_eq!(gone, frame(&o), "the panel did not go");
+}
+
+#[test]
+fn the_eyedropper_pointer_has_its_point_inside_its_picture() {
+    for scale in [1.0, 1.5, 2.0] {
+        let (pix, hx, hy) = colors::dropper_pixmap(scale).expect("the pointer");
+        assert!(pix.width() == pix.height() && hx < pix.width() && hy < pix.height());
+        // (the point is at the lower left, where the dropper's tube ends)
+        assert!(hx < pix.width() / 2 && hy > pix.height() / 2);
+        let near = |x: u32, y: u32| pix.pixel(x, y).map(|p| p.alpha() > 0).unwrap_or(false);
+        assert!((0..3).any(|d| near(hx + d, hy - d)), "nothing is drawn at the hot spot");
+    }
 }
 
 #[test]

@@ -1575,17 +1575,13 @@ impl Overlay {
         self.ring_dwell();
     }
 
-    /// The palette, opened from "More colours" on the ring of options: outside the ring, in the
-    /// direction of that dot, kept on the screen.
-    pub fn ring_palette_layout(&self) -> Option<(R, Vec<(u32, R)>)> {
+    /// Where the palette (`w` by `h`) goes, opened from "More colours" on the ring of options:
+    /// outside the ring, in the direction of that dot, kept on the screen.
+    pub(super) fn ring_palette_at(&self, w: i32, h: i32) -> Option<(i32, i32, bool)> {
         let r = self.ring.as_ref()?;
         let o = r.opts.as_ref()?;
         let (_, a0, a1) = *o.segs.iter().find(|(b, _, _)| *b == Btn::Palette)?;
         let (_, c1) = r.opt_radii();
-        let (cell, pad) = (self.px(24.0), self.px(8.0));
-        let colors = palette_colors();
-        let rows = (colors.len() as i32 + PALETTE_COLS - 1) / PALETTE_COLS;
-        let (w, h) = (PALETTE_COLS * cell + 2 * pad, rows * cell + 2 * pad);
         let a = ((a0 + a1) / 2.0).to_radians();
         let dist = c1 * self.scale + self.px(14.0) as f32 + (w.max(h) as f32) / 2.0;
         let (mx, my) = (r.cx as f32 + a.cos() * dist, r.cy as f32 + a.sin() * dist);
@@ -1593,15 +1589,7 @@ impl Overlay {
         let e = self.px(8.0);
         let x = (mx.round() as i32 - w / 2).min(m.r - w - e).max(m.l + e);
         let y = (my.round() as i32 - h / 2).min(m.b - h - e).max(m.t + e);
-        let swatches = colors
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let (sx, sy) = (x + pad + (i as i32 % PALETTE_COLS) * cell, y + pad + (i as i32 / PALETTE_COLS) * cell);
-                (c, R { l: sx, t: sy, r: sx + cell, b: sy + cell })
-            })
-            .collect();
-        Some((R { l: x, t: y, r: x + w, b: y + h }, swatches))
+        Some((x, y, false))
     }
 
     /// What the ring covers, for repainting.
@@ -2065,9 +2053,18 @@ impl Overlay {
                         }
                     }
                     Btn::Palette => {
-                        draw_color_wheel(pm, x, y, 7.6 * sc * s * if lit { 1.2 } else { 1.0 });
+                        // (its palette is open: the blue tile of what is in use)
+                        if self.palette && !lit {
+                            if let Some(path) = tile_path(cx, cy, (c0 + 3.0) * sc, (c1 - 3.0) * sc, *a0, *a1, 3.0 * sc, 8.0 * sc) {
+                                let (hl, edge, kk) = lit_colors(false);
+                                fill(pm, &path, hl, (64.0 * kk) as u8);
+                                stroke(pm, &path, edge, 90, 1.0);
+                            }
+                        }
+                        // (a dot of every hue, the size of the colour dots beside it)
+                        draw_spectrum_dot(pm, x, y, 6.5 * sc * s * if lit { 1.25 } else { 1.0 });
                         if !COLORS.contains(&self.color) {
-                            stroke_circle(pm, x, y, 10.4 * sc, 1.5 * sc, self.color, 255);
+                            stroke_circle(pm, x, y, 9.6 * sc, 1.5 * sc, ink(), 255);
                         }
                     }
                     Btn::Slider => {

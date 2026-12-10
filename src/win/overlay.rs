@@ -2,6 +2,7 @@
 //! shared overlay draws (ui/overlay.rs) and passes it the mouse and the keyboard.
 
 use crate::capture::{self, Shot};
+use crate::ui::overlay::colors::dropper_pixmap;
 use crate::ui::overlay::{cross_pixmap, Action, Carried, Cursor, Key, Overlay, R, COLORS};
 use crate::draw::*;
 use crate::{config, output, wide};
@@ -58,6 +59,7 @@ impl Host {
 
 thread_local! {
     static CROSS: Cell<(f32, HCURSOR)> = const { Cell::new((0.0, null_mut())) };
+    static DROPPER: Cell<(f32, HCURSOR)> = const { Cell::new((0.0, null_mut())) };
 }
 
 /// The selection cursor: a white cross with a dark outline, clear on any background.
@@ -67,6 +69,25 @@ pub(super) fn cross_cursor(scale: f32) -> HCURSOR {
         return cur;
     }
     let Some(pix) = cross_pixmap(scale) else { return null_mut() };
+    let cur = pixmap_cursor(&pix, pix.width() / 2, pix.height() / 2);
+    CROSS.with(|c| c.set((scale, cur)));
+    cur
+}
+
+/// The eyedropper of "Pick from screen" (Windows has no such pointer of its own).
+fn dropper_cursor(scale: f32) -> HCURSOR {
+    let (s0, cur) = DROPPER.with(|c| c.get());
+    if !cur.is_null() && (s0 - scale).abs() < 0.001 {
+        return cur;
+    }
+    let Some((pix, hx, hy)) = dropper_pixmap(scale) else { return null_mut() };
+    let cur = pixmap_cursor(&pix, hx, hy);
+    DROPPER.with(|c| c.set((scale, cur)));
+    cur
+}
+
+/// A cursor from a square picture, with its hot spot.
+fn pixmap_cursor(pix: &tiny_skia::Pixmap, hx: u32, hy: u32) -> HCURSOR {
     let n = pix.width() as i32;
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
@@ -84,11 +105,10 @@ pub(super) fn cross_cursor(scale: f32) -> HCURSOR {
         }
         std::ptr::copy_nonoverlapping(pix.data().as_ptr(), bits as *mut u8, (n * n * 4) as usize);
         let mask = CreateBitmap(n, n, 1, 1, std::ptr::null());
-        let ii = ICONINFO { fIcon: 0, xHotspot: (n / 2) as u32, yHotspot: (n / 2) as u32, hbmMask: mask, hbmColor: color };
+        let ii = ICONINFO { fIcon: 0, xHotspot: hx, yHotspot: hy, hbmMask: mask, hbmColor: color };
         let cur = CreateIconIndirect(&ii);
         DeleteObject(color);
         DeleteObject(mask);
-        CROSS.with(|c| c.set((scale, cur)));
         cur
     }
 }
@@ -154,6 +174,47 @@ pub fn selftest(path: &str) {
                         ov.lbutton_up(n(1) as i32, n(2) as i32);
                     }
                     Some("rclick") => ov.rbutton_up(n(1) as i32, n(2) as i32),
+                    // (`palette`: "More colours" open, on the round menu beside a tool's options;
+                    // `custom hue saturation`: with its ring of hues; `recent rrggbb ...`: the
+                    // colours under "Recent"; `colour rrggbb`: the colour in use; `swatch k` and
+                    // `part pick|custom|hue|sat|tone k`: the mouse on that part of the palette;
+                    // `dropper x y`: the eyedropper out, at that point)
+                    Some("palette") | Some("custom") => {
+                        ov.selftest_palette();
+                        if w[0] == "custom" {
+                            ov.palette_custom(true);
+                            if w.len() > 1 {
+                                (ov.pal_hue, ov.pal_sat) = (n(1), if w.len() > 2 { n(2) } else { 0.9 });
+                            }
+                            ov.selftest_palette();
+                        }
+                    }
+                    Some("recent") => ov.recent = w[1..].iter().filter_map(|v| u32::from_str_radix(v, 16).ok()).collect(),
+                    Some("colour") => ov.color = w.get(1).and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(ov.color),
+                    Some("swatch") | Some("part") => {
+                        if let Some(p) = ov.palette_parts() {
+                            let r = match (w[0], w.get(1).copied()) {
+                                ("swatch", _) => p.dots.get(n(1) as usize).map(|d| d.1),
+                                (_, Some("pick")) => Some(p.pick),
+                                (_, Some("custom")) => Some(p.custom),
+                                (_, Some("sat")) => p.wheel.as_ref().map(|wh| wh.sat),
+                                (_, Some("tone")) => p.wheel.as_ref().and_then(|wh| wh.tones.get(n(2) as usize).map(|t| t.1)),
+                                (_, Some("hue")) => p.wheel.as_ref().map(|wh| {
+                                    let (x, y) = (wh.cx, wh.cy - ((wh.r0 + wh.r1) / 2.0) as i32);
+                                    R { l: x, t: y, r: x + 1, b: y + 1 }
+                                }),
+                                _ => None,
+                            };
+                            if let Some(r) = r {
+                                ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                            }
+                        }
+                    }
+                    Some("dropper") => {
+                        ov.palette = false;
+                        ov.dropper = true;
+                        ov.mouse_move(n(1) as i32, n(2) as i32);
+                    }
                     // (`carry x1 y1 x2 y2`: a press made at one point before the overlay was
                     // there, the mouse now at the other and the button still held)
                     Some("carry") => {
@@ -239,7 +300,7 @@ pub fn selftest(path: &str) {
             }
             let s = ov.sel?;
             // (the mouse where the spec left it, if it moved it)
-            if !spec.split(';').any(|p| matches!(p.split_whitespace().next(), Some("move" | "click" | "rclick"))) {
+            if !spec.split(';').any(|p| matches!(p.split_whitespace().next(), Some("move" | "click" | "rclick" | "swatch" | "part" | "dropper"))) {
                 ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
             }
             // (the toolbar's row and the tile of the tool in use, as they are once open)
@@ -886,7 +947,8 @@ fn cursor_id(c: Cursor) -> *const u16 {
     match c {
         Cursor::Arrow => IDC_ARROW,
         Cursor::Hand => IDC_HAND,
-        Cursor::Cross => IDC_CROSS,
+        // (the eyedropper is made here, `dropper_cursor`; the cross stands in if it cannot be)
+        Cursor::Cross | Cursor::Dropper => IDC_CROSS,
         Cursor::Move => IDC_SIZEALL,
         Cursor::IBeam => IDC_IBEAM,
         Cursor::SizeWE => IDC_SIZEWE,
@@ -922,8 +984,15 @@ impl Host {
                     (Some(0), Action::None)
                 }
                 WM_SETCURSOR => {
-                    let id = cursor_id(self.ov.cursor());
-                    let mut cur = if id == IDC_CROSS { cross_cursor(self.ov.scale) } else { null_mut() };
+                    let c = self.ov.cursor();
+                    let id = cursor_id(c);
+                    let mut cur = if c == Cursor::Dropper {
+                        dropper_cursor(self.ov.scale)
+                    } else if id == IDC_CROSS {
+                        cross_cursor(self.ov.scale)
+                    } else {
+                        null_mut()
+                    };
                     if cur.is_null() {
                         cur = LoadCursorW(null_mut(), id);
                     }

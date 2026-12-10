@@ -128,6 +128,9 @@ pub struct Config {
     /// "Skyshot" (capture an area) in the right-click menu of the desktop and of folders (Windows;
     /// not the Store copy). The name is from when only the desktop had it.
     pub desktop_menu: bool,
+    /// The custom colours used lately (picked from the screen or made on the hue ring), the
+    /// newest first, each once: the palette's "Recent" row.
+    pub recent_colors: Vec<u32>,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -300,6 +303,7 @@ impl Default for Config {
             menu_ranked: Vec::new(),
             menu_ranked_day: 0,
             desktop_menu: false,
+            recent_colors: Vec::new(),
         }
     }
 }
@@ -421,6 +425,17 @@ fn read(text: &str) -> Config {
     c
 }
 
+/// How many custom colours the palette remembers.
+pub const RECENT_COLORS: usize = 6;
+
+/// `c` was used: it comes first in `list`, once, and the oldest beyond `RECENT_COLORS` go.
+pub fn recent_color(list: &mut Vec<u32>, c: u32) {
+    let c = c & 0xffffff;
+    list.retain(|x| *x & 0xffffff != c);
+    list.insert(0, c);
+    list.truncate(RECENT_COLORS);
+}
+
 pub fn get() -> Config {
     CFG.with(|c| c.borrow().clone())
 }
@@ -514,6 +529,25 @@ mod tests {
         assert_eq!(c.vars, [0; 7]);
         assert_eq!(c.bar_side, 0);
         assert!(serde_json::to_string(&c).unwrap().contains("\"vars\""));
+    }
+
+    #[test]
+    fn a_recent_colour_comes_first_once_and_the_seventh_goes() {
+        let mut v = Vec::new();
+        for c in [0x111111, 0x222222, 0x333333, 0x222222] {
+            recent_color(&mut v, c);
+        }
+        assert_eq!(v, [0x222222, 0x333333, 0x111111], "used again, a colour moves to the front and is not there twice");
+        for c in 1..=7u32 {
+            recent_color(&mut v, 0xab0000 + c);
+        }
+        assert_eq!(v.len(), RECENT_COLORS);
+        assert_eq!(v[0], 0xab0007);
+        assert!(!v.contains(&0xab0001), "the oldest was not let go");
+        // (old settings have no such list, and the list is written)
+        let c: Config = serde_json::from_str("{\"toasts\":false}").expect("old settings");
+        assert!(c.recent_colors.is_empty());
+        assert!(serde_json::to_string(&Config::default()).unwrap().contains("\"recent_colors\""));
     }
 
     #[test]

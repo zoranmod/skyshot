@@ -748,8 +748,19 @@ fn a_filled_box_fills_exactly_its_pixels() {
 }
 
 #[test]
-fn the_colour_wheel_and_the_spinner_draw() {
-    assert!(!changed(&canvas(), &after(|pm| draw_color_wheel(pm, 200.0, 150.0, 8.0))).is_empty());
+fn the_spectrum_dot_and_the_spinner_draw() {
+    // The dot keeps to its circle, and has red at the top and the hues clockwise from it.
+    let px = changed(&canvas(), &after(|pm| draw_spectrum_dot(pm, 200.0, 150.0, 8.0)));
+    assert!(!px.is_empty());
+    assert!(px.iter().all(|(x, y)| ((*x as f32 + 0.5 - 200.0).powi(2) + (*y as f32 + 0.5 - 150.0).powi(2)).sqrt() < 9.6), "the dot spills over its rim");
+    assert!(hue_at(0.0, -1.0) < 1.0 && (hue_at(1.0, 0.0) - 90.0).abs() < 0.01 && (hue_at(-1.0, 0.0) - 270.0).abs() < 0.01);
+    // A colour taken apart and put together is itself.
+    for c in [0xff3b30u32, 0x34c759, 0x0a84ff, 0x8e8e93, 0x111111, 0xffffff, 0xa2845e] {
+        let (h, s, l) = to_hsl(c);
+        let back = hsl(h, s, l);
+        let far = (0..3).map(|i| ((c >> (8 * i)) & 0xff).abs_diff((back >> (8 * i)) & 0xff)).max().unwrap();
+        assert!(far <= 1, "{c:06x} came back as {back:06x}");
+    }
     assert!(!changed(&canvas(), &after(|pm| draw_spinner(pm, 200.0, 150.0, 6.0, 1.0, 2.0, 0xffffff))).is_empty());
 }
 
