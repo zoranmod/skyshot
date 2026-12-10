@@ -313,7 +313,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         continue;
                     }
                     if v.hover == Some(Item::Name(n)) {
-                        fill_rrect(&mut pm, u(P + 4.0), u(y + 3.0), (W - 2.0 * P - 8.0) * s, (ROW_H - 6.0) * s, 7.0 * s, layer(), la(14));
+                        hover_tile(&mut pm, u(P + 4.0), u(y + 3.0), (W - 2.0 * P - 8.0) * s, (ROW_H - 6.0) * s, 7.0 * s, 1.0, false, false, s);
                         draw_icon(&mut pm, Icon::Pen, u(P + 44.0 + tw(name, Font::Body) + 14.0), u(y + ROW_H / 2.0), 13.0 * s, muted());
                     }
                     labels.push((name.clone(), P + 44.0, y + (ROW_H - th(Font::Body)) / 2.0, Font::Body, soft()));
@@ -345,7 +345,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let y = SWITCH_Y + k as f32 * SWITCH_H;
                     line(&mut pm, y);
                     if v.hover == Some(item) {
-                        fill_rrect(&mut pm, u(P + 4.0), u(y + 4.0), (W - 2.0 * P - 8.0) * s, (SWITCH_H - 8.0) * s, 7.0 * s, layer(), la(14));
+                        hover_tile(&mut pm, u(P + 4.0), u(y + 4.0), (W - 2.0 * P - 8.0) * s, (SWITCH_H - 8.0) * s, 7.0 * s, 1.0, false, false, s);
                     }
                     labels.push((title.into(), P + 12.0, y + 5.0, Font::Body, soft()));
                     labels.push((sub, P + 12.0, y + 24.0, Font::Small, sub_rgb));

@@ -179,6 +179,27 @@ pub fn stroke_rrect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, 
     }
 }
 
+/// The glowing tile under what the pointer is on, the same everywhere in Skyshot (the capture's
+/// toolbar and round menu, the panel, Settings, the history, Devices, the welcome): the accent
+/// colour (red for what ends or records) with a soft glow round it. `on` is how much it shows
+/// (0 to 1); `strong` for a single button, softer for a whole row; `sc` the scaling.
+pub fn hover_tile(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, on: f32, danger: bool, strong: bool, sc: f32) {
+    if on <= 0.01 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let (hl, edge) = if danger { (RED, 0xff8a80) } else { (ACCENT, 0x97c0ff) };
+    let glow: &[(f32, f32)] = if strong { &[(10.0, 6.0), (6.0, 11.0), (3.0, 20.0)] } else { &[(7.0, 5.0), (3.5, 10.0)] };
+    if let Some(path) = rrect(x, y, w, h, r) {
+        for (wd, a) in glow {
+            pm.stroke_path(&path, &paint(hl, (a * on) as u8), &Stroke { width: wd * sc, ..Default::default() }, Transform::identity(), None);
+        }
+    }
+    // (a light theme needs less of the colour for the same weight)
+    let fill = if strong { 110.0 } else { 52.0 } * if theme() == 1 { 0.7 } else { 1.0 };
+    fill_rrect(pm, x, y, w, h, r, hl, (fill * on) as u8);
+    stroke_rrect(pm, x, y, w, h, r, 1.0, if theme() == 1 { hl } else { edge }, ((if strong { 150.0 } else { 110.0 }) * on) as u8);
+}
+
 pub fn fill_rect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, rgb: u32, a: u8) {
     if let Some(r) = Rect::from_xywh(x, y, w, h) {
         let mut p = paint(rgb, a);

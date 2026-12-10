@@ -459,7 +459,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
             _ => (row.map(|r| (r[1], r[3], 1.0)), None),
         });
         if let Some((y, h, on)) = lit.filter(|l| l.2 > 0.01) {
-            fill_rrect(&mut pm, u(P + 2.0), u(y + 2.0), (W - 2.0 * P - 4.0) * s, (h - 4.0) * s, 8.0 * s, layer(), (la(20) as f32 * on) as u8);
+            hover_tile(&mut pm, u(P + 2.0), u(y + 2.0), (W - 2.0 * P - 4.0) * s, (h - 4.0) * s, 8.0 * s, on, false, false, s);
         }
 
         for (item, r) in &items {

@@ -286,7 +286,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 16.0 * s, s, 132);
 
         if v.hover == Some(Item::Close) {
-            fill_rrect(&mut pm, u(W - 16.0 - 28.0), u(12.0), 28.0 * s, 28.0 * s, 7.0 * s, layer(), (la(24) as f32 * v.hover_a) as u8);
+            hover_tile(&mut pm, u(W - 16.0 - 28.0), u(12.0), 28.0 * s, 28.0 * s, 7.0 * s, v.hover_a, true, true, s);
         }
         draw_icon(&mut pm, Icon::Close, u(W - 16.0 - 14.0), u(26.0), 14.0 * s, muted());
 
@@ -308,10 +308,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             fill_circle(pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, 0xffffff, (255.0 * k) as u8);
         };
         let button = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, hot: f32| {
-            fill_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18) + ((la(36) - la(18)) as f32 * hot) as u8);
+            fill_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
+            hover_tile(pm, u(x), u(y), w * s, h * s, 7.0 * s, hot, false, true, s);
             stroke_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(22));
         };
         let accent = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, hot: f32| {
+            hover_tile(pm, u(x), u(y), w * s, h * s, 8.0 * s, hot, false, true, s);
             fill_rrect(pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT, 255);
             if hot > 0.0 {
                 fill_rrect(pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, (36.0 * hot) as u8);
@@ -365,9 +367,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 card(&mut pm, 92.0, ROW);
                 if let Some([x, y, w, h]) = rect_of(Item::P(PItem::Toggle(5))) {
                     let hot = hot_of(Item::P(PItem::Toggle(5)));
-                    if hot > 0.0 {
-                        fill_rrect(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, layer(), (la(14) as f32 * hot) as u8);
-                    }
+                    hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
                     labels.push((TOGGLES[5].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft(), 255));
                     switch(&mut pm, x, y, w, h, v.knobs[0]);
                 }
@@ -459,9 +459,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let Some([x, y, w, h]) = rect_of(item) else { continue };
                     line(&mut pm, y);
                     let hot = hot_of(item);
-                    if hot > 0.0 {
-                        fill_rrect(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, layer(), (la(14) as f32 * hot) as u8);
-                    }
+                    hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
                     if sub.is_empty() {
                         labels.push((title.into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft(), 255));
                     } else {

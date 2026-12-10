@@ -366,7 +366,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             _ => (target.map(|y| (y, 1.0)), None),
         });
         if let (Some((y, on)), Some((_, [x, _, w, h]))) = (lit.filter(|l| l.1 > 0.01), rows.first()) {
-            fill_rrect(&mut pm, u(*x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, layer(), (la(20) as f32 * on) as u8);
+            hover_tile(&mut pm, u(*x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, on, false, false, s);
         }
         for (item, [x, y, w, h]) in rows.iter().copied() {
             let Item::Row(i) = item else { continue };
@@ -389,7 +389,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             if PINS {
                 let hot = v.hover == Some(Item::RowPin(i));
                 if hot {
-                    fill_rrect(&mut pm, u(x + w - 32.0), u(y + 6.0), 28.0 * s, (h - 12.0) * s, 6.0 * s, layer(), la(30));
+                    hover_tile(&mut pm, u(x + w - 32.0), u(y + 6.0), 28.0 * s, (h - 12.0) * s, 6.0 * s, 1.0, false, true, s);
                 }
                 let rgb = if e.pinned { ACCENT } else if hot { ink() } else if on_row { soft() } else { faint() };
                 draw_icon(&mut pm, Icon::Pin, u(x + w - 18.0), u(y + h / 2.0), 13.0 * s, rgb);

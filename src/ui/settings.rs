@@ -505,7 +505,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             if chosen {
                 fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT, 255);
             } else if v.hover == Some(Item::Tab(i)) {
-                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), (la(22) as f32 * v.hover_a) as u8);
+                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, v.hover_a, false, true, s);
             }
             draw_icon(&mut pm, *icon, u(x + 20.0), u(y + h / 2.0), 17.0 * s, if chosen { 0xffffff } else { muted() });
             labels.push(((*name).into(), x + 40.0, y + (h - th(Font::Body)) / 2.0, Font::Body, if chosen { 0xffffff } else { soft() }));
@@ -514,7 +514,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         // The tab's title and the ×.
         big.push((TABS[v.tab.min(TABS.len() - 1)].0.into(), cx + dx, 20.0, 20.0, ink()));
         if v.hover == Some(Item::Close) {
-            fill_rrect(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, layer(), (la(24) as f32 * v.hover_a) as u8);
+            hover_tile(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, v.hover_a, true, true, s);
         }
         draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), 14.0 * s, muted());
 
@@ -542,8 +542,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             fill_circle(pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, 0xffffff, (255.0 * k) as u8);
         };
         let button = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, hot: f32| {
-            fill_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18) + ((la(36) - la(18)) as f32 * hot) as u8);
+            fill_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
             stroke_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(22));
+            hover_tile(pm, u(x), u(y), w * s, h * s, 7.0 * s, hot, false, true, s);
         };
 
         if v.tab == 0 {
@@ -652,9 +653,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let (x, y, w, h) = (*x + dx, *y, *w, *h);
             let hot = if v.hover == Some(*item) { v.hover_a } else { 0.0 };
             let row_light = |pm: &mut PixmapMut| {
-                if hot > 0.0 {
-                    fill_rrect(pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, layer(), (la(14) as f32 * hot) as u8);
-                }
+                hover_tile(pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
             };
             match item {
                 Item::P(PItem::Toggle(i)) => {
@@ -721,8 +720,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     };
                     if chosen {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
-                    } else if hot > 0.0 {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), (la(26) as f32 * hot) as u8);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
                     }
                     labels.push((name.clone(), x + (w - tw(&name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
                 }
@@ -738,8 +737,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let chosen = theme() as usize == *i;
                     if chosen {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
-                    } else if hot > 0.0 {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), (la(26) as f32 * hot) as u8);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
                     }
                     labels.push((THEMES[*i].into(), x + (w - tw(THEMES[*i], Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
                 }
@@ -795,6 +794,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push((label.into(), tx + if icon.is_some() { 22.0 } else { 0.0 }, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::OpenDevices => {
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, hot, false, true, s);
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, 255);
                     if hot > 0.0 {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, (36.0 * hot) as u8);
