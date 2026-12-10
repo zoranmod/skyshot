@@ -329,10 +329,37 @@ fn load() -> Config {
     if !path().exists() {
         FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    std::fs::read_to_string(path())
-        .ok()
-        .map(|s| read(&s))
-        .unwrap_or_default()
+    match std::fs::read_to_string(path()) {
+        // (a file that is there but is not settings is kept aside, not written over)
+        Ok(s) if serde_json::from_str::<Config>(&s).is_err() && !s.trim().is_empty() => {
+            set_aside(&path());
+            Config::default()
+        }
+        Ok(s) => read(&s),
+        Err(_) => Config::default(),
+    }
+}
+
+/// The settings files that could not be read at this start and were kept aside (their names).
+static SET_ASIDE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A file of Skyshot's own that is there but cannot be read (cut short, edited by hand, half
+/// synced) is kept beside itself as "<name>.bad", an older one replaced, and the user is told
+/// once Skyshot is up (`take_set_aside`). Without this, the next save wrote over it with the
+/// usual values: every shortcut, folder, pinned entry or the computer's place in its group
+/// was gone without a word.
+pub fn set_aside(file: &std::path::Path) {
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
+    let bad = file.with_file_name(format!("{name}.bad"));
+    let _ = std::fs::remove_file(&bad);
+    if std::fs::rename(file, &bad).is_ok() {
+        SET_ASIDE.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+    }
+}
+
+/// The files kept aside since the last call (see `set_aside`), to tell the user about.
+pub fn take_set_aside() -> Vec<String> {
+    std::mem::take(&mut *SET_ASIDE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The settings a file's text holds; text that is not settings gives the usual ones.

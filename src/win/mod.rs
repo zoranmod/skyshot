@@ -904,6 +904,10 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             // (read now: a history that is not kept forgets the earlier run from this moment)
             crate::history::start();
             clip::start(hwnd);
+            // (a settings file that could not be read was kept aside: the user is told)
+            for name in config::take_set_aside() {
+                notify("Settings could not be read", &format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));
+            }
             if crate::sync::view().in_group {
                 crate::sync::start();
             }

@@ -302,9 +302,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 
         // The pills: one that is on has a blue edge and a blue tint.
         // (each pill says how many of its kind the history holds: "Text 22", "Pictures 28")
-        let all = crate::history::entries();
-        let pictures = all.iter().filter(|e| e.is_image()).count();
-        let mut counts = [all.len() - pictures, pictures];
+        let (texts, pictures) = crate::history::counts();
+        let mut counts = [texts, pictures];
         // (a render of made-up entries counts those: `SKYSHOT_HISTORY_COUNTED` in test mode)
         if crate::test_env("SKYSHOT_HISTORY_COUNTED").is_some() {
             let p = v.entries.iter().filter(|e| e.is_image()).count();

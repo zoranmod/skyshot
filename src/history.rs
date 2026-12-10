@@ -158,7 +158,18 @@ fn file() -> std::path::PathBuf {
 
 fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     LIST.get_or_init(|| {
-        let mut l: Vec<Entry> = std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut l: Vec<Entry> = match std::fs::read_to_string(file()) {
+            Ok(s) => match serde_json::from_str(&s) {
+                Ok(l) => l,
+                // (not a list: kept aside, not written over with an empty one)
+                Err(_) if !s.trim().is_empty() => {
+                    crate::config::set_aside(&file());
+                    Vec::new()
+                }
+                Err(_) => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
         // (the file may have been restored or edited: a picture's name has to be one of this
         // folder's own, never a path to somewhere else; and no more entries than are kept)
         l.retain(|e| e.image.is_empty() || own_name(&e.image));
@@ -707,6 +718,14 @@ pub fn add(text: &str, from: Option<&str>) {
     order(&mut l);
     commit(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How many entries hold text and how many a picture, counted where they are (nothing is
+/// copied: the window's pills ask at every drawing).
+pub fn counts() -> (usize, usize) {
+    let l = list();
+    let pictures = l.iter().filter(|e| e.is_image()).count();
+    (l.len() - pictures, pictures)
 }
 
 /// The entries, newest first.

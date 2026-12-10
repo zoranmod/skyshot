@@ -306,7 +306,18 @@ fn stored_path() -> PathBuf {
 }
 
 fn load_stored() -> Stored {
-    std::fs::read_to_string(stored_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    match std::fs::read_to_string(stored_path()) {
+        Ok(s) => match serde_json::from_str(&s) {
+            Ok(st) => st,
+            // (not readable: kept aside, not replaced by a new identity without a word)
+            Err(_) if !s.trim().is_empty() => {
+                crate::config::set_aside(&stored_path());
+                Stored::default()
+            }
+            Err(_) => Stored::default(),
+        },
+        Err(_) => Stored::default(),
+    }
 }
 
 fn persist(i: &Inner) {
