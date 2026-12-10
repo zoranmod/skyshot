@@ -216,6 +216,33 @@ fn overlay(path: &str, sc: f32) {
                         ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
                     }
                 }
+                // (`bar k`: the mouse on the toolbar's tool button `k`, `bclick k`: clicked)
+                Some("bar") | Some("bclick") => {
+                    let b = ov.layout().and_then(|bar| bar.items.iter().filter(|(b, _)| matches!(b, crate::ui::overlay::Btn::Tool(_))).nth(n(1) as usize).map(|i| i.1));
+                    if let Some(r) = b {
+                        let (bx, by) = ((r.l + r.r) / 2, (r.t + r.b) / 2);
+                        ov.mouse_move(bx, by);
+                        if w[0] == "bclick" {
+                            ov.lbutton_down(bx, by);
+                            let _ = ov.lbutton_up(bx, by);
+                        }
+                    }
+                }
+                // (`rtool k d` / `ract i d`: the ring's tool `k` or command `i` clicked, `d` units
+                // out from its middle; `rhover k d`: only the mouse there)
+                Some("rtool") | Some("ract") | Some("rhover") => {
+                    let at = ov.ring.as_ref().map(|r| {
+                        let ang = if w[0] == "ract" { r.act_angle(n(1) as usize) } else { r.tool_angle(n(1) as usize) }.to_radians();
+                        ((r.cx as f32 + ang.cos() * n(2) * ov.scale).round() as i32, (r.cy as f32 + ang.sin() * n(2) * ov.scale).round() as i32)
+                    });
+                    if let Some((px, py)) = at {
+                        ov.mouse_move(px, py);
+                        if w[0] != "rhover" {
+                            ov.lbutton_down(px, py);
+                            let _ = ov.lbutton_up(px, py);
+                        }
+                    }
+                }
                 Some("palette") => ov.palette = true,
                 Some("swatch") => {
                     if let Some(r) = ov.palette_layout().and_then(|(_, sw)| sw.get(n(1) as usize).map(|i| i.1)) {
@@ -250,7 +277,7 @@ fn overlay(path: &str, sc: f32) {
         }
         if let Some(f) = super::test_env("SKYSHOT_SELFTEST_RING_LOG") {
             let r = ov.ring.as_ref();
-            let _ = std::fs::write(f, format!("ring {} tool {:?} palette {} marks {} extent {:?}\n", r.is_some(), ov.tool, ov.palette, ov.marks.len(), ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
+            let _ = std::fs::write(f, format!("ring {} opts {} tool {:?} peek {:?} palette {} marks {} extent {:?}\n", r.is_some(), r.map(|r| r.opts.is_some()).unwrap_or(false), ov.tool, ov.row_peek, ov.palette, ov.marks.len(), ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
         }
     }
     let mut frame = vec![0u8; (w * h * 4) as usize];
