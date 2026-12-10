@@ -1694,7 +1694,7 @@ fn tests(args: &[String]) {
             later(1.0, || {
                 settings::open(Some(0));
                 log(&format!("settings glide: General {:?}", settings::test_height()));
-                settings::test_click(crate::ui::settings::Item::Tab(4));
+                settings::test_click(crate::ui::settings::Item::Tab(crate::ui::settings::TABS.len() - 1));
                 for (i, t) in [0.03, 0.08, 0.15, 0.3, 0.6].into_iter().enumerate() {
                     later(t, move || log(&format!("settings glide: About after {t} s ({i}) {:?}", settings::test_height())));
                 }

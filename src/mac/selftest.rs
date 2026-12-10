@@ -423,7 +423,7 @@ fn devices(path: &str, s: f32) {
     save(path, ww, wh, base);
 }
 
-/// The Settings window over the made-up desktop (`SKYSHOT_SETTINGS_TAB`: the tab, 0 to 4).
+/// The Settings window over the made-up desktop (`SKYSHOT_SETTINGS_TAB`: the tab, from 0, as `TABS`).
 fn settings(path: &str, s: f32) {
     use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
