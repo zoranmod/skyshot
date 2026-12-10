@@ -129,19 +129,12 @@ pub fn finished(ptr: usize) {
     let written = crate::config::write_safely(&path, &png);
     super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
     if written {
-        // (a page taller than the limit is cut there: say so, or it looks like a fault)
+        // (a page cut at the height limit, or stopped early, says so: else it looks like a
+        // fault. Short, to fit the card's strip; the card's own button copies it again.)
         let part = PART.swap(false, Ordering::SeqCst);
-        let title = if CUT.swap(false, Ordering::SeqCst) {
-            "Saved up to the height limit"
-        } else if STOPPED.swap(false, Ordering::SeqCst) {
-            "Saved up to where you stopped"
-        } else if part {
-            "Saved part of the page"
-        } else if copied {
-            "Page saved and copied"
-        } else {
-            "Page saved (it could not be copied)"
-        };
+        let cut = CUT.swap(false, Ordering::SeqCst);
+        let stopped = STOPPED.swap(false, Ordering::SeqCst);
+        let title = if cut || stopped || part { "Part saved" } else { "Page saved" };
         // (the card in the corner, as after any capture: the page, and what to do with it next)
         super::thumb::show(page, scale, title);
     } else if copied {
