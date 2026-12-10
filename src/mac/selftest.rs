@@ -140,7 +140,12 @@ pub fn run(flag: &str, path: &str) -> bool {
 
 /// The overlay with a selection, marks and the toolbar (as the Windows `--selftest`).
 fn overlay(path: &str, sc: f32) {
-    let (w, h) = ((1400.0 * sc / 2.0) as i32 * 2, (900.0 * sc / 2.0) as i32 * 2);
+    // (`SKYSHOT_SELFTEST_SCREEN="w h"`: a screen of that size in points, 1400 by 900 if not)
+    let (pw, ph) = std::env::var("SKYSHOT_SELFTEST_SCREEN").ok().and_then(|v| {
+        let n: Vec<f32> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        (n.len() == 2).then(|| (n[0], n[1]))
+    }).unwrap_or((1400.0, 900.0));
+    let (w, h) = ((pw * sc / 2.0) as i32 * 2, (ph * sc / 2.0) as i32 * 2);
     let shot = Shot { x: 0, y: 0, w, h, px: desktop(w, h, sc) };
     let screen = R { l: 0, t: 0, r: w, b: h };
     let mut ov = Overlay::new(shot, sc, false, None, Vec::new(), vec![screen], 0xff3b30, 5.0);
@@ -255,6 +260,16 @@ fn overlay(path: &str, sc: f32) {
                 // `recent rrggbb ...`: the colours under "Recent"; `colour rrggbb`: the colour in
                 // use; `part pick|custom|hue|sat|tone k`: the mouse on that part of the palette;
                 // `dropper dx dy`: the eyedropper out, there)
+                // (`more`: the toolbar's "More" list open)
+                Some("more") => {
+                    let b = ov.layout().and_then(|bar| bar.items.iter().find(|(x, _)| *x == crate::ui::overlay::Btn::More).map(|i| i.1));
+                    if let Some(r) = b {
+                        let (bx, by) = ((r.l + r.r) / 2, (r.t + r.b) / 2);
+                        ov.mouse_move(bx, by);
+                        ov.lbutton_down(bx, by);
+                        let _ = ov.lbutton_up(bx, by);
+                    }
+                }
                 Some("palette") | Some("custom") => {
                     ov.selftest_palette();
                     if w[0] == "custom" {
@@ -323,7 +338,7 @@ fn overlay(path: &str, sc: f32) {
         }
         if let Some(f) = super::test_env("SKYSHOT_SELFTEST_RING_LOG") {
             let r = ov.ring.as_ref();
-            let _ = std::fs::write(f, format!("ring {} opts {} tool {:?} peek {:?} palette {} marks {} extent {:?}\n", r.is_some(), r.map(|r| r.opts.is_some()).unwrap_or(false), ov.tool, ov.row_peek, ov.palette, ov.marks.len(), ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
+            let _ = std::fs::write(f, format!("ring {} opts {} tool {:?} peek {:?} more {} palette {} marks {} extent {:?}\n", r.is_some(), r.map(|r| r.opts.is_some()).unwrap_or(false), ov.tool, ov.row_peek, ov.layout().map(|b| b.items.iter().any(|(x, _)| *x == crate::ui::overlay::Btn::More)).unwrap_or(false), ov.palette, ov.marks.len(), ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
         }
     }
     let mut frame = vec![0u8; (w * h * 4) as usize];
