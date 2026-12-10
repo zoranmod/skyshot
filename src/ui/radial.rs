@@ -1619,6 +1619,13 @@ impl Overlay {
                 let lit = r.hover == Some(Slot::Tool(k)) || r.opts.as_ref().map(|o| o.parent == Some(k)).unwrap_or(false);
                 let (x, y) = place(a, icon_r(g.b0, g.b1), l, lit);
                 let s = (0.4 + 0.6 * pop(l)) * if lit { 1.18 } else { 1.0 } * lens(a);
+                // (the tool in use: the blue tile of what is in use, as on the toolbar)
+                if *t == self.tool && !lit && l > 0.5 {
+                    if let Some(path) = tile_path(cx, cy, (g.b0 + 3.0) * sc, (g.b1 - 3.0) * sc, a - g.tstep / 2.0, a + g.tstep / 2.0, 3.0 * sc, 8.0 * sc) {
+                        fill(pm, &path, ACCENT, 64);
+                        stroke(pm, &path, 0x97c0ff, 90, 1.0);
+                    }
+                }
                 let fg = if lit { hot } else if *t == self.tool { tool_ink() } else { ink() };
                 let alpha = (l * 3.2).min(1.0) * quiet(lit);
                 icon_alpha(pm, t.var(self.vars[t.idx()]).0, x, y, 19.0 * sc * s, fg, alpha);
@@ -1642,12 +1649,14 @@ impl Overlay {
                 match b {
                     Btn::Var(v) => {
                         let cur = self.vars[o.tool.idx()] == *v;
+                        // (the variant in use: the blue tile of what is in use, as on the toolbar)
                         if cur && !lit {
                             if let Some(path) = tile_path(cx, cy, (c0 + 3.0) * sc, (c1 - 3.0) * sc, *a0, *a1, 3.0 * sc, 8.0 * sc) {
-                                fill(pm, &path, layer(), la(30));
+                                fill(pm, &path, ACCENT, 64);
+                                stroke(pm, &path, 0x97c0ff, 90, 1.0);
                             }
                         }
-                        icon_alpha(pm, o.tool.var(*v).0, x, y, 18.0 * sc * s * if lit { 1.15 } else { 1.0 }, if lit { hot } else { ink() }, (l * 3.2).min(1.0));
+                        icon_alpha(pm, o.tool.var(*v).0, x, y, 18.0 * sc * s * if lit { 1.15 } else { 1.0 }, if lit { hot } else if cur { tool_ink() } else { ink() }, (l * 3.2).min(1.0));
                     }
                     Btn::Color(i) => {
                         let c = COLORS[*i];

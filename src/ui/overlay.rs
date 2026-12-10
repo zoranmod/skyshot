@@ -3597,7 +3597,9 @@ impl Overlay {
         if !whole {
             // (no highlights on an item that is still arriving)
         } else if chosen {
-            fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, layer(), la(38));
+            // (the variant in use: the same blue tile as the tool in use on the toolbar)
+            fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, ACCENT, 64);
+            stroke_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, 1.0, 0x97c0ff, 90);
         } else if main {
             fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, VIDEO, 60);
             stroke_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, 1.0, VIDEO, 110);
@@ -3606,7 +3608,7 @@ impl Overlay {
             fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, layer(), la(20));
         }
         let hot = pick(0xffffff, 0x0d5be0, 0xffffff);
-        let fg = if lit { hot } else if in_use { tool_ink() } else { ink() };
+        let fg = if lit { hot } else if in_use || chosen { tool_ink() } else { ink() };
         // (20 units: every line of an icon falls on whole pixels at 100 %)
         let isz = 20.0 * sc * g;
         match b {
