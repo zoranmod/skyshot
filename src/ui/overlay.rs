@@ -98,7 +98,7 @@ impl Tool {
     /// The icon and the tooltip of a variant.
     pub fn var(self, v: u8) -> (Icon, &'static str) {
         match (self, v) {
-            (Tool::Arrow, 1) => (Icon::Double, "Double arrow"),
+            (Tool::Arrow, 1) => (Icon::Double, "Two-way"),
             (Tool::Arrow, 2) => (Icon::Line, "Line"),
             (Tool::Arrow, _) | (Tool::None, _) => (Icon::Arrow, "Arrow"),
             (Tool::Shape, 1) => (Icon::Ellipse, "Ellipse"),

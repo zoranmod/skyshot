@@ -689,13 +689,14 @@ impl Ring {
 }
 
 /// The least room the hub has for its words, in units: one ring's, the smaller of the two
-/// (its hub is 42 units, with 6 kept free at each side). The words below are written for it.
+/// (its hub is 42 units, with 4.5 kept free at each side). The words below are written for it,
+/// with the Mac's system font in mind too, which measures a little wider than Windows' at 100 %.
 #[cfg(test)]
-pub const HUB_ROOM: f32 = 72.0;
+pub const HUB_ROOM: f32 = 75.0;
 
 /// The room the hub of a ring has for its words, in units.
 pub fn hub_room(k: Kind) -> f32 {
-    2.0 * geo(k).hub - 12.0
+    2.0 * geo(k).hub - 9.0
 }
 
 /// A short name and a line under it, for the hub. Both are written to fit `HUB_ROOM` whole:
