@@ -3813,3 +3813,17 @@ fn the_toolbar_lights_the_button_under_the_pointer() {
     o.mouse_move(p.0, p.1);
     assert!(o.hov_red);
 }
+
+#[test]
+fn the_row_beside_the_toolbar_lights_the_button_under_the_pointer_too() {
+    let mut o = ov();
+    let p = spot(&o, Btn::Tool(Tool::Shape));
+    click(&mut o, p.0, p.1);
+    let q = spot(&o, Btn::Color(1));
+    o.mouse_move(q.0, q.1);
+    o.mouse_move(q.0 + 1, q.1);
+    assert!(o.row_hov_on.val() > 0.9, "lit");
+    let row = o.row_layout().unwrap();
+    let r = row.items.iter().find(|(b, _)| *b == Btn::Color(1)).unwrap().1;
+    assert_eq!(o.row_hov_at.val(), ((r.l + r.r) / 2) as f32);
+}

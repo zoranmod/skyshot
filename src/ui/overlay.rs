@@ -794,6 +794,12 @@ pub struct Overlay {
     hov_red: bool,
     /// How far the toolbar was moved along itself so that the favourite is under the pointer.
     bar_shift: i32,
+    /// The same glowing tile under the button pointed at in the row beside the toolbar.
+    row_hov_at: Glide,
+    row_hov_on: Glide,
+    /// Since when the palette is open (it fades and grows in), and whether it was at the last look.
+    palette_since: Option<std::time::Instant>,
+    palette_was: bool,
 }
 
 /// The selection cursor: a white cross with a dark outline, clear on any background.
@@ -946,6 +952,10 @@ impl Overlay {
             hov_on: Glide::at(0.0),
             hov_red: false,
             bar_shift: 0,
+            row_hov_at: Glide::at(0.0),
+            row_hov_on: Glide::at(0.0),
+            palette_since: None,
+            palette_was: false,
         }
     }
 
@@ -2010,6 +2020,27 @@ impl Overlay {
             }
             None => self.menu_hl_on.go(0.0, 0.1, anim),
         }
+        // (and in the row beside it; the palette's opening)
+        let row_hovered = if matches!(self.drag, Drag::None) && self.menu.is_none() {
+            let (x, y) = self.mouse;
+            self.row_layout().filter(|row| row.open > 0.6).and_then(|row| row.items.iter().find(|(b, r)| r.has(x, y) && *b != Btn::Slider).map(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 } else { (r.l + r.r) as f32 / 2.0 }))
+        } else {
+            None
+        };
+        match row_hovered {
+            Some(at) => {
+                if self.row_hov_on.val() < 0.04 {
+                    self.row_hov_at = Glide::at(at);
+                }
+                self.row_hov_at.go(at, 0.14, anim);
+                self.row_hov_on.go(1.0, 0.1, anim);
+            }
+            None => self.row_hov_on.go(0.0, 0.12, anim),
+        }
+        if self.palette && !self.palette_was {
+            self.palette_since = anim.then(std::time::Instant::now);
+        }
+        self.palette_was = self.palette;
     }
 
     /// The mark at `idx` was just drawn: it settles into its form.
@@ -3044,6 +3075,9 @@ impl Overlay {
             || self.hov_at.busy()
             || self.hov_on.busy()
             || within(self.bar_born.map(|b| b.0), 0.45)
+            || self.row_hov_at.busy()
+            || self.row_hov_on.busy()
+            || within(self.palette_since, 0.2)
     }
 
     /// One frame of whatever is moving.
@@ -4072,8 +4106,27 @@ impl Overlay {
                                 fill_rect(pm, *sp as f32, rr.t as f32 + 11.0 * sc, 1.0, rr.h() as f32 - 22.0 * sc, layer(), la(26));
                             }
                         }
-                        for (b, br) in &row.items {
-                            self.draw_item(pm, &mut labels, *b, *br, 1.0, row.vertical, hover, false);
+                        // The button pointed at: the same glowing tile as on the toolbar, gliding.
+                        let hon = self.row_hov_on.val();
+                        if hon > 0.01 {
+                            let at = self.row_hov_at.val();
+                            let size = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(_, r)| if row.vertical { r.h() } else { r.w() } as f32).unwrap_or(32.0 * sc);
+                            let (x, y, tw_, th_) = if row.vertical { (rr.l as f32 + 5.0 * sc + 1.0, at - size / 2.0 + 1.0, 32.0 * sc - 2.0, size - 2.0) } else { (at - size / 2.0 + 1.0, rr.t as f32 + 5.0 * sc + 1.0, size - 2.0, 32.0 * sc - 2.0) };
+                            for (wd, a) in [(10.0, 6.0), (6.0, 11.0), (3.0, 20.0)] {
+                                if let Some(path) = rrect(x, y, tw_, th_, 8.0 * sc) {
+                                    pm.stroke_path(&path, &paint(ACCENT, (a * hon) as u8), &tiny_skia::Stroke { width: wd * sc, ..Default::default() }, tiny_skia::Transform::identity(), None);
+                                }
+                            }
+                            fill_rrect(pm, x, y, tw_, th_, 8.0 * sc, ACCENT, (110.0 * hon) as u8);
+                            stroke_rrect(pm, x, y, tw_, th_, 8.0 * sc, 1.0, 0x97c0ff, (150.0 * hon) as u8);
+                        }
+                        let n = row.items.len().max(1) as f32;
+                        let (mx, my) = self.mouse;
+                        for (k, (b, br)) in row.items.iter().enumerate() {
+                            // (each pops in as the row opens, one after the other)
+                            let g = radial_pop((row.open - k as f32 / n * 0.45) / 0.55);
+                            let lit = hon > 0.5 && br.has(mx, my) && *b != Btn::Slider;
+                            self.draw_item(pm, &mut labels, *b, *br, g * if lit { 1.12 } else { 1.0 }, row.vertical, if lit { None } else { hover }, lit);
                         }
                     });
                 }
@@ -4119,18 +4172,41 @@ impl Overlay {
             }
             self.draw_ring(&mut pm, &mut labels);
             if let Some((r, swatches)) = self.palette_layout() {
-                let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
-                glass::panel(&mut pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 10.0 * sc, sc, 160);
-                let g = (2.5 * sc).round();
-                for (c, sr) in &swatches {
-                    let (x, y, sw_) = (sr.l as f32 + g, sr.t as f32 + g, sr.w() as f32 - 2.0 * g);
-                    fill_rrect(&mut pm, x, y, sw_, sw_, 5.0 * sc, *c, 255);
-                    stroke_rrect(&mut pm, x, y, sw_, sw_, 5.0 * sc, 1.0, layer(), la(40));
-                    // The colour in use, and the one under the mouse, get a white ring.
-                    if *c == self.color || sr.has(self.mouse.0, self.mouse.1) {
-                        stroke_rrect(&mut pm, x - g, y - g, sw_ + 2.0 * g, sw_ + 2.0 * g, 7.0 * sc, (1.5 * sc).max(1.0), ink(), 255);
+                // It fades in, its swatches arriving row by row; the one pointed at grows a
+                // little and glows.
+                let t = self.palette_since.map(|s| s.elapsed().as_secs_f32()).unwrap_or(1.0);
+                let shown = crate::ui::anim::ease_out(t / 0.16);
+                let m = self.px(30.0);
+                let rows = swatches.last().map(|(_, s)| s.t).unwrap_or(r.t);
+                ghost(&mut pm, R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m }, shown, |pm| {
+                    let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
+                    glass::panel(pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 10.0 * sc, sc, 160);
+                    let g = (2.5 * sc).round();
+                    for (c, sr) in &swatches {
+                        let k = radial_pop((t - 0.02 - (sr.t - r.t) as f32 / (rows - r.t).max(1) as f32 * 0.08) / 0.16);
+                        if k < 0.05 {
+                            continue;
+                        }
+                        let hot = sr.has(self.mouse.0, self.mouse.1);
+                        let grow = if hot { 1.0 + 0.18 * k } else { k };
+                        let full = sr.w() as f32 - 2.0 * g;
+                        let sw_ = full * grow;
+                        let (x, y) = (sr.l as f32 + g + (full - sw_) / 2.0, sr.t as f32 + g + (full - sw_) / 2.0);
+                        if hot {
+                            for (wd, a) in [(8.0, 10.0), (4.0, 22.0)] {
+                                if let Some(path) = rrect(x - g, y - g, sw_ + 2.0 * g, sw_ + 2.0 * g, 7.0 * sc) {
+                                    pm.stroke_path(&path, &paint(*c, a as u8), &tiny_skia::Stroke { width: wd * sc, ..Default::default() }, tiny_skia::Transform::identity(), None);
+                                }
+                            }
+                        }
+                        fill_rrect(pm, x, y, sw_, sw_, 5.0 * sc, *c, 255);
+                        stroke_rrect(pm, x, y, sw_, sw_, 5.0 * sc, 1.0, layer(), la(40));
+                        // The colour in use, and the one under the mouse, get a white ring.
+                        if *c == self.color || hot {
+                            stroke_rrect(pm, x - g, y - g, sw_ + 2.0 * g, sw_ + 2.0 * g, 7.0 * sc, (1.5 * sc).max(1.0), ink(), 255);
+                        }
                     }
-                }
+                });
             }
         }
         // The text so far goes on now, so that the menu covers it (the size label used to show
@@ -4153,7 +4229,13 @@ impl Overlay {
                     let on = self.menu_hl_on.val();
                     if on > 0.01 {
                         if let Some((_, first)) = items.first() {
-                            fill_rrect(pm, first.l as f32, self.menu_hl.val().round(), first.w() as f32, first.h() as f32, 8.0 * sc, ACCENT, (235.0 * on) as u8);
+                            let (x, y, mw, mh) = (first.l as f32, self.menu_hl.val().round(), first.w() as f32, first.h() as f32);
+                            for (wd, a) in [(8.0, 8.0), (4.0, 16.0)] {
+                                if let Some(path) = rrect(x, y, mw, mh, 8.0 * sc) {
+                                    pm.stroke_path(&path, &paint(ACCENT, (a * on) as u8), &tiny_skia::Stroke { width: wd * sc, ..Default::default() }, tiny_skia::Transform::identity(), None);
+                                }
+                            }
+                            fill_rrect(pm, x, y, mw, mh, 8.0 * sc, ACCENT, (235.0 * on) as u8);
                         }
                     }
                     let body_h = text::measure("Ag", Font::Body, sc).1;

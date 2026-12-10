@@ -264,8 +264,7 @@ pub fn selftest(path: &str) {
             }
             let (mut l, mut t, mut rr, mut bb) = (l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + if ov.row_layout().is_some() { 160 } else { 110 } + room).min(ov.shot.h));
             // (and all of the round menu, and all of the toolbar)
-            if let Some(bar) = ov.layout() {
-                let e = bar.rect;
+            for e in ov.layout().map(|b| b.rect).into_iter().chain(ov.row_layout().map(|r| r.rect)).chain(ov.palette_layout().map(|p| p.0)) {
                 (l, t, rr, bb) = (l.min((e.l - 20).max(0)), t.min((e.t - 20).max(0)), rr.max((e.r + 20).min(ov.shot.w)), bb.max((e.b + 70).min(ov.shot.h)));
             }
             if let Some(e) = ov.ring_extent() {

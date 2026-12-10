@@ -1736,24 +1736,16 @@ impl Overlay {
         // (the names: small capitals near the outer edge of each command)
         let px = 8.0 * sc;
         for (nm, a, rad) in names {
-            // Letter by letter along the edge, centred on the command: left to right over the
-            // top and the bottom, top to bottom down the sides (never backwards).
-            let nm = nm.to_uppercase();
-            let rr = rad * sc;
-            let adv: Vec<f32> = nm.chars().map(|ch| text::measure_px(&ch.to_string(), px).0 as f32 + 0.6 * sc).collect();
-            let total: f32 = adv.iter().sum();
+            // The whole word, turned to lie along the edge: reading clockwise over the top and
+            // down the right, the other way along the bottom, so it is never upside down.
+            let Some(word) = word_pixmap(&nm.to_uppercase(), px, muted()) else { continue };
             let ar = a.to_radians();
-            let (tx, ty) = (-ar.sin(), ar.cos());
-            let dir = if ar.sin().abs() > 0.26 { tx.signum() } else { ty.signum() };
-            let mut along = -total / 2.0;
-            for (ch, wd) in nm.chars().zip(&adv) {
-                let at = (a + dir * ((along + wd / 2.0) / rr).to_degrees()).to_radians();
-                let s = ch.to_string();
-                let (cw, ch_h) = text::measure_px(&s, px);
-                let (x, y) = (cx + at.cos() * rr, cy + at.sin() * rr);
-                text::draw_px(pm.data_mut(), w, h, (x - cw as f32 / 2.0).round() as i32, (y - ch_h as f32 / 2.0).round() as i32, &s, px, muted());
-                along += wd;
-            }
+            let (x, y) = (cx + ar.cos() * rad * sc, cy + ar.sin() * rad * sc);
+            let turn_by = if ar.sin() > 0.05 { a - 90.0 } else { a + 90.0 };
+            let (ww, wh) = (word.width() as f32, word.height() as f32);
+            let t = tiny_skia::Transform::from_translate(x - ww / 2.0, y - wh / 2.0).post_concat(tiny_skia::Transform::from_rotate_at(turn_by, x, y));
+            let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+            pm.draw_pixmap(0, 0, word.as_ref(), &paint, t, None);
         }
         let (name, sub_line) = self.hub_words(r);
         let swap = {
@@ -1885,6 +1877,23 @@ pub fn mix_back(pm: &mut PixmapMut, old: &[u8], r: R, f: impl Fn(f32, f32) -> f3
             }
         }
     }
+}
+
+/// A word in `rgb` on nothing, to be laid anywhere and turned (the names on the ring).
+fn word_pixmap(s: &str, px: f32, rgb: u32) -> Option<tiny_skia::Pixmap> {
+    let (tw, th) = text::measure_px(s, px);
+    let (w, h) = (tw + 4, th + 4);
+    // (drawn white on black: how bright a pixel is, is how much of the letter covers it)
+    let mut buf: Vec<u8> = [0u8, 0, 0, 255].repeat((w * h) as usize);
+    text::draw_px(&mut buf, w, h, 2, 2, s, px, 0xffffff);
+    let (r, g, b) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+    let mut out = Vec::with_capacity(buf.len());
+    for q in buf.chunks_exact(4) {
+        let cov = q[0].max(q[1]).max(q[2]) as u32;
+        // (premultiplied: the colour scaled by how much shows)
+        out.extend_from_slice(&[(r * cov / 255) as u8, (g * cov / 255) as u8, (b * cov / 255) as u8, cov as u8]);
+    }
+    tiny_skia::Pixmap::from_vec(out, tiny_skia::IntSize::from_wh(w as u32, h as u32)?)
 }
 
 /// An icon with only `alpha` of it showing.
