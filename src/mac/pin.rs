@@ -277,10 +277,24 @@ pub fn open_with(img: Image, x: f64, y: f64, k: f64, clear: bool) -> bool {
     let Some(pm) = (if clear { pin::prepare_clear(&img) } else { pin::prepare(&img) }) else { return false };
     let id = NEXT.with(|n| n.replace(n.get() + 1));
     let m = (M as f64 * k).round() / k;
-    let (w, h) = (img.w as f64 / k, img.h as f64 / k);
+    // (a picture larger than most of the screen, a long page above all, is pinned at a size
+    // that fits on it, in its middle: at its own size it went far off the screen)
+    let mut zoom = 1.0f32;
+    let (mut x, mut y) = (x, y);
+    if let Some(screen) = capture::screen_at(x + 1.0, y + 1.0).or_else(|| capture::screens().into_iter().next()) {
+        let (vx, vy, vw, vh) = screen.visible;
+        let (w0, h0) = (img.w as f64 / k, img.h as f64 / k);
+        let fit = (vw * 0.8 / w0).min(vh * 0.8 / h0);
+        if fit < 1.0 {
+            zoom = (fit as f32).max(pin::least_zoom(img.w, img.h));
+            x = vx + (vw - w0 * zoom as f64) / 2.0;
+            y = vy + (vh - h0 * zoom as f64) / 2.0;
+        }
+    }
+    let (w, h) = (img.w as f64 * zoom as f64 / k, img.h as f64 * zoom as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0) };
+    let mut p = Pin { id, surface, img, pm, zoom, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0) };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
@@ -628,8 +642,8 @@ pub fn event(id: u32, ev: Ev) {
             Ev::Magnify(m) => {
                 // A pinch: larger or smaller by as much as the fingers moved, about the pointer,
                 // within the wheel's limits.
-                // (as small as the wheel takes it: down to 200 pixels across, `least_zoom`)
-                let zoom = (p.zoom * (1.0 + m.max(-0.9)) as f32).clamp(pin::least_zoom(p.img.w, p.img.h), pin::ZOOM_MAX);
+                // (as small and as large as the wheel takes it: `least_zoom`, `most_zoom`)
+                let zoom = (p.zoom * (1.0 + m.max(-0.9)) as f32).clamp(pin::least_zoom(p.img.w, p.img.h), pin::most_zoom(p.img.w, p.img.h));
                 p.zoom_quick(zoom);
                 Act::None
             }
