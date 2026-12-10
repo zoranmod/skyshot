@@ -3914,3 +3914,23 @@ fn ring_frame_time() {
     times.sort_by(|a, b| a.total_cmp(b));
     eprintln!("ring frame at 200 % on 4K: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
 }
+
+#[test]
+fn the_ring_comes_back_after_a_mark_is_drawn() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.close_ring();
+    o.tool = Tool::Arrow;
+    drag(&mut o, (300, 300), (500, 420));
+    assert_eq!(o.marks.len(), 1);
+    let r = o.ring.as_ref().expect("the ring is back");
+    assert!((r.cx - 500).abs() < 300 && (r.cy - 420).abs() < 300);
+    // a new drag away from it draws the next mark, and the ring comes back again
+    drag(&mut o, (250, 200), (280, 260));
+    assert_eq!(o.marks.len(), 2);
+    assert!(o.ring.is_some());
+    // numbered steps are placed one after the other: no ring after each
+    o.close_ring();
+    o.tool = Tool::Step;
+    click(&mut o, 900, 300);
+    assert!(o.ring.is_none());
+}

@@ -1420,7 +1420,13 @@ impl Overlay {
         let picked = matches!(self.drag, Drag::New { .. });
         let framed = matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. });
         let fresh = matches!(self.drag, Drag::New { .. } | Drag::Lasso);
+        // (a mark drawn with a drag: the ring comes back where it ends, for what comes next)
+        let drew = matches!(self.drag, Drag::Arrow | Drag::Blur { .. } | Drag::Pen);
+        let marks_before = self.marks.len();
         self.up();
+        if self.ring_mode() && drew && self.marks.len() > marks_before && self.pending == Action::None && self.sel.is_some() {
+            self.open_ring(x, y);
+        }
         // The round menu opens where a new area was chosen, and where the selection was let go
         // after the ring stepped aside for it.
         let back = std::mem::take(&mut self.ring_back);
