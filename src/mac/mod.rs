@@ -103,6 +103,8 @@ pub enum Timer {
     OverlayFrame,
     /// The history window's frames (turning solid, the sign of a paste).
     HistoryFrame,
+    /// The Devices window's frames while the tile under the pointer glides.
+    DevicesFrame,
     /// The thumbnail's fade.
     Thumb,
     /// The trim window: a picture read, a film written.
@@ -185,6 +187,11 @@ define_class!(
         #[unsafe(method(historyFrame:))]
         fn history_frame(&self, _t: Option<&AnyObject>) {
             history::frame();
+        }
+
+        #[unsafe(method(devicesFrame:))]
+        fn devices_frame(&self, _t: Option<&AnyObject>) {
+            devices::frame();
         }
 
         #[unsafe(method(overlayFrame:))]
@@ -505,6 +512,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::WelcomeFrame => sel!(welcomeFrame:),
         Timer::OverlayFrame => sel!(overlayFrame:),
         Timer::HistoryFrame => sel!(historyFrame:),
+        Timer::DevicesFrame => sel!(devicesFrame:),
         Timer::Thumb => sel!(thumbTick:),
         Timer::Trim => sel!(trimTick:),
         Timer::Print => sel!(printTick:),
@@ -516,6 +524,11 @@ pub fn start_timer(which: Timer, secs: f64) {
         let _: () = msg_send![&*rl, addTimer: &*timer, forMode: objc2_foundation::NSRunLoopCommonModes];
         TIMERS.with(|m| m.borrow_mut().insert(which, timer));
     }
+}
+
+/// For the tests: whether that timer runs.
+pub fn timer_on(which: Timer) -> bool {
+    TIMERS.with(|m| m.borrow().contains_key(&which))
 }
 
 pub fn stop_timer(which: Timer) {
@@ -1161,6 +1174,31 @@ fn tests(args: &[String]) {
                 overlay::test_close();
                 quit();
             });
+        }
+        // `SKYSHOT_SETTINGS_KEYS_TEST=1`: Settings on Capture, then by keyboard: Tab, Space
+        // (the guide lines over and back), Tab, Shift+Tab, Shift+Tab (round to the last),
+        // Ctrl+Tab (the next tab, nothing reached), Return with nothing reached; the log says
+        // each step.
+        if test_env("SKYSHOT_SETTINGS_KEYS_TEST").is_some() {
+            later(1.0, || {
+                settings::open(Some(1));
+                let say = |what: &str, r: (Option<crate::ui::settings::Item>, usize)| log(&format!("settings keys: {what}: reached {:?}, tab {}", r.0, r.1));
+                say("Tab", settings::test_key(48, false, false));
+                let g = config::get().guides;
+                let r = settings::test_key(49, false, false);
+                log(&format!("settings keys: Space: guide lines {g} -> {}", config::get().guides));
+                let _ = settings::test_key(36, false, false);
+                log(&format!("settings keys: Return: guide lines back to {}", config::get().guides));
+                let _ = r;
+                say("Tab", settings::test_key(48, false, false));
+                say("Shift+Tab", settings::test_key(48, true, false));
+                say("Shift+Tab", settings::test_key(48, true, false));
+                say("Ctrl+Tab", settings::test_key(48, false, true));
+                let c = config::get();
+                say("Return with nothing reached", settings::test_key(36, false, false));
+                log(&format!("settings keys: nothing changed by it {}", config::get().guides == c.guides && config::get().capture_menu == c.capture_menu));
+            });
+            later(2.5, quit);
         }
         if let Some(dir) = test_env("SKYSHOT_LIVE_TEST") {
             live_test(std::path::PathBuf::from(dir));

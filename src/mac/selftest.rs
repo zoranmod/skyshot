@@ -466,6 +466,11 @@ fn settings(path: &str, s: f32) {
         _ => None,
     };
     let view = View { tab: tab.min(TABS.len() - 1), hover, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0, height: 0.0, focus: None };
+    // (`SKYSHOT_SETTINGS_FOCUS=n`: Tab pressed n times, as from the keyboard)
+    let mut view = view;
+    for _ in 0..std::env::var("SKYSHOT_SETTINGS_FOCUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize) {
+        view.focus = crate::ui::settings::focus_step(&view, s, false);
+    }
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);

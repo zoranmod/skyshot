@@ -77,6 +77,8 @@ pub fn open() {
     let Some(surface) = Surface::new(Kind::Devices, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None, caret: None, removing: None };
     let mut w = Win { surface, bd, s, view, started: Instant::now() };
+    // (the tile under the pointer glides from row to row)
+    crate::ui::devices::opened();
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -89,6 +91,8 @@ pub fn open() {
 
 fn close() {
     super::stop_timer(super::Timer::Devices);
+    super::stop_timer(super::Timer::DevicesFrame);
+    crate::ui::devices::closed();
     // (a join still under way is called off: it must not put this Mac in a group afterwards)
     sync::cancel_join();
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
@@ -282,12 +286,14 @@ pub fn event(ev: Ev) {
                 if h != w.view.hover {
                     w.view.hover = h;
                     w.render();
+                    glide();
                 }
                 Act::None
             }
             Ev::Exited => {
                 if w.view.hover.take().is_some() {
                     w.render();
+                    glide();
                 }
                 Act::None
             }
@@ -453,6 +459,27 @@ pub fn joined(ptr: usize) {
     });
 }
 
+/// Frames while the tile under the pointer is on its way.
+fn glide() {
+    if crate::ui::devices::animating() {
+        super::start_timer(super::Timer::DevicesFrame, 0.015);
+    }
+}
+
+/// One frame of the gliding tile; the frames stop when it is there.
+pub fn frame() {
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                w.render();
+            }
+        }
+    });
+    if !crate::ui::devices::animating() {
+        super::stop_timer(super::Timer::DevicesFrame);
+    }
+}
+
 /// The timer that keeps the window current (computers, the code's time, the bar).
 pub fn tick() {
     WIN.with(|c| {
@@ -477,6 +504,16 @@ fn at_item(item: Item) -> Option<(i32, i32)> {
         let (_, r) = items(&w.view).into_iter().find(|(i, _)| *i == item)?;
         Some((((r[0] + r[2] / 2.0 + M) * w.s) as i32, ((r[1] + r[3] / 2.0 + M) * w.s) as i32))
     })
+}
+
+/// For the tests: the pointer put on the second computer's row, then whether the tile is on
+/// its way and the window is given frames, now and a little later.
+pub fn test_glide() {
+    if let Some((x, y)) = at_item(Item::Name(1)) {
+        event(Ev::MouseMove(x, y));
+    }
+    super::log(&format!("devices glide: on the row, moving {} frames {}", crate::ui::devices::animating(), super::timer_on(super::Timer::DevicesFrame)));
+    super::later(0.6, || super::log(&format!("devices glide: after 0.6 s, moving {} frames {}", crate::ui::devices::animating(), super::timer_on(super::Timer::DevicesFrame))));
 }
 
 /// For the tests: opens the window on a page by itself (`SKYSHOT_DEVICES_TEST`: add opens "Add
@@ -513,6 +550,10 @@ pub fn test_drive(what: String, dir: std::path::PathBuf) {
         }
     });
     super::later(6.0, move || b("devices-2.png"));
+    // (`SKYSHOT_DEVICES_GLIDE_AT=seconds`: then the pointer on a row, and the tile's frames)
+    if let Some(at) = super::test_env("SKYSHOT_DEVICES_GLIDE_AT").ok_or(()).ok().and_then(|v| v.parse::<f64>().ok()) {
+        super::later(at, test_glide);
+    }
     // (`SKYSHOT_DEVICES_RENAME_AT=seconds`: then renaming by clicks and keys, as the hand
     // would: the second computer of the list gets `SKYSHOT_DEVICES_RENAME` (a letter too many
     // typed and taken back, Return keeps it), this one "Mac Studio" (its old name deleted, a

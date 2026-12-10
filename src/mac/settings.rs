@@ -398,12 +398,30 @@ pub fn event(ev: Ev) {
                 48 if k.ctrl && k.shift => Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len()),
                 48 if k.ctrl => Act::Tab((w.view.tab + 1) % TABS.len()),
                 126 => Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len()),
+                // Tab (Shift+Tab back) goes through the switches, choices and buttons; Space or
+                // Return works the one reached.
+                48 if !k.cmd && !k.opt => {
+                    w.view.focus = crate::ui::settings::focus_step(&w.view, w.s, k.shift);
+                    w.render();
+                    Act::None
+                }
+                49 | 36 | 76 if !k.cmd => match w.view.focus {
+                    Some(f) => Act::Do(f),
+                    None => Act::None,
+                },
                 _ => Act::None,
             },
             _ => Act::None,
         }
     });
     perform(act);
+}
+
+/// For the tests: a key pressed in the window (`shift`, `ctrl` held), then what Tab has reached
+/// and the tab shown.
+pub fn test_key(code: u16, shift: bool, ctrl: bool) -> (Option<Item>, usize) {
+    event(Ev::Key(super::surface::KeyEv { code, chars: String::new(), plain: String::new(), cmd: false, shift, ctrl, opt: false }));
+    WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.focus, w.view.tab)).unwrap_or((None, 0)))
 }
 
 /// For the tests: as if that part of the open window was clicked.
