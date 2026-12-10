@@ -241,27 +241,78 @@ fn run_entry() -> bool {
     }
 }
 
-/// Waits until the right-click menu that started `--capture` is off the screen (Explorer starts
-/// the command while the menu still fades away, and the capture took it in, lit, as a window),
-/// then a moment more for its fading: at most about a second and a half.
-fn wait_for_menu_gone() {
+/// How long Windows fades the chosen item of a menu out after the click, with room for the
+/// frame that takes it off the screen (the fade itself is 350 ms); and how long `--capture`
+/// waits at least with that fade switched off. Milliseconds since this process was started.
+const MENU_FADE_MS: u64 = 420;
+const MENU_PLAIN_MS: u64 = 220;
+
+/// How long `--capture` still has to wait, `since` ms after it was started: until the fade of
+/// the chosen item is over when Windows shows one (`fades`), else the short wait.
+fn menu_wait_left(since: u64, fades: bool) -> u64 {
+    (if fades { MENU_FADE_MS } else { MENU_PLAIN_MS }).saturating_sub(since)
+}
+
+/// How long ago this process was started, ms (None: Windows would not say).
+fn since_started() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     unsafe {
-        // (the menu itself, and the copy of the chosen item that Windows fades out on its own
-        // after a click: "SysFader")
+        let (mut made, mut end, mut kernel, mut user, mut now): (FILETIME, FILETIME, FILETIME, FILETIME, FILETIME) = zeroed();
+        if GetProcessTimes(GetCurrentProcess(), &mut made, &mut end, &mut kernel, &mut user) == 0 {
+            return None;
+        }
+        GetSystemTimeAsFileTime(&mut now);
+        let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        // (in units of 100 ns; a clock set back meanwhile counts as no time gone)
+        Some(t(now).saturating_sub(t(made)) / 10_000)
+    }
+}
+
+/// Waits until the right-click menu that started `--capture` is off the screen (Explorer starts
+/// the command while the menu still goes away, and the capture took it in).
+///
+/// Two things are waited for. The menu's window (class "#32768") can be asked after. The copy
+/// of the chosen item that Windows fades out after the click cannot: the system draws it
+/// itself, straight onto the screen, with no window behind it, so no search finds it ("SysFader"
+/// is the window of Explorer's own toolbar menus, not of this one) and the capture took the
+/// item in, half faded, although no window was left. That fade begins at the click, before
+/// Explorer starts this process, and runs 350 ms: so it is over once this process is
+/// `MENU_FADE_MS` old. Counting from the process's start, not from here, keeps the wait as short
+/// as it can be: what starting up took is not waited for twice. With the fade switched off
+/// (Performance Options, "Fade out menu items after clicking") only the short wait is left.
+/// The shortcut and the tray never come here.
+fn wait_for_menu_gone() {
+    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+    unsafe {
+        let began = std::time::Instant::now();
+        let ms = |n: u64| std::thread::sleep(std::time::Duration::from_millis(n));
         let classes = [wide("#32768"), wide("SysFader")];
         let shown = || classes.iter().any(|c| {
             let m = FindWindowW(c.as_ptr(), std::ptr::null());
             !m.is_null() && IsWindowVisible(m) != 0
         });
-        // (a moment first: the fade starts as the menu goes)
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        for _ in 0..60 {
+        // (at most about a second and a half, should a menu of another program stay open)
+        for _ in 0..50 {
             if !shown() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            ms(30);
         }
-        std::thread::sleep(std::time::Duration::from_millis(160));
+        // (both switches: all effects, and this one. Not told: it fades, as Windows does unless
+        // it is switched off)
+        let on = |what: u32| {
+            let mut v: BOOL = 1;
+            SystemParametersInfoW(what, 0, &mut v as *mut BOOL as *mut _, 0) == 0 || v != 0
+        };
+        let fades = on(SPI_GETUIEFFECTS) && on(SPI_GETSELECTIONFADE);
+        // (the process's age not told: counted from here, which only waits longer)
+        let since = since_started().unwrap_or(0).max(began.elapsed().as_millis() as u64);
+        ms(menu_wait_left(since, fades));
+        // What was just taken off the screen is gone from it with the next frame put together:
+        // two of them, since the first may have been under way already.
+        DwmFlush();
+        DwmFlush();
     }
 }
 
@@ -992,5 +1043,26 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_desktop_menus_capture_waits_out_the_fade_counted_from_its_start() {
+        // just started: the whole fade; half way: the rest; started slowly: nothing more
+        assert_eq!(menu_wait_left(0, true), MENU_FADE_MS);
+        assert_eq!(menu_wait_left(200, true), MENU_FADE_MS - 200);
+        assert_eq!(menu_wait_left(900, true), 0);
+        // the fade itself (350 ms) is covered
+        assert!(MENU_FADE_MS > 350);
+        // with the fade switched off the wait is the short one
+        assert_eq!(menu_wait_left(0, false), MENU_PLAIN_MS);
+        assert!(MENU_PLAIN_MS < MENU_FADE_MS);
+        // and Windows tells how old this process is: not long
+        let age = since_started().expect("the process's age");
+        assert!(age < 600_000, "{age}");
     }
 }

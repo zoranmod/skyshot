@@ -190,6 +190,90 @@ const OPT_WAIT: f32 = 0.08;
 const FOLD: f32 = 0.14;
 const BACK_WAIT: f32 = 0.07;
 
+/// The ring that comes back after a drawn mark is put where it covers none of the mark: its
+/// disc is counted this much wider than the band of commands, and it stays this far from the
+/// pointer, so the pointer is beside the ring and not on it (units).
+const CLEAR_EDGE: f32 = 6.0;
+const CLEAR_GAP: f32 = 12.0;
+
+/// Points all over a mark, for counting how much of it something covers, and where the drag
+/// that drew it began (`end` is where it ended; a box began at the corner opposite).
+fn mark_points(m: &Mark, end: (f32, f32)) -> (Vec<(f32, f32)>, (f32, f32)) {
+    match m {
+        Mark::Arrow(a) => {
+            // (a new arrow is straight; a bent one goes through its middle)
+            let (mx, my) = a.mid();
+            let mut v = Vec::new();
+            for i in 0..=16 {
+                let t = i as f32 / 16.0;
+                v.push((a.x1 + (mx - a.x1) * t, a.y1 + (my - a.y1) * t));
+                v.push((mx + (a.x2 - mx) * t, my + (a.y2 - my) * t));
+            }
+            (v, (a.x1, a.y1))
+        }
+        Mark::Pen { pts, .. } if !pts.is_empty() => {
+            let step = (pts.len() / 200).max(1);
+            let mut v: Vec<(f32, f32)> = pts.iter().step_by(step).copied().collect();
+            v.push(pts[pts.len() - 1]);
+            (v, pts[0])
+        }
+        _ => {
+            let (l, t, r, b) = m.bbox();
+            let mut v = Vec::new();
+            for i in 0..=8 {
+                for j in 0..=8 {
+                    v.push((l + (r - l) * i as f32 / 8.0, t + (b - t) * j as f32 / 8.0));
+                }
+            }
+            let far = |a: f32, b: f32, p: f32| if (p - a).abs() >= (p - b).abs() { a } else { b };
+            (v, (far(l, r, end.0), far(t, b, end.1)))
+        }
+    }
+}
+
+/// Where a disc of radius `rad` is centred to cover as few of `pts` as it can, as near `at`
+/// (the pointer) as that allows. Tried: around the pointer, every direction just beside it,
+/// just outside the box around the points on each side, and `start`. `fit` moves a centre onto
+/// the screen; `near` says whether one is close enough to the selection. With several that
+/// cover nothing the nearest wins, and of those as near the one furthest from the points
+/// (straight on from an arrow, not beside it). With none that covers nothing: `start`, the far
+/// end of the mark, so at least the end just drawn stays in view.
+pub fn clear_spot(pts: &[(f32, f32)], start: (f32, f32), at: (f32, f32), rad: f32, gap: f32, fit: impl Fn((f32, f32)) -> (f32, f32), near: impl Fn((f32, f32)) -> bool) -> (f32, f32) {
+    let covered = |c: (f32, f32)| pts.iter().filter(|p| (p.0 - c.0).hypot(p.1 - c.1) < rad).count();
+    // (how far from the points, all told: the nearest one alone is the same all round an end)
+    let room = |c: (f32, f32)| pts.iter().map(|p| (p.0 - c.0).hypot(p.1 - c.1)).sum::<f32>();
+    let mut tries = vec![at];
+    let off = rad + gap;
+    for i in 0..48 {
+        let a = (i as f32 * 7.5).to_radians();
+        tries.push((at.0 + a.cos() * off, at.1 + a.sin() * off));
+    }
+    let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in pts {
+        (l, t, r, b) = (l.min(p.0), t.min(p.1), r.max(p.0), b.max(p.1));
+    }
+    if !pts.is_empty() {
+        let (px, py) = (at.0.clamp(l, r), at.1.clamp(t, b));
+        tries.extend([(l - off, py), (r + off, py), (px, t - off), (px, b + off)]);
+    }
+    let key = |c: (f32, f32)| ((c.0 - at.0).hypot(c.1 - at.1), room(c));
+    let mut best: Option<((f32, f32), (f32, f32))> = None;
+    for c in tries {
+        let c = fit(c);
+        // (the pointer itself stays off the ring too: on it, the next press would be the ring's)
+        if !near(c) || covered(c) > 0 || (c.0 - at.0).hypot(c.1 - at.1) < rad + gap / 2.0 {
+            continue;
+        }
+        let k = key(c);
+        // (nearer the pointer by more than a hair from rounding, or as near and further from
+        // the mark)
+        if best.map(|(_, bk)| k.0 < bk.0 - 2.0 || (k.0 <= bk.0 + 2.0 && k.1 > bk.1)).unwrap_or(true) {
+            best = Some((c, k));
+        }
+    }
+    best.map(|b| b.0).unwrap_or_else(|| fit(start))
+}
+
 /// Something the pointer can light: a command, a drawing tool, a part of the ring of options.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Slot {
@@ -246,6 +330,9 @@ pub struct Ring {
     /// waits for this, so the place it was opened from lights nothing).
     armed: bool,
     origin: (i32, i32),
+    /// Opened beside the pointer, not around it (after a mark was drawn): the pointer lights
+    /// nothing until it has come onto the ring.
+    away: bool,
     /// The keyboard leads: the pointer is not heard until it moves on.
     pub kb: bool,
     /// The button went down on the ring; the size's arc is being dragged.
@@ -675,6 +762,17 @@ impl Overlay {
 
     /// Opens the ring around (x, y): moved in from the screen's edges as far as it must be.
     pub fn open_ring(&mut self, x: i32, y: i32) {
+        self.open_ring_with(x, y, false);
+    }
+
+    /// Opens the ring after a mark was drawn with a drag that ended at (x, y): beside the new
+    /// mark, as near the pointer as it can be without lying on it (around the pointer it hid
+    /// the end of the arrow just drawn).
+    pub fn open_ring_clear(&mut self, x: i32, y: i32) {
+        self.open_ring_with(x, y, true);
+    }
+
+    fn open_ring_with(&mut self, x: i32, y: i32, clear: bool) {
         let Some(kind) = self.ring_kind else { return };
         if !self.ring_mode() || self.sel.is_none() {
             return;
@@ -706,6 +804,7 @@ impl Overlay {
             dist: 0.0,
             armed: true,
             origin: (x, y),
+            away: false,
             kb: false,
             pressed: false,
             sliding: false,
@@ -738,10 +837,29 @@ impl Overlay {
             }
         }
         let clampf = |v: f32, lo: f32, hi: f32| if hi < lo { lo } else { v.clamp(lo, hi) };
-        ring.cx = clampf(x as f32, m.l as f32 + el, m.r as f32 - er).round() as i32;
-        ring.cy = clampf(y as f32, m.t as f32 + et, m.b as f32 - eb).round() as i32;
+        let fit = |cx: f32, cy: f32| (clampf(cx, m.l as f32 + el, m.r as f32 - er).round(), clampf(cy, m.t as f32 + et, m.b as f32 - eb).round());
+        let (mut cx, mut cy) = fit(x as f32, y as f32);
+        // After a drawn mark: where its disc (the band of commands, which is all that shows as
+        // it opens) covers the least of the mark, on this screen and no further from the
+        // selection than beside it.
+        if let (true, Some(mark), Some(s)) = (clear, self.marks.last(), self.sel) {
+            let at = (x as f32, y as f32);
+            let (pts, start) = mark_points(mark, at);
+            let (rad, gap) = ((g.a1 + CLEAR_EDGE) * sc, CLEAR_GAP * sc);
+            let near = |c: (f32, f32)| {
+                let out = rad + gap + 1.0;
+                c.0 >= s.l as f32 - out && c.0 <= s.r as f32 + out && c.1 >= s.t as f32 - out && c.1 <= s.b as f32 + out
+            };
+            (cx, cy) = clear_spot(&pts, start, at, rad, gap, |c| fit(c.0, c.1), near);
+        }
+        ring.cx = cx as i32;
+        ring.cy = cy as i32;
+        if clear {
+            let (dx, dy) = ((x - ring.cx) as f32 / sc, (y - ring.cy) as f32 / sc);
+            ring.away = !ring.has(dx.hypot(dy), dy.atan2(dx).to_degrees());
+        }
         // (moved in: the spot it was opened from may lie on a command; nothing lights until the
-        // pointer moves)
+        // pointer moves. Beside a mark: not until the pointer is on the ring)
         ring.armed = (ring.cx - x).abs() < 2 && (ring.cy - y).abs() < 2;
         self.menu = None;
         self.ring = Some(ring);
@@ -897,7 +1015,13 @@ impl Overlay {
         let g = r.g();
         let (dx, dy) = ((mx - r.cx) as f32 / sc, (my - r.cy) as f32 / sc);
         let (d, ang) = (dx.hypot(dy), dy.atan2(dx).to_degrees());
-        if !r.armed && ((mx - r.origin.0).abs() > 3 || (my - r.origin.1).abs() > 3) {
+        // (opened beside the pointer: on its way to the ring, or off to draw the next mark, it
+        // would light the command that lies in its direction)
+        if r.away && r.has(d, ang) {
+            r.away = false;
+            r.armed = true;
+        }
+        if !r.armed && !r.away && ((mx - r.origin.0).abs() > 3 || (my - r.origin.1).abs() > 3) {
             r.armed = true;
         }
         if r.kb && ((mx - r.origin.0).abs() > 4 || (my - r.origin.1).abs() > 4) {
@@ -1412,7 +1536,7 @@ impl Overlay {
         }
         self.ring_pick(Instant::now());
         if let Some(r) = self.ring.as_mut() {
-            r.armed = !kb;
+            r.armed = !kb && !r.away;
         }
     }
 

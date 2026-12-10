@@ -3935,6 +3935,102 @@ fn the_ring_comes_back_after_a_mark_is_drawn() {
     assert!(o.ring.is_none());
 }
 
+/// How many of the points along the arrow from `a` to `b` lie under the ring's disc (its band
+/// of commands) when the ring is centred at `c`.
+fn arrow_under(o: &Overlay, a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> usize {
+    let rad = o.ring.as_ref().unwrap().radii_now().0.max(132.0) * o.scale;
+    (0..=40).filter(|i| {
+        let t = *i as f32 / 40.0;
+        let (x, y) = (a.0 as f32 + (b.0 - a.0) as f32 * t, a.1 as f32 + (b.1 - a.1) as f32 * t);
+        (x - c.0 as f32).hypot(y - c.1 as f32) < rad
+    }).count()
+}
+
+#[test]
+fn the_ring_that_comes_back_does_not_cover_the_mark_just_drawn() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        // arrows in every direction, short and long, and one that ends in the screen's corner
+        for (a, b) in [((300, 300), (500, 420)), ((700, 400), (640, 380)), ((900, 500), (400, 200)), ((600, 300), (600, 560)), ((400, 500), (1100, 480)), ((900, 400), (SW - 6, SH - 6))] {
+            let mut o = overlay_at(1.0);
+            o.ring_kind = Some(kind);
+            select(&mut o, R { l: 200, t: 150, r: SW, b: SH });
+            o.close_ring();
+            o.tool = Tool::Arrow;
+            drag(&mut o, a, b);
+            let r = o.ring.as_ref().expect("the ring is back");
+            let c = (r.cx, r.cy);
+            let (rad, hover) = ((if kind == radial::Kind::One { 140.0 } else { 132.0 }) * o.scale, r.hover);
+            // the end of the arrow is in view, and none of the arrow is under the ring; around
+            // the pointer it covered the end and more
+            assert!(((b.0 - c.0) as f32).hypot((b.1 - c.1) as f32) > rad, "{kind:?} {a:?} {b:?}: the end is under the ring at {c:?}");
+            assert_eq!(arrow_under(&o, a, b, c), 0, "{kind:?} {a:?} {b:?} at {c:?}");
+            assert!(arrow_under(&o, a, b, b) > 0);
+            // it is on the screen, and the pointer has little way to it
+            assert!(c.0 - rad as i32 >= 0 && c.1 - rad as i32 >= 0 && c.0 + rad as i32 <= SW && c.1 + rad as i32 <= SH, "{c:?} is off the screen");
+            if b.0 < SW - 200 {
+                assert!(((b.0 - c.0) as f32).hypot((b.1 - c.1) as f32) < rad + 40.0, "{kind:?} {a:?} {b:?}: {c:?} is far from the pointer");
+            }
+            // the pointer, beside the ring, lights nothing: not where it is, nor on its way off
+            // to draw the next mark
+            assert_eq!(hover, None);
+            assert!(!o.on_ring(b.0, b.1));
+            let off = (b.0 + (b.0 - c.0).signum() * 8, b.1 + (b.1 - c.1).signum() * 8);
+            o.mouse_move(off.0, off.1);
+            assert_eq!(o.ring.as_ref().unwrap().hover, None, "{kind:?} {a:?} {b:?}");
+            assert!(o.ring_live());
+        }
+    }
+}
+
+#[test]
+fn the_ring_beside_a_mark_is_used_once_the_pointer_is_on_it() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = ring_ov(kind);
+        o.close_ring();
+        o.tool = Tool::Arrow;
+        drag(&mut o, (300, 300), (500, 420));
+        assert_eq!(o.ring.as_ref().unwrap().hover, None);
+        // onto Copy: it lights, and a click runs it
+        let p = act_at(&o, Btn::Copy);
+        glide_to(&mut o, p);
+        let r = o.ring.as_ref().unwrap();
+        assert_eq!(r.hover, r.acts.iter().position(|b| *b == Btn::Copy).map(radial::Slot::Act), "{kind:?}");
+        assert!(click(&mut o, p.0, p.1) == Action::Copy);
+    }
+    // a press beside the ring, near where the pointer was left, draws the next mark and runs nothing
+    let mut o = ring_ov(radial::Kind::One);
+    o.close_ring();
+    o.tool = Tool::Arrow;
+    drag(&mut o, (300, 300), (500, 420));
+    assert!(drag(&mut o, (480, 440), (420, 520)) == Action::None);
+    assert_eq!(o.marks.len(), 2);
+    // right-click still opens it around the pointer
+    o.rbutton_up(700, 400);
+    let r = o.ring.as_ref().unwrap();
+    assert_eq!((r.cx, r.cy), (700, 400));
+}
+
+#[test]
+fn a_box_and_a_scribble_are_left_clear_too_and_a_full_one_gets_the_ring_at_its_start() {
+    // a box drawn from its top left corner: the ring lies outside the box
+    let mut o = ring_ov(radial::Kind::One);
+    o.close_ring();
+    o.tool = Tool::Hide;
+    drag(&mut o, (400, 250), (700, 450));
+    assert_eq!(o.marks.len(), 1);
+    let r = o.ring.as_ref().expect("the ring is back");
+    let (nx, ny) = (r.cx.clamp(400, 700), r.cy.clamp(250, 450));
+    assert!(((nx - r.cx) as f32).hypot((ny - r.cy) as f32) > 140.0, "the ring at ({}, {}) lies on the box", r.cx, r.cy);
+    // nowhere clear (the points are all over the place): where the drag began
+    let all: Vec<(f32, f32)> = (0..40).flat_map(|i| (0..30).map(move |j| (i as f32 * 40.0, j as f32 * 40.0))).collect();
+    let c = radial::clear_spot(&all, (320.0, 240.0), (900.0, 600.0), 146.0, 12.0, |c| c, |c| c.0 > 150.0 && c.0 < 1400.0 && c.1 > 150.0 && c.1 < 1000.0);
+    assert_eq!(c, (320.0, 240.0));
+    // straight on from a line is preferred to beside it, at the same distance
+    let line: Vec<(f32, f32)> = (0..=20).map(|i| (100.0 + i as f32 * 10.0, 300.0)).collect();
+    let c = radial::clear_spot(&line, (100.0, 300.0), (300.0, 300.0), 146.0, 12.0, |c| c, |_| true);
+    assert!((c.0 - 458.0).abs() < 1.0 && (c.1 - 300.0).abs() < 1.0, "{c:?}");
+}
+
 #[test]
 fn the_ring_comes_back_after_drawing_with_a_tool_picked_from_it() {
     let mut o = ring_ov(radial::Kind::Two);
