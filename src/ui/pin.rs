@@ -11,7 +11,8 @@ use tiny_skia::{FillRule, FilterQuality, Paint, Pattern, Pixmap, PixmapMut, Spre
 /// Room around the picture for its shadow, in units.
 pub const M: f32 = 34.0;
 /// The smallest and the largest a pinned picture is shown, against its own size.
-pub const ZOOM_MIN: f32 = 0.25;
+/// The smallest zoom of all, for a very large picture (see `least_zoom`).
+pub const ZOOM_MIN: f32 = 0.02;
 pub const ZOOM_MAX: f32 = 4.0;
 /// How many pictures can be pinned at once.
 pub const MAX: usize = 12;
@@ -81,8 +82,26 @@ pub fn zoomed(zoom: f32, up: bool, w: u32, h: u32) -> f32 {
 /// The same for `notches` of the wheel, whole or in parts (a touchpad's pinch and its fine
 /// scrolling come as parts of a notch): 1.1 times larger for each.
 pub fn zoomed_by(zoom: f32, notches: f32, w: u32, h: u32) -> f32 {
-    let least = (48.0 / w.min(h).max(1) as f32).min(1.0);
-    (zoom * 1.1f32.powf(notches)).clamp(ZOOM_MIN.max(least).min(1.0), ZOOM_MAX)
+    (zoom * 1.1f32.powf(notches)).clamp(least_zoom(w, h), most_zoom(w, h))
+}
+
+/// How large a pinned picture of w x h pixels can be made: until its longer side is
+/// `MOST_PX` pixels, and never more than `ZOOM_MAX`. A long page pinned and zoomed to four
+/// times made a window of 12000 x 27000 pixels on a Mac: over a gigabyte, and every drawing
+/// of it held Skyshot up.
+pub fn most_zoom(w: u32, h: u32) -> f32 {
+    (MOST_PX / w.max(h).max(1) as f32).clamp(least_zoom(w, h), ZOOM_MAX)
+}
+
+/// The longest side a pinned picture can be made, in pixels (see `most_zoom`).
+pub const MOST_PX: f32 = 6144.0;
+
+/// How small a pinned picture of w x h pixels can be made: until its longer side is 200
+/// pixels (and its shorter one 48, to be held), whatever its size: a full screen pinned can
+/// be made as small as a small capture. A picture smaller than that stays as it is.
+pub fn least_zoom(w: u32, h: u32) -> f32 {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    (200.0 / w.max(h)).max(48.0 / w.min(h)).max(ZOOM_MIN).min(1.0)
 }
 
 /// How long (ms) after the last step of a zoom the picture is drawn again properly; till then
@@ -141,8 +160,7 @@ pub fn corner_at(x: f32, y: f32, pw: i32, ph: i32, s: f32) -> Option<Corner> {
 /// the same limits as with the wheel.
 pub fn zoom_for(w: f32, h: f32, iw: u32, ih: u32) -> f32 {
     let (iw, ih) = (iw.max(1) as f32, ih.max(1) as f32);
-    let least = (48.0 / iw.min(ih)).min(1.0);
-    (w / iw).max(h / ih).clamp(ZOOM_MIN.max(least).min(1.0), ZOOM_MAX)
+    (w / iw).max(h / ih).clamp(least_zoom(iw as u32, ih as u32), most_zoom(iw as u32, ih as u32))
 }
 
 /// Where the picture's top-left corner goes when it is resized by `corner` to nw x nh pixels:
@@ -176,12 +194,17 @@ pub fn items_with(pw: i32, ph: i32, s: f32, send: bool) -> Vec<(Item, [f32; 4])>
     if (ph as f32) < b + 2.0 * pad {
         return out;
     }
+    let all: Vec<Item> = [Item::Close, Item::Save, Item::Copy, Item::Print, Item::Send]
+        .into_iter()
+        .filter(|it| (*it != Item::Print || crate::ui::print::PRINTS) && (*it != Item::Send || send))
+        .collect();
+    // (a picture too narrow for all of them keeps only the ×: buttons that drop away one by
+    // one as it is made smaller looked as if they jumped about)
+    let fits = |n: usize| pw as f32 - pad - b - (n as f32 - 1.0) * (b + gap) >= pad;
+    let shown = if fits(all.len()) { all.len() } else { 1 };
     let mut x = pw as f32 - pad - b;
-    for it in [Item::Close, Item::Save, Item::Copy, Item::Print, Item::Send] {
-        if it == Item::Print && !crate::ui::print::PRINTS {
-            continue;
-        }
-        if x < pad || (it == Item::Send && !send) {
+    for it in all.into_iter().take(shown) {
+        if x < pad {
             break;
         }
         out.push((it, [x, pad, b, b]));
@@ -307,8 +330,11 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
     for (it, [bx, by, bw, bh]) in items_with(pw, ph, s, v.send) {
         let (bx, by) = (x + bx, y + by);
         let hot = v.hover == Some(it);
-        fill_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, 0x10131a, if hot { 235 } else { 190 });
-        stroke_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, 0xffffff, if hot { 70 } else { 40 });
+        // (in the chosen theme, as the toolbar and the card in the corner: a dark plate with
+        // light icons, a light one with dark icons, or black on OLED)
+        let plate = [0x10131a, 0xf4f5f7, 0x000000][crate::draw::theme() as usize % 3];
+        fill_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, plate, if hot { 240 } else { 205 });
+        stroke_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, layer(), la(if hot { 70 } else { 40 }));
         let icon = match it {
             Item::Copy => Icon::Copy,
             Item::Save => Icon::Save,
@@ -316,13 +342,26 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
             Item::Send => Icon::Monitor,
             Item::Print => Icon::Print,
         };
-        draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { 0xffffff } else { 0xd7dce6 });
+        draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { ink() } else { soft() });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_page_cannot_be_made_huge() {
+        // (the page that held a Mac up: 3024 x 6906 pixels, at most 6144 on its longer side)
+        let z = zoomed_by(1.0, 200.0, 3024, 6906);
+        assert_eq!(z, most_zoom(3024, 6906));
+        assert!(size(3024, 6906, z).1 <= MOST_PX as i32 + 1);
+        assert!(zoom_for(1e6, 1e6, 3024, 6906) <= most_zoom(3024, 6906));
+        // (a small picture still goes to four times)
+        assert_eq!(most_zoom(300, 200), ZOOM_MAX);
+        // (and never below the least zoom, however long the picture)
+        assert!(most_zoom(200, 100_000) >= least_zoom(200, 100_000));
+    }
 
     /// The shadow as it was drawn before: every layer filled whole, also under the picture.
     fn draw_whole_shadow(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View) {
@@ -427,7 +466,10 @@ mod tests {
         // (the larger of the two wishes counts)
         assert!((zoom_for(400.0, 600.0, iw, ih) - 1.0).abs() < 0.001);
         assert!((zoom_for(1600.0, 10.0, iw, ih) - 2.0).abs() < 0.001);
-        assert_eq!(zoom_for(1.0, 1.0, iw, ih), ZOOM_MIN);
+        assert_eq!(zoom_for(1.0, 1.0, iw, ih), least_zoom(iw, ih));
+        // (a full screen pinned goes down to 200 pixels across, not a quarter of the screen)
+        let z = zoom_for(1.0, 1.0, 2560, 1440);
+        assert_eq!(size(2560, 1440, z).0, 200);
         assert_eq!(zoom_for(1e6, 1e6, iw, ih), ZOOM_MAX);
         // (a small picture is not made smaller than can be held)
         let z = zoom_for(1.0, 1.0, 60, 60);

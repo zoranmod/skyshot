@@ -85,6 +85,31 @@ impl Pin {
         (M * self.s).round() as i32
     }
 
+    /// The pointer is on the picture now (asked of the system, not told by a message).
+    fn pointer_on(&self) -> bool {
+        let (pw, ph) = self.size();
+        let mut at: POINT = unsafe { zeroed() };
+        unsafe { GetCursorPos(&mut at) };
+        at.x >= self.x && at.x < self.x + pw && at.y >= self.y && at.y < self.y + ph
+    }
+
+    /// The pointer is on the picture: it shows whole, and Windows is asked to say when the
+    /// pointer leaves.
+    fn pointer_came(&mut self) {
+        if !self.over {
+            self.send = !crate::sync::pin_targets().is_empty();
+            self.over = true;
+            self.fade_to(1.0, 0.0);
+        }
+        unsafe {
+            let mut t: TRACKMOUSEEVENT = zeroed();
+            t.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+            t.dwFlags = TME_LEAVE;
+            t.hwndTrack = self.hwnd;
+            TrackMouseEvent(&mut t);
+        }
+    }
+
     /// Draws the picture and puts it on the screen where it stands.
     fn show(&mut self) {
         let (pw, ph) = self.size();
@@ -117,6 +142,15 @@ impl Pin {
     fn zoom_quick(&mut self) {
         let (pw, ph) = self.size();
         let (dw, dh) = self.drawn;
+        // (at a zoom's first step the drawing loses its buttons and grip, so that they are not
+        // stretched with the picture; they come back with the proper drawing after it)
+        if self.quick.is_none() && self.over && dw > 0 && dh > 0 {
+            if let Some(layer) = self.layer.as_mut() {
+                let v = View { pm: &self.pm, zoom: self.zoom, over: false, hover: None, send: self.send };
+                let (lw, lh) = (layer.w, layer.h);
+                pin::draw_with(layer.bytes(), lw, lh, self.s, dw, dh, &v, self.clear);
+            }
+        }
         let Some(layer) = self.layer.as_mut() else { return self.show() };
         if dw <= 0 || dh <= 0 {
             return self.show();
@@ -232,7 +266,26 @@ pub fn open_with(img: Image, x: i32, y: i32, clear: bool) -> bool {
             return false;
         }
         let s = crate::scale_at(x + img.w as i32 / 2, y + img.h as i32 / 2);
-        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None };
+        // A picture larger than the screen it opens on (a long page from a scrolling capture,
+        // say) is pinned at a size that fits about 80 % of that screen, and on it: drawn 1:1 it
+        // was a window of many thousands of pixels, slow to draw at every move.
+        let (zoom, x, y) = {
+            use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let wa = mi.rcWork;
+            let (ww, wh) = ((wa.right - wa.left) as f32, (wa.bottom - wa.top) as f32);
+            let fit = (0.8 * ww / img.w.max(1) as f32).min(0.8 * wh / img.h.max(1) as f32);
+            if fit < 1.0 {
+                let z = fit.max(pin::least_zoom(img.w, img.h));
+                let (pw, ph) = pin::size(img.w, img.h, z);
+                (z, x.min(wa.right - pw).max(wa.left), y.min(wa.bottom - ph).max(wa.top))
+            } else {
+                (1.0, x, y)
+            }
+        };
+        let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None };
         p.show();
         if p.layer.is_none() {
             DestroyWindow(hwnd);
@@ -421,7 +474,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_TIMER if wp == SETTLE_TIMER => {
                 KillTimer(hwnd, SETTLE_TIMER);
-                if p.quick.is_some() {
+                // (the zoom came to rest: where the pointer really is decides whether the pin
+                // shows whole, not a leave that the window's change of size brought)
+                if p.pointer_on() {
+                    p.pointer_came();
+                }
+                if p.quick.is_some() || p.over {
                     p.show();
                 }
                 Some((0, Act::None))
@@ -507,6 +565,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some((0, Act::None))
             }
             WM_MOUSELEAVE => {
+                // (zooming changes the window's size under a pointer that has not moved, and
+                // Windows may say it left: it did not, and the pin stays whole)
+                if p.pointer_on() {
+                    p.pointer_came();
+                    return Some((0, Act::None));
+                }
                 if p.drag.is_none() && p.resize.is_none() {
                     p.over = false;
                     p.hover = None;
@@ -584,6 +648,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 let notches = delta as f32 / 120.0;
                 let (sx, sy) = point(lp);
+                // (the wheel turns over the picture: the pointer is on it, whatever was said)
+                p.pointer_came();
                 let zoom = pin::zoomed_by(p.zoom, notches, p.img.w, p.img.h);
                 if zoom != p.zoom {
                     let (fx, fy) = ((sx - p.x) as f32 / pw as f32, (sy - p.y) as f32 / ph as f32);

@@ -1071,6 +1071,11 @@ fn tests(args: &[String]) {
             let dir = test_env("SKYSHOT_DEVICES_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
             later(0.5, move || devices::test_drive(what, dir));
         }
+        // `SKYSHOT_SCROLL_CARD_TEST=1`: the end of a scrolling capture with a made-up page (the
+        // card in the corner); with `SKYSHOT_OUT_DIR` and `SKYSHOT_PASTEBOARD` of the test's own
+        if test_env("SKYSHOT_SCROLL_CARD_TEST").is_some() {
+            later(1.0, scroll::test_finish);
+        }
         // `SKYSHOT_SCROLL_TEST=Safari SKYSHOT_SCROLL_TITLE=words`: a scrolling capture of that
         // app's window with those words in its title (the test's own page, nobody else's).
         if let Some(owner) = test_env("SKYSHOT_SCROLL_TEST").ok_or(()).ok() {
@@ -1406,6 +1411,10 @@ fn tests(args: &[String]) {
                 pick::test_key(53);
                 log(&format!("pin send test: after Esc, open {}", pick::is_open()));
             });
+        }
+        // `SKYSHOT_PIN_HOVER_TEST=file.png`: whole or resting while zooming (see pin.rs).
+        if test_env("SKYSHOT_PIN_HOVER_TEST").is_some() {
+            later(1.0, pin::test_hover);
         }
         // `SKYSHOT_PIN_TEST=file.png`: that picture pinned, made larger, closed (see pin.rs).
         if test_env("SKYSHOT_PIN_TEST").is_some() {

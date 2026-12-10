@@ -444,6 +444,11 @@ impl Surface {
         }
     }
 
+    /// Whether the buffer is shown stretched now (`stretch_to`, until the next `resize`).
+    pub fn is_stretched(&self) -> bool {
+        self.stretched.get()
+    }
+
     /// Moves and sizes the window as `resize` does, but keeps the buffer as it is and shows it
     /// stretched over the window: quick enough to follow the fingers of a pinch, drawn again
     /// properly once the size stays.

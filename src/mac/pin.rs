@@ -117,6 +117,13 @@ impl Pin {
             return;
         }
         let (pw, ph) = self.size();
+        // (at a zoom's first step the drawing loses its buttons and grip, so that they are not
+        // stretched with the picture; they come back with the proper drawing after it)
+        if !self.surface.is_stretched() && self.over {
+            let v = View { pm: &self.pm, zoom: self.zoom, over: false, hover: None, send: self.send };
+            let (bw, bh) = (self.surface.w, self.surface.h);
+            pin::draw_with(&mut self.surface.buf, bw, bh, self.k as f32, pw, ph, &v, self.clear);
+        }
         let (mx, my) = pointer();
         let (fx, fy) = ((mx - self.x) * self.k / pw as f64, (my - self.y) * self.k / ph as f64);
         self.zoom = zoom;
@@ -136,6 +143,7 @@ impl Pin {
                 if let Ok(mut pins) = pins.try_borrow_mut() {
                     if let Some(p) = pins.iter_mut().find(|p| p.id == id && p.pinch_gen.get() == gen) {
                         p.show();
+                        p.recheck_over();
                     }
                 }
             });
@@ -154,6 +162,7 @@ impl Pin {
         self.x = mx - fx * nw as f64 / self.k;
         self.y = my - fy * nh as f64 / self.k;
         self.show();
+        self.recheck_over();
     }
 
     /// The picture's size on the screen, in pixels.
@@ -223,6 +232,47 @@ impl Pin {
         let m = self.m();
         cx >= m && cx < m + pw && cy >= m && cy < m + ph
     }
+
+    /// Whether the pointer is on the picture now, as the screen has it: within the picture's
+    /// place, and this window the top one there. (Not from the window's own events: while a
+    /// zoom stretches the window those are off by the stretch, and a window resized under the
+    /// pointer can be told the pointer left it when it did not.)
+    fn pointer_on(&self) -> bool {
+        let (mx, my) = pointer();
+        let (pw, ph) = self.size();
+        if !(mx >= self.x && mx < self.x + pw as f64 / self.k && my >= self.y && my < self.y + ph as f64 / self.k) {
+            return false;
+        }
+        // (a test's pointer is on whatever it says)
+        if TEST_POINTER.with(|t| t.get()).is_some() {
+            return true;
+        }
+        let top: isize = unsafe {
+            let screens: Option<Retained<AnyObject>> = msg_send![class!(NSScreen), screens];
+            let main: Option<Retained<AnyObject>> = screens.and_then(|s| msg_send![&*s, firstObject]);
+            let Some(main) = main else { return true };
+            let f: objc2_foundation::NSRect = msg_send![&*main, frame];
+            msg_send![class!(NSWindow), windowNumberAtPoint: objc2_foundation::NSPoint::new(mx, f.size.height - my), belowWindowWithWindowNumber: 0isize]
+        };
+        top == self.surface.number()
+    }
+
+    /// After a zoom, or a fade that waited: whole while the pointer is on the picture, a little
+    /// see-through while it is not, and the buttons with it.
+    fn recheck_over(&mut self) {
+        if self.drag.is_some() || self.resize.is_some() {
+            return;
+        }
+        let on = self.pointer_on();
+        self.fade(if on { 1.0 } else { pin::REST });
+        if on != self.over {
+            self.over = on;
+            if !on {
+                self.hover = None;
+            }
+            self.show();
+        }
+    }
 }
 
 /// How many pictures are pinned.
@@ -270,22 +320,35 @@ pub fn open_with(img: Image, x: f64, y: f64, k: f64, clear: bool) -> bool {
     let Some(pm) = (if clear { pin::prepare_clear(&img) } else { pin::prepare(&img) }) else { return false };
     let id = NEXT.with(|n| n.replace(n.get() + 1));
     let m = (M as f64 * k).round() / k;
-    let (w, h) = (img.w as f64 / k, img.h as f64 / k);
+    // (a picture larger than most of the screen, a long page above all, is pinned at a size
+    // that fits on it, in its middle: at its own size it went far off the screen)
+    let mut zoom = 1.0f32;
+    let (mut x, mut y) = (x, y);
+    if let Some(screen) = capture::screen_at(x + 1.0, y + 1.0).or_else(|| capture::screens().into_iter().next()) {
+        let (vx, vy, vw, vh) = screen.visible;
+        let (w0, h0) = (img.w as f64 / k, img.h as f64 / k);
+        let fit = (vw * 0.8 / w0).min(vh * 0.8 / h0);
+        if fit < 1.0 {
+            zoom = (fit as f32).max(pin::least_zoom(img.w, img.h));
+            x = vx + (vw - w0 * zoom as f64) / 2.0;
+            y = vy + (vh - h0 * zoom as f64) / 2.0;
+        }
+    }
+    let (w, h) = (img.w as f64 * zoom as f64 / k, img.h as f64 * zoom as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom: 1.0, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0) };
+    let mut p = Pin { id, surface, img, pm, zoom, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0) };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
     super::log(&format!("pin: a picture pinned at {x:.0}, {y:.0} ({} now)", count()));
     // (whole for a moment, then a little see-through unless the pointer is on it)
     super::later(pin::REST_AFTER_MS as f64 / 1000.0, move || {
+        // (from where the pointer really is: a pin made under a still pointer has heard no move)
         PINS.with(|pins| {
-            if let Ok(pins) = pins.try_borrow() {
-                if let Some(p) = pins.iter().find(|p| p.id == id) {
-                    if !p.over && p.drag.is_none() && p.resize.is_none() {
-                        p.fade(pin::REST);
-                    }
+            if let Ok(mut pins) = pins.try_borrow_mut() {
+                if let Some(p) = pins.iter_mut().find(|p| p.id == id) {
+                    p.recheck_over();
                 }
             }
         });
@@ -518,7 +581,9 @@ pub fn event(id: u32, ev: Ev) {
                     p.place();
                     return Act::None;
                 }
-                let over = p.on_picture(cx, cy);
+                // (from where the pointer is on the screen: while a zoom stretches the window, the
+                // window's own numbers are off by the stretch)
+                let over = if p.surface.is_stretched() { p.pointer_on() } else { p.on_picture(cx, cy) };
                 // (the pointer came onto the picture: whether another computer can show it)
                 if over && !p.over {
                     p.send = !crate::sync::pin_targets().is_empty();
@@ -535,6 +600,9 @@ pub fn event(id: u32, ev: Ev) {
                 }
                 Act::None
             }
+            // (a window resized under the pointer, by a zoom, can be told the pointer left when it
+            // is still on the picture: that is not a leaving)
+            Ev::Exited if p.pointer_on() => Act::None,
             Ev::Exited => {
                 if p.drag.is_none() && p.resize.is_none() {
                     p.fade(pin::REST);
@@ -621,8 +689,8 @@ pub fn event(id: u32, ev: Ev) {
             Ev::Magnify(m) => {
                 // A pinch: larger or smaller by as much as the fingers moved, about the pointer,
                 // within the wheel's limits.
-                let least = (48.0 / p.img.w.min(p.img.h).max(1) as f32).min(1.0);
-                let zoom = (p.zoom * (1.0 + m.max(-0.9)) as f32).clamp(pin::ZOOM_MIN.max(least).min(1.0), pin::ZOOM_MAX);
+                // (as small and as large as the wheel takes it: `least_zoom`, `most_zoom`)
+                let zoom = (p.zoom * (1.0 + m.max(-0.9)) as f32).clamp(pin::least_zoom(p.img.w, p.img.h), pin::most_zoom(p.img.w, p.img.h));
                 p.zoom_quick(zoom);
                 Act::None
             }
@@ -672,6 +740,49 @@ pub fn test_send() {
 
 /// For the tests: `SKYSHOT_PIN_TEST=file.png` pins that picture at (200, 200) points, makes it
 /// larger by three turns of the wheel, and writes how it stands into the log.
+/// For the tests: `SKYSHOT_PIN_HOVER_TEST=file.png` pins that picture with the test's own
+/// pointer in its middle and never moved, zooms it in and out with the wheel and a pinch, adds
+/// a leaving the window is told of while the pointer is still on it, then takes the pointer
+/// away: how see-through the window is after each (1 whole, 0.8 resting).
+pub fn test_hover() {
+    let Some(img) = super::test_env("SKYSHOT_PIN_HOVER_TEST").and_then(|p| std::fs::read(p).ok()).and_then(|d| output::decode_png(&d)) else { return };
+    let k = capture::screen_at(200.0, 200.0).map(|s| s.scale).unwrap_or(2.0);
+    // (the pointer is on the picture from the start, as after a click on the card)
+    TEST_POINTER.with(|t| t.set(Some((200.0 + img.w as f64 / k / 3.0, 200.0 + img.h as f64 / k / 3.0))));
+    if !open(img, 200.0, 200.0, k) {
+        return;
+    }
+    let Some(id) = PINS.with(|p| p.borrow().last().map(|p| p.id)) else { return };
+    let alpha = move || PINS.with(|p| p.borrow().iter().find(|p| p.id == id).map(|p| -> (f64, bool) { (unsafe { objc2::msg_send![&*p.surface.win, alphaValue] }, p.over) }));
+    super::later(1.8, move || {
+        super::log(&format!("pin hover test: 1.8 s after pinning under a still pointer: {:?}", alpha()));
+        for _ in 0..4 {
+            event(id, Ev::Wheel(1.0, false));
+        }
+        for _ in 0..7 {
+            event(id, Ev::Wheel(-1.0, false));
+        }
+        for _ in 0..10 {
+            pinch(id, 0.03);
+        }
+        for _ in 0..10 {
+            pinch(id, -0.03);
+        }
+        // (the window is told the pointer left, though it is still on the picture)
+        event(id, Ev::Exited);
+        super::later(0.6, move || {
+            super::log(&format!("pin hover test: after zooming in and out and a leaving told while still on it: {:?}", alpha()));
+            // (the pointer really goes away)
+            TEST_POINTER.with(|t| t.set(Some((5000.0, 5000.0))));
+            event(id, Ev::Exited);
+            super::later(0.6, move || {
+                super::log(&format!("pin hover test: after the pointer went away: {:?}", alpha()));
+                TEST_POINTER.with(|t| t.set(None));
+            });
+        });
+    });
+}
+
 pub fn test_drive() {
     let Some(img) = super::test_env("SKYSHOT_PIN_TEST").and_then(|p| std::fs::read(p).ok()).and_then(|d| output::decode_png(&d)) else { return };
     let k = capture::screen_at(200.0, 200.0).map(|s| s.scale).unwrap_or(2.0);
@@ -682,6 +793,28 @@ pub fn test_drive() {
         let a: Option<f64> = PINS.with(|p| p.borrow().last().map(|p| unsafe { objc2::msg_send![&*p.surface.win, alphaValue] }));
         super::log(&format!("pin test: after 1.4 s the window shows {a:?}"));
     });
+    // (`SKYSHOT_PIN_QUICK_SHOTS=folder`: the drawing with the pointer on the picture (its
+    // buttons), and as it is stretched at a zoom's first step (without them), as PNGs)
+    if let Some(dir) = super::test_env("SKYSHOT_PIN_QUICK_SHOTS") {
+        super::later(1.45, move || {
+            let dir = std::path::PathBuf::from(dir);
+            let save = |p: &Pin, name: &str| {
+                let img = Image { w: p.surface.w as u32, h: p.surface.h as u32, px: p.surface.buf.clone() };
+                let _ = std::fs::write(dir.join(name), output::encode_png(&img).unwrap_or_default());
+            };
+            PINS.with(|pins| {
+                if let Some(p) = pins.borrow_mut().last_mut() {
+                    p.over = true;
+                    p.show();
+                    save(p, "pin-over.png");
+                    let z = pin::zoomed(p.zoom, true, p.img.w, p.img.h);
+                    p.zoom_quick(z);
+                    save(p, "pin-quick.png");
+                    super::log(&format!("pin test: a quick zoom's first step, stretched {}", p.surface.is_stretched()));
+                }
+            });
+        });
+    }
     super::later(1.5, || {
         let id = PINS.with(|p| p.borrow().last().map(|p| p.id));
         if let Some(id) = id {

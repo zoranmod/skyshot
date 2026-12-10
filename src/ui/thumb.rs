@@ -178,6 +178,24 @@ pub fn fit(w: u32, h: u32, s: f32) -> (u32, u32) {
     (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
 }
 
+/// For a picture far taller than the card (a page from a scrolling capture): the size of its
+/// top part shown across the card's width, in pixels at scale `s`, and the scale it is drawn
+/// at. None for any other picture (see `fit`).
+fn page_size(w: u32, h: u32, s: f32) -> Option<(u32, u32, f32)> {
+    let (room_w, room_h) = ((W - 2.0 * INSET) * s, (PIC_H - 2.0 * INSET) * s);
+    if (h as f32 / w.max(1) as f32) <= 1.6 * room_h / room_w {
+        return None;
+    }
+    let k = (room_w / w.max(1) as f32).min(1.0);
+    Some((((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round()).min(room_h).max(1.0) as u32, k))
+}
+
+/// The size the picture has on the card, in pixels at scale `s`.
+#[cfg(test)]
+fn shown_size(w: u32, h: u32, s: f32) -> (u32, u32) {
+    page_size(w, h, s).map(|(w, h, _)| (w, h)).unwrap_or_else(|| fit(w, h, s))
+}
+
 /// The picture made small for the card (see `fit`), once, when the card is shown.
 pub fn small(img: &Image, s: f32) -> Option<Pixmap> {
     small_of(img, s, false)
@@ -186,9 +204,16 @@ pub fn small(img: &Image, s: f32) -> Option<Pixmap> {
 /// The same for a freeform area (`clear`): what lies outside its shape stays see-through.
 pub fn small_of(img: &Image, s: f32, clear: bool) -> Option<Pixmap> {
     let full = if clear { crate::ui::pin::prepare_clear(img)? } else { crate::ui::pin::prepare(img)? };
+    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..PixmapPaint::default() };
+    // A page far taller than the card (a scrolling capture) shows its top across the card's
+    // width, not the whole of it as a thin strip.
+    if let Some((w, h, k)) = page_size(img.w, img.h, s) {
+        let mut out = Pixmap::new(w, h)?;
+        out.draw_pixmap(0, 0, full.as_ref(), &paint, Transform::from_scale(k, k), None);
+        return Some(out);
+    }
     let (w, h) = fit(img.w, img.h, s);
     let mut out = Pixmap::new(w, h)?;
-    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..PixmapPaint::default() };
     out.draw_pixmap(0, 0, full.as_ref(), &paint, Transform::from_scale(w as f32 / img.w.max(1) as f32, h as f32 / img.h.max(1) as f32), None);
     Some(out)
 }
@@ -455,12 +480,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_page_shows_its_top_across_the_card() {
+        // (a scrolling capture of 1200 x 6000: as wide as the card's picture allows, and as
+        // tall as its part of the card, not a thin strip of the whole page)
+        let s = 1.0;
+        let (w, h) = shown_size(1200, 6000, s);
+        assert_eq!(w as f32, ((W - 2.0 * INSET) * s).round());
+        assert_eq!(h as f32, ((PIC_H - 2.0 * INSET) * s).floor());
+        // (an ordinary picture is drawn whole, as before)
+        assert_eq!(shown_size(300, 200, s), fit(300, 200, s));
+    }
+
+    #[test]
     fn the_card_is_drawn_whole_for_any_picture() {
         for (w, h) in [(300u32, 200u32), (20, 600), (900, 10), (1, 1)] {
             let img = Image { w, h, px: [40u8, 90, 200, 0].repeat((w * h) as usize) };
             for s in [1.0f32, 1.5] {
                 let pic = small(&img, s).expect("a small picture");
-                assert_eq!((pic.width(), pic.height()), fit(w, h, s));
+                assert_eq!((pic.width(), pic.height()), shown_size(w, h, s));
                 let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
                 let mut buf = vec![0u8; (lw * lh * 4) as usize];
                 for hover in [None, Some(Item::Picture), Some(Item::Copy), Some(Item::Save), Some(Item::Close)] {

@@ -66,9 +66,10 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
         let done = run(x, y, w, h).and_then(|img| {
             super::log(&format!("scroll: {} x {} px captured in {:.1} s", img.w, img.h, t0.elapsed().as_secs_f64()));
             let png = output::encode_png_at(&img, (scale * 100.0).round() as u32)?;
-            // (the picture itself only if the clipboard history can keep it: for its thumbnail)
-            let keep = (png.len() <= crate::history::MAX_IMAGE_BYTES).then_some(img);
-            Some(Done { png, page: keep })
+            // (the picture itself for the card in the corner, and for the clipboard history
+            // when it can keep it)
+            let history = png.len() <= crate::history::MAX_IMAGE_BYTES;
+            Some(Done { png, page: img, history, scale })
         });
         super::log(&format!("scroll: done in {:.1} s", t0.elapsed().as_secs_f64()));
         let ptr = done.map(|d| Box::into_raw(Box::new(d)) as usize).unwrap_or(0);
@@ -76,11 +77,14 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
     });
 }
 
-/// What the capture thread hands to the main thread: the page packed as a PNG, and the page
-/// itself when the clipboard history can keep it.
+/// What the capture thread hands to the main thread: the page packed as a PNG, the page itself
+/// (for the card), whether the clipboard history can keep it, and the screen's pixels to the
+/// point.
 struct Done {
     png: Vec<u8>,
-    page: Option<Image>,
+    page: Image,
+    history: bool,
+    scale: f64,
 }
 
 /// The capture thread is done (`ptr` carries the picture, or 0): copy it, save it, say so.
@@ -92,7 +96,7 @@ pub fn finished(ptr: usize) {
         return;
     }
     // (packed as a PNG once, on the capture's own thread: the clipboard and the file share it)
-    let Done { png, page } = unsafe { *Box::from_raw(ptr as *mut Done) };
+    let Done { png, page, history, scale } = unsafe { *Box::from_raw(ptr as *mut Done) };
     let t0 = std::time::Instant::now();
     let copied = output::copy_png(&png);
     super::log(&format!("scroll: {} MB on the clipboard ({copied}) in {:.0} ms", png.len() / 1_000_000, t0.elapsed().as_secs_f64() * 1000.0));
@@ -100,7 +104,8 @@ pub fn finished(ptr: usize) {
         crate::config::count(crate::config::Counted::Page);
         // (the switch as it is now, not as it was when the capture began)
         let share = super::clip::sharing_pictures();
-        if let Some(img) = page {
+        if history {
+            let img = page.clone();
             let png = png.clone();
             std::thread::spawn(move || {
                 crate::history::add_image(&img, &png, None);
@@ -114,7 +119,8 @@ pub fn finished(ptr: usize) {
     let Some(path) = output::target(false, "Screenshot", "png", 0) else {
         // (the save dialog was cancelled: the page is on the clipboard, if it got there)
         if copied {
-            crate::notify("Page copied", "");
+            // (the card in the corner, as after any capture)
+            super::thumb::show(page, scale, "Page copied");
         } else {
             crate::notify("Skyshot", "The page could not be copied, and was not saved.");
         }
@@ -123,25 +129,49 @@ pub fn finished(ptr: usize) {
     let written = crate::config::write_safely(&path, &png);
     super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
     if written {
-        // (a page taller than the limit is cut there: say so, or it looks like a fault)
+        // (a page cut at the height limit, or stopped early, says so: else it looks like a
+        // fault. Short, to fit the card's strip; the card's own button copies it again.)
         let part = PART.swap(false, Ordering::SeqCst);
-        let title = if CUT.swap(false, Ordering::SeqCst) {
-            "Saved up to the height limit"
-        } else if STOPPED.swap(false, Ordering::SeqCst) {
-            "Saved up to where you stopped"
-        } else if part {
-            "Saved part of the page"
-        } else if copied {
-            "Page saved and copied"
-        } else {
-            "Page saved (it could not be copied)"
-        };
-        crate::notify(title, &path.to_string_lossy());
+        let cut = CUT.swap(false, Ordering::SeqCst);
+        let stopped = STOPPED.swap(false, Ordering::SeqCst);
+        let title = if cut || stopped || part { "Part saved" } else { "Page saved" };
+        // (the card in the corner, as after any capture: the page, and what to do with it next)
+        super::thumb::show(page, scale, title);
     } else if copied {
         crate::notify("Skyshot", "The page was copied, but could not be saved.");
     } else {
         crate::notify("Skyshot", "The page could not be copied or saved.");
     }
+}
+
+/// For the test (`SKYSHOT_SCROLL_CARD_TEST`): a made-up tall page, as the capture thread would
+/// hand it over, goes through the end of a scrolling capture (copied, saved, the card); then
+/// what the card shows is logged.
+pub fn test_finish() {
+    let (w, h) = (1200u32, 6000u32);
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        // (bands of colour down the page, so that its top and its height show on the card)
+        let band = (y / 400) as u8;
+        let (b, g, r) = (60 + band.wrapping_mul(37), 120u8.wrapping_add(band.wrapping_mul(23)), 200u8.wrapping_sub(band.wrapping_mul(11)));
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+        }
+    }
+    let page = Image { w, h, px };
+    let Some(png) = output::encode_png_at(&page, 200) else { return };
+    let history = png.len() <= crate::history::MAX_IMAGE_BYTES;
+    finished(Box::into_raw(Box::new(Done { png, page, history, scale: 2.0 })) as usize);
+    super::later(1.0, || {
+        let (shown, open, label) = super::thumb::test_state();
+        let size = super::thumb::test_image().map(|i| (i.w, i.h));
+        super::log(&format!("scroll card test: cards shown {shown}, open {open}, says {label:?}, its picture {size:?}"));
+        // (the card never shows in a screenshot: it is drawn into a file beside the page)
+        if let Some(dir) = crate::test_env("SKYSHOT_OUT_DIR") {
+            super::thumb::test_save(&std::path::Path::new(&dir).join("card.png"));
+        }
+    });
 }
 
 /// For the test: scrolls the window at (x, y) back to its top.
