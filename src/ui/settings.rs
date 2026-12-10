@@ -103,6 +103,24 @@ pub fn offers_desktop_menu() -> bool {
 
 /// The switch of the desktop's right-click entry, after the Menu tab's.
 pub const DESKTOP_SW: usize = 15;
+/// What that switch says: its title, and under it where the entry shows up and, on Windows
+/// 11, behind which step (the entry is in the old menu there, and nothing else says so).
+pub const DESKTOP_TITLE: &str = "Show Skyshot in right-click menus";
+pub const DESKTOP_SUB: [&str; 2] = ["Desktop and folder backgrounds", "Show more options on Windows 11"];
+
+/// The second line of the desktop switch as it is written at scaling `s`: both halves on one
+/// line when they fit beside the switch (12 units before it), else one under the other; and
+/// the height the row takes for it.
+pub fn desktop_lines(s: f32) -> (Vec<String>, f32) {
+    let one = format!("{} · {}", DESKTOP_SUB[0], DESKTOP_SUB[1]);
+    // (the row's own 12 at the left, the switch with 12 on both its sides at the right)
+    let room = content().1 - 12.0 - (12.0 + 36.0 + 12.0);
+    if text::measure(&one, Font::Small, s).0 as f32 / s <= room {
+        (vec![one], ROW)
+    } else {
+        (DESKTOP_SUB.iter().map(|l| l.to_string()).collect(), ROW + 18.0)
+    }
+}
 
 pub const LOOKS: [&str; 2] = ["Glass", "Halo"];
 pub const FOCUSES: [&str; 4] = ["Off", "Spotlight", "Near only", "Lens"];
@@ -334,16 +352,17 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
         }
         1 => {
             // (with the desktop's right-click entry on offer, one row more)
-            let rows = if offers_desktop_menu() { 5.0 } else { 4.0 };
-            cards.push([TOP, rows * ROW]);
+            // (and that row grows when its second line needs two)
+            let desk = if offers_desktop_menu() { desktop_lines(s).1 } else { 0.0 };
+            cards.push([TOP, 4.0 * ROW + desk]);
             it.push((Item::Guides, [cx, TOP, cw, ROW]));
             for (k, i) in [0usize, 2, 3].into_iter().enumerate() {
                 it.push((Item::P(PItem::Toggle(i)), [cx, TOP + (k + 1) as f32 * ROW, cw, ROW]));
             }
             if offers_desktop_menu() {
-                it.push((Item::DesktopMenu, [cx, TOP + 4.0 * ROW, cw, ROW]));
+                it.push((Item::DesktopMenu, [cx, TOP + 4.0 * ROW, cw, desk]));
             }
-            let y = TOP + rows * ROW + GAP;
+            let y = TOP + 4.0 * ROW + desk + GAP;
             cards.push([y, 2.0 * FOLD]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
@@ -545,7 +564,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let [x, y, w, h] = [12.0, TOP + i as f32 * 40.0, SIDE - 24.0, 36.0];
             let chosen = v.tab == i;
             if chosen {
-                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT, 255);
+                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT_FILL, 255);
             } else if v.hover == Some(Item::Tab(i)) {
                 hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, v.hover_a, false, true, s);
             }
@@ -753,7 +772,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::DesktopMenu => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push(("Skyshot in the right-click menu of the desktop and folders".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    labels.push((DESKTOP_TITLE.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    for (k, l) in desktop_lines(s).0.into_iter().enumerate() {
+                        labels.push((l, x + 12.0, y + 24.0 + k as f32 * 16.0, Font::Small, muted()));
+                    }
                     switch(&mut pm, x, y, w, h, v.knobs[DESKTOP_SW]);
                 }
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) => {
@@ -771,7 +793,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         _ => (false, String::new()),
                     };
                     if chosen {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
                     } else {
                         hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
                     }
@@ -788,7 +810,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::P(PItem::Theme(i)) => {
                     let chosen = theme() as usize == *i;
                     if chosen {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
                     } else {
                         hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
                     }
@@ -819,7 +841,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::P(PItem::Key(i)) => {
                     let waiting = panel::capturing() == Some(*i);
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT_FILL } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(24));
                     let k = keys[*i].as_str();
                     labels.push((k.into(), x + (w - tw(k, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else { ink() }));
@@ -847,9 +869,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::OpenDevices => {
                     hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, hot, false, true, s);
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, 255);
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT_FILL, 255);
                     if hot > 0.0 {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, (36.0 * hot) as u8);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, (FILL_LIT as f32 * hot) as u8);
                     }
                     let t = if sync.in_group { "Manage devices" } else { "Set up devices" };
                     labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
@@ -895,6 +917,35 @@ mod tests {
             x += 0.25;
         }
         assert_eq!(seen.len(), 100);
+    }
+
+    /// The switch of the right-click entry says where the entry shows and, on Windows 11,
+    /// behind which step: under its title, on one line where that fits beside the switch, else
+    /// on two, and then the row grows to hold them. Offered only where the entry can be made.
+    #[test]
+    fn the_right_click_switch_says_where_the_entry_is() {
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let wide = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+            let room = content().1 - 12.0 - 60.0;
+            let (lines, h) = desktop_lines(s);
+            assert!(wide(DESKTOP_TITLE, Font::Body) <= room);
+            assert!(lines.iter().all(|l| wide(l, Font::Small) <= room), "a line runs under the switch at {s}");
+            assert!((lines.len() == 1 && h == ROW) || (lines.len() == 2 && h == ROW + 18.0), "{lines:?} in {h}");
+            assert!(lines.concat().contains("Desktop and folder backgrounds") && lines.concat().contains("Show more options on Windows 11"));
+            // the row in the window is that high, and the card under it begins after it
+            let v = View { tab: 1, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+            let (cards, its) = build(&v, s);
+            match its.iter().find(|(i, _)| *i == Item::DesktopMenu) {
+                Some((_, r)) => {
+                    assert!(offers_desktop_menu());
+                    assert_eq!((r[1], r[3]), (TOP + 4.0 * ROW, h));
+                    assert_eq!(cards[0], [TOP, 4.0 * ROW + h]);
+                    assert_eq!(cards[1][0], TOP + 4.0 * ROW + h + GAP);
+                }
+                // (a Store copy, and a Mac: no such switch, and no room left for one)
+                None => assert!(!offers_desktop_menu() && cards[0] == [TOP, 4.0 * ROW]),
+            }
+        }
     }
 
     #[test]

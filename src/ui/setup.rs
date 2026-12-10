@@ -215,10 +215,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             match item {
                 Item::Primary => {
                     let t = primary_label(v);
-                    let rgb = if v.mode == Mode::Remove && v.page == Page::Ask { RED } else { ACCENT };
+                    let rgb = if v.mode == Mode::Remove && v.page == Page::Ask { RED } else { ACCENT_FILL };
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, rgb, 255);
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, 36);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, FILL_LIT);
                     }
                     labels.push((t, x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }

@@ -160,6 +160,18 @@ pub fn selftest(path: &str) {
                 let col = |i: usize| COLORS[(n(i) as usize).min(COLORS.len() - 1)];
                 match w.first().copied() {
                     Some("sel") => ov.sel = Some(R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 }),
+                    // (`monitor l t r b`: the screen is that box, whatever screens there are:
+                    // a small one shows the toolbar that keeps part of itself under "More";
+                    // `more`: that list open)
+                    Some("monitor") => ov.monitors = vec![R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 }],
+                    Some("more") => {
+                        ov.refresh();
+                        if let Some(r) = ov.layout().and_then(|b| b.items.iter().find(|(b, _)| *b == crate::ui::overlay::Btn::More).map(|(_, r)| *r)) {
+                            ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                            ov.lbutton_down((r.l + r.r) / 2, (r.t + r.b) / 2);
+                            ov.lbutton_up((r.l + r.r) / 2, (r.t + r.b) / 2);
+                        }
+                    }
                     // (`menu 1` or `menu 2`: the round menu with one or two rings, opened where the
                     // next area is chosen; `move x y`, `click x y`, `rclick x y`: the mouse)
                     Some("menu") => ov.ring_kind = match n(1) as i32 {
@@ -302,7 +314,7 @@ pub fn selftest(path: &str) {
             }
             let s = ov.sel?;
             // (the mouse where the spec left it, if it moved it)
-            if !spec.split(';').any(|p| matches!(p.split_whitespace().next(), Some("move" | "click" | "rclick" | "swatch" | "part" | "dropper"))) {
+            if !spec.split(';').any(|p| matches!(p.split_whitespace().next(), Some("move" | "click" | "rclick" | "swatch" | "part" | "dropper" | "more"))) {
                 ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
             }
             // (the toolbar's row and the tile of the tool in use, as they are once open)
@@ -334,7 +346,7 @@ pub fn selftest(path: &str) {
             }
             let (mut l, mut t, mut rr, mut bb) = (l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + if ov.row_layout().is_some() { 160 } else { 110 } + room).min(ov.shot.h));
             // (and all of the round menu, and all of the toolbar)
-            for e in ov.layout().map(|b| b.rect).into_iter().chain(ov.row_layout().map(|r| r.rect)).chain(ov.palette_layout().map(|p| p.0)) {
+            for e in ov.layout().map(|b| b.rect).into_iter().chain(ov.row_layout().map(|r| r.rect)).chain(ov.palette_layout().map(|p| p.0)).chain(ov.menu_layout().map(|m| m.0)) {
                 (l, t, rr, bb) = (l.min((e.l - 20).max(0)), t.min((e.t - 20).max(0)), rr.max((e.r + 20).min(ov.shot.w)), bb.max((e.b + 70).min(ov.shot.h)));
             }
             if let Some(e) = ov.ring_extent() {

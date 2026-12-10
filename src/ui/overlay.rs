@@ -16,7 +16,7 @@ pub const COLORS: [u32; 5] = [0xff3b30, 0xffcc00, 0x34c759, 0x0a84ff, 0x111111];
 /// The size setting (line thickness, text height) runs from 1 to 30.
 pub const SIZE_MAX: f32 = 30.0;
 pub const VIDEO: u32 = 0xff6b81;
-pub use colors::{Pal, PalHit};
+pub use colors::{panel_spot, Keep, Pal, PalHit};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct R {
@@ -160,6 +160,9 @@ pub enum Btn {
     Gif,
     /// Opens the palette with more colours.
     Palette,
+    /// On a screen too small for the whole toolbar: opens the list of the commands that have
+    /// no button of their own there (`Overlay::overflow`).
+    More,
     Close,
 }
 
@@ -182,6 +185,7 @@ impl Btn {
             Btn::Record => "Record video (Ctrl+R)",
             Btn::Gif => "Record a GIF (Ctrl+G)",
             Btn::Palette => "More colours",
+            Btn::More => "More commands",
             Btn::Close => "Close (Esc)",
         }
     }
@@ -304,6 +308,20 @@ pub const MENU: [(Mi, &str, &str); 14] = [
     (Mi::Clear, "Clear selection", ""),
     (Mi::Cancel, "Cancel", "Esc"),
 ];
+
+/// The menu's row for a command of the toolbar (those that can go under "More").
+fn mi_of(b: Btn) -> Option<Mi> {
+    Some(match b {
+        Btn::Print => Mi::Print,
+        Btn::Pdf => Mi::Pdf,
+        Btn::Ocr => Mi::Ocr,
+        Btn::Pin => Mi::Pin,
+        Btn::Scroll => Mi::Scroll,
+        Btn::Record => Mi::Record,
+        Btn::Gif => Mi::Gif,
+        _ => return None,
+    })
+}
 
 /// The icon beside a menu item.
 fn mi_icon(m: Mi) -> Icon {
@@ -785,6 +803,14 @@ pub struct Overlay {
     menu_since: Option<std::time::Instant>,
     menu_hl: Glide,
     menu_hl_on: Glide,
+    /// The open menu is the list under the toolbar's "More" (only the commands that have no
+    /// button on a small screen), not the right-click menu.
+    menu_more: bool,
+    /// The row of the open menu the arrow keys have reached.
+    menu_focus: Option<usize>,
+    /// In how many columns the open menu's rows stand: one; the list under "More" in two where
+    /// one is too high to lie clear of the toolbar on that small screen.
+    menu_cols: i32,
     /// The marks as they were when a move of the frame began.
     pub move_marks: Vec<Mark>,
     /// Where the toolbar was dragged to by hand (its top-left corner, and whether it stood
@@ -1087,6 +1113,9 @@ impl Overlay {
             menu_since: None,
             menu_hl: Glide::at(0.0),
             menu_hl_on: Glide::at(0.0),
+            menu_more: false,
+            menu_focus: None,
+            menu_cols: 1,
             move_marks: Vec::new(),
             bar_pos: None,
             bar_side: Side::from_saved(crate::config::get().bar_side),
@@ -1536,6 +1565,10 @@ impl Overlay {
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        // (the mouse takes over from the keys once it reaches a row of the open menu)
+        if self.menu_focus.is_some() && self.menu_layout().map(|(_, items)| items.iter().any(|(_, r)| r.has(x, y))).unwrap_or(false) {
+            self.menu_focus = None;
+        }
         // (the ring of hues or its slider is held: the mouse is theirs wherever it goes)
         if self.pal_moved(x, y) {
             self.refresh();
@@ -1729,6 +1762,12 @@ impl Overlay {
                 return a;
             }
         }
+        // (an open menu takes Up, Down and Enter)
+        if self.menu.is_some() && !cmd {
+            if let Some(a) = self.menu_key(k) {
+                return a;
+            }
+        }
         if matches!(k, Key::Left | Key::Right | Key::Up | Key::Down) {
             // One pixel at a time, ten with Shift.
             let n = if shift { 10 } else { 1 };
@@ -1776,6 +1815,7 @@ impl Overlay {
         }
         if k == Key::Esc {
             if self.menu.take().is_some() {
+                self.menu_focus = None;
                 self.refresh();
                 Action::None
             } else {
@@ -1935,18 +1975,163 @@ impl Overlay {
         matches!(m, Mi::Ocr | Mi::Record | Mi::Full | Mi::Cancel)
     }
 
-    /// The menu's rows: every item, the edge of a freeform area only for one.
+    /// The menu's rows: every item, the edge of a freeform area only for one. The list under
+    /// "More" has only the commands that lost their button, in the toolbar's order.
     pub fn menu_rows(&self) -> Vec<(Mi, &'static str, &'static str)> {
+        if self.menu_more {
+            return self.overflow().into_iter().filter_map(mi_of).filter_map(|m| MENU.iter().copied().find(|(x, _, _)| *x == m)).collect();
+        }
         MENU.iter().copied().filter(|(m, _, _)| *m != Mi::Edge || self.shaped()).collect()
+    }
+
+    /// Whether a hairline sits above this row of the open menu (the short list under "More"
+    /// has none: its rows are all of a kind).
+    fn row_sep(&self, m: Mi) -> bool {
+        !self.menu_more && Self::menu_sep(m)
     }
 
     pub fn menu_size(&self) -> (i32, i32) {
         let rows = self.menu_rows();
-        let seps = rows.iter().filter(|(m, _, _)| Self::menu_sep(*m)).count() as i32;
-        (self.px(248.0), self.px(32.0) * rows.len() as i32 + seps * self.px(9.0) + 2 * self.px(6.0))
+        let seps = rows.iter().filter(|(m, _, _)| self.row_sep(*m)).count() as i32;
+        let cols = self.menu_cols.max(1);
+        // (side by side, the columns share the edge's room and keep 4 units between them)
+        let (col, pad) = (self.px(236.0), self.px(6.0));
+        (cols * col + (cols - 1) * self.px(4.0) + 2 * pad, self.px(32.0) * self.menu_deep(rows.len()) + seps * self.px(9.0) + 2 * pad)
+    }
+
+    /// How many rows the open menu has in a column, with `n` rows in all.
+    fn menu_deep(&self, n: usize) -> i32 {
+        let cols = self.menu_cols.max(1);
+        (n as i32 + cols - 1) / cols
+    }
+
+    /// The commands the toolbar has no room for on this screen: they are in the list that its
+    /// "More" button opens. Empty wherever the whole toolbar fits.
+    pub fn overflow(&self) -> Vec<Btn> {
+        if !self.compact() {
+            return Vec::new();
+        }
+        self.groups_all().get(2).map(|g| g.iter().copied().filter(|b| !matches!(b, Btn::Copy | Btn::Save)).collect()).unwrap_or_default()
+    }
+
+    /// Opens the list under "More": a glass list as the right-click menu is, with the same
+    /// rows, highlight and keys, under the toolbar at that button (above it, or beside an
+    /// upright toolbar, where that is where the room is), 8 units from the screen's edges.
+    fn open_more(&mut self) {
+        let Some(bar) = self.layout() else { return };
+        let Some(br) = bar.items.iter().find(|(b, _)| *b == Btn::More).map(|(_, r)| *r) else { return };
+        self.menu_more = true;
+        let m = self.monitor_of(bar.rect);
+        let (e, gap) = (self.px(8.0), self.px(8.0));
+        // One column where it lies clear of the toolbar, under it or above it (beside an
+        // upright one); else two, half as high: the screen this is for is a low one. Only
+        // when not even that has room does it lie over the toolbar, kept on the screen.
+        let mut place = None;
+        for cols in [1, 2] {
+            self.menu_cols = cols;
+            let (w, h) = self.menu_size();
+            let at = if bar.vertical {
+                let x = [bar.rect.r + gap, bar.rect.l - gap - w].into_iter().find(|x| *x >= m.l + e && *x + w <= m.r - e);
+                x.filter(|_| h <= m.h() - 2 * e).map(|x| (x, (br.t + br.b) / 2 - h / 2))
+            } else {
+                let y = [bar.rect.b + gap, bar.rect.t - gap - h].into_iter().find(|y| *y >= m.t + e && *y + h <= m.b - e);
+                y.filter(|_| w <= m.w() - 2 * e).map(|y| ((br.l + br.r) / 2 - w / 2, y))
+            };
+            if at.is_some() {
+                place = at;
+                break;
+            }
+        }
+        let (w, h) = self.menu_size();
+        let (x, y) = place.unwrap_or(if bar.vertical { (bar.rect.r + gap, (br.t + br.b) / 2 - h / 2) } else { ((br.l + br.r) / 2 - w / 2, bar.rect.b + gap) });
+        self.menu = Some((x.min(m.r - w - e).max(m.l + e), y.min(m.b - h - e).max(m.t + e)));
+        self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(std::time::Instant::now);
+        self.menu_hl_on = Glide::at(0.0);
+        self.menu_focus = None;
+        self.palette = false;
+    }
+
+    /// Whether the list under "More" is open.
+    pub fn more_open(&self) -> bool {
+        self.menu_more && self.menu.is_some()
+    }
+
+    /// A row of the open menu was chosen, by a click or by Enter: the menu closes and the row
+    /// does what it is for. (The edge of a freeform area keeps the menu, to show the one
+    /// chosen or take the next.)
+    fn menu_take(&mut self, m: Mi) -> Action {
+        let (open, more) = (self.menu.take(), self.menu_more);
+        self.menu_focus = None;
+        let a = self.menu_pick(m);
+        if m == Mi::Edge {
+            self.menu = open;
+        }
+        // (from the list under "More" it counts as a use, as the button would)
+        if more {
+            if let Some(b) = [Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif].into_iter().find(|b| mi_of(*b) == Some(m)) {
+                self.count_use(b);
+            }
+        }
+        a
+    }
+
+    /// A key with a menu open (the right-click one, or the list under "More"): Up and Down go
+    /// through the rows that can be chosen, round and round; Enter takes the one reached.
+    /// None: the key is not the menu's (Esc closes it, as before).
+    fn menu_key(&mut self, k: Key) -> Option<Action> {
+        let (_, items) = self.menu_layout()?;
+        match k {
+            Key::Up | Key::Down => {
+                let able: Vec<usize> = items.iter().enumerate().filter(|(_, (m, _))| self.menu_enabled(*m)).map(|(i, _)| i).collect();
+                if let Some(n) = Some(able.len()).filter(|n| *n > 0) {
+                    let at = self.menu_focus.and_then(|f| able.iter().position(|i| *i == f));
+                    self.menu_focus = Some(able[match (at, k == Key::Down) {
+                        (None, true) => 0,
+                        (None, false) => n - 1,
+                        (Some(i), true) => (i + 1) % n,
+                        (Some(i), false) => (i + n - 1) % n,
+                    }]);
+                }
+                self.refresh();
+                Some(Action::None)
+            }
+            // (in two columns: across to the row beside it)
+            Key::Left | Key::Right if self.menu_cols > 1 => {
+                let deep = self.menu_deep(items.len()).max(1) as usize;
+                let to = match (self.menu_focus, k == Key::Right) {
+                    (None, _) => Some(0),
+                    (Some(f), true) => Some(f + deep),
+                    (Some(f), false) => f.checked_sub(deep),
+                };
+                if let Some(t) = to.filter(|t| items.get(*t).map(|(m, _)| self.menu_enabled(*m)).unwrap_or(false)) {
+                    self.menu_focus = Some(t);
+                }
+                self.refresh();
+                Some(Action::None)
+            }
+            Key::Enter => {
+                // (with no row reached by the keys, Enter is what it always is)
+                let (m, _) = *items.get(self.menu_focus?)?;
+                let a = self.menu_take(m);
+                self.refresh();
+                Some(a)
+            }
+            _ => None,
+        }
+    }
+
+    /// The row of the open menu that is lit: the one the keys reached, or else the one under
+    /// the pointer (only a row that can be chosen).
+    fn menu_hot(&self) -> Option<usize> {
+        let (_, items) = self.menu_layout()?;
+        let (x, y) = self.mouse;
+        self.menu_focus.or_else(|| items.iter().position(|(_, r)| r.has(x, y))).filter(|i| items.get(*i).map(|(m, _)| self.menu_enabled(*m)).unwrap_or(false))
     }
 
     pub fn open_menu(&mut self, x: i32, y: i32) {
+        self.menu_more = false;
+        self.menu_focus = None;
+        self.menu_cols = 1;
         let (w, h) = self.menu_size();
         let m = self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 });
         let e = self.px(6.0);
@@ -1959,13 +2144,20 @@ impl Overlay {
         let (mx, my) = self.menu?;
         let (w, h) = self.menu_size();
         let (rh, pad, gap) = (self.px(32.0), self.px(6.0), self.px(9.0));
+        let rows = self.menu_rows();
+        let (deep, col) = (self.menu_deep(rows.len()).max(1), self.px(236.0) + self.px(4.0));
         let mut y = my + pad;
         let mut items = Vec::new();
-        for (m, _, _) in self.menu_rows().iter() {
-            if Self::menu_sep(*m) {
+        for (i, (m, _, _)) in rows.iter().enumerate() {
+            // (the next column begins at the top again)
+            let k = i as i32 / deep;
+            if i as i32 % deep == 0 {
+                y = my + pad;
+            }
+            if self.row_sep(*m) {
                 y += gap;
             }
-            items.push((*m, R { l: mx + pad, t: y, r: mx + w - pad, b: y + rh }));
+            items.push((*m, R { l: mx + pad + k * col, t: y, r: mx + pad + k * col + self.px(236.0), b: y + rh }));
             y += rh;
         }
         Some((R { l: mx, t: my, r: mx + w, b: my + h }, items))
@@ -2291,8 +2483,7 @@ impl Overlay {
         } else {
             self.pill_on.go(0.0, 0.12, anim);
         }
-        let (x, y) = self.mouse;
-        let hot = self.menu_layout().and_then(|(_, items)| items.into_iter().find(|(m, r)| r.has(x, y) && self.menu_enabled(*m)).map(|(_, r)| r.t as f32));
+        let hot = self.menu_hot().and_then(|i| self.menu_layout().and_then(|(_, items)| items.get(i).map(|(_, r)| r.t as f32)));
         match hot {
             Some(top) => {
                 if self.menu_hl_on.val() <= 0.0 {
@@ -2670,19 +2861,16 @@ impl Overlay {
     pub fn down(&mut self, x: i32, y: i32) -> Action {
         self.commit_text();
         if let Some((_, items)) = self.menu_layout() {
-            // A click picks an item or, anywhere else, just closes the menu.
+            // A click picks an item or, anywhere else, just closes the menu (on "More" too:
+            // the second click on it puts its list away).
             let hit = items.into_iter().find(|(_, r)| r.has(x, y)).map(|(m, _)| m);
-            let open = self.menu.take();
             return match hit {
-                Some(m) if self.menu_enabled(m) => {
-                    let a = self.menu_pick(m);
-                    // (the edge: the menu stays, to show the one chosen or take the next)
-                    if m == Mi::Edge {
-                        self.menu = open;
-                    }
-                    a
+                Some(m) if self.menu_enabled(m) => self.menu_take(m),
+                _ => {
+                    self.menu = None;
+                    self.menu_focus = None;
+                    Action::None
                 }
-                _ => Action::None,
             };
         }
         if self.palette {
@@ -3190,6 +3378,7 @@ impl Overlay {
             Btn::Record => return Action::Record,
             Btn::Gif => return Action::Gif,
             Btn::Palette => self.palette = !self.palette,
+            Btn::More => self.open_more(),
             Btn::Close => return Action::Close,
         }
         Action::None
@@ -3364,8 +3553,42 @@ impl Overlay {
         best.map(|(_, s)| s)
     }
 
-    /// The toolbar's groups of buttons, with a separator between each two.
+    /// The toolbar's groups of buttons, with a separator between each two. On a screen too
+    /// small for all of them (`compact`), the commands that send the picture somewhere, Copy
+    /// and Save apart, give their places to one button, "More", which lists them.
     fn groups(&self) -> Vec<Vec<Btn>> {
+        let mut g = self.groups_all();
+        if self.compact() {
+            if let Some(out) = g.get_mut(2) {
+                out.retain(|b| matches!(b, Btn::Copy | Btn::Save));
+                out.push(Btn::More);
+            }
+        }
+        g
+    }
+
+    /// How long a toolbar of these groups is.
+    fn bar_long(&self, groups: &[Vec<Btn>]) -> i32 {
+        let (bs, pad, sep) = (self.px(32.0), self.px(5.0), self.px(9.0));
+        let n: usize = groups.iter().map(|g| g.len()).sum();
+        pad + self.px(13.0) + n as i32 * bs + (groups.len() as i32 - 1) * sep + pad
+    }
+
+    /// Whether the whole toolbar is too long for the selection's screen both lying and
+    /// upright, 8 units kept free at each end: 1280 by 720 at 200 %, say. It used to be laid
+    /// out all the same, with its last buttons (Close among them) beyond the screen's edge.
+    fn compact(&self) -> bool {
+        if self.words.is_some() {
+            return false;
+        }
+        let Some(sel) = self.sel else { return false };
+        let m = self.monitor_of(sel);
+        let need = self.bar_long(&self.groups_all()) + 2 * self.px(8.0);
+        need > m.w() && need > m.h()
+    }
+
+    /// Every group of the toolbar, as it is where there is room for all of it.
+    fn groups_all(&self) -> Vec<Vec<Btn>> {
         if self.words.is_some() {
             // With words read: only what there is to do with them.
             return vec![vec![Btn::Copy], vec![Btn::Close]];
@@ -3387,10 +3610,7 @@ impl Overlay {
 
     /// How long and how thick the toolbar is.
     fn bar_size(&self) -> (i32, i32) {
-        let (bs, pad, sep) = (self.px(32.0), self.px(5.0), self.px(9.0));
-        let groups = self.groups();
-        let n: usize = groups.iter().map(|g| g.len()).sum();
-        (pad + self.px(13.0) + n as i32 * bs + (groups.len() as i32 - 1) * sep + pad, bs + 2 * pad)
+        (self.bar_long(&self.groups()), self.px(32.0) + 2 * self.px(5.0))
     }
 
     /// Where the toolbar stands at a side of the selection (its corner, and whether upright),
@@ -3841,7 +4061,7 @@ impl Overlay {
         let main = b == Btn::Record && self.video;
         if !whole {
             // (no highlights on an item that is still arriving)
-        } else if chosen || (b == Btn::Palette && self.palette) {
+        } else if chosen || (b == Btn::Palette && self.palette) || (b == Btn::More && self.more_open()) {
             // (the variant in use: the same blue tile as the tool in use on the toolbar)
             in_use_tile(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, 1.0);
         } else if main {
@@ -3882,20 +4102,31 @@ impl Overlay {
                 labels.push(("GIF".to_string(), (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, Font::Small, c));
             }
             Btn::Palette => {
-                // A dot of every hue, the size of the colour dots beside it; with the ring of
-                // the colour in use when that colour is none of theirs.
-                draw_spectrum_dot(pm, cx, cy, 6.3 * sc * g);
-                if whole && !COLORS.contains(&self.color) {
-                    stroke_circle(pm, cx, cy, 9.2 * sc, 1.5 * sc, ink(), 255);
+                // A dot of every hue, the size of the colour dots beside it. With a colour in
+                // use that is none of theirs: that colour in its middle, and the outline of
+                // what is chosen round it.
+                if COLORS.contains(&self.color) {
+                    draw_spectrum_dot(pm, cx, cy, 6.3 * sc * g);
+                } else {
+                    draw_spectrum_dot_of(pm, cx, cy, 6.3 * sc * g, self.color, 2.0 * sc * g);
+                    if whole {
+                        chosen_ring(pm, cx, cy, 6.3 * sc * g, sc, lit);
+                    }
                 }
             }
             Btn::Close => draw_icon(pm, Icon::Close, cx, cy, isz, if lit { lit_ink(true) } else { muted() }),
+            Btn::More => {
+                // Three dots in a row, as heavy as an icon's line.
+                for k in -1..=1 {
+                    fill_circle(pm, cx + k as f32 * 5.0 * sc * g, cy, 1.5 * sc * g, if self.more_open() && !lit { tool_ink() } else { fg }, 255);
+                }
+            }
             Btn::Color(i) => {
                 let c = COLORS[i];
                 fill_circle(pm, cx, cy, 6.3 * sc * g, c, 255);
                 stroke_circle(pm, cx, cy, 6.3 * sc * g, 1.0, layer(), la(70));
                 if whole && c == self.color {
-                    stroke_circle(pm, cx, cy, 9.2 * sc, 1.5 * sc, ink(), 255);
+                    chosen_ring(pm, cx, cy, 6.3 * sc * g, sc, lit);
                 }
             }
             Btn::Slider => {
@@ -4426,15 +4657,17 @@ impl Overlay {
                     let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
                     glass::panel(pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 13.0 * sc, sc, 170);
                     let on = self.menu_hl_on.val();
+                    let lit_row = self.menu_hot();
                     if on > 0.01 {
-                        if let Some((_, first)) = items.first() {
+                        // (in the column of the row that is lit)
+                        if let Some((_, first)) = lit_row.and_then(|i| items.get(i)).or(items.first()) {
                             let (x, y, mw, mh) = (first.l as f32, self.menu_hl.val().round(), first.w() as f32, first.h() as f32);
                             for (wd, a) in [(8.0, 8.0), (4.0, 16.0)] {
                                 if let Some(path) = rrect(x, y, mw, mh, 8.0 * sc) {
                                     pm.stroke_path(&path, &paint(ACCENT, (a * on) as u8), &tiny_skia::Stroke { width: wd * sc, ..Default::default() }, tiny_skia::Transform::identity(), None);
                                 }
                             }
-                            fill_rrect(pm, x, y, mw, mh, 8.0 * sc, ACCENT, (235.0 * on) as u8);
+                            fill_rrect(pm, x, y, mw, mh, 8.0 * sc, ACCENT_FILL, (235.0 * on) as u8);
                         }
                     }
                     let body_h = text::measure("Ag", Font::Body, sc).1;
@@ -4455,11 +4688,11 @@ impl Overlay {
                         };
                         let key = crate::ui::keys(key);
                         let able = self.menu_enabled(*mi);
-                        let hot = able && ir.has(self.mouse.0, self.mouse.1);
+                        let hot = able && lit_row == Some(i);
                         // (each row a moment after the one above it)
                         let k = since.map(|t| ease((t - i as f32 * 0.014) / 0.13)).unwrap_or(1.0);
                         let dy = ((k - 1.0) * 6.0 * sc).round() as i32;
-                        if Self::menu_sep(*mi) {
+                        if self.row_sep(*mi) {
                             fill_rect(pm, (ir.l + self.px(6.0)) as f32, (ir.t - self.px(5.0)) as f32, (ir.w() - self.px(12.0)) as f32, 1.0, layer(), la(22));
                         }
                         let fg = if !able {

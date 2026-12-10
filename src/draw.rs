@@ -78,6 +78,29 @@ pub fn solid_rgb() -> u32 {
     pick(0x2a2e35, 0xf8f9fb, 0x0b0b0c)
 }
 pub const ACCENT: u32 = 0x4a90ff;
+/// The fill behind white words: a chosen chip or segment, the chosen tab, a main button, the
+/// lit row of a menu. It is the accent's own hue, darker, so that white on it reads at 5.5 to 1
+/// (on `ACCENT` itself it was 3.1 to 1, too little for small words). `ACCENT` stays for what
+/// carries no words: glows, outlines, the hover tile, sliders and switches.
+pub const ACCENT_FILL: u32 = 0x2466c9;
+/// How much white a main button takes on while it is pointed at (of 255): as much as leaves
+/// its white word above 4.5 to 1.
+pub const FILL_LIT: u8 = 20;
+
+/// How far apart two colours are in lightness, as WCAG counts it: 1 (the same) to 21 (black on
+/// white). Small words want 4.5 or more.
+#[cfg(test)]
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let lum = |rgb: u32| {
+        let ch = |v: u32| {
+            let c = (v & 0xff) as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(rgb >> 16) + 0.7152 * ch(rgb >> 8) + 0.0722 * ch(rgb)
+    };
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
 pub const RED: u32 = 0xff453a;
 
 pub fn col(rgb: u32, a: u8) -> Color {
@@ -1886,6 +1909,26 @@ pub fn hue_ring(pm: &mut PixmapMut, cx: f32, cy: f32, r0: f32, r1: f32, white: f
 pub fn draw_spectrum_dot(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32) {
     hue_ring(pm, cx, cy, 0.0, r, 0.75);
     stroke_circle(pm, cx, cy, r, 1.0, layer(), la(70));
+}
+
+/// The dot of "More colours" while a colour of the palette's own is in use (none of the row's
+/// five): that colour in its middle, inside a rim of every hue `rim` thick. The button then
+/// says what is being drawn with; a plain rainbow said only that it was none of the five.
+pub fn draw_spectrum_dot_of(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, rgb: u32, rim: f32) {
+    hue_ring(pm, cx, cy, 0.0, r, 0.0);
+    fill_circle(pm, cx, cy, (r - rim).max(0.5), rgb, 255);
+    stroke_circle(pm, cx, cy, r, 1.0, layer(), la(70));
+}
+
+/// The mark of the colour in use, the same wherever a colour is chosen (the toolbar's row, the
+/// ring's swatches, the palette's dots and tones): a blue outline 2 units thick, 1 unit clear
+/// of the dot, so that the dot's own colour and the outline never run together. `r` is the
+/// dot's radius as it is drawn; the glowing tile of what is pointed at lies outside all of it.
+/// On that tile (`lit`), itself blue, the outline takes the tile's lighter edge colour.
+pub fn chosen_ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, sc: f32, lit: bool) {
+    let (gap, wd) = ((1.0 * sc).max(1.0), (2.0 * sc).max(1.0));
+    // (the dot's hairline rim reaches half a pixel beyond `r`)
+    stroke_circle(pm, cx, cy, r + 0.5 + gap + wd / 2.0, wd, if lit { lit_colors(false).1 } else { ACCENT }, 255);
 }
 
 /// The Skyshot mark (see icon.rs) in a square of `s` at (x, y).

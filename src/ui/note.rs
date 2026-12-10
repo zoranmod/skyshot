@@ -106,9 +106,9 @@ pub fn render_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, title: &str, detail
         draw_icon(&mut pm, icon, tx + ts / 2.0, ty + ts / 2.0, 18.0 * s, tint);
         if let Some((a, hot)) = action {
             let [x, y, w, h] = action_rect(pw as f32 / s, a, s);
-            fill_rrect(&mut pm, o + x * s, o + y * s, w * s, h * s, 7.0 * s, ACCENT, 255);
+            fill_rrect(&mut pm, o + x * s, o + y * s, w * s, h * s, 7.0 * s, ACCENT_FILL, 255);
             if hot {
-                fill_rrect(&mut pm, o + x * s, o + y * s, w * s, h * s, 7.0 * s, 0xffffff, 36);
+                fill_rrect(&mut pm, o + x * s, o + y * s, w * s, h * s, 7.0 * s, 0xffffff, FILL_LIT);
             }
         }
     }

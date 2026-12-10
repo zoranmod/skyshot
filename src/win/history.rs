@@ -629,6 +629,8 @@ pub fn selftest(path: &str) {
         ]
     };
     let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
+    // (the pills count these made-up rows, not what this computer's history holds)
+    crate::ui::history::count_shown();
     let view = View { entries, scroll: 0, selected: 2, hover: if pinned { None } else { Some(Item::Row(2)) }, this: "This PC", pinned, flash: pinned.then_some((1, 0.2, Did::Pasted)) };
     unsafe {
         let s = crate::selftest_scale();

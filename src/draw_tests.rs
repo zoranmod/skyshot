@@ -797,3 +797,63 @@ fn a_blur_over_a_whole_4k_screen_is_drawn_quickly_enough() {
     println!("a blur over a whole 4K screen: {ms:.1} ms");
     assert!(ms < 150.0, "{ms:.1} ms");
 }
+
+/// White words on a filled blue (a chosen chip, the chosen tab, a main button) read at 4.5 to
+/// 1 or better, also while the button is pointed at and a little lighter; on the accent itself
+/// they did not, which is why those fills have a colour of their own. Its hue is the accent's.
+#[test]
+fn white_words_on_a_filled_blue_read_well() {
+    assert!(contrast(0xffffff, ACCENT) < 4.5, "the accent alone is too light for white words");
+    assert!(contrast(0xffffff, ACCENT_FILL) >= 4.5, "{}", contrast(0xffffff, ACCENT_FILL));
+    // (pointed at: FILL_LIT parts of white in 255 over the fill)
+    let k = FILL_LIT as u32;
+    let mix = |sh: u32| ((ACCENT_FILL >> sh) & 0xff) + (255 - ((ACCENT_FILL >> sh) & 0xff)) * k / 255;
+    let lit = (mix(16) << 16) | (mix(8) << 8) | mix(0);
+    assert!(contrast(0xffffff, lit) >= 4.5, "{}", contrast(0xffffff, lit));
+    let (h0, _, _) = to_hsl(ACCENT);
+    let (h1, _, _) = to_hsl(ACCENT_FILL);
+    assert!((h0 - h1).abs() < 4.0, "the fill's hue {h1} is not the accent's {h0}");
+    // (black on white, and a colour on itself, as the measure has them)
+    assert!((contrast(0x000000, 0xffffff) - 21.0).abs() < 0.01);
+    assert!((contrast(0x4a90ff, 0x4a90ff) - 1.0).abs() < 0.001);
+}
+
+/// The colour in use wears one outline everywhere: blue, 2 units thick, with 1 unit of the
+/// ground showing between it and the dot.
+#[test]
+fn the_chosen_colour_has_a_blue_outline_with_a_gap() {
+    let (cx, cy, r, sc) = (200.0, 150.0, 16.0, 2.0);
+    let before = canvas();
+    let buf = after(|pm| chosen_ring(pm, cx, cy, r, sc, false));
+    let px = |b: &[u8], x: f32, y: f32| {
+        let i = ((y as i32 * W + x as i32) * 4) as usize;
+        [b[i], b[i + 1], b[i + 2], b[i + 3]]
+    };
+    // in the middle of the outline: the accent (BGRA)
+    assert_eq!(px(&buf, cx + r + 0.5 + 2.0 + 2.0, cy), [0xff, 0x90, 0x4a, 0xff]);
+    assert_eq!(px(&buf, cx, cy - (r + 0.5 + 2.0 + 2.0)), [0xff, 0x90, 0x4a, 0xff]);
+    // the gap between the dot and the outline, the dot itself and beyond the outline: untouched
+    for d in [0.0, r - 1.0, r + 1.2, r + 8.0] {
+        assert_eq!(px(&buf, cx + d, cy), px(&before, cx + d, cy), "{d} from the middle");
+    }
+    // the outline is 2 units thick: gone 3 units from its middle
+    let changed_at = |d: f32| px(&buf, cx + d, cy) != px(&before, cx + d, cy);
+    assert!(changed_at(r + 3.0) && changed_at(r + 6.0) && !changed_at(r + 7.6));
+}
+
+/// "More colours" with a colour of the palette's own in use: that colour in the dot's middle,
+/// every hue round it.
+#[test]
+fn the_spectrum_dot_shows_a_custom_colour_in_its_middle() {
+    let buf = after(|pm| draw_spectrum_dot_of(pm, 200.0, 150.0, 12.0, 0x1ab8a0, 4.0));
+    let px = |x: i32, y: i32| {
+        let i = ((y * W + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    for (x, y) in [(200, 150), (204, 150), (200, 145), (196, 153)] {
+        assert_eq!(px(x, y), [0xa0, 0xb8, 0x1a], "the middle at {x}, {y}");
+    }
+    // (the rim: different hues round it, none of them the colour in the middle)
+    let rim = [px(210, 150), px(200, 160), px(190, 150), px(200, 140)];
+    assert!(rim.iter().all(|p| *p != [0xa0, 0xb8, 0x1a]) && rim[0] != rim[2] && rim[1] != rim[3]);
+}

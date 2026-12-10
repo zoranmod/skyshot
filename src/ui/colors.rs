@@ -112,6 +112,94 @@ impl Pal {
     }
 }
 
+/// Something the open palette must not lie on, because it takes the mouse: the toolbar and
+/// its row, the ring's bands and arcs. In the overlay's pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keep {
+    Box(R),
+    /// A whole disc round (cx, cy).
+    Disc(f32, f32, f32),
+    /// A part of a ring round (cx, cy): from r0 to r1, and from a0 to a1 degrees.
+    Arc(f32, f32, f32, f32, f32, f32),
+}
+
+impl Keep {
+    /// Whether the box from (l, t) to (r, b) lies on it anywhere. (An arc is tried by its
+    /// outline, a point every few pixels, and by the box's corners: close enough for a box
+    /// that keeps a gap anyway.)
+    pub fn meets(&self, l: f32, t: f32, r: f32, b: f32) -> bool {
+        match *self {
+            Keep::Box(k) => l < k.r as f32 && r > k.l as f32 && t < k.b as f32 && b > k.t as f32,
+            Keep::Disc(cx, cy, rad) => (cx.clamp(l, r) - cx).hypot(cy.clamp(t, b) - cy) < rad,
+            Keep::Arc(cx, cy, r0, r1, a0, a1) => {
+                let on = |x: f32, y: f32| {
+                    let d = (x - cx).hypot(y - cy);
+                    let a = (y - cy).atan2(x - cx).to_degrees();
+                    let mid = (a0 + a1) / 2.0;
+                    d >= r0 && d <= r1 && ((a - mid + 540.0).rem_euclid(360.0) - 180.0).abs() <= (a1 - a0) / 2.0
+                };
+                if [(l, t), (r, t), (l, b), (r, b), ((l + r) / 2.0, (t + b) / 2.0)].into_iter().any(|p| on(p.0, p.1)) {
+                    return true;
+                }
+                let inside = |x: f32, y: f32| x > l && x < r && y > t && y < b;
+                let n = (((a1 - a0).abs().to_radians() * r1 / 4.0).ceil() as usize).max(2);
+                for i in 0..=n {
+                    let a = (a0 + (a1 - a0) * i as f32 / n as f32).to_radians();
+                    if inside(cx + a.cos() * r0, cy + a.sin() * r0) || inside(cx + a.cos() * r1, cy + a.sin() * r1) {
+                        return true;
+                    }
+                }
+                let m = (((r1 - r0) / 4.0).ceil() as usize).max(1);
+                (0..=m).any(|i| {
+                    let d = r0 + (r1 - r0) * i as f32 / m as f32;
+                    [a0, a1].into_iter().any(|a| inside(cx + a.to_radians().cos() * d, cy + a.to_radians().sin() * d))
+                })
+            }
+        }
+    }
+}
+
+/// Where a panel of `w` by `h` goes beside the button at `from`, on the screen `m`: `inset`
+/// from its edges, `gap` clear of everything in `keep`. Tried: the side `prefer` points to,
+/// the opposite side, and the two sides across; on each the panel slides out from the button
+/// until it lies clear (along the screen's edge where it meets one). Of those the one nearest
+/// the button wins. None: there is no clear place on any side. (Before, the panel was only
+/// kept on the screen: in a corner it lay on the ring and on the very button it opened from.)
+pub fn panel_spot(w: i32, h: i32, from: (f32, f32), prefer: (f32, f32), keep: &[Keep], gap: f32, m: R, inset: i32, step: f32) -> Option<(i32, i32)> {
+    let (lo_x, hi_x, lo_y, hi_y) = (m.l + inset, m.r - inset - w, m.t + inset, m.b - inset - h);
+    if hi_x < lo_x || hi_y < lo_y {
+        return None;
+    }
+    let clear = |x: i32, y: i32| !keep.iter().any(|k| k.meets(x as f32 - gap, y as f32 - gap, (x + w) as f32 + gap, (y + h) as f32 + gap));
+    let len = prefer.0.hypot(prefer.1).max(0.001);
+    let p = (prefer.0 / len, prefer.1 / len);
+    let reach = (m.w() + m.h()) as f32;
+    let mut best: Option<(f32, (i32, i32))> = None;
+    for (k, d) in [p, (-p.0, -p.1), (-p.1, p.0), (p.1, -p.0)].into_iter().enumerate() {
+        let (mut t, mut last) = (0.0f32, None);
+        while t <= reach {
+            let (cx, cy) = (from.0 + d.0 * t, from.1 + d.1 * t);
+            let at = (((cx - w as f32 / 2.0).round() as i32).clamp(lo_x, hi_x), ((cy - h as f32 / 2.0).round() as i32).clamp(lo_y, hi_y));
+            // (stopped by the screen's edges: further out there is nothing new)
+            if last == Some(at) && !(m.l as f32..m.r as f32).contains(&cx) | !(m.t as f32..m.b as f32).contains(&cy) {
+                break;
+            }
+            last = Some(at);
+            if clear(at.0, at.1) {
+                let (nx, ny) = (from.0.clamp(at.0 as f32, (at.0 + w) as f32), from.1.clamp(at.1 as f32, (at.1 + h) as f32));
+                // (as near as another: the side tried first)
+                let far = (nx - from.0).hypot(ny - from.1) + k as f32 * 0.5;
+                if best.map(|b| far < b.0).unwrap_or(true) {
+                    best = Some((far, at));
+                }
+                break;
+            }
+            t += step.max(1.0);
+        }
+    }
+    best.map(|b| b.1)
+}
+
 /// What a hue is called.
 pub fn hue_name(h: f32, s: f32) -> &'static str {
     if s < 0.08 {
@@ -195,9 +283,10 @@ impl Overlay {
         }
     }
 
-    /// Where a panel of `w` by `h` goes for the toolbar: beyond the row it is opened from (or
-    /// on the other side of the toolbar when there is no room). The last says that it hangs
-    /// above the toolbar, so that it grows upward.
+    /// Where a panel of `w` by `h` goes for the toolbar: beyond the row it is opened from, or
+    /// on the other side of the toolbar when there is no room, or beside the two (`panel_spot`:
+    /// never on a button of either). The last says that it hangs above its button, so that it
+    /// grows upward.
     fn bar_palette_at(&self, w: i32, h: i32) -> Option<(i32, i32, bool)> {
         let bar = self.layout()?;
         let row = self.row_layout()?;
@@ -207,6 +296,18 @@ impl Overlay {
         let gap = self.px(10.0);
         // (the toolbar and its row together)
         let u = R { l: bar.rect.l.min(row.rect.l), t: bar.rect.t.min(row.rect.t), r: bar.rect.r.max(row.rect.r), b: bar.rect.b.max(row.rect.b) };
+        let from = ((anchor.l + anchor.r) as f32 / 2.0, (anchor.t + anchor.b) as f32 / 2.0);
+        // (beyond the row, seen from the toolbar)
+        let prefer = match (bar.vertical, row.rect.l > bar.rect.l, row.rect.t > bar.rect.t) {
+            (true, true, _) => (1.0, 0.0),
+            (true, false, _) => (-1.0, 0.0),
+            (false, _, true) => (0.0, 1.0),
+            (false, _, false) => (0.0, -1.0),
+        };
+        if let Some((x, y)) = panel_spot(w, h, from, prefer, &self.palette_keep(), gap as f32, m, e, self.scale * 2.0) {
+            return Some((x, y, (y + h / 2) < from.1 as i32 && !bar.vertical));
+        }
+        // (no clear place on any side: where it always went, kept on the screen)
         Some(if bar.vertical {
             let outer = row.rect.l > bar.rect.l;
             let mut x = if outer { u.r + gap } else { u.l - gap - w };
@@ -227,6 +328,16 @@ impl Overlay {
             }
             (x, y, y < u.t)
         })
+    }
+
+    /// What the palette must keep clear of, with the menu it was opened from: the toolbar and
+    /// its row; or the ring's commands (all that lies inside them too), and with two rings
+    /// the arc of tools and the arc of options that stand outside them.
+    pub fn palette_keep(&self) -> Vec<Keep> {
+        if self.ring_mode() {
+            return self.ring_keep();
+        }
+        self.layout().map(|b| Keep::Box(b.rect)).into_iter().chain(self.row_layout().map(|r| Keep::Box(r.rect))).collect()
     }
 
     /// Where everything of the open palette is, as it is at this moment (while it changes
@@ -663,7 +774,6 @@ impl Overlay {
         let bd = glass::backdrop(pm.as_ref().data(), w as usize, h as usize, r.l, r.t, r.w(), r.h());
         glass::panel(pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 12.0 * sc, sc, 160);
         let mid = |r: &R| ((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0);
-        let hair = (1.5 * sc).max(1.0);
         // The two pills, and on them (and on the dots) the glowing tile of what is pointed at.
         for (hit, pr) in [(PalHit::Pick, p.pick), (PalHit::Custom, p.custom)] {
             let (x, y, pw, ph) = (pr.l as f32, pr.t as f32, pr.w() as f32, pr.h() as f32);
@@ -716,9 +826,9 @@ impl Overlay {
                 let rad = 8.0 * sc * k * if lit { 1.12 } else { 1.0 };
                 fill_circle(pm, cx, cy, rad, *c, 255);
                 stroke_circle(pm, cx, cy, rad, 1.0, layer(), la(70));
-                // The colour in use: the blue ring of what is chosen.
+                // The colour in use: the outline of what is chosen, as on the row and the ring.
                 if *c == self.color && k > 0.9 {
-                    stroke_circle(pm, cx, cy, 11.5 * sc, hair.max(2.0 * sc), if lit && on > 0.5 { lit_colors(false).1 } else { ACCENT }, 255);
+                    chosen_ring(pm, cx, cy, rad, sc, lit && on > 0.5);
                 }
             }
             for cr in &p.empty {
@@ -757,7 +867,7 @@ impl Overlay {
                 fill_circle(pm, tx, ty, rad, *c, 255);
                 stroke_circle(pm, tx, ty, rad, 1.0, layer(), la(70));
                 if *c == self.color {
-                    stroke_circle(pm, tx, ty, 8.5 * sc, hair, if lit && on > 0.5 { lit_colors(false).1 } else { ACCENT }, 255);
+                    chosen_ring(pm, tx, ty, rad, sc, lit && on > 0.5);
                 }
             }
             if let Some((_, first)) = wh.tones.first() {

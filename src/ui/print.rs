@@ -545,7 +545,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             stroke_rrect(&mut pm, u(x), u(y), w * s, ROW * s, 8.0 * s, 1.0, layer(), edge());
             let cell = w / n as f32;
             let at = v.pills[k].val().clamp(0.0, (chosen[k] - 1) as f32);
-            fill_rrect(&mut pm, u(x + cell * at + 3.0), u(y + 3.0), (cell - 6.0) * s, (ROW - 6.0) * s, 6.0 * s, ACCENT, 255);
+            fill_rrect(&mut pm, u(x + cell * at + 3.0), u(y + 3.0), (cell - 6.0) * s, (ROW - 6.0) * s, 6.0 * s, ACCENT_FILL, 255);
         }
         for (item, [x, y, w, h]) in v.items() {
             let hot = v.hover == Some(item) && v.enabled(item);
@@ -615,9 +615,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Print => {
                     let t = if v.state == State::Failed { "Try again" } else { "Print" };
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT, if on { 255 } else { 96 });
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT_FILL, if on { 255 } else { 96 });
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, 36);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, FILL_LIT);
                     }
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }

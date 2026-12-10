@@ -355,9 +355,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::Save => {
                     let can = v.state != State::Saving;
                     let t = if v.state == State::Failed { "Try again" } else { "Save trimmed" };
-                    fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, ACCENT, if can { 255 } else { 110 });
+                    fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, ACCENT_FILL, if can { 255 } else { 110 });
                     if hot && can {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 0xffffff, 36);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 0xffffff, FILL_LIT);
                     }
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (bh - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }

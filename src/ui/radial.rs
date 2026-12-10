@@ -177,6 +177,19 @@ const DWELL: f32 = 0.25;
 const CLOSE: f32 = 0.25;
 /// With less motion asked for: how long it dissolves in and out (s).
 const DISSOLVE: f32 = 0.13;
+/// The ring that comes back by itself after a mark was drawn: it fades in over this long (s),
+/// its icons coming no further than this (units), instead of drawing itself again. The hand
+/// is on its way to Copy or Save by then; the first opening, and one asked for with the right
+/// button, keep the whole entrance.
+const RETURN: f32 = 0.14;
+const RETURN_TRAVEL: f32 = 3.0;
+/// How far the icons travel in the whole entrance (units).
+const TRAVEL: f32 = 10.0;
+/// How much of a command's or a tool's icon shows at the least while another one is lit and
+/// while it lies on the far side: enough to tell at a glance from one that cannot be used,
+/// which shows this much (`GLYPH_OFF`). On the far side the two used to be nearly the same grey.
+const GLYPH_FAR: f32 = 0.78;
+const GLYPH_OFF: f32 = 0.35;
 /// The ring of options: how far outside the last band it begins, and how thick it is (units).
 const OPT_GAP: f32 = 6.0;
 const OPT_W: f32 = 40.0;
@@ -333,6 +346,9 @@ pub struct Ring {
     /// Opened beside the pointer, not around it (after a mark was drawn): the pointer lights
     /// nothing until it has come onto the ring.
     away: bool,
+    /// It came back by itself after a mark was drawn: it fades in at once (`RETURN`) instead
+    /// of drawing itself again.
+    quick: bool,
     /// The keyboard leads: the pointer is not heard until it moves on.
     pub kb: bool,
     /// The button went down on the ring; the size's arc is being dragged.
@@ -625,9 +641,22 @@ impl Ring {
         self.since.map(|s| s.elapsed().as_secs_f32()).unwrap_or(OPEN + 1.0)
     }
 
+    /// How it comes in: how long that takes (s) and how far its icons travel meanwhile
+    /// (units). The whole entrance; a short fade when it came back by itself after a mark;
+    /// with less motion asked for, the dissolve, and nothing travels.
+    pub fn entrance(&self) -> (f32, f32) {
+        if crate::ui::anim::reduced() {
+            (DISSOLVE, 0.0)
+        } else if self.quick {
+            (RETURN, RETURN_TRAVEL)
+        } else {
+            (OPEN, TRAVEL)
+        }
+    }
+
     /// Whether anything of it is still moving.
     pub fn busy(&self) -> bool {
-        self.opened() < OPEN + 0.05
+        self.opened() < self.entrance().0 + 0.05
             || self.closing.is_some()
             || [&self.sub, &self.wedge, &self.wedge_on, &self.twedge, &self.twedge_on, &self.focus].iter().any(|g| g.busy())
             || self.opts.as_ref().and_then(|o| o.since).map(|s| s.elapsed().as_secs_f32() < SUB + 0.05).unwrap_or(false)
@@ -659,22 +688,34 @@ impl Ring {
     }
 }
 
-/// A short name and a line under it, for the hub.
+/// The least room the hub has for its words, in units: one ring's, the smaller of the two
+/// (its hub is 42 units, with 6 kept free at each side). The words below are written for it.
+#[cfg(test)]
+pub const HUB_ROOM: f32 = 72.0;
+
+/// The room the hub of a ring has for its words, in units.
+pub fn hub_room(k: Kind) -> f32 {
+    2.0 * geo(k).hub - 12.0
+}
+
+/// A short name and a line under it, for the hub. Both are written to fit `HUB_ROOM` whole:
+/// "Copy" over "to the clipboard" ended in an ellipsis in both rings. A test measures every
+/// pair (`hub_fit`).
 fn act_words(b: Btn, hidden_private: bool) -> (&'static str, &'static str) {
     match b {
-        Btn::Copy => ("Copy", "to the clipboard"),
-        Btn::Save => ("Save", "to a file"),
-        Btn::Pin => ("Pin", "above the windows"),
-        Btn::Pdf => ("PDF", "save as PDF"),
-        Btn::Print => ("Print", "to a printer"),
+        Btn::Copy => ("Copy", "Clipboard"),
+        Btn::Save => ("Save", "File"),
+        Btn::Pin => ("Pin", "Stays on top"),
+        Btn::Pdf => ("PDF", "Document"),
+        Btn::Print => ("Print", "Printer"),
         MARKUP => ("Mark up", "7 tools"),
-        Btn::Undo => ("Undo", "the last change"),
-        Btn::Ocr => ("Copy text", "read the text"),
-        Btn::Private if hidden_private => ("Show details", "hidden before"),
-        Btn::Private => ("Hide private", "details"),
-        Btn::Scroll => ("Whole page", "scrolling"),
-        Btn::Record => ("Record video", "this area"),
-        Btn::Gif => ("Record GIF", "this area"),
+        Btn::Undo => ("Undo", "Last change"),
+        Btn::Ocr => ("Copy text", "Read by OCR"),
+        Btn::Private if hidden_private => ("Show details", "Hidden now"),
+        Btn::Private => ("Hide private", "Details"),
+        Btn::Scroll => ("Whole page", "Scrolling"),
+        Btn::Record => ("Video", "Record area"),
+        Btn::Gif => ("GIF", "Record area"),
         Btn::Close => ("Close", "Esc"),
         _ => ("", ""),
     }
@@ -682,15 +723,99 @@ fn act_words(b: Btn, hidden_private: bool) -> (&'static str, &'static str) {
 
 fn tool_words(t: Tool) -> (&'static str, &'static str) {
     match t {
-        Tool::Arrow => ("Arrow", "drag to draw"),
-        Tool::Shape => ("Shapes", "drag to draw"),
-        Tool::Pen => ("Pen", "draw by hand"),
-        Tool::Text => ("Text", "click to type"),
-        Tool::Step => ("Numbered step", "click to place"),
-        Tool::Hide => ("Blur", "drag to hide"),
-        Tool::Focus => ("Spotlight", "drag to show"),
+        Tool::Arrow => ("Arrow", "Drag to draw"),
+        Tool::Shape => ("Shapes", "Drag to draw"),
+        Tool::Pen => ("Pen", "Draw freely"),
+        Tool::Text => ("Text", "Click to type"),
+        Tool::Step => ("Step", "Click to place"),
+        Tool::Hide => ("Blur", "Drag to hide"),
+        Tool::Focus => ("Spotlight", "Drag to show"),
         Tool::None => ("", ""),
     }
+}
+
+/// What the hub calls a tool's variant: the tooltip's name without how it is used, and shorter
+/// where that is still too long for the hub ("Blur a shape you draw").
+fn var_name(t: Tool, v: u8) -> &'static str {
+    match (t, v) {
+        (Tool::Hide, 1) => "Pixelate",
+        (Tool::Hide, 2) => "Blur a shape",
+        (Tool::Hide, _) => "Blur",
+        (Tool::Step, _) => "Step",
+        _ => {
+            let full = t.var(v).1;
+            full.split(" (").next().unwrap_or(full).split(':').next().unwrap_or(full)
+        }
+    }
+}
+
+/// What the hub says of a part of a tool's options: a variant (with how the tool is used under
+/// it), a colour, "More colours", the size (`width` is the size now).
+fn opt_words(tool: Tool, style: u8, b: Btn, width: f32) -> (String, String) {
+    match b {
+        Btn::Var(v) => (var_name(tool, v).into(), tool_words(tool).1.into()),
+        Btn::Color(i) => (COLOR_NAMES[i].into(), "Colour".into()),
+        Btn::Palette => ("More colours".into(), "Palette".into()),
+        Btn::Slider => (format!("{} {}", if style == 2 { "Strength" } else { "Size" }, width as i32), "Drag the arc".into()),
+        _ => (String::new(), String::new()),
+    }
+}
+
+/// The other things the hub can say: of the empty middle (under the area's size), of Undo with
+/// nothing to undo, of the favourite that waits in the middle, of a command that keeps no marks.
+const HUB_DRAW: &str = "Click to draw";
+const HUB_CLOSE: &str = "Click to close";
+const HUB_NO_UNDO: &str = "Nothing yet";
+const HUB_FAV: &str = "Most used";
+const HUB_WARN: (&str, &str) = ("No marks", "Click again");
+
+/// A name and its helper as the hub writes them in `room` pixels at scaling `sc`: the name at
+/// the strong size, or at the small one when it is too wide for that (cut with an ellipsis
+/// only when it is too wide even so: the size of a very large area); the helper whole, or left
+/// out when it cannot fit, for half a helper says less than none.
+pub fn hub_fit(name: &str, helper: &str, room: i32, sc: f32) -> (String, Font, String) {
+    let font = if text::measure(name, Font::Strong, sc).0 <= room { Font::Strong } else { Font::Small };
+    let mut shown = name.to_string();
+    if text::measure(&shown, font, sc).0 > room {
+        let mut cs: Vec<char> = name.chars().collect();
+        while !cs.is_empty() && text::measure(&format!("{}…", cs.iter().collect::<String>().trim_end()), font, sc).0 > room {
+            cs.pop();
+        }
+        shown = format!("{}…", cs.iter().collect::<String>().trim_end());
+    }
+    let helper = if text::measure(helper, Font::Small, sc).0 <= room { helper.to_string() } else { String::new() };
+    (shown, font, helper)
+}
+
+/// Every name and helper the hub can say (the shortcuts and the area's size apart), for the
+/// test that measures them.
+#[cfg(test)]
+pub fn hub_says() -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = Vec::new();
+    let own = |p: (&str, &str)| (p.0.to_string(), p.1.to_string());
+    for b in [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Record, Btn::Gif, Btn::Close] {
+        v.push(own(act_words(b, false)));
+        v.push((act_words(b, false).0.to_string(), HUB_FAV.to_string()));
+    }
+    v.push(own(act_words(Btn::Private, true)));
+    v.push(("Undo".into(), HUB_NO_UNDO.into()));
+    v.push(own(HUB_WARN));
+    for t in Tool::ALL {
+        v.push(own(tool_words(t)));
+        for k in 0..t.count() {
+            v.push(opt_words(t, t.style(), Btn::Var(k), 5.0));
+        }
+        for style in [2, 3] {
+            v.push(opt_words(t, style, Btn::Slider, SIZE_MAX));
+        }
+    }
+    for i in 0..COLORS.len() {
+        v.push(opt_words(Tool::Arrow, 3, Btn::Color(i), 5.0));
+    }
+    v.push(opt_words(Tool::Arrow, 3, Btn::Palette, 5.0));
+    v.push(("1920 × 1080".into(), HUB_DRAW.into()));
+    v.push(("1920 × 1080".into(), HUB_CLOSE.into()));
+    v
 }
 
 const COLOR_NAMES: [&str; 5] = ["Red", "Yellow", "Green", "Blue", "Black"];
@@ -811,6 +936,7 @@ impl Overlay {
             armed: true,
             origin: (x, y),
             away: false,
+            quick: clear,
             kb: false,
             pressed: false,
             sliding: false,
@@ -1575,14 +1701,49 @@ impl Overlay {
         self.ring_dwell();
     }
 
+    /// What of the open ring takes the mouse, for the palette to keep clear of: the commands
+    /// and all inside them as one disc; with two rings also the arc of tools and the arc of
+    /// options, which stand outside the commands.
+    pub(super) fn ring_keep(&self) -> Vec<Keep> {
+        let Some(r) = self.ring.as_ref() else { return Vec::new() };
+        let sc = self.scale;
+        let g = r.g();
+        let (cx, cy) = (r.cx as f32, r.cy as f32);
+        let mut v = vec![Keep::Disc(cx, cy, g.a1 * sc)];
+        if r.kind == Kind::Two {
+            if r.sub.val() > 0.0 || r.opts.is_some() {
+                let mid = r.markup().map(|m| r.act_angle(m)).unwrap_or(-90.0);
+                let half = r.tool_span() / 2.0 + 3.0;
+                v.push(Keep::Arc(cx, cy, g.b0 * sc, g.b1 * sc, mid - half, mid + half));
+            }
+            if let Some(o) = &r.opts {
+                let (c0, c1) = r.opt_radii();
+                v.push(Keep::Arc(cx, cy, c0 * sc, c1 * sc, o.mid - o.span / 2.0, o.mid + o.span / 2.0));
+            }
+        }
+        v
+    }
+
     /// Where the palette (`w` by `h`) goes, opened from "More colours" on the ring of options:
-    /// outside the ring, in the direction of that dot, kept on the screen.
+    /// beside the ring, as near that dot as it can lie without covering a command, a tool or
+    /// an option (`panel_spot`): outwards from the dot first, then across the ring, then to
+    /// either side. 12 units clear of the nearest arc, 8 from the screen's edges. The last
+    /// says that it hangs above the dot, so that it grows upward.
     pub(super) fn ring_palette_at(&self, w: i32, h: i32) -> Option<(i32, i32, bool)> {
         let r = self.ring.as_ref()?;
         let o = r.opts.as_ref()?;
         let (_, a0, a1) = *o.segs.iter().find(|(b, _, _)| *b == Btn::Palette)?;
-        let (_, c1) = r.opt_radii();
+        let (c0, c1) = r.opt_radii();
         let a = ((a0 + a1) / 2.0).to_radians();
+        {
+            let m = self.monitor_of(R { l: r.cx, t: r.cy, r: r.cx + 1, b: r.cy + 1 });
+            let rm = (c0 + c1) / 2.0 * self.scale;
+            let from = (r.cx as f32 + a.cos() * rm, r.cy as f32 + a.sin() * rm);
+            if let Some((x, y)) = panel_spot(w, h, from, (a.cos(), a.sin()), &self.ring_keep(), 12.0 * self.scale, m, self.px(8.0), self.scale * 2.0) {
+                return Some((x, y, (y + h / 2) < from.1 as i32));
+            }
+        }
+        // (no clear place on any side: out from the dot, kept on the screen, as it always went)
         let dist = c1 * self.scale + self.px(14.0) as f32 + (w.max(h) as f32) / 2.0;
         let (mx, my) = (r.cx as f32 + a.cos() * dist, r.cy as f32 + a.sin() * dist);
         let m = self.monitor_of(R { l: r.cx, t: r.cy, r: r.cx + 1, b: r.cy + 1 });
@@ -1607,16 +1768,16 @@ impl Overlay {
             Some(Slot::Act(i)) => {
                 let b = r.acts[i];
                 if self.warned == Some(b) {
-                    return ("No marks kept".into(), "click again".into());
+                    return (HUB_WARN.0.into(), HUB_WARN.1.into());
                 }
                 if b == Btn::Undo && !self.can_undo() {
-                    return ("Undo".into(), "nothing to undo".into());
+                    return ("Undo".into(), HUB_NO_UNDO.into());
                 }
                 let (n, s) = act_words(b, self.private_hidden());
                 // (the shortcut instead, with "Show shortcuts"; "most used" for the favourite
                 // that waits in the middle)
                 if r.fav == r.hover && r.dist <= DEAD_OUT && !r.kb {
-                    return (n.into(), "most used".into());
+                    return (n.into(), HUB_FAV.into());
                 }
                 if r.look.keys {
                     if let Some(k) = shortcut(b) {
@@ -1631,27 +1792,16 @@ impl Overlay {
             }
             Some(Slot::Opt(j)) => {
                 let Some(o) = &r.opts else { return (String::new(), String::new()) };
-                match o.segs.get(j).map(|s| s.0) {
-                    Some(Btn::Var(v)) => {
-                        // (the tooltip's name, without how it is used: "Callout (click, then type)")
-                        let full = o.tool.var(v).1;
-                        let name = full.split(" (").next().unwrap_or(full).split(':').next().unwrap_or(full);
-                        (name.into(), "variant".into())
-                    }
-                    Some(Btn::Color(i)) => (COLOR_NAMES[i].into(), "colour".into()),
-                    Some(Btn::Palette) => ("More colours".into(), "palette".into()),
-                    Some(Btn::Slider) => {
-                        let what = if o.style == 2 { "Strength" } else { "Size" };
-                        (format!("{} {}", what, self.width as i32), "drag along the arc".into())
-                    }
-                    _ => (String::new(), String::new()),
+                match o.segs.get(j) {
+                    Some(seg) => opt_words(o.tool, o.style, seg.0, self.width),
+                    None => (String::new(), String::new()),
                 }
             }
             None => {
                 let s = self.sel.map(|s| format!("{} × {}", s.w(), s.h())).unwrap_or_default();
                 let sub = match &r.opts {
-                    Some(o) if o.tool != Tool::None => "click to draw",
-                    _ => "click to close",
+                    Some(o) if o.tool != Tool::None => HUB_DRAW,
+                    _ => HUB_CLOSE,
                 };
                 (s, sub.into())
             }
@@ -1669,17 +1819,24 @@ impl Overlay {
         let (cx, cy) = (r.cx as f32, r.cy as f32);
         let reduced = crate::ui::anim::reduced();
         // Opening runs forward; closing runs it backwards, faster (with less motion: a fade).
+        // The ring that came back after a mark stands whole from its first frame and only
+        // fades in; it closes as any other.
+        let quick = r.quick && !reduced;
         let p = match (reduced, r.closing) {
             (true, _) => OPEN + 1.0,
-            (false, Some(c)) => (r.opened().min(OPEN) - c.elapsed().as_secs_f32() * 1.8).max(0.0),
+            (false, Some(c)) => (if quick { OPEN } else { r.opened().min(OPEN) } - c.elapsed().as_secs_f32() * 1.8).max(0.0),
+            (false, None) if quick => OPEN + 1.0,
             (false, None) => r.opened(),
         };
         // (with less motion: no drawing in or out, a 130 ms dissolve instead)
         let global = match (reduced, r.closing) {
             (true, Some(c)) => 1.0 - (c.elapsed().as_secs_f32() / DISSOLVE).clamp(0.0, 1.0),
             (true, None) => (r.opened() / DISSOLVE).clamp(0.0, 1.0),
+            (false, None) if quick => ease_out(r.opened() / RETURN),
             _ => 1.0,
         };
+        // (and its icons come the last few units of their way meanwhile)
+        let arrive = if quick && r.closing.is_none() { RETURN_TRAVEL * (1.0 - ease_out(r.opened() / RETURN)) } else { 0.0 };
         let sw = ease_out(p / SWEEP);
         let sw_b = ease_out((p - 0.05) / SWEEP);
         let box_ = R { l: ext.l.clamp(0, w), t: ext.t.clamp(0, h), r: ext.r.clamp(0, w), b: ext.b.clamp(0, h) };
@@ -1962,15 +2119,41 @@ impl Overlay {
         let any = r.hover.is_some() && (r.kb || r.dist > DEAD_OUT || r.hover == r.fav);
         let centre_ang = self.focus_centre(r);
         let lens = |a: f32| if look.focus == 3 { 1.0 - r.focus.val() * 0.2 * (1.0 - focus_alpha(turn(centre_ang, a), 30.0, 120.0, 0.0, 1.0)) } else { 1.0 };
-        let icon_r = |r0: f32, r1: f32| if look.labels { r0 + (r1 - r0 - 14.0) / 2.0 } else { (r0 + r1) / 2.0 };
+        let icon_r = |r0: f32, r1: f32| if look.labels { r0 + (r1 - r0 - 12.0) / 2.0 } else { (r0 + r1) / 2.0 };
         let item_l = |i: usize| ((p - 0.04 - i as f32 * 0.16 / (n as f32 - 1.0).max(1.0)) / 0.2).clamp(0.0, 1.0);
         let place = |a: f32, rad: f32, l: f32, lit: bool| {
             let ar = a.to_radians();
-            let out = rad + if lit { 2.0 } else { 0.0 } - 10.0 * (1.0 - ease_out(l));
+            let out = rad + if lit { 2.0 } else { 0.0 } - TRAVEL * (1.0 - ease_out(l)) - arrive;
             (cx + ar.cos() * out * sc, cy + ar.sin() * out * sc)
         };
-        let quiet = |lit: bool| if any && !lit { 0.58 } else { 1.0 };
-        let mut names: Vec<(String, f32, f32)> = Vec::new();
+        // How the far side falls off round the ring (`focus_alpha`): the plate down to `far`.
+        let (hold, fall, far) = match look.focus {
+            2 => (1.5 * sec, 0.45 * sec, look.far),
+            3 => (30.0, 120.0, look.far + (1.0 - look.far) * 0.33),
+            _ => (30.0, 120.0, look.far),
+        };
+        // The icons are laid over the plate after it has gone see-through, so they do not go
+        // with it: the others are a little quieter while one is lit, and on the far side they
+        // never show less than `GLYPH_FAR`. "Near only" is the stronger choice: there the
+        // icons are drawn first and fade with the plate, as they always did.
+        let over = look.focus != 2;
+        let quiet = |a: f32, lit: bool| {
+            if lit || !any {
+                1.0
+            } else if !over {
+                0.58
+            } else if look.focus == 0 {
+                GLYPH_FAR
+            } else {
+                focus_alpha(turn(centre_ang, a), hold, fall, GLYPH_FAR.max(far), r.focus.val())
+            }
+        };
+        enum Glyph {
+            Act(Btn, f32, f32, f32, f32, bool),
+            Tool(Icon, f32, f32, f32, u32, f32),
+        }
+        let mut glyphs: Vec<Glyph> = Vec::new();
+        let mut names: Vec<(String, f32, f32, f32)> = Vec::new();
         for (i, b) in r.acts.iter().enumerate() {
             let a = r.act_angle(i);
             let l = item_l(i);
@@ -1980,11 +2163,11 @@ impl Overlay {
             let lit = r.hover == Some(Slot::Act(i)) || (*b == MARKUP && r.kind == Kind::Two && matches!(r.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))));
             let (x, y) = place(a, icon_r(g.a0, g.a1), l, lit);
             let s = (0.35 + 0.65 * pop(l)) * if lit { 1.2 } else { 1.0 } * lens(a);
-            let alpha = (l * 3.2).min(1.0) * quiet(lit);
-            self.ring_icon(pm, labels, *b, x, y, s, alpha, lit, hot);
+            let alpha = (l * 3.2).min(1.0) * quiet(a, lit);
+            glyphs.push(Glyph::Act(*b, x, y, s, alpha, lit));
             if look.labels {
                 if let Some(nm) = short_name(*b) {
-                    names.push((nm.to_string(), a, g.a1 - 7.0));
+                    names.push((nm.to_string(), a, g.a1 - NAME_IN, alpha));
                 }
             }
         }
@@ -2011,10 +2194,10 @@ impl Overlay {
                     }
                 }
                 let fg = if lit { hot } else if *t == self.tool { tool_ink() } else { ink() };
-                let alpha = (l * 3.2).min(1.0) * quiet(lit);
-                icon_alpha(pm, t.var(self.vars[t.idx()]).0, x, y, 19.0 * sc * s, fg, alpha);
+                let alpha = (l * 3.2).min(1.0) * quiet(a, lit);
+                glyphs.push(Glyph::Tool(t.var(self.vars[t.idx()]).0, x, y, 19.0 * sc * s, fg, alpha));
                 if look.labels && (r.kind == Kind::One || sub > 0.92) {
-                    names.push((tool_words(*t).0.split(' ').next().unwrap_or("").to_string(), a, g.b1 - 7.0));
+                    names.push((tool_name(*t).to_string(), a, g.b1 - NAME_IN, alpha));
                 }
             }
         }
@@ -2048,8 +2231,8 @@ impl Overlay {
                         let rad = 6.5 * sc * s * if lit { 1.25 } else { 1.0 };
                         fill_circle(pm, x, y, rad, c, 255);
                         stroke_circle(pm, x, y, rad, 1.0, layer(), la(70));
-                        if c == self.color {
-                            stroke_circle(pm, x, y, 9.6 * sc, 1.5 * sc, ink(), 255);
+                        if c == self.color && l > 0.9 {
+                            chosen_ring(pm, x, y, rad, sc, lit);
                         }
                     }
                     Btn::Palette => {
@@ -2061,10 +2244,17 @@ impl Overlay {
                                 stroke(pm, &path, edge, 90, 1.0);
                             }
                         }
-                        // (a dot of every hue, the size of the colour dots beside it)
-                        draw_spectrum_dot(pm, x, y, 6.5 * sc * s * if lit { 1.25 } else { 1.0 });
-                        if !COLORS.contains(&self.color) {
-                            stroke_circle(pm, x, y, 9.6 * sc, 1.5 * sc, ink(), 255);
+                        // (a dot of every hue, the size of the colour dots beside it; with a
+                        // colour in use that is none of theirs, that colour in its middle and
+                        // the outline of what is chosen round it)
+                        let rad = 6.5 * sc * s * if lit { 1.25 } else { 1.0 };
+                        if COLORS.contains(&self.color) {
+                            draw_spectrum_dot(pm, x, y, rad);
+                        } else {
+                            draw_spectrum_dot_of(pm, x, y, rad, self.color, 2.0 * sc * s);
+                            if l > 0.9 {
+                                chosen_ring(pm, x, y, rad, sc, lit);
+                            }
                         }
                     }
                     Btn::Slider => {
@@ -2084,32 +2274,37 @@ impl Overlay {
                 }
             }
         }
-        // (the names: small capitals near the outer edge of each command, before the far side
-        // fades, so they fade with their icons)
-        let px = 8.0 * sc;
+        // The icons, and the names: small capitals just inside the outer edge of each command,
+        // the whole word turned to lie along the edge (reading clockwise over the top and down
+        // the right, the other way along the bottom, so it is never upside down). A name shows
+        // as much as its icon.
         let names = if p < 0.2 { Vec::new() } else { names };
-        for (nm, a, rad) in names {
-            // The whole word, turned to lie along the edge: reading clockwise over the top and
-            // down the right, the other way along the bottom, so it is never upside down.
-            let Some(word) = r.word(&nm.to_uppercase(), px) else { continue };
-            arc_word(pm, &word, cx, cy, rad * sc, a);
+        let draw_glyphs = |pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>| {
+            for gl in &glyphs {
+                match *gl {
+                    Glyph::Act(b, x, y, s, alpha, lit) => self.ring_icon(pm, labels, b, x, y, s, alpha, lit, hot),
+                    Glyph::Tool(icon, x, y, size, fg, alpha) => icon_alpha(pm, icon, x, y, size, fg, alpha),
+                }
+            }
+            for (nm, a, rad, alpha) in &names {
+                let Some(word) = r.word(&nm.to_uppercase(), NAME_PX * sc) else { continue };
+                arc_word(pm, &word, cx, cy, rad * sc, *a, *alpha);
+            }
+        };
+        if !over {
+            draw_glyphs(pm, labels);
         }
         // The far side goes see-through: the band away from the pointer is mixed back towards
-        // what was under it, smoothly round the ring. (All of it while it fades out.)
+        // what was under it, smoothly round the ring.
         let focus = if r.closing.is_some() { 0.0 } else { r.focus.val() };
         let hub_r = g.hub * sc;
-        if focus > 0.004 || global < 0.996 {
-            let (hold, fall, far) = match look.focus {
-                2 => (1.5 * sec, 0.45 * sec, look.far),
-                3 => (30.0, 120.0, look.far + (1.0 - look.far) * 0.33),
-                _ => (30.0, 120.0, look.far),
-            };
+        if focus > 0.004 {
             let mut lut = [0u16; 360];
             for (k, v) in lut.iter_mut().enumerate() {
-                let a = focus_alpha(turn(centre_ang, k as f32 - 180.0), hold, fall, far, focus) * global;
+                let a = focus_alpha(turn(centre_ang, k as f32 - 180.0), hold, fall, far, focus);
                 *v = (a.clamp(0.0, 1.0) * 256.0) as u16;
             }
-            let g256 = (global.clamp(0.0, 1.0) * 256.0) as u32;
+            let g256 = 256u32;
             let data = pm.data_mut();
             for y in box_.t..box_.b {
                 let fy = y as f32 + 0.5 - cy;
@@ -2132,6 +2327,9 @@ impl Overlay {
                 }
             }
         }
+        if over {
+            draw_glyphs(pm, labels);
+        }
         // The hub: a disc of glass that pops in, with what is lit written in it (a new word
         // slides up into place).
         let k = 0.55 + 0.45 * pop(p / 0.24);
@@ -2144,10 +2342,24 @@ impl Overlay {
         }
         stroke_circle(pm, cx, cy, hr, 1.0, layer(), hair);
         // (the words show once it has opened a little, and fade with it as it closes)
-        let words_a = (((p - 0.11) / 0.1).clamp(0.0, 1.0) * global * if r.closing.is_some() && !reduced { (p / OPEN).clamp(0.0, 1.0) } else { 1.0 }).clamp(0.0, 1.0);
-        if words_a < 0.02 {
-            return;
+        let words_a = (((p - 0.11) / 0.1).clamp(0.0, 1.0) * if r.closing.is_some() && !reduced { (p / OPEN).clamp(0.0, 1.0) } else { 1.0 }).clamp(0.0, 1.0);
+        if words_a >= 0.02 {
+            self.draw_hub_words(pm, r, words_a, hub_r);
         }
+        // All of it dissolves in or out together (with less motion asked for, and the ring that
+        // came back after a mark): mixed back towards what was there, the hub and the icons too.
+        if global < 0.996 {
+            mix_back(pm, &old, box_, |_, _| global);
+        }
+    }
+
+    /// What the hub says, written in its middle; `words_a` of it shows.
+    fn draw_hub_words(&self, pm: &mut PixmapMut, r: &Ring, words_a: f32, hub_r: f32) {
+        let sc = self.scale;
+        let (w, h) = (pm.width() as i32, pm.height() as i32);
+        let (cx, cy) = (r.cx as f32, r.cy as f32);
+        let reduced = crate::ui::anim::reduced();
+        let _ = hub_r;
         let (name, sub_line) = self.hub_words(r);
         let swap = {
             let mut said = r.said.borrow_mut();
@@ -2157,28 +2369,15 @@ impl Overlay {
             said.1.map(|s| ease_out(s.elapsed().as_secs_f32() / 0.17)).unwrap_or(1.0)
         };
         let lift = ((1.0 - swap) * 4.0 * sc).round() as i32;
-        let room = (2.0 * hub_r - 12.0 * sc) as i32;
-        let font = if text::measure(&name, Font::Strong, sc).0 <= room { Font::Strong } else { Font::Small };
-        // (kept inside the middle: shortened with an ellipsis when still too wide)
-        let fit = |s: String, f: Font| {
-            if text::measure(&s, f, sc).0 <= room {
-                return s;
-            }
-            let mut cs: Vec<char> = s.chars().collect();
-            while !cs.is_empty() && text::measure(&format!("{}…", cs.iter().collect::<String>().trim_end()), f, sc).0 > room {
-                cs.pop();
-            }
-            format!("{}…", cs.iter().collect::<String>().trim_end())
-        };
-        let name = fit(name, font);
-        let sub_line = fit(sub_line, Font::Small);
+        // (kept inside the middle: `hub_fit`)
+        let room = (hub_room(r.kind) * sc) as i32;
+        let (name, font, sub_line) = hub_fit(&name, &sub_line, room, sc);
         let (nw, nh) = text::measure(&name, font, sc);
         let (sw_, sh) = text::measure(&sub_line, Font::Small, sc);
         let total = nh + if sub_line.is_empty() { 0 } else { sh + self.px(1.0) };
         let top = (cy - total as f32 / 2.0).round() as i32 + lift;
         let lit_red = matches!(r.hover, Some(Slot::Act(i)) if r.acts[i] == Btn::Close);
         let idle = r.hover.is_none();
-        let _ = &labels;
         let alpha = (words_a * 255.0) as u8;
         text::draw(pm.data_mut(), w, h, (cx - nw as f32 / 2.0).round() as i32, top, &name, font, if lit_red { RED } else if idle { muted() } else { ink() }, alpha, sc);
         if !sub_line.is_empty() {
@@ -2220,10 +2419,12 @@ impl Overlay {
             Btn::Close => muted(),
             Btn::Record | Btn::Gif if lit => lit_ink(true),
             Btn::Record => VIDEO,
-            Btn::Undo if !self.can_undo() => dimmed(),
+            // (what cannot be used: the ink at `GLYPH_OFF`, lit or not, near or far)
+            Btn::Undo if !self.can_undo() => ink(),
             _ if lit => hot,
             _ => ink(),
         };
+        let alpha = if b == Btn::Undo && !self.can_undo() { alpha.min(GLYPH_OFF) } else { alpha };
         match icon {
             Some(i) => icon_alpha(pm, i, x, y, 20.0 * sc * s, fg, alpha),
             None => {
@@ -2302,10 +2503,10 @@ pub fn mix_back(pm: &mut PixmapMut, old: &[u8], r: R, f: impl Fn(f32, f32) -> f3
 }
 
 /// Lays the word picture along the circle of radius `rr` round (cx, cy), centred at `a`
-/// degrees: each letter follows the curve. Over the top (and down the sides) it reads
+/// degrees, `alpha` of it showing: each letter follows the curve. Over the top (and down the sides) it reads
 /// clockwise with its letters' tops outwards; along the bottom it reads the other way with its
 /// tops inwards, so it is never upside down.
-fn arc_word(pm: &mut PixmapMut, word: &tiny_skia::Pixmap, cx: f32, cy: f32, rr: f32, a: f32) {
+fn arc_word(pm: &mut PixmapMut, word: &tiny_skia::Pixmap, cx: f32, cy: f32, rr: f32, a: f32, alpha: f32) {
     let (ww, wh) = (word.width() as f32, word.height() as f32);
     if rr <= wh {
         return;
@@ -2352,7 +2553,7 @@ fn arc_word(pm: &mut PixmapMut, word: &tiny_skia::Pixmap, cx: f32, cy: f32, rr: 
             let (iu, iv) = (fu.floor() as i32, fv.floor() as i32);
             let (ku, kv) = (fu - iu as f32, fv - iv as f32);
             let (p00, p10, p01, p11) = (at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1));
-            let s: Vec<f32> = (0..4).map(|c| (p00[c] * (1.0 - ku) + p10[c] * ku) * (1.0 - kv) + (p01[c] * (1.0 - ku) + p11[c] * ku) * kv).collect();
+            let s: Vec<f32> = (0..4).map(|c| ((p00[c] * (1.0 - ku) + p10[c] * ku) * (1.0 - kv) + (p01[c] * (1.0 - ku) + p11[c] * ku) * kv) * alpha).collect();
             if s[3] < 0.5 {
                 continue;
             }
@@ -2394,6 +2595,34 @@ fn icon_alpha(pm: &mut PixmapMut, icon: Icon, x: f32, y: f32, size: f32, rgb: u3
     ghost(pm, r, alpha, |pm| draw_icon(pm, icon, x, y, size, rgb));
 }
 
+/// The names on the ring ("Labels on the ring"): how high their letters are, and how far
+/// inside the band's outer edge the middle of a name lies, which leaves its capitals 2 units
+/// clear of the rim. (They were 8 units high, too small to read at 100 %.)
+const NAME_PX: f32 = 10.0;
+const NAME_IN: f32 = 6.5;
+
+/// A tool's name on the ring. The text tool is "Type": "Text" was also what "Copy text" was
+/// called there, two different things under one word.
+fn tool_name(t: Tool) -> &'static str {
+    match t {
+        Tool::Arrow => "Arrow",
+        Tool::Shape => "Shapes",
+        Tool::Pen => "Pen",
+        Tool::Text => "Type",
+        Tool::Step => "Step",
+        Tool::Hide => "Blur",
+        Tool::Focus => "Spot",
+        Tool::None => "",
+    }
+}
+
+/// Every name the ring can wear, for the test that they are all different.
+#[cfg(test)]
+pub fn ring_names() -> Vec<&'static str> {
+    let acts = [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Record, Btn::Gif, Btn::Close];
+    acts.into_iter().filter_map(short_name).chain(Tool::ALL.into_iter().map(tool_name)).collect()
+}
+
 /// A command's name on the ring (with "Labels on the ring").
 fn short_name(b: Btn) -> Option<&'static str> {
     Some(match b {
@@ -2404,7 +2633,7 @@ fn short_name(b: Btn) -> Option<&'static str> {
         Btn::Print => "Print",
         MARKUP => "Mark up",
         Btn::Undo => "Undo",
-        Btn::Ocr => "Text",
+        Btn::Ocr => "OCR",
         Btn::Private => "Hide",
         Btn::Scroll => "Page",
         Btn::Record => "Video",

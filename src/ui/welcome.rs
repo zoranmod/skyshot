@@ -476,9 +476,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         };
         let accent = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, hot: f32| {
             hover_tile(pm, u(x), u(y), w * s, h * s, 8.0 * s, hot, false, true, s);
-            fill_rrect(pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT, 255);
+            fill_rrect(pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT_FILL, 255);
             if hot > 0.0 {
-                fill_rrect(pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, (36.0 * hot) as u8);
+                fill_rrect(pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, (FILL_LIT as f32 * hot) as u8);
             }
         };
         let hot_of = |item: Item| if v.hover == Some(item) { v.hover_a } else { 0.0 };
@@ -641,7 +641,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         let (item, on, name) = if k == 0 { (Item::Look(i), c.menu_look.min(1) == i, LOOKS[i as usize]) } else { (Item::See(i), c.menu_focus.min(3) == i, FOCUSES[i as usize]) };
                         let Some([x, y, w, h]) = rect_of(item) else { continue };
                         if on {
-                            fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
+                            fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
                         } else {
                             hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot_of(item), false, true, s);
                         }
@@ -669,7 +669,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let Some([x, y, w, h]) = rect_of(Item::Devices(b)) else { continue };
                     let hot = hot_of(Item::Devices(b));
                     if v.devices == b {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, 255);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT_FILL, 255);
                     } else {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(14) + ((la(36) - la(14)) as f32 * hot) as u8);
                     }
@@ -857,6 +857,8 @@ mod tests {
     }
 
     const ACCENT_PX: [u8; 4] = [0xff, 0x90, 0x4a, 0xff];
+    /// A filled chip under white words (`ACCENT_FILL`), as a pixel.
+    const FILL_PX: [u8; 4] = [0xc9, 0x66, 0x24, 0xff];
 
     #[test]
     fn the_menu_step_comes_before_the_extras_and_can_be_skipped() {
@@ -1103,15 +1105,16 @@ mod tests {
                 let edge = |i: usize, lift: f32| pixel(&buf, lw, s, tiles[i][0] + tiles[i][2] / 2.0, tiles[i][1] - lift);
                 assert_eq!(edge(1, 4.0), ACCENT_PX, "theme {th} at {s}");
                 assert!(edge(0, 0.0) != ACCENT_PX && edge(2, 0.0) != ACCENT_PX);
-                // The chosen chips are filled with the accent, the others are not.
+                // The chosen chips are filled with the accent's darker fill (white words are
+                // written on it), the others are not.
                 let corner = |item: Item| {
                     let r = rect(&v, s, item);
                     pixel(&buf, lw, s, r[0] + 7.0, r[1] + r[3] / 2.0)
                 };
-                assert_eq!(corner(Item::Look(0)), ACCENT_PX, "theme {th} at {s}");
-                assert_eq!(corner(Item::See(1)), ACCENT_PX, "theme {th} at {s}");
+                assert_eq!(corner(Item::Look(0)), FILL_PX, "theme {th} at {s}");
+                assert_eq!(corner(Item::See(1)), FILL_PX, "theme {th} at {s}");
                 for other in [Item::Look(1), Item::See(0), Item::See(2), Item::See(3)] {
-                    assert!(corner(other) != ACCENT_PX, "{other:?}, theme {th}");
+                    assert!(corner(other) != FILL_PX && corner(other) != ACCENT_PX, "{other:?}, theme {th}");
                 }
                 // The keyboard's ring shows round what it has reached.
                 let mut k = v.clone();

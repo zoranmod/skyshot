@@ -148,6 +148,17 @@ pub fn toggle_show(picture: bool) {
     });
 }
 
+/// The pills count the entries the view holds, not the history kept on this computer.
+static COUNT_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a render of made-up entries (`--selftest-history`): the pills count those rows. They
+/// used to read the real history, so a picture of five made-up rows said "Text 0" over them.
+/// The window itself never calls this.
+#[allow(dead_code)]
+pub fn count_shown() {
+    COUNT_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// What the window shows at this moment.
 #[derive(Clone)]
 pub struct View {
@@ -304,8 +315,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         // (each pill says how many of its kind the history holds: "Text 22", "Pictures 28")
         let (texts, pictures) = crate::history::counts();
         let mut counts = [texts, pictures];
-        // (a render of made-up entries counts those: `SKYSHOT_HISTORY_COUNTED` in test mode)
-        if crate::test_env("SKYSHOT_HISTORY_COUNTED").is_some() {
+        // (a render of made-up entries counts those: `count_shown`, or `SKYSHOT_HISTORY_COUNTED`
+        // in test mode)
+        if COUNT_SHOWN.load(std::sync::atomic::Ordering::Relaxed) || crate::test_env("SKYSHOT_HISTORY_COUNTED").is_some() {
             let p = v.entries.iter().filter(|e| e.is_image()).count();
             counts = [v.entries.len() - p, p];
         }

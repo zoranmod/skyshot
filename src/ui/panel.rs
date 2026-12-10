@@ -203,19 +203,58 @@ fn rows_below() -> usize {
     FOLDERS.len() + DEVICES_ROW as usize
 }
 
+/// An action's row with a shortcut too long to stand beside its title: the chip has a line of
+/// its own under the description, and only that row is this high.
+pub const ACT_TALL: f32 = 72.0;
+/// The least room an action's title keeps beside its shortcut chip.
+const TITLE_ROOM: f32 = 100.0;
+
+/// An action's row: its top and height, its shortcut chip, and how wide its title and its
+/// description may be (they begin `P + 52` from the left).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActRow {
+    pub y: f32,
+    pub h: f32,
+    pub chip: [f32; 4],
+    pub words: f32,
+}
+
+/// The actions' rows for these shortcut chips (`key_labels`), one under the other from
+/// `P + HEAD`. Each chip is measured: its row's title and description end 8 units before it.
+/// A shortcut so long that less than `TITLE_ROOM` would be left for the title (five keys, say)
+/// goes on a line of its own under the description, and its row alone grows; the whole chord
+/// stays readable either way. The drawing and the mouse both go by this.
+pub fn act_rows(keys: &[String], s: f32) -> Vec<ActRow> {
+    let (left, right) = (P + 52.0, W - P - 10.0);
+    let mut y = P + HEAD;
+    (0..ACTS.len())
+        .map(|i| {
+            // (7 units inside the chip on each side of its words)
+            let kw = keys.get(i).map(|k| text::measure(k, Font::Small, s).0 as f32 / s + 14.0).unwrap_or(0.0);
+            let beside = right - kw - 8.0 - left;
+            let row = if kw > 0.0 && beside < TITLE_ROOM {
+                ActRow { y, h: ACT_TALL, chip: [left, y + 46.0, kw.min(right - left), 20.0], words: right - left }
+            } else {
+                ActRow { y, h: ACT_H, chip: [right - kw, y + (ACT_H - 20.0) / 2.0, kw, 20.0], words: if kw > 0.0 { beside } else { right - left } }
+            };
+            y += row.h;
+            row
+        })
+        .collect()
+}
+
 /// Every clickable row as (item, [x, y, w, h]) in panel coordinates, and the panel's height.
 pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
     let mut v = Vec::new();
-    let mut y = P + HEAD;
-    for (i, k) in key_labels().iter().enumerate().take(ACTS.len()) {
+    let rows = act_rows(&key_labels(), s);
+    for (i, r) in rows.iter().enumerate() {
         // (the chips first: they lie on their rows and must win the hit test)
-        let kw = text::measure(k, Font::Small, s).0 as f32 / s + 14.0;
-        v.push((Item::Key(i), [W - P - 10.0 - kw, y + i as f32 * ACT_H + (ACT_H - 20.0) / 2.0, kw, 20.0]));
+        v.push((Item::Key(i), r.chip));
     }
-    for i in 0..ACTS.len() {
-        v.push((Item::Act(i), [P, y + i as f32 * ACT_H, W - 2.0 * P, ACT_H]));
+    for (i, r) in rows.iter().enumerate() {
+        v.push((Item::Act(i), [P, r.y, W - 2.0 * P, r.h]));
     }
-    y += ACTS.len() as f32 * ACT_H + GAP;
+    let mut y = P + HEAD + rows.iter().map(|r| r.h).sum::<f32>() + GAP;
     if SLIM {
         // (the shortcut chips only show the shortcut here: they are changed in Settings)
         v.retain(|(i, _)| !matches!(i, Item::Key(_)));
@@ -288,13 +327,15 @@ thread_local! {
 /// blurred picture).
 type ChromeKey = (i32, i32, u32, u32, u8, bool, u64);
 
-fn chrome_key(lw: i32, lh: i32, s: f32, ph: f32, devices: bool, bd: Option<&Pixmap>) -> ChromeKey {
+fn chrome_key(lw: i32, lh: i32, s: f32, ph: f32, devices: bool, rows: &[ActRow], bd: Option<&Pixmap>) -> ChromeKey {
     let behind = bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0);
-    (lw, lh, s.to_bits(), ph.to_bits(), theme(), devices, behind)
+    // (and where the lines between the actions are: a row grows for a long shortcut)
+    let lines = rows.iter().fold(behind, |a, r| a.wrapping_mul(31).wrapping_add(r.y.to_bits() as u64));
+    (lw, lh, s.to_bits(), ph.to_bits(), theme(), devices, lines)
 }
 
 /// Draws the part of the panel that does not change (see `CHROME`).
-fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, ph: f32, devices: bool, bd: Option<&Pixmap>) {
+fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, ph: f32, devices: bool, rows: &[ActRow], bd: Option<&Pixmap>) {
     let mut labels: Vec<(&str, f32, f32, Font, u32)> = Vec::new();
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
     {
@@ -339,11 +380,12 @@ fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, ph: f32, devices: bool,
             stroke_rrect(pm, u(P).round(), top, ((W - 2.0 * P) * s).round(), height, 10.0 * s, 1.0, layer(), la(20));
         };
         let y_act = P + HEAD;
-        let y_tog = y_act + ACTS.len() as f32 * ACT_H + GAP;
+        let acts_h = rows.iter().map(|r| r.h).sum::<f32>();
+        let y_tog = y_act + acts_h + GAP;
         let y_fold = y_tog + (TOGGLES.len() + 1) as f32 * TOG_H + GAP;
-        card(&mut pm, y_act, ACTS.len() as f32 * ACT_H);
-        for i in 1..ACTS.len() {
-            fill_rect(&mut pm, u(P + 52.0), u(y_act + i as f32 * ACT_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
+        card(&mut pm, y_act, acts_h);
+        for r in rows.iter().skip(1) {
+            fill_rect(&mut pm, u(P + 52.0), u(r.y).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
         }
         if SLIM {
             if devices {
@@ -375,9 +417,10 @@ fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, ph: f32, devices: bool,
 pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd: Option<&Pixmap>) {
     let (items, ph) = layout(s);
     let keys = key_labels();
+    let rows = act_rows(&keys, s);
     let on = toggles();
     let devices = SLIM && items.iter().any(|(it, _)| *it == Item::Devices);
-    let key = chrome_key(lw, lh, s, ph, devices, bd);
+    let key = chrome_key(lw, lh, s, ph, devices, &rows, bd);
     let cached = CHROME.with(|c| match c.borrow().as_ref() {
         Some((k, px)) if *k == key && px.len() == buf.len() => {
             buf.copy_from_slice(px);
@@ -387,7 +430,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
     });
     if !cached {
         buf.fill(0);
-        draw_chrome(buf, lw, lh, s, ph, devices, bd);
+        draw_chrome(buf, lw, lh, s, ph, devices, &rows, bd);
         CHROME.with(|c| *c.borrow_mut() = Some((key, buf.to_vec())));
     }
     let path_w = W - 2.0 * P - 52.0 - 68.0 - 26.0;
@@ -397,14 +440,9 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
     let update_fit = fit_end(&crate::update::status(), chip - 8.0 - (P + 12.0), Font::Small, s);
     let devices_line = if DEVICES_ROW { fit_end(&crate::ui::devices::summary(&crate::sync::view()), path_w, Font::Small, s) } else { String::new() };
     // An action's title and description stop 8 units short of its shortcut chip, however
-    // long the shortcut is.
-    let act_text: Vec<(String, String)> = (0..ACTS.len())
-        .map(|i| {
-            let chip = items.iter().find(|(it, _)| *it == Item::Key(i)).map(|(_, r)| r[0]).unwrap_or(W - P);
-            let max = chip - 8.0 - (P + 52.0);
-            (fit_end(ACTS[i].0, max, Font::Strong, s), fit_end(ACTS[i].1, max, Font::Small, s))
-        })
-        .collect();
+    // long the shortcut is (`act_rows`; the slim panel has no chip among its items, so the
+    // room used to be taken from the panel's edge and a long shortcut lay over the words).
+    let act_text: Vec<(String, String)> = rows.iter().enumerate().map(|(i, r)| (fit_end(ACTS[i].0, r.words, Font::Strong, s), fit_end(ACTS[i].1, r.words, Font::Small, s))).collect();
     // Text is laid on afterwards: (text, x, y, font, colour), in design units.
     let mut labels: Vec<(&str, f32, f32, Font, u32)> = Vec::new();
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
@@ -426,14 +464,12 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                 fill_circle(pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
             }
         };
-        let y_act = P + HEAD;
         if SLIM {
             // (the shortcuts show as quiet chips: they are changed in Settings)
-            for (i, k) in keys.iter().enumerate().take(ACTS.len()) {
-                let kw = tw(k, Font::Small) + 14.0;
-                let (x, y) = (W - P - 10.0 - kw, y_act + i as f32 * ACT_H + (ACT_H - 20.0) / 2.0);
-                fill_rrect(&mut pm, u(x), u(y), kw * s, 20.0 * s, 5.0 * s, layer(), la(16));
-                labels.push((k.as_str(), x + 7.0, y + (20.0 - th(Font::Small)) / 2.0, Font::Small, muted()));
+            for (k, r) in keys.iter().zip(&rows) {
+                let [x, y, kw, kh] = r.chip;
+                fill_rrect(&mut pm, u(x), u(y), kw * s, kh * s, 5.0 * s, layer(), la(16));
+                labels.push((k.as_str(), x + 7.0, y + (kh - th(Font::Small)) / 2.0, Font::Small, muted()));
             }
         }
 
@@ -506,7 +542,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     // The theme in use is a raised segment in the accent colour.
                     let on = theme() as usize == *i;
                     if on {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
                     } else if hot {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(26));
                     }
@@ -587,5 +623,55 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
     let o = M * s;
     for (t, x, y, font, rgb) in labels {
         text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, t, font, rgb, 255, s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shortcut chip of an action is measured, and the action's title and description end
+    /// 8 units before it. A shortcut of five keys leaves too little for the title beside it:
+    /// its chip gets a line of its own under the description, and only that row grows. The
+    /// whole chord is written either way. (A long one used to lie over both lines.)
+    #[test]
+    fn a_shortcut_chip_never_meets_its_rows_words() {
+        let keys: Vec<String> = ["PrtSc", "Shift+PrtSc", "Ctrl+Shift+Alt+Win+PrtSc", "Ctrl+PrtSc", "Ctrl+Shift+PrtSc", "Ctrl+Shift+Alt+Win+Scroll Lock"].iter().map(|k| k.to_string()).collect();
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let wide = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+            let line = text::measure("Ag", Font::Small, s).1 as f32 / s;
+            let rows = act_rows(&keys, s);
+            assert_eq!(rows.len(), ACTS.len());
+            let (left, right) = (P + 52.0, W - P - 10.0);
+            let mut y = P + HEAD;
+            for (i, r) in rows.iter().enumerate() {
+                let [cx, cy, cw, ch] = r.chip;
+                assert_eq!(r.y, y, "the rows stand one under the other");
+                y += r.h;
+                // the chip holds the whole chord with 7 units at each side, inside the card
+                assert!((cw - (wide(&keys[i], Font::Small) + 14.0)).abs() < 0.01, "{}: the chip is {cw} wide at {s}", keys[i]);
+                assert!(cx >= left - 0.01 && cx + cw <= right + 0.01 && cy >= r.y && cy + ch <= r.y + r.h - 4.0, "{}: {:?} at {s}", keys[i], r.chip);
+                // what is written of the title and the description ends where the room ends
+                let (title, sub) = (fit_end(ACTS[i].0, r.words, Font::Strong, s), fit_end(ACTS[i].1, r.words, Font::Small, s));
+                assert!(wide(&title, Font::Strong) <= r.words && wide(&sub, Font::Small) <= r.words);
+                if r.h == ACT_H {
+                    // beside the words: 8 units between them and the chip, and room for a title
+                    assert!((left + r.words + 8.0 - cx).abs() < 0.01 && r.words >= TITLE_ROOM, "{} at {s}", keys[i]);
+                    assert_eq!(cy, r.y + (ACT_H - ch) / 2.0);
+                    assert_eq!(title, ACTS[i].0, "the title is whole beside {}", keys[i]);
+                } else {
+                    // on its own line: under the description, and the words have the whole row
+                    assert_eq!(r.h, ACT_TALL);
+                    assert!(cy >= r.y + 29.0 + line, "{}: the chip at {cy} lies on the description at {s}", keys[i]);
+                    assert_eq!(r.words, right - left);
+                    assert_eq!((title.as_str(), sub.as_str()), (ACTS[i].0, ACTS[i].1));
+                }
+            }
+            // only the two long ones grew
+            assert_eq!(rows.iter().map(|r| r.h).collect::<Vec<_>>(), [ACT_H, ACT_H, ACT_TALL, ACT_H, ACT_H, ACT_TALL], "at {s}");
+        }
+        // with the shortcuts a fresh Skyshot has, no row grows
+        let fresh: Vec<String> = ["PrtSc", "Shift+PrtSc", "Alt+PrtSc", "Ctrl+PrtSc", "Ctrl+Shift+T", "Ctrl+Shift+V"].iter().map(|k| k.to_string()).collect();
+        assert!(act_rows(&fresh, 1.0).iter().all(|r| r.h == ACT_H));
     }
 }
