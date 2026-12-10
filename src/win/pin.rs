@@ -241,7 +241,26 @@ pub fn open_with(img: Image, x: i32, y: i32, clear: bool) -> bool {
             return false;
         }
         let s = crate::scale_at(x + img.w as i32 / 2, y + img.h as i32 / 2);
-        let mut p = Pin { hwnd, img, pm, zoom: 1.0, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None };
+        // A picture larger than the screen it opens on (a long page from a scrolling capture,
+        // say) is pinned at a size that fits about 80 % of that screen, and on it: drawn 1:1 it
+        // was a window of many thousands of pixels, slow to draw at every move.
+        let (zoom, x, y) = {
+            use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let wa = mi.rcWork;
+            let (ww, wh) = ((wa.right - wa.left) as f32, (wa.bottom - wa.top) as f32);
+            let fit = (0.8 * ww / img.w.max(1) as f32).min(0.8 * wh / img.h.max(1) as f32);
+            if fit < 1.0 {
+                let z = fit.max(pin::least_zoom(img.w, img.h));
+                let (pw, ph) = pin::size(img.w, img.h, z);
+                (z, x.min(wa.right - pw).max(wa.left), y.min(wa.bottom - ph).max(wa.top))
+            } else {
+                (1.0, x, y)
+            }
+        };
+        let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None };
         p.show();
         if p.layer.is_none() {
             DestroyWindow(hwnd);
