@@ -13,7 +13,7 @@ pub fn theme() -> u8 {
     THEME.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn pick(dark: u32, light: u32, oled: u32) -> u32 {
+pub fn pick(dark: u32, light: u32, oled: u32) -> u32 {
     [dark, light, oled][theme() as usize]
 }
 

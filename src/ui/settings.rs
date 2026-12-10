@@ -75,7 +75,15 @@ pub enum Item {
     HistoryKeep,
     /// The slider for how many entries the clipboard history keeps (its track).
     HistoryMax,
+    /// What shows after an area is chosen: 0 the toolbar, 1 the round menu with one ring, 2 with
+    /// two (`MENUS`).
+    Menu(u8),
 }
+
+/// The choices for what shows after an area is chosen (`config.capture_menu`).
+pub const MENUS: [&str; 3] = ["Toolbar", "One ring", "Two rings"];
+/// How wide each of them is (design units).
+const MENU_CHIP: f32 = 84.0;
 
 /// The number the slider shows while it is being dragged (0: it is not): the settings are
 /// written once, when it is let go.
@@ -243,7 +251,13 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             for (k, i) in [0usize, 2, 3].into_iter().enumerate() {
                 it.push((Item::P(PItem::Toggle(i)), [cx, TOP + (k + 1) as f32 * ROW, cw, ROW]));
             }
+            // What shows after an area is chosen: the toolbar or the round menu.
             let y = TOP + 4.0 * ROW + GAP;
+            cards.push([y, ROW]);
+            for i in 0..MENUS.len() {
+                it.push((Item::Menu(i as u8), [cx + cw - 12.0 - (MENUS.len() - i) as f32 * MENU_CHIP, y + 8.0, MENU_CHIP, ROW - 16.0]));
+            }
+            let y = y + ROW + GAP;
             cards.push([y, 2.0 * FOLD]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
@@ -474,6 +488,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             labels.push(("Theme".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
             fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - THEMES.len() as f32 * 60.0 - 2.0), u(y + 6.0), (THEMES.len() as f32 * 60.0 + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
         }
+        if v.tab == 1 {
+            // (the row of the round menu: its label and the track of its segments)
+            let y = TOP + 4.0 * ROW + GAP;
+            labels.push(("After choosing an area".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
+            fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - MENUS.len() as f32 * MENU_CHIP - 2.0), u(y + 6.0), (MENUS.len() as f32 * MENU_CHIP + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
+        }
         if v.tab == 2 {
             for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
                 let y = TOP + i as f32 * KEY_ROW;
@@ -614,6 +634,16 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     row_light(&mut pm);
                     labels.push(("Guide lines and a magnifier while selecting".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[GUIDES]);
+                }
+                Item::Menu(i) => {
+                    let chosen = crate::config::get().capture_menu.min(2) == *i;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
+                    } else if hot > 0.0 {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), (la(26) as f32 * hot) as u8);
+                    }
+                    let name = MENUS[*i as usize];
+                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
                 }
                 Item::P(PItem::Theme(i)) => {
                     let chosen = theme() as usize == *i;

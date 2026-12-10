@@ -282,6 +282,7 @@ fn perform(act: Act) {
                 }
                 Item::OpenDevices => super::devices::open(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
+                Item::Menu(i) => config::update(|c| c.capture_menu = i),
                 Item::Welcome => {
                     close();
                     super::welcome::open(0);

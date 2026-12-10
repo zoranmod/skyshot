@@ -260,6 +260,7 @@ fn perform(act: Act) {
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
+                Item::Menu(i) => config::update(|c| c.capture_menu = i),
                 Item::ResetKeys => {
                     flyout::end_capture();
                     // (all together: if another app holds one of the defaults, the shortcuts

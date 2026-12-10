@@ -100,6 +100,10 @@ pub struct Config {
     /// The edge a freeform area is given when it is copied, saved or pinned
     /// (`output::EDGES`): 0 none, 1 a white line, 2 the line and a soft shadow.
     pub cut_edge: u8,
+    /// What shows after an area is chosen (Settings > Capture): 0 the toolbar, 1 the round menu
+    /// with one ring (the drawing tools in an inner band), 2 the round menu with two rings
+    /// (Mark up opens the drawing tools).
+    pub capture_menu: u8,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -260,6 +264,7 @@ impl Default for Config {
             history_text: true,
             history_pictures: true,
             cut_edge: 0,
+            capture_menu: 0,
         }
     }
 }

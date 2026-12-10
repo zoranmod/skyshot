@@ -3493,3 +3493,226 @@ fn a_pin_zooms_by_parts_of_a_notch_and_stretches_its_last_drawing_while_it_does(
     stretch(&src, 2, 2, &mut small, 1, 1);
     assert_eq!(small[3], 255);
 }
+
+// ── The round menu ──
+
+/// An overlay with the round menu `kind`, and `SEL` chosen: the ring opens where it was let go.
+fn ring_ov(kind: radial::Kind) -> Overlay {
+    let mut o = overlay_at(1.0);
+    o.ring_kind = Some(kind);
+    select(&mut o, SEL);
+    o
+}
+
+/// The point `d` units from the ring's centre at `ang` degrees (-90 is the top).
+fn polar(o: &Overlay, ang: f32, d: f32) -> (i32, i32) {
+    let r = o.ring.as_ref().expect("the ring is open");
+    let a = ang.to_radians();
+    ((r.cx as f32 + a.cos() * d * o.scale).round() as i32, (r.cy as f32 + a.sin() * d * o.scale).round() as i32)
+}
+
+/// Moves the mouse there in a few steps, as a hand does.
+fn glide_to(o: &mut Overlay, to: (i32, i32)) {
+    let from = o.mouse;
+    for k in 1..=4 {
+        o.mouse_move(from.0 + (to.0 - from.0) * k / 4, from.1 + (to.1 - from.1) * k / 4);
+    }
+}
+
+fn act_at(o: &Overlay, b: Btn) -> (i32, i32) {
+    let r = o.ring.as_ref().unwrap();
+    let i = r.acts.iter().position(|x| *x == b).expect("the command is on the ring");
+    polar(o, r.act_angle(i), 110.0)
+}
+
+#[test]
+fn the_round_menu_opens_where_an_area_is_chosen_instead_of_the_toolbar() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let o = ring_ov(kind);
+        let r = o.ring.as_ref().expect("the ring opened");
+        assert_eq!((r.cx, r.cy), (SEL.r, SEL.b));
+        assert!(o.layout().is_none(), "no toolbar beside the ring");
+        // every command of the toolbar is on it
+        for b in [Btn::Copy, Btn::Save, Btn::Pdf, Btn::Undo, Btn::Scroll, Btn::Record, Btn::Gif, Btn::Close] {
+            assert!(r.acts.contains(&b));
+        }
+    }
+}
+
+#[test]
+fn a_command_on_the_ring_runs_with_a_click_and_with_a_let_go() {
+    let mut o = ring_ov(radial::Kind::Two);
+    let p = act_at(&o, Btn::Copy);
+    glide_to(&mut o, p);
+    assert_eq!(click(&mut o, p.0, p.1), Action::Copy);
+    // pressed in the middle, dragged to Save and let go there
+    let mut o = ring_ov(radial::Kind::One);
+    let r = o.ring.as_ref().unwrap();
+    let (c, s) = ((r.cx, r.cy), act_at(&o, Btn::Save));
+    o.mouse_move(c.0, c.1);
+    o.lbutton_down(c.0, c.1);
+    glide_to(&mut o, s);
+    assert_eq!(o.lbutton_up(s.0, s.1), Action::Save);
+    // Close closes the capture
+    let mut o = ring_ov(radial::Kind::One);
+    let p = act_at(&o, Btn::Close);
+    glide_to(&mut o, p);
+    assert_eq!(click(&mut o, p.0, p.1), Action::Close);
+}
+
+#[test]
+fn mark_up_opens_the_tools_and_a_tool_its_options() {
+    let mut o = ring_ov(radial::Kind::Two);
+    let mk = act_at(&o, radial::MARKUP);
+    glide_to(&mut o, mk);
+    let (k, shape) = (Tool::Shape.idx(), Tool::Shape);
+    let a = o.ring.as_ref().unwrap().tool_angle(k);
+    let p = polar(&o, a, 160.0);
+    glide_to(&mut o, p);
+    assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Tool(k)));
+    assert_eq!(click(&mut o, p.0, p.1), Action::None);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("the shapes' options opened");
+    assert_eq!(opts.tool, shape);
+    // the star, then the tool draws stars and the rings are gone
+    let star = opts.segs.iter().find(|(b, _, _)| *b == Btn::Var(4)).copied().expect("the star is among them");
+    let q = polar(&o, (star.1 + star.2) / 2.0, 208.0);
+    glide_to(&mut o, q);
+    click(&mut o, q.0, q.1);
+    assert!(o.ring.is_none());
+    assert_eq!((o.tool, o.vars[k]), (shape, 4));
+}
+
+#[test]
+fn in_one_ring_the_tools_are_the_inner_band_and_a_colour_starts_the_tool() {
+    let mut o = ring_ov(radial::Kind::One);
+    let k = Tool::Arrow.idx();
+    let a = o.ring.as_ref().unwrap().tool_angle(k);
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("the arrow's options opened");
+    let green = opts.segs.iter().find(|(b, _, _)| *b == Btn::Color(2)).copied().unwrap();
+    // out across the commands to the green dot: passing over them changes nothing
+    let q = polar(&o, (green.1 + green.2) / 2.0, 166.0);
+    glide_to(&mut o, q);
+    assert_eq!(o.ring.as_ref().unwrap().hover.map(|h| matches!(h, radial::Slot::Opt(_))), Some(true));
+    click(&mut o, q.0, q.1);
+    assert!(o.ring.is_none());
+    assert_eq!((o.tool, o.color), (Tool::Arrow, COLORS[2]));
+}
+
+#[test]
+fn the_size_is_dragged_along_its_arc() {
+    let mut o = ring_ov(radial::Kind::Two);
+    let mk = act_at(&o, radial::MARKUP);
+    glide_to(&mut o, mk);
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 160.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    let opts = o.ring.as_ref().unwrap().opts.clone().unwrap();
+    let (_, s0, s1) = opts.segs.iter().find(|(b, _, _)| *b == Btn::Slider).copied().unwrap();
+    let lo = polar(&o, s0 + 2.0, 208.0);
+    let hi = polar(&o, s1 - 2.0, 208.0);
+    glide_to(&mut o, lo);
+    o.lbutton_down(lo.0, lo.1);
+    assert_eq!(o.width, 1.0);
+    glide_to(&mut o, hi);
+    assert_eq!(o.width, SIZE_MAX);
+    o.lbutton_up(hi.0, hi.1);
+    // (a drag of the size runs nothing: the ring stays)
+    assert!(o.ring.is_some());
+}
+
+#[test]
+fn the_middle_closes_the_ring_and_right_click_brings_it_back_with_the_tool_ready() {
+    let mut o = ring_ov(radial::Kind::Two);
+    let r = o.ring.as_ref().unwrap();
+    let c = (r.cx, r.cy);
+    click(&mut o, c.0, c.1);
+    assert!(o.ring.is_none());
+    o.tool = Tool::Pen;
+    o.rbutton_up(500, 400);
+    let r = o.ring.as_ref().expect("right-click opened it");
+    assert_eq!((r.cx, r.cy), (500, 400));
+    assert_eq!(r.hover, Some(radial::Slot::Tool(Tool::Pen.idx())));
+    assert_eq!(r.opts.as_ref().map(|o| o.tool), Some(Tool::Pen));
+    // no text menu with the round menu
+    assert!(o.menu.is_none());
+}
+
+#[test]
+fn esc_shuts_one_ring_at_a_time() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.tool = Tool::Shape;
+    o.rbutton_up(700, 400);
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert!(o.ring.as_ref().unwrap().opts.is_none());
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert!(o.ring.is_none());
+    // and with no ring, Esc closes the capture as always
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::Close);
+}
+
+#[test]
+fn the_keyboard_goes_round_the_ring() {
+    let mut o = ring_ov(radial::Kind::One);
+    o.key_down(Key::Right, false, false);
+    o.key_down(Key::Right, false, false);
+    assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Act(1)));
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::Save);
+    // the shortcuts still work with the ring open
+    let mut o = ring_ov(radial::Kind::Two);
+    assert_eq!(o.key_down(Key::Letter(b'C'), true, false), Action::Copy);
+}
+
+#[test]
+fn the_ring_steps_aside_while_the_selection_is_moved_or_resized() {
+    let mut o = ring_ov(radial::Kind::Two);
+    // a handle of the selection, away from the ring
+    o.mouse_move(SEL.l, SEL.t);
+    o.lbutton_down(SEL.l, SEL.t);
+    assert!(o.ring.is_none(), "it steps aside");
+    o.mouse_move(SEL.l - 50, SEL.t - 30);
+    o.lbutton_up(SEL.l - 50, SEL.t - 30);
+    let r = o.ring.as_ref().expect("it is back");
+    // (where the button was let go, moved in from the screen's edge as far as it must be)
+    assert!(r.cx >= SEL.l - 50 && r.cy >= SEL.t - 30);
+    assert_eq!(o.sel.unwrap().l, SEL.l - 50);
+    // a press outside the selection makes a new area, and the ring opens at its end
+    let mut o = ring_ov(radial::Kind::One);
+    drag(&mut o, (20, 20), (150, 120));
+    let r = o.ring.as_ref().expect("open on the new area");
+    assert!(r.cx >= 150 && r.cy >= 120);
+}
+
+#[test]
+fn scrolling_with_marks_placed_warns_in_the_middle_of_the_ring_first() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.marks.push(Mark::Rect { l: 300.0, t: 200.0, r: 400.0, b: 300.0, color: COLORS[0], width: 4.0 });
+    let p = act_at(&o, Btn::Scroll);
+    glide_to(&mut o, p);
+    assert_eq!(click(&mut o, p.0, p.1), Action::None);
+    assert!(o.ring.is_some(), "the ring stays, saying so");
+    assert_eq!(o.warned, Some(Btn::Scroll));
+    assert_eq!(click(&mut o, p.0, p.1), Action::Scroll);
+}
+
+#[test]
+fn the_ring_is_drawn_without_trouble_at_every_scale_and_edge() {
+    for sc in [1.0, 1.5, 2.0] {
+        for (x, y) in [(5, 5), (SW - 5, SH - 5), (SW / 2, SH / 2)] {
+            let mut o = overlay_at(sc);
+            o.ring_kind = Some(radial::Kind::Two);
+            select(&mut o, R { l: 100, t: 100, r: 400, b: 300 });
+            o.open_ring(x, y);
+            let r = o.ring.as_ref().unwrap();
+            // kept on the screen
+            assert!(r.cx >= 0 && r.cy >= 0 && r.cx <= SW && r.cy <= SH);
+            let mut frame = vec![0u8; (SW * SH * 4) as usize];
+            o.compose(&mut frame, o.bounds());
+        }
+    }
+}

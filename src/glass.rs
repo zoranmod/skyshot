@@ -83,6 +83,14 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
     }
     stroke_rrect(pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 70);
     let Some(path) = rrect(x, y, w, h, r) else { return };
+    fill(pm, bd, &path, x, y, w, h, sc, tint);
+    // One hairline of one physical pixel, which also follows the rounded corners.
+    stroke_rrect(pm, x, y, w, h, r, 1.0, layer(), la(30));
+}
+
+/// The glass itself in any shape (`path`), without the shadow and the edge: the blurred backdrop
+/// `bd` (taken at (x, y), w by h) under the tint. The round menu is drawn with this.
+pub fn fill(pm: &mut PixmapMut, bd: Option<&Pixmap>, path: &Path, x: f32, y: f32, w: f32, h: f32, sc: f32, tint: u8) {
     match bd {
         Some(bd) => {
             let mut p = Paint::default();
@@ -94,7 +102,7 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
                 1.0,
                 Transform::from_scale(DOWN as f32, DOWN as f32).post_translate(x, y),
             );
-            pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(path, &p, FillRule::Winding, Transform::identity(), None);
             let d = bd.data();
             let n = (d.len() / 4).max(1) as u32;
             // A large surface is calmed: its colours are pulled towards their average, so that
@@ -110,7 +118,7 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
                 let mut avg = Paint::default();
                 avg.anti_alias = true;
                 avg.set_color_rgba8((m[0] / n as u64) as u8, (m[1] / n as u64) as u8, (m[2] / n as u64) as u8, ((1.0 - keep) * 255.0) as u8);
-                pm.fill_path(&path, &avg, FillRule::Winding, Transform::identity(), None);
+                pm.fill_path(path, &avg, FillRule::Winding, Transform::identity(), None);
             }
             // Over a bright page the tint gets denser, so the text keeps its contrast.
             let lum = d.as_chunks::<4>().0.iter().map(|p| (p[0] as u32 + p[1] as u32 * 2 + p[2] as u32) / 4).sum::<u32>() / n;
@@ -122,10 +130,8 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
             } else {
                 (tint as u32 + (215u32.saturating_sub(tint as u32)) * lum / 255).min(240)
             };
-            pm.fill_path(&path, &paint(glass_rgb(), tint as u8), FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(path, &paint(glass_rgb(), tint as u8), FillRule::Winding, Transform::identity(), None);
         }
-        None => pm.fill_path(&path, &paint(solid_rgb(), 255), FillRule::Winding, Transform::identity(), None),
+        None => pm.fill_path(path, &paint(solid_rgb(), 255), FillRule::Winding, Transform::identity(), None),
     }
-    // One hairline of one physical pixel, which also follows the rounded corners.
-    stroke_rrect(pm, x, y, w, h, r, 1.0, layer(), la(30));
 }

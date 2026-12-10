@@ -127,12 +127,33 @@ pub fn selftest(path: &str) {
         let host = g.as_mut()?;
         let (ov, frame) = host.parts();
         if let Ok(spec) = std::env::var("SKYSHOT_SELFTEST_MARKS") {
+            // (a still picture: everything at its end, nothing on its way)
+            ov.animate = false;
+            // (`SKYSHOT_SELFTEST_SCALE`: drawn at that size, as the other renders; set first, so
+            // that the mouse below means the same at every size of screen)
+            if std::env::var_os("SKYSHOT_SELFTEST_SCALE").is_some() {
+                ov.set_scale(crate::selftest_scale());
+            }
             for part in spec.split(';') {
                 let w: Vec<&str> = part.split_whitespace().collect();
                 let n = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
                 let col = |i: usize| COLORS[(n(i) as usize).min(COLORS.len() - 1)];
                 match w.first().copied() {
                     Some("sel") => ov.sel = Some(R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 }),
+                    // (`menu 1` or `menu 2`: the round menu with one or two rings, opened where the
+                    // next area is chosen; `move x y`, `click x y`, `rclick x y`: the mouse)
+                    Some("menu") => ov.ring_kind = match n(1) as i32 {
+                        1 => Some(crate::ui::overlay::radial::Kind::One),
+                        2 => Some(crate::ui::overlay::radial::Kind::Two),
+                        _ => None,
+                    },
+                    Some("move") => ov.mouse_move(n(1) as i32, n(2) as i32),
+                    Some("click") => {
+                        ov.mouse_move(n(1) as i32, n(2) as i32);
+                        ov.lbutton_down(n(1) as i32, n(2) as i32);
+                        ov.lbutton_up(n(1) as i32, n(2) as i32);
+                    }
+                    Some("rclick") => ov.rbutton_up(n(1) as i32, n(2) as i32),
                     // (`drag x1 y1 x2 y2`: the mouse pressed at one point and let go at the other)
                     Some("drag") => {
                         let (a, z) = ((n(1) as i32, n(2) as i32), (n(3) as i32, n(4) as i32));
@@ -210,7 +231,9 @@ pub fn selftest(path: &str) {
                 ov.set_scale(crate::selftest_scale());
             }
             let s = ov.sel?;
-            ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
+            if ov.ring.is_none() {
+                ov.mouse = ((s.l + s.r) / 2, (s.t + s.b) / 2);
+            }
             // (the toolbar's row and the tile of the tool in use, as they are once open)
             ov.refresh();
             // (`SKYSHOT_SELFTEST_TURN=0..1`: that moment of the toolbar turning from under the
@@ -238,7 +261,12 @@ pub fn selftest(path: &str) {
                 }
                 let _ = std::fs::write(f, out);
             }
-            return output::crop(&full, l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + if ov.row_layout().is_some() { 160 } else { 110 } + room).min(ov.shot.h), &[]);
+            let (mut l, mut t, mut rr, mut bb) = (l, t, (s.r + 60 + room).min(ov.shot.w), (s.b + if ov.row_layout().is_some() { 160 } else { 110 } + room).min(ov.shot.h));
+            // (and all of the round menu)
+            if let Some(e) = ov.ring_extent() {
+                (l, t, rr, bb) = (l.min(e.l.max(0)), t.min(e.t.max(0)), rr.max(e.r.min(ov.shot.w)), bb.max(e.b.min(ov.shot.h)));
+            }
+            return output::crop(&full, l, t, rr, bb, &[]);
         }
         let (w, h) = (ov.shot.w.min(1400), ov.shot.h.min(900));
         let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };

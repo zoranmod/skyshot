@@ -156,7 +156,7 @@ impl Tool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Btn {
     /// A drawing tool (a family; it shows the variant chosen last).
     Tool(Tool),
@@ -421,7 +421,7 @@ pub enum Drag {
     Bar { dx: i32, dy: i32 },
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
     None,
     Close,
@@ -769,6 +769,12 @@ pub struct Overlay {
     pub animate: bool,
     /// What needs painting (see `refresh`).
     pub inval: Option<R>,
+    /// The round menu chosen in Settings (None: the toolbar), and the ring while it is open.
+    pub ring_kind: Option<radial::Kind>,
+    pub ring: Option<radial::Ring>,
+    /// The ring stepped aside for a move or a resize of the selection: it opens again where the
+    /// button is let go.
+    ring_back: bool,
 }
 
 /// The selection cursor: a white cross with a dark outline, clear on any background.
@@ -831,6 +837,15 @@ impl Overlay {
     /// A new overlay over `shot`. `monitors` are the screens in the shot's own coordinates,
     /// `wins` the windows on them, front to back.
     pub fn new(shot: Shot, scale: f32, video: bool, sel: Option<R>, wins: Vec<R>, monitors: Vec<R>, color: u32, width: f32) -> Overlay {
+        let mut o = Overlay::bare(shot, scale, video, sel, wins, monitors, color, width);
+        // (opened with an area already chosen: the round menu is there in its middle)
+        if let Some(s) = o.sel {
+            o.open_ring((s.l + s.r) / 2, (s.t + s.b) / 2);
+        }
+        o
+    }
+
+    fn bare(shot: Shot, scale: f32, video: bool, sel: Option<R>, wins: Vec<R>, monitors: Vec<R>, color: u32, width: f32) -> Overlay {
         Overlay {
             shot,
             scale,
@@ -902,6 +917,9 @@ impl Overlay {
             cmd: false,
             quick: None,
             quick_shape: None,
+            ring_kind: radial::chosen(),
+            ring: None,
+            ring_back: false,
         }
     }
 
@@ -1041,6 +1059,10 @@ impl Overlay {
     /// of the drag will never arrive. An area being dragged to be copied is given up, and the
     /// selection is as it was; anything else is left as far as it got.
     pub fn drag_lost(&mut self) {
+        if let Some(r) = self.ring.as_mut() {
+            r.pressed = false;
+            r.sliding = false;
+        }
         if let Some((before, _)) = self.quick.take() {
             self.drag = Drag::None;
             self.sel = before;
@@ -1092,8 +1114,22 @@ impl Overlay {
         // tray icon that opened the overlay again.
         // (a click anywhere else takes the warning about the marks back)
         // (not while the menu is open: asked for there a second time, it goes on)
-        if self.warned.is_some() && self.menu.is_none() && self.bar_hit(x, y).0 != self.warned {
+        if self.warned.is_some() && self.menu.is_none() && self.bar_hit(x, y).0 != self.warned && !self.on_ring(x, y) {
             self.warned = None;
+        }
+        // The round menu: a press on it is its own. Anywhere else (but on the palette it opened)
+        // it goes; pressed on the selection's edges, its label, or inside it to move it, it only
+        // steps aside and opens again where the button is let go.
+        if self.ring_live() && !self.palette_layout().map(|(r, _)| r.has(x, y)).unwrap_or(false) {
+            if self.on_ring(x, y) {
+                self.ring_down(x, y);
+                self.refresh();
+                return;
+            }
+            let aside = self.sel.map(|s| self.label_rect(s).0.has(x, y) || self.edge_hit(s, x, y) != 0 || (s.has(x, y) && self.tool == Tool::None && self.mark_at(x, y).is_none())).unwrap_or(false);
+            self.ring = None;
+            self.palette = false;
+            self.ring_back = aside;
         }
         // With words read: inside the selection the mouse picks words; anywhere else the
         // words go, and the click does what it always does (a new area, in the first place).
@@ -1273,6 +1309,11 @@ impl Overlay {
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        if self.ring_live() && matches!(self.drag, Drag::None) && self.pick_from.is_none() {
+            self.ring_moved(x, y);
+            self.refresh();
+            return;
+        }
         if let (Some((px, py, moved, held)), Some((a, b0))) = (self.pick_from, self.pick) {
             // Picking words: up to the word nearest to the mouse (once it has left its spot).
             let far = moved || (x - px).abs() > self.px(3.0) || (y - py).abs() > self.px(3.0);
@@ -1303,6 +1344,11 @@ impl Overlay {
             }
             None => {}
         }
+        if self.ring.as_ref().map(|r| r.pressed).unwrap_or(false) {
+            let a = self.ring_up(x, y);
+            self.refresh();
+            return self.gate(a);
+        }
         self.mouse = (x, y);
         self.moved(x, y);
         if let Some((px, py, moved, held)) = self.pick_from.take() {
@@ -1328,7 +1374,14 @@ impl Overlay {
         }
         let picked = matches!(self.drag, Drag::New { .. });
         let framed = matches!(self.drag, Drag::New { .. } | Drag::Move { .. } | Drag::Resize { .. });
+        let fresh = matches!(self.drag, Drag::New { .. } | Drag::Lasso);
         self.up();
+        // The round menu opens where a new area was chosen, and where the selection was let go
+        // after the ring stepped aside for it.
+        let back = std::mem::take(&mut self.ring_back);
+        if self.ring_mode() && self.pending == Action::None && self.sel.is_some() && (fresh || (back && framed)) {
+            self.open_ring(x, y);
+        }
         self.refresh();
         // Opened to record: the recording starts as soon as the area is chosen.
         let mut a = std::mem::replace(&mut self.pending, Action::None);
@@ -1344,6 +1397,19 @@ impl Overlay {
 
     pub fn rbutton_up(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        // With the round menu, right-click opens the ring, with the tool in use and its options
+        // ready.
+        if self.ring_mode() && matches!(self.drag, Drag::None) {
+            if let Some(win) = self.hover_win() {
+                self.sel = Some(win);
+                self.shape = None;
+            }
+            if self.sel.is_some() {
+                self.reopen_ring(x, y);
+            }
+            self.refresh();
+            return;
+        }
         if matches!(self.drag, Drag::None) {
             // On a window that is only lit up, the right click takes it first, so
             // Copy, Save and the rest apply to it.
@@ -1394,6 +1460,11 @@ impl Overlay {
             }
             self.commit_text();
             self.refresh();
+        }
+        if self.ring_live() && !cmd {
+            if let Some(a) = self.ring_key(k) {
+                return a;
+            }
         }
         if matches!(k, Key::Left | Key::Right | Key::Up | Key::Down) {
             // One pixel at a time, ten with Shift.
@@ -2076,6 +2147,9 @@ impl Overlay {
         if !self.palette {
             return None;
         }
+        if self.ring_mode() {
+            return self.ring_palette_layout();
+        }
         let bar = self.layout()?;
         let row = self.row_layout()?;
         let anchor = row.items.iter().find(|(b, _)| *b == Btn::Palette)?.1;
@@ -2185,6 +2259,9 @@ impl Overlay {
         }
         if self.words.is_some() && (self.pick_from.is_some() || self.sel.map(|s| s.has(x, y)).unwrap_or(false)) {
             return Cursor::IBeam;
+        }
+        if self.ring_live() && matches!(self.drag, Drag::None) && (self.on_ring(x, y) || self.ring.as_ref().map(|r| r.pressed).unwrap_or(false)) {
+            return Cursor::Arrow;
         }
         match self.drag {
             Drag::Move { .. } => return Cursor::Move,
@@ -2889,6 +2966,7 @@ impl Overlay {
             || within(self.born.map(|b| b.1), POP)
             || within(self.dying.as_ref().map(|d| d.1), FADE)
             || within(self.menu_since, MENU_IN + 0.2)
+            || self.ring.as_ref().map(|r| r.busy()).unwrap_or(false)
     }
 
     /// One frame of whatever is moving.
@@ -2902,6 +2980,7 @@ impl Overlay {
         if self.dying.as_ref().map(|d| d.1.elapsed().as_secs_f32() >= FADE).unwrap_or(false) {
             self.dying = None;
         }
+        self.ring_tick();
         self.refresh();
     }
 
@@ -2983,6 +3062,10 @@ impl Overlay {
     /// Where the toolbar is going (see `layout`, which also glides it there).
     fn layout_target(&self) -> Option<Bar> {
         let sel = self.sel?;
+        // (the round menu takes the toolbar's place)
+        if self.ring_mode() {
+            return None;
+        }
         // (opened to copy text: nothing to choose until the words are read, so no toolbar)
         if self.text && self.words.is_none() {
             return None;
@@ -3165,6 +3248,9 @@ impl Overlay {
         }
         if let Some(row) = self.row_layout() {
             add(row.rect, self.px(60.0));
+        }
+        if let Some(r) = self.ring_extent() {
+            add(r, 0);
         }
         e
     }
@@ -3844,6 +3930,7 @@ impl Overlay {
                     }
                 }
             }
+            self.draw_ring(&mut pm, &mut labels);
             if let Some((r, swatches)) = self.palette_layout() {
                 let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
                 glass::panel(&mut pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 10.0 * sc, sc, 160);
@@ -3938,6 +4025,9 @@ impl Overlay {
         }
     }
 }
+#[path = "radial.rs"]
+pub mod radial;
+
 #[cfg(test)]
 #[path = "overlay_tests.rs"]
 mod tests;
