@@ -3934,3 +3934,33 @@ fn the_ring_comes_back_after_a_mark_is_drawn() {
     click(&mut o, 900, 300);
     assert!(o.ring.is_none());
 }
+
+#[test]
+fn the_ring_comes_back_after_drawing_with_a_tool_picked_from_it() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.animate = true;
+    // Mark up, then the arrow tool's options, then its first variant
+    let wait = |o: &mut Overlay| {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        o.tick();
+    };
+    wait(&mut o);
+    let mk = act_at(&o, radial::MARKUP);
+    glide_to(&mut o, mk);
+    wait(&mut o);
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Arrow.idx());
+    let p = polar(&o, a, 160.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    wait(&mut o);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("options");
+    let v0 = opts.segs.iter().find(|(b, _, _)| *b == Btn::Var(0)).copied().unwrap();
+    let q = polar(&o, (v0.1 + v0.2) / 2.0, 208.0);
+    glide_to(&mut o, q);
+    click(&mut o, q.0, q.1);
+    assert_eq!(o.tool, Tool::Arrow);
+    // draw right away, while the ring is still fading out
+    drag(&mut o, (300, 300), (500, 420));
+    assert_eq!(o.marks.len(), 1);
+    assert!(o.ring.as_ref().map(|r| r.closing_is_none()).unwrap_or(false), "the ring is back");
+}
