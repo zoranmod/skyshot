@@ -175,6 +175,8 @@ const OPEN: f32 = 0.43;
 const SUB: f32 = 0.30;
 const DWELL: f32 = 0.25;
 const CLOSE: f32 = 0.25;
+/// With less motion asked for: how long it dissolves in and out (s).
+const DISSOLVE: f32 = 0.13;
 /// The ring of options: how far outside the last band it begins, and how thick it is (units).
 const OPT_GAP: f32 = 6.0;
 const OPT_W: f32 = 40.0;
@@ -249,6 +251,9 @@ pub struct Ring {
     said: std::cell::RefCell<(String, Option<Instant>)>,
     /// The names on the ring, drawn once (by word and size).
     words: std::cell::RefCell<Vec<(String, u32, tiny_skia::Pixmap)>>,
+    /// The blurred picture under the ring, worked out once while what is under it stays as it
+    /// is (by a key of the box, the marks, the selection, the theme and the scaling).
+    under: std::cell::RefCell<Option<(u64, Option<tiny_skia::Pixmap>)>>,
 }
 
 /// The shortest turn from `a` to `b`, in degrees (-180 to 180).
@@ -578,7 +583,8 @@ impl Overlay {
             acts,
             hover: None,
             opts: None,
-            since: (self.animate && !crate::ui::anim::reduced()).then(Instant::now),
+            // (with less motion it still dissolves in, for 130 ms)
+            since: self.animate.then(Instant::now),
             closing: None,
             sub: Glide::at(0.0),
             wedge: Glide::at(0.0),
@@ -600,6 +606,7 @@ impl Overlay {
             rim_on: Glide::at(0.0),
             said: std::cell::RefCell::new((String::new(), None)),
             words: std::cell::RefCell::new(Vec::new()),
+            under: std::cell::RefCell::new(None),
         };
         // ("Favourite under pointer": the most used command is lit, the middle runs it)
         if look.fav {
@@ -657,7 +664,8 @@ impl Overlay {
 
     /// Closes the ring (it fades out when animated).
     pub fn close_ring(&mut self) {
-        let anim = self.animate && !crate::ui::anim::reduced();
+        // (with less motion it still dissolves out)
+        let anim = self.animate;
         if let Some(r) = self.ring.as_mut() {
             if anim {
                 if r.closing.is_none() {
@@ -1016,6 +1024,7 @@ impl Overlay {
                     }
                     Btn::Close => Action::Close,
                     Btn::Undo => {
+                        self.count_use(Btn::Undo);
                         self.undo();
                         Action::None
                     }
@@ -1166,8 +1175,11 @@ impl Overlay {
                 // One ring at a time: the options, then the arc of tools, then the ring.
                 if self.palette {
                     self.palette = false;
-                } else if r.opts.is_some() {
-                    r.opts = None;
+                } else if let Some(o) = r.opts.take() {
+                    // (back to the tool the options belonged to, so the keys go on from it)
+                    if matches!(r.hover, Some(Slot::Opt(_))) || r.hover.is_none() {
+                        r.hover = o.parent.map(Slot::Tool);
+                    }
                 } else if r.kind == Kind::Two && matches!(r.hover, Some(Slot::Tool(_))) {
                     r.hover = mk.map(Slot::Act);
                 } else {
@@ -1257,7 +1269,8 @@ impl Overlay {
 
     /// One frame of the ring: its closing ends, a tool's options open after the pointer rested.
     pub fn ring_tick(&mut self) {
-        if self.ring.as_ref().and_then(|r| r.closing).map(|c| c.elapsed().as_secs_f32() >= CLOSE).unwrap_or(false) {
+        let gone = if crate::ui::anim::reduced() { DISSOLVE } else { CLOSE };
+        if self.ring.as_ref().and_then(|r| r.closing).map(|c| c.elapsed().as_secs_f32() >= gone).unwrap_or(false) {
             self.ring = None;
             return;
         }
@@ -1375,8 +1388,10 @@ impl Overlay {
             (false, Some(c)) => (r.opened().min(OPEN) - c.elapsed().as_secs_f32() * 1.8).max(0.0),
             (false, None) => r.opened(),
         };
+        // (with less motion: no drawing in or out, a 130 ms dissolve instead)
         let global = match (reduced, r.closing) {
-            (true, Some(c)) => 1.0 - (c.elapsed().as_secs_f32() / CLOSE).clamp(0.0, 1.0),
+            (true, Some(c)) => 1.0 - (c.elapsed().as_secs_f32() / DISSOLVE).clamp(0.0, 1.0),
+            (true, None) => (r.opened() / DISSOLVE).clamp(0.0, 1.0),
             _ => 1.0,
         };
         let sw = ease_out(p / SWEEP);
@@ -1392,8 +1407,27 @@ impl Overlay {
             let a = ((y * w + box_.l) * 4) as usize;
             old.extend_from_slice(&pm.data_mut()[a..a + row]);
         }
-        let bd = glass::backdrop(pm.as_ref().data(), w as usize, h as usize, box_.l, box_.t, box_.w(), box_.h());
-        let (bx, by, bw, bh) = (box_.l as f32, box_.t as f32, box_.w() as f32, box_.h() as f32);
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            (box_.l, box_.t, box_.r, box_.b, self.marks.len(), self.history.len(), self.selected, self.sel.map(|s| (s.l, s.t, s.r, s.b)), theme(), (sc * 100.0) as i32, self.privates.len()).hash(&mut hs);
+            hs.finish()
+        };
+        let bd = {
+            let mut under = r.under.borrow_mut();
+            match under.as_ref() {
+                Some((k, bd)) if *k == key => bd.clone(),
+                _ => {
+                    let bd = glass::backdrop(pm.as_ref().data(), w as usize, h as usize, box_.l, box_.t, box_.w(), box_.h());
+                    *under = Some((key, bd.clone()));
+                    bd
+                }
+            }
+        };
+        let (bx, by) = (box_.l as f32, box_.t as f32);
+        // (the ring's glass is thin bands and arcs: as a small panel, it keeps what is behind it
+        // and needs no calming of a large surface)
+        let thin = 60.0 * sc;
         let id = tiny_skia::Transform::identity();
         let fill = |pm: &mut PixmapMut, path: &tiny_skia::Path, rgb: u32, a: u8| pm.fill_path(path, &paint(rgb, a), tiny_skia::FillRule::Winding, id, None);
         let stroke = |pm: &mut PixmapMut, path: &tiny_skia::Path, rgb: u32, a: u8, wd: f32| pm.stroke_path(path, &paint(rgb, a), &tiny_skia::Stroke { width: wd, line_cap: tiny_skia::LineCap::Round, ..Default::default() }, id, None);
@@ -1417,7 +1451,7 @@ impl Overlay {
         };
         let glass_band = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32| {
             if let Some(path) = band_path(cx, cy, r0 * sc, r1 * sc, a0, a1) {
-                glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 168);
+                glass::fill(pm, bd.as_ref(), &path, bx, by, thin, thin, sc, 168);
                 sheen(pm, &path, cy - r1 * sc, 2.0 * r1 * sc);
             }
         };
@@ -1453,15 +1487,19 @@ impl Overlay {
             }
             let inner = if r.kind == Kind::One { g.b0 } else { g.a0 } * sc - 1.0;
             let (il, it, ir, ib) = ((cx - inner).floor() as i32, (cy - inner).floor() as i32, (cx + inner).ceil() as i32, (cy + inner).ceil() as i32);
+            let _ = (il, ir);
             for y in it.max(box_.t)..ib.min(box_.b) {
-                for x in il.max(box_.l)..ir.min(box_.r) {
-                    let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-                    if dx * dx + dy * dy < inner * inner {
-                        let a = ((y * w + x) * 4) as usize;
-                        let o = (((y - box_.t) * box_.w() + (x - box_.l)) * 4) as usize;
-                        pm.data_mut()[a..a + 4].copy_from_slice(&old[o..o + 4]);
-                    }
+                // (the part of this row inside the hole, copied back in one piece)
+                let dy = y as f32 + 0.5 - cy;
+                let half = (inner * inner - dy * dy).max(0.0).sqrt();
+                let (x0, x1) = (((cx - half).ceil() as i32).max(box_.l), ((cx + half).floor() as i32).min(box_.r));
+                if x1 <= x0 {
+                    continue;
                 }
+                let a = ((y * w + x0) * 4) as usize;
+                let o = (((y - box_.t) * box_.w() + (x0 - box_.l)) * 4) as usize;
+                let n = ((x1 - x0) * 4) as usize;
+                pm.data_mut()[a..a + n].copy_from_slice(&old[o..o + n]);
             }
         }
         // The band of commands draws itself clockwise from the top, its edges with it; the
@@ -1530,7 +1568,7 @@ impl Overlay {
                 }
             }
             if let Some(path) = tile_path(cx, cy, r0 * sc, r1 * sc, a0, a1, 0.0, 12.0 * sc) {
-                glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 168);
+                glass::fill(pm, bd.as_ref(), &path, bx, by, thin, thin, sc, 168);
                 sheen(pm, &path, cy - r1 * sc, 2.0 * r1 * sc);
                 stroke(pm, &path, layer(), hair, 1.0);
             }
@@ -1593,7 +1631,7 @@ impl Overlay {
                     let span = g.tstep * if r.kind == Kind::Two { pop(sub).min(1.0) } else { 1.0 };
                     if let Some(path) = tile_path(cx, cy, (g.b0 + 3.0) * sc, (g.b1 - 3.0) * sc, a - span / 2.0, a + span / 2.0, 3.0 * sc, 7.0 * sc) {
                         if r.kind == Kind::Two {
-                            glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 168);
+                            glass::fill(pm, bd.as_ref(), &path, bx, by, thin, thin, sc, 168);
                         }
                         stroke(pm, &path, layer(), (la(46) as f32 * tk) as u8, 1.0);
                     }
@@ -1756,13 +1794,7 @@ impl Overlay {
             // The whole word, turned to lie along the edge: reading clockwise over the top and
             // down the right, the other way along the bottom, so it is never upside down.
             let Some(word) = r.word(&nm.to_uppercase(), px) else { continue };
-            let ar = a.to_radians();
-            let (x, y) = (cx + ar.cos() * rad * sc, cy + ar.sin() * rad * sc);
-            let turn_by = if ar.sin() > 0.05 { a - 90.0 } else { a + 90.0 };
-            let (ww, wh) = (word.width() as f32, word.height() as f32);
-            let t = tiny_skia::Transform::from_translate(x - ww / 2.0, y - wh / 2.0).post_concat(tiny_skia::Transform::from_rotate_at(turn_by, x, y));
-            let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-            pm.draw_pixmap(0, 0, word.as_ref(), &paint, t, None);
+            arc_word(pm, &word, cx, cy, rad * sc, a);
         }
         // The far side goes see-through: the band away from the pointer is mixed back towards
         // what was under it, smoothly round the ring. (All of it while it fades out.)
@@ -1809,11 +1841,13 @@ impl Overlay {
         let mut pb = tiny_skia::PathBuilder::new();
         pb.push_circle(cx, cy, hr);
         if let Some(path) = pb.finish() {
-            glass::fill(pm, bd.as_ref(), &path, bx, by, bw, bh, sc, 175);
+            glass::fill(pm, bd.as_ref(), &path, bx, by, thin, thin, sc, 175);
             sheen(pm, &path, cy - hr, 2.0 * hr);
         }
         stroke_circle(pm, cx, cy, hr, 1.0, layer(), hair);
-        if r.closing.is_some() || p < 0.11 {
+        // (the words show once it has opened a little, and fade with it as it closes)
+        let words_a = (((p - 0.11) / 0.1).clamp(0.0, 1.0) * global * if r.closing.is_some() && !reduced { (p / OPEN).clamp(0.0, 1.0) } else { 1.0 }).clamp(0.0, 1.0);
+        if words_a < 0.02 {
             return;
         }
         let (name, sub_line) = self.hub_words(r);
@@ -1846,9 +1880,11 @@ impl Overlay {
         let top = (cy - total as f32 / 2.0).round() as i32 + lift;
         let lit_red = matches!(r.hover, Some(Slot::Act(i)) if r.acts[i] == Btn::Close);
         let idle = r.hover.is_none();
-        labels.push((name, (cx - nw as f32 / 2.0).round() as i32, top, font, if lit_red { RED } else if idle { muted() } else { ink() }));
+        let _ = &labels;
+        let alpha = (words_a * 255.0) as u8;
+        text::draw(pm.data_mut(), w, h, (cx - nw as f32 / 2.0).round() as i32, top, &name, font, if lit_red { RED } else if idle { muted() } else { ink() }, alpha, sc);
         if !sub_line.is_empty() {
-            labels.push((sub_line, (cx - sw_ as f32 / 2.0).round() as i32, top + nh + self.px(1.0), Font::Small, faint()));
+            text::draw(pm.data_mut(), w, h, (cx - sw_ as f32 / 2.0).round() as i32, top + nh + self.px(1.0), &sub_line, Font::Small, faint(), alpha, sc);
         }
     }
 
@@ -1967,6 +2003,70 @@ pub fn mix_back(pm: &mut PixmapMut, old: &[u8], r: R, f: impl Fn(f32, f32) -> f3
     }
 }
 
+/// Lays the word picture along the circle of radius `rr` round (cx, cy), centred at `a`
+/// degrees: each letter follows the curve. Over the top (and down the sides) it reads
+/// clockwise with its letters' tops outwards; along the bottom it reads the other way with its
+/// tops inwards, so it is never upside down.
+fn arc_word(pm: &mut PixmapMut, word: &tiny_skia::Pixmap, cx: f32, cy: f32, rr: f32, a: f32) {
+    let (ww, wh) = (word.width() as f32, word.height() as f32);
+    if rr <= wh {
+        return;
+    }
+    let half = (ww / 2.0 / rr).to_degrees();
+    let bottom = a.to_radians().sin() > 0.05;
+    let (r_in, r_out) = (rr - wh / 2.0 - 1.0, rr + wh / 2.0 + 1.0);
+    // (the box the curved word lies in)
+    let (mut l, mut t, mut rt, mut bt) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for k in 0..=12 {
+        let ang = (a - half - 1.0 + (2.0 * half + 2.0) * k as f32 / 12.0).to_radians();
+        for rad in [r_in, r_out] {
+            let (x, y) = (cx + ang.cos() * rad, cy + ang.sin() * rad);
+            (l, t, rt, bt) = (l.min(x), t.min(y), rt.max(x), bt.max(y));
+        }
+    }
+    let (fw, fh) = (pm.width() as i32, pm.height() as i32);
+    let (x0, y0, x1, y1) = ((l.floor() as i32).max(0), (t.floor() as i32).max(0), (rt.ceil() as i32 + 1).min(fw), (bt.ceil() as i32 + 1).min(fh));
+    let (sw, sh) = (word.width() as i32, word.height() as i32);
+    let src = word.data();
+    let at = |x: i32, y: i32| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= sw || y >= sh {
+            return [0.0; 4];
+        }
+        let i = ((y * sw + x) * 4) as usize;
+        [src[i] as f32, src[i + 1] as f32, src[i + 2] as f32, src[i + 3] as f32]
+    };
+    let data = pm.data_mut();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let d = dx.hypot(dy);
+            if d < r_in || d > r_out {
+                continue;
+            }
+            let th = turn(a, fast_angle(dy, dx));
+            if th.abs() > half + 0.5 {
+                continue;
+            }
+            // where in the word this pixel falls: along it by the arc, across it by the radius
+            let u = if bottom { (half - th).to_radians() * rr } else { (th + half).to_radians() * rr };
+            let v = if bottom { d - (rr - wh / 2.0) } else { (rr + wh / 2.0) - d };
+            let (fu, fv) = (u - 0.5, v - 0.5);
+            let (iu, iv) = (fu.floor() as i32, fv.floor() as i32);
+            let (ku, kv) = (fu - iu as f32, fv - iv as f32);
+            let (p00, p10, p01, p11) = (at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1));
+            let s: Vec<f32> = (0..4).map(|c| (p00[c] * (1.0 - ku) + p10[c] * ku) * (1.0 - kv) + (p01[c] * (1.0 - ku) + p11[c] * ku) * kv).collect();
+            if s[3] < 0.5 {
+                continue;
+            }
+            let i = ((y * fw + x) * 4) as usize;
+            let k = 1.0 - s[3] / 255.0;
+            for c in 0..4 {
+                data[i + c] = (s[c] + data[i + c] as f32 * k).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 /// A word in `rgb` on nothing, to be laid anywhere and turned (the names on the ring).
 fn word_pixmap(s: &str, px: f32, rgb: u32) -> Option<tiny_skia::Pixmap> {
     let (tw, th) = text::measure_px(s, px);
@@ -1979,7 +2079,8 @@ fn word_pixmap(s: &str, px: f32, rgb: u32) -> Option<tiny_skia::Pixmap> {
     for q in buf.chunks_exact(4) {
         let cov = q[0].max(q[1]).max(q[2]) as u32;
         // (premultiplied: the colour scaled by how much shows)
-        out.extend_from_slice(&[(r * cov / 255) as u8, (g * cov / 255) as u8, (b * cov / 255) as u8, cov as u8]);
+        // (in the frame's order, blue first, as `draw::col` gives colours)
+        out.extend_from_slice(&[(b * cov / 255) as u8, (g * cov / 255) as u8, (r * cov / 255) as u8, cov as u8]);
     }
     tiny_skia::Pixmap::from_vec(out, tiny_skia::IntSize::from_wh(w as u32, h as u32)?)
 }

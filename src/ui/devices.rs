@@ -62,6 +62,56 @@ pub enum Item {
 
 /// What the window shows at this moment.
 #[derive(Clone)]
+/// The tile under the row the pointer is on, gliding from row to row (as on the panel and the
+/// history): where it is, how tall, how much it shows. Only while the window is open (its
+/// window calls `opened` and `closed`, and draws again while `animating`); without, the tile
+/// stands under the row at once.
+struct Motion {
+    y: crate::ui::anim::Glide,
+    h: crate::ui::anim::Glide,
+    on: crate::ui::anim::Glide,
+}
+
+thread_local! {
+    static MOTION: std::cell::RefCell<Option<Motion>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn opened() {
+    use crate::ui::anim::Glide;
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0) }));
+}
+
+pub fn closed() {
+    MOTION.with(|m| *m.borrow_mut() = None);
+}
+
+/// True while the tile is still on its way.
+pub fn animating() -> bool {
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy()).unwrap_or(false))
+}
+
+/// Where the tile is drawn now (y, height, how much it shows), going to `row` ([y, height] of
+/// the row the pointer is on, or none).
+fn glide_tile(row: Option<[f32; 2]>) -> Option<(f32, f32, f32)> {
+    MOTION.with(|m| match m.borrow_mut().as_mut() {
+        Some(mo) if !crate::ui::anim::reduced() => {
+            match row {
+                Some([y, h]) => {
+                    if mo.on.val() <= 0.0 {
+                        (mo.y, mo.h) = (crate::ui::anim::Glide::at(y), crate::ui::anim::Glide::at(h));
+                    }
+                    mo.y.go(y, 0.12, true);
+                    mo.h.go(h, 0.12, true);
+                    mo.on.go(1.0, 0.09, true);
+                }
+                None => mo.on.go(0.0, 0.12, true),
+            }
+            Some((mo.y.val(), mo.h.val(), mo.on.val()))
+        }
+        _ => row.map(|[y, h]| (y, h, 1.0)),
+    })
+}
+
 pub struct View {
     pub page: Page,
     pub hover: Option<Item>,
@@ -270,6 +320,13 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 // renames that computer: the row becomes a field until Enter or Esc.
                 let (rows, shown) = rows(v);
                 let more = rows.len() - shown;
+                // The tile under the row or switch the pointer is on, gliding between them.
+                let lit = items(v).into_iter().find(|(it, _)| v.hover == Some(*it) && matches!(it, Item::Name(_) | Item::ShareClip | Item::SharePictures)).map(|(it, r)| if matches!(it, Item::Name(_)) { [r[1] + 3.0, r[3] - 6.0] } else { [r[1] + 4.0, r[3] - 8.0] });
+                // (not while a row is being renamed or asked about)
+                let lit = lit.filter(|_| v.editing.is_none() && v.removing.is_none());
+                if let Some((ty, th_, on)) = glide_tile(lit) {
+                    hover_tile(&mut pm, u(P + 4.0), u(ty), (W - 2.0 * P - 8.0) * s, th_ * s, 7.0 * s, on, false, false, s);
+                }
                 for (n, (id, name, on)) in rows.iter().take(shown).enumerate() {
                     let me = id.is_none();
                     let y = CARD_Y + 4.0 + n as f32 * ROW_H;
@@ -313,7 +370,6 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         continue;
                     }
                     if v.hover == Some(Item::Name(n)) {
-                        hover_tile(&mut pm, u(P + 4.0), u(y + 3.0), (W - 2.0 * P - 8.0) * s, (ROW_H - 6.0) * s, 7.0 * s, 1.0, false, false, s);
                         draw_icon(&mut pm, Icon::Pen, u(P + 44.0 + tw(name, Font::Body) + 14.0), u(y + ROW_H / 2.0), 13.0 * s, muted());
                     }
                     labels.push((name.clone(), P + 44.0, y + (ROW_H - th(Font::Body)) / 2.0, Font::Body, soft()));
@@ -341,12 +397,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     (Item::ShareClip, "Share copied text", text_line, v.share_clip),
                     (Item::SharePictures, "Share copied screenshots", ("Screenshots you copy go to the others too".to_string(), muted()), v.share_pictures),
                 ];
-                for (k, (item, title, (sub, sub_rgb), on)) in rows.into_iter().enumerate() {
+                for (k, (_item, title, (sub, sub_rgb), on)) in rows.into_iter().enumerate() {
                     let y = SWITCH_Y + k as f32 * SWITCH_H;
                     line(&mut pm, y);
-                    if v.hover == Some(item) {
-                        hover_tile(&mut pm, u(P + 4.0), u(y + 4.0), (W - 2.0 * P - 8.0) * s, (SWITCH_H - 8.0) * s, 7.0 * s, 1.0, false, false, s);
-                    }
                     labels.push((title.into(), P + 12.0, y + 5.0, Font::Body, soft()));
                     labels.push((sub, P + 12.0, y + 24.0, Font::Small, sub_rgb));
                     let (sw, sh) = (36.0, 20.0);

@@ -51,7 +51,7 @@ pub const LINKS: [(&str, &str); 3] = [
     ("Licence", "https://github.com/zoranmod/skyshot/blob/main/LICENSE"),
 ];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
     Tab(usize),
     /// The × at the top right.
@@ -221,6 +221,31 @@ pub struct View {
     /// How high the panel is drawn at this moment (design units): it glides to the tab's own
     /// height when the tab changes. 0: the tab's own height at once.
     pub height: f32,
+    /// What the keyboard has reached with Tab (Space or Enter then works it), if anything.
+    pub focus: Option<Item>,
+}
+
+/// What Tab goes through on the tab shown, in order: every switch, choice, button and link
+/// (not the tabs: Ctrl+Tab and the arrows go through those).
+pub fn focusable(v: &View, s: f32) -> Vec<Item> {
+    items(v, s).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Tab(_) | Item::Close | Item::HistoryMax)).collect()
+}
+
+/// The next part for Tab (Shift+Tab: the one before), round the tab.
+pub fn focus_step(v: &View, s: f32, back: bool) -> Option<Item> {
+    let all = focusable(v, s);
+    if all.is_empty() {
+        return None;
+    }
+    let at = v.focus.and_then(|f| all.iter().position(|i| *i == f));
+    let n = all.len();
+    let k = match (at, back) {
+        (None, false) => 0,
+        (None, true) => n - 1,
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+    };
+    Some(all[k])
 }
 
 /// The height a tab needs: down to its lowest card or part, with room under it, and never
@@ -649,6 +674,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             }
         }
 
+        // What the keyboard has reached: a ring round it.
+        if let Some((_, [x, y, w, h])) = its.iter().find(|(i, _)| v.focus == Some(*i)) {
+            stroke_rrect(&mut pm, u(*x + dx - 2.0), u(*y - 2.0), (w + 4.0) * s, (h + 4.0) * s, 9.0 * s, (2.0 * s).max(1.0), ACCENT, 230);
+        }
         for (item, [x, y, w, h]) in &its {
             let (x, y, w, h) = (*x + dx, *y, *w, *h);
             let hot = if v.hover == Some(*item) { v.hover_a } else { 0.0 };
@@ -847,7 +876,7 @@ mod tests {
 
     #[test]
     fn the_general_tab_has_the_history_rows() {
-        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let its = items(&v, 1.0);
         let keep = its.iter().find(|(i, _)| *i == Item::HistoryKeep).expect("the switch").1;
         let max = its.iter().find(|(i, _)| *i == Item::HistoryMax).expect("the slider").1;
@@ -864,7 +893,7 @@ mod tests {
 
     #[test]
     fn checking_for_updates_is_on_the_about_tab_and_everything_there_is_inside() {
-        let v = View { tab: 5, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+        let v = View { tab: 5, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let (cards, its) = build(&v, 1.0);
         let switch = its.iter().find(|(i, _)| *i == Item::P(PItem::Toggle(UPDATES))).expect("the switch").1;
         let now = its.iter().find(|(i, _)| *i == Item::P(PItem::CheckNow)).expect("Check now").1;
@@ -902,7 +931,7 @@ mod tests {
     fn every_tab_is_as_high_as_it_needs_and_nothing_lies_below_its_foot() {
         let mut heights = Vec::new();
         for tab in 0..TABS.len() {
-            let v = View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+            let v = View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
             let h = tab_height(&v, 1.0);
             assert!(h <= H, "tab {tab}: {h}");
             let (cards, its) = build(&v, 1.0);
@@ -919,7 +948,7 @@ mod tests {
         let most = heights.iter().copied().fold(0.0f32, f32::max);
         assert!(heights[0] < most - 120.0, "{heights:?}");
         // (a height being glided to is drawn as it is; none drawn taller than the window)
-        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 400.0 };
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 400.0, focus: None };
         assert_eq!(shown_height(&v, 1.0), 400.0);
         assert_eq!(shown_height(&View { height: 9_000.0, ..v.clone() }, 1.0), H);
     }
@@ -933,7 +962,7 @@ mod tests {
 
     #[test]
     fn the_shortcuts_tab_lists_every_shortcut_inside_the_window() {
-        let v = View { tab: 3, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+        let v = View { tab: 3, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let its = items(&v, 1.0);
         let keys: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::P(PItem::Key(_)))).map(|(_, r)| *r).collect();
         assert_eq!(keys.len(), crate::config::HOTKEYS);
@@ -951,4 +980,20 @@ mod tests {
         assert_eq!(switches().len(), SWITCHES);
         assert!(HISTORY_KEEP < SWITCHES && SHARE_PINS < SWITCHES && HISTORY_KEEP != SHARE_PINS);
     }
+
+    #[test]
+    fn tab_goes_through_the_menu_tabs_choices_and_switches() {
+        let v = View { tab: MENU_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let all = focusable(&v, 1.0);
+        assert!(all.contains(&Item::Menu(2)) && all.contains(&Item::Look(1)) && all.contains(&Item::Focus(3)) && all.contains(&Item::Far(4)) && all.contains(&Item::MenuSw(3)));
+        assert!(!all.iter().any(|i| matches!(i, Item::Tab(_))));
+        // round, both ways
+        let first = focus_step(&v, 1.0, false).unwrap();
+        assert_eq!(first, all[0]);
+        let last = focus_step(&v, 1.0, true).unwrap();
+        assert_eq!(last, *all.last().unwrap());
+        let v2 = View { focus: Some(last), ..v.clone() };
+        assert_eq!(focus_step(&v2, 1.0, false), Some(all[0]));
+    }
+
 }

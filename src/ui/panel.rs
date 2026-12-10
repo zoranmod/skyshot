@@ -123,7 +123,7 @@ pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("
 pub const FOLD_H: f32 = 48.0;
 pub const THEMES: [&str; 3] = ["Dark", "Light", "OLED"];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
     Act(usize),
     Toggle(usize),

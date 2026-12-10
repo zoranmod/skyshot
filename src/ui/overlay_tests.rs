@@ -3827,3 +3827,90 @@ fn the_row_beside_the_toolbar_lights_the_button_under_the_pointer_too() {
     let r = row.items.iter().find(|(b, _)| *b == Btn::Color(1)).unwrap().1;
     assert_eq!(o.row_hov_at.val(), ((r.l + r.r) / 2) as f32);
 }
+
+#[test]
+fn a_drag_along_the_size_arc_is_one_change_to_undo() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.marks.push(Mark::Rect { l: 300.0, t: 200.0, r: 400.0, b: 300.0, color: COLORS[0], width: 4.0 });
+    o.selected = Some(0);
+    o.tool = Tool::Shape;
+    o.rbutton_up(700, 400);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("the options are open");
+    let (_, s0, s1) = opts.segs.iter().find(|(b, _, _)| *b == Btn::Slider).copied().unwrap();
+    let before = o.history.len();
+    // (out from the tool, as a hand goes, not across the commands)
+    let t = o.ring.as_ref().unwrap().tool_angle(Tool::Shape.idx());
+    let from = polar(&o, t, 160.0);
+    o.mouse_move(from.0, from.1);
+    let a = polar(&o, s0 + 2.0, 208.0);
+    glide_to(&mut o, a);
+    o.lbutton_down(a.0, a.1);
+    for k in 1..=30 {
+        let p = polar(&o, s0 + 2.0 + (s1 - s0 - 4.0) * k as f32 / 30.0, 208.0);
+        o.mouse_move(p.0, p.1);
+    }
+    o.lbutton_up(o.mouse.0, o.mouse.1);
+    assert_eq!(o.history.len(), before + 1, "one step back, whatever the drag");
+}
+
+#[test]
+fn a_ring_moved_to_a_screen_with_other_scaling_stays_on_it() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.open_ring(150, 150);
+    o.set_scale(2.0);
+    let r = o.ring.as_ref().unwrap();
+    // the band of commands (132 units) stays inside the screen at the new scaling
+    assert!(r.cx - 264 >= 0 && r.cy - 264 >= 0, "centre {:?}", (r.cx, r.cy));
+}
+
+#[test]
+fn esc_on_a_tools_options_gives_the_keys_back_to_the_tool() {
+    let mut o = ring_ov(radial::Kind::Two);
+    for _ in 0..3 {
+        o.key_down(Key::Down, false, false);
+    }
+    assert!(matches!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(_))));
+    o.key_down(Key::Esc, false, false);
+    let r = o.ring.as_ref().unwrap();
+    assert!(r.opts.is_none());
+    assert_eq!(r.hover, Some(radial::Slot::Tool(0)));
+    // and Right goes on to the next tool
+    o.key_down(Key::Right, false, false);
+    assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Tool(1)));
+}
+
+#[test]
+fn undo_from_the_ring_counts_as_a_use() {
+    let mut o = ring_ov(radial::Kind::One);
+    let p = act_at(&o, Btn::Undo);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    assert!(o.uses.contains(&Btn::Undo));
+}
+
+/// How long a frame of the open ring takes at 200 % on a 4K screen (run by hand:
+/// `cargo test --release ring_frame_time -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn ring_frame_time() {
+    let (w, h) = (3840, 2160);
+    let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+    let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+    o.ring_kind = Some(radial::Kind::Two);
+    o.animate = true;
+    select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
+    o.tool = Tool::Shape;
+    o.rbutton_up(1800, 1100);
+    let mut frame = vec![0u8; (w * h * 4) as usize];
+    o.compose(&mut frame, o.bounds());
+    let mut times = Vec::new();
+    for k in 0..20 {
+        o.mouse_move(1800 + 300 + k * 3, 1100 - 100 + k);
+        let e = o.ring_extent().unwrap();
+        let t0 = std::time::Instant::now();
+        o.compose(&mut frame, e);
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    eprintln!("ring frame at 200 % on 4K: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
+}

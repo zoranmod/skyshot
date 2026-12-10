@@ -25,6 +25,8 @@ const WM_JOINED: u32 = WM_APP + 1;
 static JOINED: std::sync::Mutex<Option<(bool, String)>> = std::sync::Mutex::new(None);
 /// The timer that keeps the window current (computers, the code's time, the bar).
 const T_TICK: usize = 1;
+/// Frames while the tile under the pointer glides.
+const T_FRAME: usize = 2;
 
 struct Win {
     hwnd: HWND,
@@ -109,6 +111,7 @@ pub fn open() {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None, caret: None, removing: None };
         let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false, fade: super::fade::Fade::new() };
+        crate::ui::devices::opened();
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_TICK, 500, None);
@@ -129,6 +132,8 @@ fn close() {
         }
         unsafe {
             KillTimer(w.hwnd, T_TICK);
+            KillTimer(w.hwnd, T_FRAME);
+            crate::ui::devices::closed();
             DestroyWindow(w.hwnd);
         }
     }
@@ -314,6 +319,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if h != w.view.hover {
                     w.view.hover = h;
                     w.render();
+                    if crate::ui::devices::animating() {
+                        SetTimer(hwnd, T_FRAME, 15, None);
+                    }
                 }
                 Some(Act::None)
             }
@@ -321,6 +329,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 w.tracking = false;
                 if w.view.hover.take().is_some() {
                     w.render();
+                    if crate::ui::devices::animating() {
+                        SetTimer(hwnd, T_FRAME, 15, None);
+                    }
                 }
                 Some(Act::None)
             }
@@ -430,6 +441,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             },
             WM_MOVE => {
                 (w.x, w.y) = (mx, my);
+                Some(Act::None)
+            }
+            WM_TIMER if wp == T_FRAME => {
+                w.render();
+                if !crate::ui::devices::animating() {
+                    KillTimer(hwnd, T_FRAME);
+                }
                 Some(Act::None)
             }
             WM_TIMER => {

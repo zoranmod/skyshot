@@ -119,6 +119,8 @@ impl Win {
         if tab == self.view.tab {
             return;
         }
+        // (what Tab had reached belongs to the tab that goes)
+        self.view.focus = None;
         // (the picture as it is now stays under the new tab while that comes in)
         self.old = Some(self.layer.bytes().to_vec());
         self.cross = 0.0;
@@ -183,7 +185,7 @@ pub fn open(tab: Option<usize>) {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Settings").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
-        let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0 };
+        let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
         let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, ticking: false, sliding: false };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -410,6 +412,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 VK_ESCAPE => Some(Act::Close),
                 VK_DOWN | VK_TAB if (wp as u16 == VK_DOWN) || GetKeyState(VK_CONTROL as i32) < 0 => Some(Act::Tab((w.view.tab + 1) % TABS.len())),
                 VK_UP => Some(Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len())),
+                // Tab (Shift+Tab back) goes through the switches, choices and buttons; Space or
+                // Enter works the one reached.
+                VK_TAB => {
+                    w.view.focus = crate::ui::settings::focus_step(&w.view, w.s, GetKeyState(VK_SHIFT as i32) < 0);
+                    w.render();
+                    Some(Act::None)
+                }
+                VK_SPACE | VK_RETURN => match w.view.focus {
+                    Some(f) => Some(Act::Do(f)),
+                    None => Some(Act::None),
+                },
                 _ => Some(Act::None),
             },
             WM_MOVE => {
@@ -454,7 +467,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0 };
+    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
     unsafe {
         let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);

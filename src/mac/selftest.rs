@@ -465,7 +465,7 @@ fn settings(path: &str, s: f32) {
         Some("link") => Some(crate::ui::settings::Item::Link(hn)),
         _ => None,
     };
-    let view = View { tab: tab.min(TABS.len() - 1), hover, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0, height: 0.0 };
+    let view = View { tab: tab.min(TABS.len() - 1), hover, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0, height: 0.0, focus: None };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
