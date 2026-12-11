@@ -471,9 +471,17 @@ pub fn film(dir: &str) {
     let fps = std::env::var("SKYSHOT_FILM_FPS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v >= 1.0).unwrap_or(60.0);
     let tail = std::env::var("SKYSHOT_FILM_TAIL").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
     let _ = std::fs::create_dir_all(dir);
+    // (the made-up screen must be readable: otherwise there is no film at all)
+    let readable = crate::test_env("SKYSHOT_SELFTEST_SCREEN").and_then(|f| std::fs::read(f).ok()).and_then(|d| crate::output::decode_png(&d)).is_some();
+    if !readable {
+        eprintln!("SKYSHOT_SELFTEST_SCREEN is not a readable PNG: no film");
+        return;
+    }
     // (the clock is the film's from the very start, so the overlay opens at time 0)
     set_film_time(Some(0));
     open(false);
+    // (a film has its motion whatever this computer's "Animation effects" say)
+    crate::ui::anim::set_reduced(false);
     // The script: each part's time and words, in order of time.
     let mut steps: Vec<(f64, Vec<String>)> = script
         .split(';')
@@ -760,6 +768,11 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
 
 /// The visible top-level windows, front to back, as rectangles in overlay coordinates.
 fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<R> {
+    // (over a made-up screen the real windows are not there: none, so that a pointer gliding
+    // over it lights none of them, and nothing of the real desktop shows in a test picture)
+    if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_some() {
+        return Vec::new();
+    }
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
     struct Ctx {
         own: HWND,
