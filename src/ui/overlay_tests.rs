@@ -4317,15 +4317,22 @@ fn undo_from_the_ring_counts_as_a_use() {
 #[test]
 #[ignore]
 fn ring_frame_time() {
+    for (size, focus) in [(1.0f32, 1u8), (1.5, 1), (1.5, 0)] {
     let (w, h) = (3840, 2160);
     let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
     let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+    o.look.size = size;
+    o.look.focus = focus;
     o.ring_kind = Some(radial::Kind::Two);
     o.animate = true;
     select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
     o.tool = Tool::Shape;
     o.rbutton_up(1800, 1100);
     let mut frame = vec![0u8; (w * h * 4) as usize];
+    o.compose(&mut frame, o.bounds());
+    // (open: the frames measured are those of the pointer moving over it)
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    o.compose(&mut frame, o.bounds());
     o.compose(&mut frame, o.bounds());
     let mut times = Vec::new();
     for k in 0..20 {
@@ -4336,7 +4343,8 @@ fn ring_frame_time() {
         times.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(|a, b| a.total_cmp(b));
-    eprintln!("ring frame at 200 % on 4K: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
+    eprintln!("ring frame at 200 % on 4K, menu size {size}, see-through {focus}: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
+    }
 }
 
 #[test]

@@ -381,6 +381,12 @@ pub struct Ring {
     /// The blurred picture under the ring, worked out once while what is under it stays as it
     /// is (by a key of the box, the marks, the selection, the theme and the scaling).
     under: std::cell::RefCell<Option<(u64, Option<tiny_skia::Pixmap>)>>,
+    /// The ring's glass and its shadow as last drawn, with what lay under them then and a key of
+    /// all they were drawn from (`draw_ring`): while neither changes, as when the pointer only
+    /// moves over the ring, they are put back as they were instead of drawn again. And the key
+    /// of the frame before, so that only what stays for two frames is kept.
+    base: std::cell::RefCell<Option<(u64, Vec<u8>, Vec<u8>)>>,
+    base_last: std::cell::Cell<u64>,
 }
 
 /// The shortest turn from `a` to `b`, in degrees (-180 to 180).
@@ -959,6 +965,8 @@ impl Overlay {
             said: std::cell::RefCell::new((String::new(), None)),
             words: std::cell::RefCell::new(Vec::new()),
             under: std::cell::RefCell::new(None),
+            base: std::cell::RefCell::new(None),
+            base_last: std::cell::Cell::new(0),
         };
         // ("Favourite under pointer": the most used command is lit, the middle runs it)
         if look.fav {
@@ -1957,8 +1965,37 @@ impl Overlay {
         };
         let hair = la(38);
         // A deep, soft shadow under the ring (the hole shows the selection again).
+        // Everything the glass and the shadow below are drawn from: the same, and with the same
+        // picture under them, they are put back as last drawn (at 150 % on a 4K screen they were
+        // most of a frame's time, drawn again for every move of the pointer).
+        let base_sig = {
+            use std::hash::{Hash, Hasher};
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            let q = |v: f32| (v * 100.0).round() as i64;
+            (key, q(cx), q(cy), q(sw), q(sw_b), look.halo, r.kind == Kind::One, q(g.a0), q(g.a1), q(g.b0), q(g.b1), q(r.sub.val())).hash(&mut hs);
+            r.markup().map(|m| q(r.act_angle(m))).hash(&mut hs);
+            if let Some((o, k)) = r.gone_q() {
+                r.opt_arc(o, k).map(|(a, b, c)| (q(a), q(b), q(c))).hash(&mut hs);
+            }
+            if let (Some(o), Some(k)) = (&r.opts, r.opt_q()) {
+                r.opt_arc(o, k).map(|(a, b, c)| (q(a), q(b), q(c))).hash(&mut hs);
+            }
+            q(r.opt_radii().0).hash(&mut hs);
+            hs.finish()
+        };
+        let glint = r.closing.is_none() && p < SWEEP + 0.06 && !look.halo;
+        let cached = !glint && matches!(r.base.borrow().as_ref(), Some((s, o, _)) if *s == base_sig && *o == old);
+        if cached {
+            if let Some((_, _, kept)) = r.base.borrow().as_ref() {
+                let data = pm.data_mut();
+                for (i, y) in (box_.t..box_.b).enumerate() {
+                    let a = ((y * w + box_.l) * 4) as usize;
+                    data[a..a + row].copy_from_slice(&kept[i * row..(i + 1) * row]);
+                }
+            }
+        }
         let shade = sw * sw;
-        if shade > 0.01 {
+        if shade > 0.01 && !cached {
             // (one soft gradient: deep under the band, gone 38 units beyond it)
             let (sy, r_out) = (cy + 14.0 * sc, (g.a1 + 30.0) * sc);
             let edge = ((g.a1 - 8.0) * sc / r_out).clamp(0.0, 0.99);
@@ -1996,11 +2033,13 @@ impl Overlay {
         // The band of commands draws itself clockwise from the top, its edges with it; the
         // inner band of tools (one ring) a moment after.
         let a_end = (-90.0 + 374.0 * sw).min(270.0);
-        glass_band(pm, g.a0, g.a1, -90.0, a_end);
-        arc_line(pm, g.a1 - 0.4, -90.0, a_end, layer(), hair, 1.0);
-        arc_line(pm, g.a0 + 0.4, -90.0, a_end, layer(), hair, 1.0);
+        if !cached {
+            glass_band(pm, g.a0, g.a1, -90.0, a_end);
+            arc_line(pm, g.a1 - 0.4, -90.0, a_end, layer(), hair, 1.0);
+            arc_line(pm, g.a0 + 0.4, -90.0, a_end, layer(), hair, 1.0);
+        }
         let b_end = (-90.0 + 374.0 * sw_b).min(270.0);
-        if r.kind == Kind::One && b_end > -90.0 {
+        if r.kind == Kind::One && b_end > -90.0 && !cached {
             glass_band(pm, g.b0, g.b1, -90.0, b_end);
             arc_line(pm, g.b1 - 0.4, -90.0, b_end, layer(), hair, 1.0);
             arc_line(pm, g.b0 + 0.4, -90.0, b_end, layer(), hair, 1.0);
@@ -2008,7 +2047,7 @@ impl Overlay {
         let n = r.acts.len().max(1);
         let sec = 360.0 / n as f32;
         // Small ticks between the commands, each as the sweep passes it (glass).
-        if !look.halo {
+        if !look.halo && !cached {
             for i in 0..n {
                 let a = r.act_angle(i) + sec / 2.0;
                 let k = ((sw * 360.0 - (sec / 2.0 + i as f32 * sec)) / 24.0).clamp(0.0, 1.0);
@@ -2068,13 +2107,19 @@ impl Overlay {
             }
         };
         if let Some((a0, a1, r1)) = tool_arc {
-            if !look.halo {
+            if !look.halo && !cached {
                 arc_glass(pm, g.b0, r1, a0, a1, (sub / 0.3).clamp(0.0, 1.0));
             }
         }
-        for (_, _, (a0, a1, r1), _) in &opt_sets {
-            let (c0, _) = r.opt_radii();
-            arc_glass(pm, c0, *r1, *a0, *a1, 1.0);
+        if !cached {
+            for (_, _, (a0, a1, r1), _) in &opt_sets {
+                let (c0, _) = r.opt_radii();
+                arc_glass(pm, c0, *r1, *a0, *a1, 1.0);
+            }
+            // (kept once it has stayed the same for two frames: not every frame of an opening)
+            if !glint && r.base_last.replace(base_sig) == base_sig {
+                *r.base.borrow_mut() = Some((base_sig, old.clone(), snapshot(pm, box_)));
+            }
         }
         // The lit command: on glass a tile with a glow that glides from one to the next; with
         // the halo look every command has its own outline, and the lit one fills and glows.
@@ -2356,18 +2401,14 @@ impl Overlay {
                 *v = (a.clamp(0.0, 1.0) * 256.0) as u16;
             }
             let g256 = 256u32;
-            let data = pm.data_mut();
-            for y in box_.t..box_.b {
+            let _ = row;
+            rows_par(pm.data_mut(), w, box_, &old, |y, line, was| {
                 let fy = y as f32 + 0.5 - cy;
-                let a = ((y * w + box_.l) * 4) as usize;
-                let o = ((y - box_.t) as usize) * row;
-                for x in 0..box_.w() {
-                    let fx = (box_.l + x) as f32 + 0.5 - cx;
-                    let i = (x * 4) as usize;
-                    let (d, s) = (&mut data[a + i..a + i + 4], &old[o + i..o + i + 4]);
-                    if d == s {
+                for (x, (d, s)) in line.chunks_exact_mut(4).zip(was.chunks_exact(4)).enumerate() {
+                    if *d == *s {
                         continue;
                     }
+                    let fx = (box_.l + x as i32) as f32 + 0.5 - cx;
                     let k = if fx * fx + fy * fy <= hub_r * hub_r { g256 } else { lut[((fast_angle(fy, fx) + 180.0) as usize).min(359)] as u32 };
                     if k >= 256 {
                         continue;
@@ -2376,7 +2417,7 @@ impl Overlay {
                         d[c] = ((d[c] as u32 * k + s[c] as u32 * (256 - k)) >> 8) as u8;
                     }
                 }
-            }
+            });
         }
         if over {
             draw_glyphs(pm, labels);
@@ -2524,20 +2565,14 @@ pub fn snapshot(pm: &mut PixmapMut, r: R) -> Vec<u8> {
 
 /// Mixes each pixel of `r` back towards `old` (its `snapshot`): `f(x, y)` says how much of the
 /// new one stays (1: all of it).
-pub fn mix_back(pm: &mut PixmapMut, old: &[u8], r: R, f: impl Fn(f32, f32) -> f32) {
+pub fn mix_back(pm: &mut PixmapMut, old: &[u8], r: R, f: impl Fn(f32, f32) -> f32 + Sync) {
     let w = pm.width() as i32;
-    let row = (r.w().max(0) * 4) as usize;
-    let data = pm.data_mut();
-    for y in r.t..r.b {
-        let a = ((y * w + r.l) * 4) as usize;
-        let o = ((y - r.t) as usize) * row;
-        for x in 0..r.w() {
-            let i = (x * 4) as usize;
-            let (d, s) = (&mut data[a + i..a + i + 4], &old[o + i..o + i + 4]);
-            if d == s {
+    rows_par(pm.data_mut(), w, r, old, |y, line, was| {
+        for (x, (d, s)) in line.chunks_exact_mut(4).zip(was.chunks_exact(4)).enumerate() {
+            if *d == *s {
                 continue;
             }
-            let k = (f((r.l + x) as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0) * 256.0) as u32;
+            let k = (f((r.l + x as i32) as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0) * 256.0) as u32;
             if k >= 256 {
                 continue;
             }
@@ -2545,7 +2580,39 @@ pub fn mix_back(pm: &mut PixmapMut, old: &[u8], r: R, f: impl Fn(f32, f32) -> f3
                 d[c] = ((d[c] as u32 * k + s[c] as u32 * (256 - k)) >> 8) as u8;
             }
         }
+    });
+}
+
+/// Runs `f` on each row of `r` in `data` (a picture `w` pixels wide, 4 bytes each), with the
+/// same row of `old` (its `snapshot`): `f(y, row, old_row)`. A large area's rows are shared out
+/// over the processor's cores (the far side of a big ring at 200 % is millions of pixels a
+/// frame, and one core alone made the ring lag at the larger menu sizes); a small one is done
+/// here, where starting threads would cost more than it saves.
+fn rows_par(data: &mut [u8], w: i32, r: R, old: &[u8], f: impl Fn(i32, &mut [u8], &[u8]) + Sync) {
+    let (stride, row, h) = ((w * 4) as usize, (r.w().max(0) * 4) as usize, r.h().max(0) as usize);
+    if h == 0 || row == 0 {
+        return;
     }
+    let (start, lx) = ((r.t * w) as usize * 4, (r.l * 4) as usize);
+    let region = &mut data[start..start + stride * h];
+    let cores = if row * h < 600_000 { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8) };
+    let per = h.div_ceil(cores);
+    let band = |k: usize, chunk: &mut [u8]| {
+        for (j, line) in chunk.chunks_mut(stride).enumerate() {
+            let i = k * per + j;
+            f(r.t + i as i32, &mut line[lx..lx + row], &old[i * row..(i + 1) * row]);
+        }
+    };
+    if cores == 1 {
+        band(0, region);
+        return;
+    }
+    std::thread::scope(|s| {
+        for (k, chunk) in region.chunks_mut(stride * per).enumerate() {
+            let band = &band;
+            s.spawn(move || band(k, chunk));
+        }
+    });
 }
 
 /// Lays the word picture along the circle of radius `rr` round (cx, cy), centred at `a`

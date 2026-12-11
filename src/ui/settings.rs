@@ -143,7 +143,7 @@ const FAR_CHIP: f32 = 52.0;
 
 /// The rows of chips on the Menu tab: their label, how many chips, how wide each is.
 fn menu_rows() -> [(&'static str, usize, f32); 4] {
-    [("After choosing an area", MENUS.len(), MENU_CHIP), ("Look", LOOKS.len(), MENU_CHIP), ("See-through", FOCUSES.len(), FOCUS_CHIP), ("Far side stays", FARS.len(), FAR_CHIP)]
+    [("After choosing an area", MENUS.len(), MENU_CHIP), ("Look", LOOKS.len(), MENU_CHIP), ("See-through", FOCUSES.len(), FOCUS_CHIP), ("Away from pointer", FARS.len(), FAR_CHIP)]
 }
 
 /// The number the slider shows while it is being dragged (0: it is not): the settings are
