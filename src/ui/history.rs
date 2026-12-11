@@ -296,19 +296,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let u = |x: f32| o + x * s;
         let what = if PINS { "A click pastes it; a right click only copies" } else { "What you copied lately; a click copies it again" };
         labels.push((what.into(), P + 62.0, P + 32.0, Font::Small, muted()));
-        if v.hover == Some(Item::Close) {
-            fill_rrect(&mut pm, u(W - P - 26.0), u(P - 4.0), 28.0 * s, 28.0 * s, 7.0 * s, layer(), la(20));
+        // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
+        let hot = v.hover == Some(Item::Close);
+        if hot {
+            hover_tile(&mut pm, u(W - P - 26.0), u(P - 4.0), 28.0 * s, 28.0 * s, 7.0 * s, 1.0, true, true, s);
         }
-        draw_icon(&mut pm, Icon::Close, u(W - P - 12.0), u(P + 10.0), 14.0 * s, muted());
+        draw_icon(&mut pm, Icon::Close, u(W - P - 12.0), u(P + 10.0), 14.0 * s, if hot { lit_ink(true) } else { muted() });
         if PINS {
             // The window's pin: coloured while the window is pinned.
             let (x, y) = (W - P - 26.0 - 32.0, P - 4.0);
-            if v.pinned {
-                fill_rrect(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, ACCENT, 60);
-            } else if v.hover == Some(Item::Pin) {
-                fill_rrect(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, layer(), la(20));
+            let hot = v.hover == Some(Item::Pin);
+            if hot {
+                hover_tile(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, 1.0, false, true, s);
+            } else if v.pinned {
+                in_use_tile(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, 1.0);
             }
-            draw_icon(&mut pm, Icon::Pin, u(x + 14.0), u(y + 14.0), 15.0 * s, if v.pinned { ACCENT } else { muted() });
+            draw_icon(&mut pm, Icon::Pin, u(x + 14.0), u(y + 14.0), 15.0 * s, if hot { lit_ink(false) } else if v.pinned { tool_ink() } else { muted() });
         }
 
         // The pills: one that is on has a blue edge and a blue tint.
@@ -462,11 +465,15 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 continue;
             }
             let hot = v.hover == Some(item);
-            fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+            // (a plain button: it keeps its fill and edge, and glows when pointed at)
+            fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
             stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+            if hot {
+                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
+            }
             // (the pinned entries stay: the button says so when there are some)
             let t = if pins > 0 { "Clear unpinned" } else { "Clear all" };
-            labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+            labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { lit_ink(false) } else { ink() }));
         }
     }
     let o = M * s;

@@ -28,7 +28,7 @@ const ROW: f32 = 42.0;
 const FOLD: f32 = 50.0;
 const GAP: f32 = 12.0;
 
-pub const TABS: [(&str, Icon); 6] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Appearance", Icon::Spot), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
+pub const TABS: [(&str, Icon); 6] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Appearance", Icon::Look), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
 pub const DEVICES_TAB: usize = 4;
 /// The tab of the round menu and the toolbar's look.
 pub const MENU_TAB: usize = 2;
@@ -129,23 +129,45 @@ pub fn desktop_lines(s: f32) -> (Vec<String>, f32) {
 pub const LOOKS: [&str; 2] = ["Glass", "Halo"];
 pub const FOCUSES: [&str; 4] = ["Off", "Spotlight", "Near only", "Lens"];
 pub const FARS: [u8; 5] = [50, 60, 70, 80, 90];
+/// The switches of the menu, each with the line under it. The last two are told apart there:
+/// the favourite moves the menu so that one command is at the pointer, the order moves the
+/// commands themselves.
 pub const MENU_SWITCHES: [(&str, &str); 4] = [
     ("Names on the ring", "Small names beside the icons"),
     ("Shortcuts in the middle", "The key of what is pointed at"),
-    ("Favourite under the pointer", "The most used command is ready; places never change"),
-    ("Most used first", "Reordered by use, at most once a day"),
+    ("Favourite under the pointer", "Opens on your most used command; the order stays"),
+    ("Most used first", "Your most used commands move to the front, once a day"),
 ];
+/// How many of `MENU_SWITCHES`, from the first, only the rings have: the toolbar wears no names
+/// and has no middle. The rest of the tab (see-through, the favourite, the order) serves the
+/// toolbar too.
+pub const RING_ONLY: usize = 2;
+/// What such a row says under its name while the toolbar is the menu chosen.
+pub const RING_ONLY_SUB: &str = "Applies to the rings, not the toolbar";
+/// Under "Away from pointer": what its per cent measure.
+pub const FAR_SUB: &str = "How solid it stays";
+/// Under "Menu": when it shows.
+pub const MENU_SUB: &str = "After you select";
 
-/// The choices for what shows after an area is chosen (`config.capture_menu`).
-pub const MENUS: [&str; 3] = ["Toolbar", "One ring", "Two rings"];
+/// Whether a row of the tab does nothing with the menu chosen now, and is shown dimmed.
+pub fn dimmed_row(item: Item, capture_menu: u8) -> bool {
+    capture_menu == 0 && matches!(item, Item::MenuSw(i) if (i as usize) < RING_ONLY)
+}
+
+/// The choices for what shows after an area is chosen (`config.capture_menu`): the toolbar,
+/// the ring that has the drawing tools in an inner band, the smaller ring that opens them from
+/// "Mark up". (They were "One ring" and "Two rings", which said how they are built and not
+/// what they are for.)
+pub const MENUS: [&str; 3] = ["Toolbar", "Ring with tools", "Compact ring"];
 /// How wide each of them is (design units), and the chips of the other rows.
+const MENU_KIND_CHIP: f32 = 96.0;
 const MENU_CHIP: f32 = 84.0;
 const FOCUS_CHIP: f32 = 76.0;
 const FAR_CHIP: f32 = 52.0;
 
 /// The rows of chips on the Menu tab: their label, how many chips, how wide each is.
 fn menu_rows() -> [(&'static str, usize, f32); 4] {
-    [("After choosing an area", MENUS.len(), MENU_CHIP), ("Look", LOOKS.len(), MENU_CHIP), ("See-through", FOCUSES.len(), FOCUS_CHIP), ("Away from pointer", FARS.len(), FAR_CHIP)]
+    [("Menu", MENUS.len(), MENU_KIND_CHIP), ("Look", LOOKS.len(), MENU_CHIP), ("See-through", FOCUSES.len(), FOCUS_CHIP), ("Away from pointer", FARS.len(), FAR_CHIP)]
 }
 
 /// The number the slider shows while it is being dragged (0: it is not): the settings are
@@ -192,6 +214,15 @@ fn fixed_keys() -> [f32; 2] {
     let n = panel::shortcut_acts().count() as f32;
     let rows = crate::ui::overlay::capture_keys().len().div_ceil(3) as f32;
     [TOP + n * KEY_ROW + GAP + 28.0 + 30.0, rows * FIXED_ROW + 16.0]
+}
+
+/// The column of the `i`th of `n` keys of an open capture, in a card `cw` wide: how wide it is
+/// and where it begins. Three across; a last row with fewer shares the width among those it
+/// has, which are the longest names ("Copy at once", "Freeform area": they ended in "…").
+fn fixed_col(i: usize, n: usize, cw: f32) -> (f32, f32) {
+    let in_row = if i / 3 == (n - 1) / 3 { n - i / 3 * 3 } else { 3 };
+    let col = (cw - 24.0) / in_row as f32;
+    (col, (i % 3) as f32 * col)
 }
 
 /// The number of entries the slider shows now.
@@ -687,7 +718,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         if v.hover == Some(Item::Close) {
             hover_tile(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, v.hover_a, true, true, s);
         }
-        draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), 14.0 * s, muted());
+        draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), 14.0 * s, if v.hover == Some(Item::Close) { lit_ink(true) } else { muted() });
 
         // Cards, and a hairline over every row but a card's first.
         for [y, h] in &cards {
@@ -729,7 +760,19 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 if k > 0 {
                     line(&mut pm, y);
                 }
-                labels.push((label.into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
+                // (two of the rows say under their label what it means)
+                let sub = match k {
+                    0 => Some(MENU_SUB),
+                    3 => Some(FAR_SUB),
+                    _ => None,
+                };
+                match sub {
+                    Some(sub) => {
+                        labels.push((label.into(), cx + dx + 12.0, y + 4.0, Font::Body, soft()));
+                        labels.push((sub.into(), cx + dx + 12.0, y + 22.0, Font::Small, muted()));
+                    }
+                    None => labels.push((label.into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft())),
+                }
                 fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - n as f32 * chip - 2.0), u(y + 6.0), (n as f32 * chip + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
             }
         }
@@ -737,8 +780,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
                 let y = TOP + i as f32 * KEY_ROW;
                 line(&mut pm, y);
-                fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 28.0) / 2.0), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
-                draw_icon(&mut pm, *icon, u(cx + dx + 26.0), u(y + KEY_ROW / 2.0), 16.0 * s, *tint);
+                // (the pastels are for dark glass: on the light theme, the same hues darker)
+                let tint = tinted(*tint);
+                fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 28.0) / 2.0), 28.0 * s, 28.0 * s, 7.0 * s, tint, 46);
+                draw_icon(&mut pm, *icon, u(cx + dx + 26.0), u(y + KEY_ROW / 2.0), 16.0 * s, tint);
                 labels.push(((*title).into(), cx + dx + 50.0, y + 3.0, Font::Body, soft()));
                 labels.push(((*sub).into(), cx + dx + 50.0, y + 21.0, Font::Small, muted()));
             }
@@ -747,9 +792,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             // The keys of an open capture: what each does, then its keys, three across.
             let [fy, _] = fixed_keys();
             labels.push(("In a capture".into(), cx + dx + 2.0, fy - 20.0, Font::Small, faint()));
-            let col = (cw - 24.0) / 3.0;
-            for (i, (name, k)) in crate::ui::overlay::capture_keys().into_iter().enumerate() {
-                let (x, y) = (cx + dx + 12.0 + (i % 3) as f32 * col, fy + 8.0 + (i / 3) as f32 * FIXED_ROW);
+            let all = crate::ui::overlay::capture_keys();
+            for (i, (name, k)) in all.iter().copied().enumerate() {
+                let (col, x) = fixed_col(i, all.len(), cw);
+                let (x, y) = (cx + dx + 12.0 + x, fy + 8.0 + (i / 3) as f32 * FIXED_ROW);
                 let k = crate::ui::keys(k);
                 let kw = tw(&k, Font::Small);
                 labels.push((crate::ui::panel::fit_end(name, col - kw - 22.0, Font::Small, s), x, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, muted()));
@@ -935,9 +981,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     line(&mut pm, y);
                     row_light(&mut pm);
                     let (title, sub) = MENU_SWITCHES[*i as usize];
-                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((sub.into(), x + 12.0, y + 24.0, Font::Small, muted()));
-                    switch(&mut pm, x, y, w, h, v.knobs[MENU_SW + *i as usize]);
+                    // (with the toolbar chosen, what only the rings have is dimmed and says so;
+                    // it can still be set, for the ring chosen later)
+                    let off = dimmed_row(*item, crate::config::get().capture_menu);
+                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, if off { dimmed() } else { soft() }));
+                    labels.push((if off { RING_ONLY_SUB } else { sub }.into(), x + 12.0, y + 24.0, Font::Small, if off { dimmed() } else { muted() }));
+                    switch(&mut pm, x, y, w, h, v.knobs[MENU_SW + *i as usize] * if off { 0.45 } else { 1.0 });
                 }
                 Item::P(PItem::Theme(i)) => {
                     let chosen = theme() as usize == *i;
@@ -1024,6 +1073,78 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the toolbar chosen, the two switches only the rings have are dimmed; the rest of
+    /// the tab serves the toolbar too and stays as it is. With a ring chosen nothing is dimmed.
+    #[test]
+    fn what_only_the_rings_have_is_dimmed_for_the_toolbar() {
+        let v = View { tab: MENU_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let its = items(&v, 1.0);
+        let dim: Vec<Item> = its.iter().map(|(i, _)| *i).filter(|i| dimmed_row(*i, 0)).collect();
+        assert_eq!(dim, [Item::MenuSw(0), Item::MenuSw(1)]);
+        assert_eq!((MENU_SWITCHES[0].0, MENU_SWITCHES[1].0), ("Names on the ring", "Shortcuts in the middle"));
+        for menu in [1, 2] {
+            assert!(its.iter().all(|(i, _)| !dimmed_row(*i, menu)));
+        }
+        // (see-through, the far side, the favourite and the order work on the toolbar)
+        for i in [Item::Focus(1), Item::Far(2), Item::MenuSw(2), Item::MenuSw(3), Item::Menu(0), Item::Look(1), Item::MenuSize] {
+            assert!(!dimmed_row(i, 0), "{i:?}");
+        }
+    }
+
+    /// Every word of the Appearance tab has its room: the ring kinds in their chips, the helper
+    /// lines left of the chips and of the switches. And the ring kinds have their new names.
+    #[test]
+    fn the_appearance_tabs_words_fit() {
+        assert_eq!(MENUS, ["Toolbar", "Ring with tools", "Compact ring"]);
+        let (_, cw) = content();
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let wide = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+            for (k, (label, n, chip)) in menu_rows().into_iter().enumerate() {
+                let names: Vec<String> = match k {
+                    0 => MENUS.iter().map(|m| m.to_string()).collect(),
+                    1 => LOOKS.iter().map(|m| m.to_string()).collect(),
+                    2 => FOCUSES.iter().map(|m| m.to_string()).collect(),
+                    _ => FARS.iter().map(|f| format!("{f} %")).collect(),
+                };
+                for name in names {
+                    assert!(wide(&name, Font::Small) <= chip - 8.0, "{name} in a chip of {chip} at {s}");
+                }
+                // (left of the chips' track, 8 units clear of it)
+                let room = cw - 12.0 - n as f32 * chip - 2.0 - 12.0 - 8.0;
+                let sub = [Some(MENU_SUB), None, None, Some(FAR_SUB)][k];
+                assert!(wide(label, Font::Body) <= room, "{label} at {s}");
+                if let Some(sub) = sub {
+                    assert!(wide(sub, Font::Small) <= room, "{sub} at {s}: {} in {room}", wide(sub, Font::Small));
+                }
+            }
+            for (title, sub) in MENU_SWITCHES.iter().copied().chain([("", RING_ONLY_SUB)]) {
+                let room = cw - 12.0 - (12.0 + 36.0 + 12.0);
+                assert!(wide(title, Font::Body) <= room && wide(sub, Font::Small) <= room, "{title}: {sub} at {s}");
+            }
+        }
+        assert!(TABS[MENU_TAB].1 != Icon::Spot, "the tab has an icon of its own, not the Spotlight tool's");
+        assert!(TABS.iter().enumerate().all(|(i, a)| TABS.iter().skip(i + 1).all(|b| a.1 != b.1)));
+    }
+
+    /// The keys of an open capture are named in full, the long ones of the last row too.
+    #[test]
+    fn the_keys_of_a_capture_are_named_in_full() {
+        let (_, cw) = content();
+        let all = crate::ui::overlay::capture_keys();
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            for (i, (name, k)) in all.iter().copied().enumerate() {
+                let (col, x) = fixed_col(i, all.len(), cw);
+                let kw = text::measure(&crate::ui::keys(k), Font::Small, s).0 as f32 / s;
+                assert_eq!(fit_end(name, col - kw - 22.0, Font::Small, s), name, "at {s}");
+                assert!(x + col <= cw - 24.0 + 0.01);
+            }
+        }
+        // (three across; a last row of two shares the width between the two)
+        assert_eq!(fixed_col(4, 14, 424.0), (400.0 / 3.0, 400.0 / 3.0));
+        assert_eq!(fixed_col(13, 14, 424.0), (200.0, 200.0));
+        assert_eq!(fixed_col(12, 13, 424.0), (400.0, 0.0));
+    }
 
     /// A press on the history's track beside its knob moves it one step towards the press, not
     /// to the press: one stray click no longer removes most of the history.

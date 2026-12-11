@@ -359,12 +359,20 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                             labels.push((crate::ui::panel::fit_end(&ask, room, Font::Body, s), P + 44.0, y + (ROW_H - th(Font::Body)) / 2.0, Font::Body, ink()));
                             for (item, [bx, by, bw, bh], label, red) in [(Item::RemoveYes, yes, if me { "Leave" } else { "Remove" }, true), (Item::RemoveNo, no, "Cancel", false)] {
                                 let hot = v.hover == Some(item);
-                                if red {
-                                    fill_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 6.0 * s, RED, if hot { 255 } else { 220 });
-                                } else {
-                                    fill_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 6.0 * s, layer(), la(if hot { 36 } else { 20 }));
+                                // (as every button: red behind white words in `RED_FILL`, a
+                                // plain one with its fill, and the glow when pointed at)
+                                if hot {
+                                    hover_tile(&mut pm, u(bx), u(by), bw * s, bh * s, 6.0 * s, 1.0, red, true, s);
                                 }
-                                labels.push((label.into(), bx + (bw - tw(label, Font::Small)) / 2.0, by + (bh - th(Font::Small)) / 2.0, Font::Small, if red { 0xffffff } else { ink() }));
+                                if red {
+                                    fill_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 6.0 * s, RED_FILL, 255);
+                                    if hot {
+                                        fill_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 6.0 * s, 0xffffff, FILL_LIT);
+                                    }
+                                } else if !hot {
+                                    fill_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 6.0 * s, layer(), la(20));
+                                }
+                                labels.push((label.into(), bx + (bw - tw(label, Font::Small)) / 2.0, by + (bh - th(Font::Small)) / 2.0, Font::Small, if red { 0xffffff } else if hot { lit_ink(false) } else { ink() }));
                             }
                         }
                         continue;
@@ -390,7 +398,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 // What is shared: two switches under the list.
                 let text_line = match (&v.clip_note, v.share_clip) {
-                    (Some(n), true) => (n.clone(), RED),
+                    (Some(n), true) => (n.clone(), warn()),
                     _ => ("What you copy here can be pasted on the others".to_string(), muted()),
                 };
                 let rows = [
@@ -462,7 +470,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let t = "Looking for the other computer…";
                     labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 126.0, Font::Small, muted()));
                 } else if !v.error.is_empty() {
-                    labels.push((v.error.clone(), mid - tw(&v.error, Font::Small) / 2.0, CARD_Y + 100.0, Font::Small, RED));
+                    // (what went wrong: the one colour and icon of every failure)
+                    let x = mid - (tw(&v.error, Font::Small) + 20.0) / 2.0;
+                    draw_icon(&mut pm, Icon::Warn, u(x + 7.0), u(CARD_Y + 100.0 + th(Font::Small) / 2.0), 14.0 * s, warn());
+                    labels.push((v.error.clone(), x + 20.0, CARD_Y + 100.0, Font::Small, warn()));
                 } else {
                     let t = "Type the code that Add device shows on the other computer";
                     labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 100.0, Font::Small, muted()));
@@ -472,10 +483,15 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 
         // The footer: the last note, and the buttons.
         if v.page == Page::Main && !v.sync.note.is_empty() {
-            // (up to the buttons; a longer note ends in "…")
+            // (up to the buttons, on two lines if one is too short; only a name too long for
+            // both ends in "…")
             let room = W - P - 104.0 - 8.0 - 104.0 - 12.0 - (P + 4.0);
-            let n = crate::ui::panel::fit_end(&v.sync.note, room, Font::Small, s);
-            labels.push((n, P + 4.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+            let lines = crate::ui::panel::wrap(&v.sync.note, room, Font::Small, s, 2);
+            let step = th(Font::Small) + 1.0;
+            let top = y_foot + (FOOT_H - step * lines.len() as f32 + 1.0) / 2.0;
+            for (i, l) in lines.into_iter().enumerate() {
+                labels.push((l, P + 4.0, top + i as f32 * step, Font::Small, faint()));
+            }
         }
         for (item, [x, y, w, h]) in items(v) {
             let hot = v.hover == Some(item);
@@ -483,6 +499,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::Primary => {
                     let t = primary_label(v);
                     let off = v.page == Page::Join && v.typed.len() != 6;
+                    // (a main button glows under its fill when pointed at)
+                    if hot && !off {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
+                    }
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT_FILL, if off { 110 } else { 255 });
                     if hot && !off {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, FILL_LIT);
@@ -491,16 +511,21 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Secondary => {
                     let t = secondary_label(v);
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    // (a plain button keeps its fill and edge, and glows when pointed at)
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
-                    labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
+                    }
+                    labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { lit_ink(false) } else { ink() }));
                 }
                 Item::ShareClip | Item::SharePictures | Item::Name(_) | Item::RemoveYes | Item::RemoveNo => {}
                 Item::Close => {
+                    // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(26));
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, true, true, s);
                     }
-                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), 14.0 * s, muted());
+                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), 14.0 * s, if hot { lit_ink(true) } else { muted() });
                 }
             }
         }

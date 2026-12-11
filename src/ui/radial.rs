@@ -380,13 +380,17 @@ pub struct Ring {
     words: std::cell::RefCell<Vec<(String, u32, tiny_skia::Pixmap)>>,
     /// The blurred picture under the ring, worked out once while what is under it stays as it
     /// is (by a key of the box, the marks, the selection, the theme and the scaling).
-    under: std::cell::RefCell<Option<(u64, Option<tiny_skia::Pixmap>)>>,
-    /// The ring's glass and its shadow as last drawn, with what lay under them then and a key of
-    /// all they were drawn from (`draw_ring`): while neither changes, as when the pointer only
-    /// moves over the ring, they are put back as they were instead of drawn again. And the key
-    /// of the frame before, so that only what stays for two frames is kept.
-    base: std::cell::RefCell<Option<(u64, Vec<u8>, Vec<u8>)>>,
-    base_last: std::cell::Cell<u64>,
+    under: std::cell::RefCell<Option<(u64, Option<std::rc::Rc<tiny_skia::Pixmap>>)>>,
+    /// The ring's glass and its shadow as last drawn, each with a key of all it was drawn from
+    /// (`draw_ring`), and what lay under them then (`was`): while neither changes, as when the
+    /// pointer only moves over the ring, they are put back as they were instead of drawn again.
+    /// Three pictures, each with the one before under it: the shadow and the bands, the arc of
+    /// tools on them, the options on those; so that while the options open or fold away the
+    /// bands and the arc under them are not drawn again either. And the keys of the frame
+    /// before, so that only what stays for two frames is kept.
+    was: std::cell::RefCell<std::rc::Rc<Vec<u8>>>,
+    kept: [std::cell::RefCell<Option<(u64, Vec<u8>)>>; 3],
+    kept_last: [std::cell::Cell<u64>; 3],
 }
 
 /// The shortest turn from `a` to `b`, in degrees (-180 to 180).
@@ -717,20 +721,20 @@ pub fn hub_room(k: Kind) -> f32 {
 /// pair (`hub_fit`).
 fn act_words(b: Btn, hidden_private: bool) -> (&'static str, &'static str) {
     match b {
-        Btn::Copy => ("Copy", "Clipboard"),
-        Btn::Save => ("Save", "File"),
-        Btn::Pin => ("Pin", "Stays on top"),
+        Btn::Copy => (names::COPY, "Clipboard"),
+        Btn::Save => (names::SAVE, "File"),
+        Btn::Pin => (names::PIN, "Stays on top"),
         Btn::Pdf => ("PDF", "Document"),
-        Btn::Print => ("Print", "Printer"),
+        Btn::Print => (names::PRINT, "Printer"),
         MARKUP => ("Mark up", "7 tools"),
-        Btn::Undo => ("Undo", "Last change"),
-        Btn::Ocr => ("Copy text", "Read text"),
+        Btn::Undo => (names::UNDO, "Last change"),
+        Btn::Ocr => (names::OCR, "Read text"),
         Btn::Private if hidden_private => ("Show details", "Hidden now"),
-        Btn::Private => ("Hide private", "Details"),
-        Btn::Scroll => ("Whole page", "Scrolling"),
-        Btn::Record => ("Video", "Record area"),
-        Btn::Gif => ("GIF", "Record area"),
-        Btn::Close => ("Close", "Esc"),
+        Btn::Private => (names::PRIVATE, "Details"),
+        Btn::Scroll => (names::SCROLL, "Scrolling"),
+        Btn::Record => (names::RECORD, "Of an area"),
+        Btn::Gif => (names::GIF, "Of an area"),
+        Btn::Close => (names::CLOSE, "Esc"),
         _ => ("", ""),
     }
 }
@@ -738,10 +742,10 @@ fn act_words(b: Btn, hidden_private: bool) -> (&'static str, &'static str) {
 fn tool_words(t: Tool) -> (&'static str, &'static str) {
     match t {
         Tool::Arrow => ("Arrow", "Drag to draw"),
-        Tool::Shape => ("Shapes", "Drag to draw"),
+        Tool::Shape => (names::SHAPES, "Drag to draw"),
         Tool::Pen => ("Pen", "Draw freely"),
         Tool::Text => ("Text", "Click to type"),
-        Tool::Step => ("Step", "Click to place"),
+        Tool::Step => (names::STEP, "Click to place"),
         Tool::Hide => ("Blur", "Drag to hide"),
         Tool::Focus => ("Spotlight", "Drag to show"),
         Tool::None => ("", ""),
@@ -755,7 +759,6 @@ fn var_name(t: Tool, v: u8) -> &'static str {
         (Tool::Hide, 1) => "Pixelate",
         (Tool::Hide, 2) => "Blur a shape",
         (Tool::Hide, _) => "Blur",
-        (Tool::Step, _) => "Step",
         _ => {
             let full = t.var(v).1;
             full.split(" (").next().unwrap_or(full).split(':').next().unwrap_or(full)
@@ -778,7 +781,11 @@ fn opt_words(tool: Tool, style: u8, b: Btn, width: f32) -> (String, String) {
 /// The other things the hub can say: of the empty middle (under the area's size), of Undo with
 /// nothing to undo, of the favourite that waits in the middle, of a command that keeps no marks.
 const HUB_DRAW: &str = "Click to draw";
-const HUB_CLOSE: &str = "Click to close";
+/// (it hides the ring, and a right-click brings it back; Close and Esc end the capture)
+const HUB_CLOSE: &str = "Click to hide";
+/// Said once ever, where the ring was, when it is first hidden by a click in its middle
+/// (`config.ring_hint_seen`): until the next click or key.
+pub const RING_BACK: &str = "Right-click brings the menu back";
 const HUB_NO_UNDO: &str = "No marks yet";
 const HUB_FAV: &str = "Most used";
 const HUB_WARN: (&str, &str) = ("No marks", "Click again");
@@ -965,8 +972,9 @@ impl Overlay {
             said: std::cell::RefCell::new((String::new(), None)),
             words: std::cell::RefCell::new(Vec::new()),
             under: std::cell::RefCell::new(None),
-            base: std::cell::RefCell::new(None),
-            base_last: std::cell::Cell::new(0),
+            was: std::cell::RefCell::new(std::rc::Rc::new(Vec::new())),
+            kept: Default::default(),
+            kept_last: Default::default(),
         };
         // ("Favourite under pointer": the most used command is lit, the middle runs it)
         if look.fav {
@@ -1436,7 +1444,16 @@ impl Overlay {
             None => {
                 match opts {
                     Some(o) if o.tool != Tool::None => self.ring_use_tool(o.tool),
-                    _ => self.close_ring(),
+                    _ => {
+                        // (hidden by the middle for the first time ever: say once how it
+                        // comes back)
+                        let at = self.ring.as_ref().map(|r| (r.cx, r.cy));
+                        self.close_ring();
+                        if let (Some(at), false) = (at, crate::config::get().ring_hint_seen) {
+                            crate::config::update(|c| c.ring_hint_seen = true);
+                            self.ring_hint = Some(at);
+                        }
+                    }
                 }
                 Action::None
             }
@@ -1899,13 +1916,14 @@ impl Overlay {
         if box_.w() <= 0 || box_.h() <= 0 || p <= 0.0 {
             return;
         }
-        // What was there before: the far side is mixed back towards it.
+                // What was there before: the far side is mixed back towards it.
+        // (while it is what was there at the frame before, that copy serves again: at the
+        // larger sizes a new one and its comparison were a millisecond of every frame)
         let row = (box_.w() * 4) as usize;
-        let mut old = Vec::with_capacity(row * box_.h() as usize);
-        for y in box_.t..box_.b {
-            let a = ((y * w + box_.l) * 4) as usize;
-            old.extend_from_slice(&pm.data_mut()[a..a + row]);
-        }
+        let mut same = glass::rows_same(pm.data_mut(), w, [box_.l, box_.t, box_.r, box_.b], &r.was.borrow());
+        let old: std::rc::Rc<Vec<u8>> = if same { r.was.borrow().clone() } else { std::rc::Rc::new(snapshot(pm, box_)) };
+        let old_rc = old;
+        let old: &[u8] = &old_rc;
         let key = {
             use std::hash::{Hash, Hasher};
             let mut hs = std::collections::hash_map::DefaultHasher::new();
@@ -1917,7 +1935,7 @@ impl Overlay {
             match under.as_ref() {
                 Some((k, bd)) if *k == key => bd.clone(),
                 _ => {
-                    let bd = glass::backdrop(pm.as_ref().data(), w as usize, h as usize, box_.l, box_.t, box_.w(), box_.h());
+                    let bd = glass::backdrop(pm.as_ref().data(), w as usize, h as usize, box_.l, box_.t, box_.w(), box_.h()).map(std::rc::Rc::new);
                     *under = Some((key, bd.clone()));
                     bd
                 }
@@ -1938,20 +1956,11 @@ impl Overlay {
             }
             pb.finish()
         };
-        // A sheen across the top of the glass, as light falls on it.
-        let sheen = |pm: &mut PixmapMut, path: &tiny_skia::Path, top: f32, height: f32| {
-            let stops = vec![tiny_skia::GradientStop::new(0.0, col(0xffffff, if theme() == 1 { 70 } else { 12 })), tiny_skia::GradientStop::new(0.4, col(0xffffff, 0))];
-            if let Some(sh) = tiny_skia::LinearGradient::new(tiny_skia::Point::from_xy(cx, top), tiny_skia::Point::from_xy(cx, top + height), stops, tiny_skia::SpreadMode::Pad, id) {
-                let mut pt = tiny_skia::Paint::default();
-                pt.anti_alias = true;
-                pt.shader = sh;
-                pm.fill_path(path, &pt, tiny_skia::FillRule::Winding, id, None);
-            }
-        };
+        // A sheen across the top of the glass, as light falls on it (`glass::fill_lit`).
+        let sheen_a: u8 = if theme() == 1 { 70 } else { 12 };
         let glass_band = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32| {
             if let Some(path) = band_path(cx, cy, r0 * sc, r1 * sc, a0, a1) {
-                glass::fill(pm, bd.as_ref(), &path, bx, by, thin, thin, sc, 168);
-                sheen(pm, &path, cy - r1 * sc, 2.0 * r1 * sc);
+                glass::fill_lit(pm, bd.as_deref(), &path, bx, by, thin, thin, sc, 168, Some((cy - r1 * sc, 2.0 * r1 * sc, sheen_a)));
             }
         };
         let arc_line = |pm: &mut PixmapMut, rad: f32, a0: f32, a1: f32, rgb: u32, alpha: u8, wd: f32| {
@@ -1968,12 +1977,15 @@ impl Overlay {
         // Everything the glass and the shadow below are drawn from: the same, and with the same
         // picture under them, they are put back as last drawn (at 150 % on a 4K screen they were
         // most of a frame's time, drawn again for every move of the pointer).
-        let base_sig = {
+        let sigs: [u64; 3] = {
             use std::hash::{Hash, Hasher};
             let mut hs = std::collections::hash_map::DefaultHasher::new();
             let q = |v: f32| (v * 100.0).round() as i64;
-            (key, q(cx), q(cy), q(sw), q(sw_b), look.halo, r.kind == Kind::One, q(g.a0), q(g.a1), q(g.b0), q(g.b1), q(r.sub.val())).hash(&mut hs);
+            (key, q(cx), q(cy), q(sw), q(sw_b), look.halo, r.kind == Kind::One, q(g.a0), q(g.a1), q(g.b0), q(g.b1)).hash(&mut hs);
+            let bands = hs.finish();
+            q(r.sub.val()).hash(&mut hs);
             r.markup().map(|m| q(r.act_angle(m))).hash(&mut hs);
+            let arc = hs.finish();
             if let Some((o, k)) = r.gone_q() {
                 r.opt_arc(o, k).map(|(a, b, c)| (q(a), q(b), q(c))).hash(&mut hs);
             }
@@ -1981,12 +1993,30 @@ impl Overlay {
                 r.opt_arc(o, k).map(|(a, b, c)| (q(a), q(b), q(c))).hash(&mut hs);
             }
             q(r.opt_radii().0).hash(&mut hs);
-            hs.finish()
+            [bands, arc, hs.finish()]
         };
         let glint = r.closing.is_none() && p < SWEEP + 0.06 && !look.halo;
-        let cached = !glint && matches!(r.base.borrow().as_ref(), Some((s, o, _)) if *s == base_sig && *o == old);
-        if cached {
-            if let Some((_, _, kept)) = r.base.borrow().as_ref() {
+        // (kept with what lies under the ring now: anything kept over another picture goes.
+        // At most two are held at a time: with the arc of tools and the options both kept, the
+        // bands alone are not needed until the arc moves again.)
+        let keep = |pm: &mut PixmapMut, same: &mut bool, level: usize| {
+            if r.kept_last[level].replace(sigs[level]) != sigs[level] {
+                return;
+            }
+            if !*same {
+                r.was.replace(old_rc.clone());
+                r.kept.iter().for_each(|k| *k.borrow_mut() = None);
+                *same = true;
+            }
+            *r.kept[level].borrow_mut() = Some((sigs[level], snapshot(pm, box_)));
+            if level == 2 && r.kept[1].borrow().is_some() {
+                *r.kept[0].borrow_mut() = None;
+            }
+        };
+        // How much of it is there already: the deepest picture kept that still holds.
+        let have = if glint || !same { 0 } else { (0..3).rev().find(|l| matches!(r.kept[*l].borrow().as_ref(), Some((s, _)) if *s == sigs[*l])).map(|l| l + 1).unwrap_or(0) };
+        if have > 0 {
+            if let Some((_, kept)) = r.kept[have - 1].borrow().as_ref() {
                 let data = pm.data_mut();
                 for (i, y) in (box_.t..box_.b).enumerate() {
                     let a = ((y * w + box_.l) * 4) as usize;
@@ -1994,52 +2024,60 @@ impl Overlay {
                 }
             }
         }
+        let laid = have >= 1;
         let shade = sw * sw;
-        if shade > 0.01 && !cached {
-            // (one soft gradient: deep under the band, gone 38 units beyond it)
+        if shade > 0.01 && !laid {
+            // (one soft gradient: deep under the band, gone 38 units beyond it; worked out for
+            // each pixel here, on all cores: as a gradient fill it was 5 ms of every frame of
+            // the opening at the larger sizes. The hole in the middle is left as it was.)
             let (sy, r_out) = (cy + 14.0 * sc, (g.a1 + 30.0) * sc);
             let edge = ((g.a1 - 8.0) * sc / r_out).clamp(0.0, 0.99);
-            let stops = vec![
-                tiny_skia::GradientStop::new(0.0, col(0x000000, (110.0 * shade) as u8)),
-                tiny_skia::GradientStop::new(edge, col(0x000000, (110.0 * shade) as u8)),
-                tiny_skia::GradientStop::new(edge + (1.0 - edge) * 0.45, col(0x000000, (34.0 * shade) as u8)),
-                tiny_skia::GradientStop::new(1.0, col(0x000000, 0)),
-            ];
-            let mut pb = tiny_skia::PathBuilder::new();
-            pb.push_circle(cx, sy, r_out);
-            if let (Some(path), Some(sh)) = (pb.finish(), tiny_skia::RadialGradient::new(tiny_skia::Point::from_xy(cx, sy), tiny_skia::Point::from_xy(cx, sy), r_out, stops, tiny_skia::SpreadMode::Pad, id)) {
-                let mut pt = tiny_skia::Paint::default();
-                pt.anti_alias = true;
-                pt.shader = sh;
-                pm.fill_path(&path, &pt, tiny_skia::FillRule::Winding, id, None);
-            }
+            let mid = edge + (1.0 - edge) * 0.45;
+            let (deep, soft) = ((110.0 * shade) as u8 as f32, (34.0 * shade) as u8 as f32);
             let inner = if r.kind == Kind::One { g.b0 } else { g.a0 } * sc - 1.0;
-            let (il, it, ir, ib) = ((cx - inner).floor() as i32, (cy - inner).floor() as i32, (cx + inner).ceil() as i32, (cy + inner).ceil() as i32);
-            let _ = (il, ir);
-            for y in it.max(box_.t)..ib.min(box_.b) {
-                // (the part of this row inside the hole, copied back in one piece)
-                let dy = y as f32 + 0.5 - cy;
-                let half = (inner * inner - dy * dy).max(0.0).sqrt();
-                let (x0, x1) = (((cx - half).ceil() as i32).max(box_.l), ((cx + half).floor() as i32).min(box_.r));
-                if x1 <= x0 {
-                    continue;
+            glass::rows_par(pm.data_mut(), w, [box_.l, box_.t, box_.r, box_.b], |i, line| {
+                let y = box_.t + i as i32;
+                let dy = y as f32 + 0.5 - sy;
+                let half = (r_out * r_out - dy * dy).max(0.0).sqrt();
+                let (x0, x1) = (((cx - half).floor() as i32).max(box_.l), ((cx + half).ceil() as i32).min(box_.r));
+                // (the part of this row inside the hole)
+                let hy = y as f32 + 0.5 - cy;
+                let hh = (inner * inner - hy * hy).max(0.0).sqrt();
+                let (h0, h1) = if hh > 0.0 { ((cx - hh).ceil() as i32, (cx + hh).floor() as i32) } else { (0, 0) };
+                for x in x0..x1 {
+                    if x >= h0 && x < h1 {
+                        continue;
+                    }
+                    let dx = x as f32 + 0.5 - cx;
+                    let t = (dx * dx + dy * dy).sqrt() / r_out;
+                    let a = if t <= edge {
+                        deep
+                    } else if t <= mid {
+                        deep + (soft - deep) * (t - edge) / (mid - edge)
+                    } else if t < 1.0 {
+                        soft * (1.0 - (t - mid) / (1.0 - mid))
+                    } else {
+                        continue;
+                    };
+                    let k = 255 - (a + 0.5) as u32;
+                    let px = &mut line[(x - box_.l) as usize * 4..][..4];
+                    for c in px.iter_mut().take(3) {
+                        let v = *c as u32 * k + 128;
+                        *c = ((v + (v >> 8)) >> 8) as u8;
+                    }
                 }
-                let a = ((y * w + x0) * 4) as usize;
-                let o = (((y - box_.t) * box_.w() + (x0 - box_.l)) * 4) as usize;
-                let n = ((x1 - x0) * 4) as usize;
-                pm.data_mut()[a..a + n].copy_from_slice(&old[o..o + n]);
-            }
+            });
         }
         // The band of commands draws itself clockwise from the top, its edges with it; the
         // inner band of tools (one ring) a moment after.
         let a_end = (-90.0 + 374.0 * sw).min(270.0);
-        if !cached {
+        if !laid {
             glass_band(pm, g.a0, g.a1, -90.0, a_end);
             arc_line(pm, g.a1 - 0.4, -90.0, a_end, layer(), hair, 1.0);
             arc_line(pm, g.a0 + 0.4, -90.0, a_end, layer(), hair, 1.0);
         }
         let b_end = (-90.0 + 374.0 * sw_b).min(270.0);
-        if r.kind == Kind::One && b_end > -90.0 && !cached {
+        if r.kind == Kind::One && b_end > -90.0 && !laid {
             glass_band(pm, g.b0, g.b1, -90.0, b_end);
             arc_line(pm, g.b1 - 0.4, -90.0, b_end, layer(), hair, 1.0);
             arc_line(pm, g.b0 + 0.4, -90.0, b_end, layer(), hair, 1.0);
@@ -2047,7 +2085,7 @@ impl Overlay {
         let n = r.acts.len().max(1);
         let sec = 360.0 / n as f32;
         // Small ticks between the commands, each as the sweep passes it (glass).
-        if !look.halo && !cached {
+        if !look.halo && !laid {
             for i in 0..n {
                 let a = r.act_angle(i) + sec / 2.0;
                 let k = ((sw * 360.0 - (sec / 2.0 + i as f32 * sec)) / 24.0).clamp(0.0, 1.0);
@@ -2059,6 +2097,10 @@ impl Overlay {
                     }
                 }
             }
+        }
+        // (kept once it has stayed the same for two frames: not every frame of an opening)
+        if !laid && !glint {
+            keep(pm, &mut same, 0);
         }
         // While it draws itself, a glint runs ahead along its edge.
         if r.closing.is_none() && p < SWEEP + 0.06 && !look.halo {
@@ -2094,31 +2136,44 @@ impl Overlay {
             }
         }
         let arc_glass = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32, o: f32| {
-            for k in (1..=6).rev() {
-                let e = k as f32 * 2.0;
-                if let Some(path) = tile_path(cx, cy + 9.0 * sc, (r0 - e * 0.4) * sc, (r1 + e) * sc, a0 - e * 0.25, a1 + e * 0.25, 0.0, (12.0 + e) * sc) {
-                    fill(pm, &path, 0x000000, (6.0 * o) as u8);
-                }
-            }
+            // (its shadow, six soft layers, drawn only round the glass: the glass covers all of
+            // its inside, and a hole a pixel and a half in from its edge keeps the soft edge on
+            // the shadow; `glass::shade` lays the six down in one pass)
+            let hole = tile_path(cx, cy, r0 * sc + 1.5, r1 * sc - 1.5, a0, a1, 3.0, (12.0 * sc - 1.5).max(0.0));
+            let layers: Vec<tiny_skia::Path> = (1..=6)
+                .rev()
+                .filter_map(|k| {
+                    let e = k as f32 * 2.0;
+                    let path = tile_path(cx, cy + 9.0 * sc, (r0 - e * 0.4) * sc, (r1 + e) * sc, a0 - e * 0.25, a1 + e * 0.25, 0.0, (12.0 + e) * sc)?;
+                    let Some(hole) = &hole else { return Some(path) };
+                    let mut pb = tiny_skia::PathBuilder::new();
+                    pb.push_path(&path);
+                    pb.push_path(hole);
+                    pb.finish()
+                })
+                .collect();
+            glass::shade(pm, &layers, (6.0 * o) as u8);
             if let Some(path) = tile_path(cx, cy, r0 * sc, r1 * sc, a0, a1, 0.0, 12.0 * sc) {
-                glass::fill(pm, bd.as_ref(), &path, bx, by, thin, thin, sc, 168);
-                sheen(pm, &path, cy - r1 * sc, 2.0 * r1 * sc);
+                glass::fill_lit(pm, bd.as_deref(), &path, bx, by, thin, thin, sc, 168, Some((cy - r1 * sc, 2.0 * r1 * sc, sheen_a)));
                 stroke(pm, &path, layer(), hair, 1.0);
             }
         };
         if let Some((a0, a1, r1)) = tool_arc {
-            if !look.halo && !cached {
+            if !look.halo && have < 2 {
                 arc_glass(pm, g.b0, r1, a0, a1, (sub / 0.3).clamp(0.0, 1.0));
+                // (kept too, as the bands are: once it has stayed for two frames)
+                if !glint {
+                    keep(pm, &mut same, 1);
+                }
             }
         }
-        if !cached {
+        if have < 3 && !opt_sets.is_empty() {
             for (_, _, (a0, a1, r1), _) in &opt_sets {
                 let (c0, _) = r.opt_radii();
                 arc_glass(pm, c0, *r1, *a0, *a1, 1.0);
             }
-            // (kept once it has stayed the same for two frames: not every frame of an opening)
-            if !glint && r.base_last.replace(base_sig) == base_sig {
-                *r.base.borrow_mut() = Some((base_sig, old.clone(), snapshot(pm, box_)));
+            if !glint {
+                keep(pm, &mut same, 2);
             }
         }
         // The lit command: on glass a tile with a glow that glides from one to the next; with
@@ -2170,7 +2225,7 @@ impl Overlay {
                     let span = g.tstep * if r.kind == Kind::Two { pop(sub).min(1.0) } else { 1.0 };
                     if let Some(path) = tile_path(cx, cy, (g.b0 + 3.0) * sc, (g.b1 - 3.0) * sc, a - span / 2.0, a + span / 2.0, 3.0 * sc, 7.0 * sc) {
                         if r.kind == Kind::Two {
-                            glass::fill(pm, bd.as_ref(), &path, bx, by, thin, thin, sc, 168);
+                            glass::fill(pm, bd.as_deref(), &path, bx, by, thin, thin, sc, 168);
                         }
                         stroke(pm, &path, layer(), (la(46) as f32 * tk) as u8, 1.0);
                     }
@@ -2402,7 +2457,7 @@ impl Overlay {
             }
             let g256 = 256u32;
             let _ = row;
-            rows_par(pm.data_mut(), w, box_, &old, |y, line, was| {
+            rows_par(pm.data_mut(), w, box_, old, |y, line, was| {
                 let fy = y as f32 + 0.5 - cy;
                 for (x, (d, s)) in line.chunks_exact_mut(4).zip(was.chunks_exact(4)).enumerate() {
                     if *d == *s {
@@ -2429,8 +2484,7 @@ impl Overlay {
         let mut pb = tiny_skia::PathBuilder::new();
         pb.push_circle(cx, cy, hr);
         if let Some(path) = pb.finish() {
-            glass::fill(pm, bd.as_ref(), &path, bx, by, thin, thin, sc, 175);
-            sheen(pm, &path, cy - hr, 2.0 * hr);
+            glass::fill_lit(pm, bd.as_deref(), &path, bx, by, thin, thin, sc, 175, Some((cy - hr, 2.0 * hr, sheen_a)));
         }
         stroke_circle(pm, cx, cy, hr, 1.0, layer(), hair);
         // (the words show once it has opened a little, and fade with it as it closes)
@@ -2441,7 +2495,7 @@ impl Overlay {
         // All of it dissolves in or out together (with less motion asked for, and the ring that
         // came back after a mark): mixed back towards what was there, the hub and the icons too.
         if global < 0.996 {
-            mix_back(pm, &old, box_, |_, _| global);
+            mix_back(pm, old, box_, |_, _| global);
         }
     }
 
@@ -2583,36 +2637,10 @@ pub fn mix_back(pm: &mut PixmapMut, old: &[u8], r: R, f: impl Fn(f32, f32) -> f3
     });
 }
 
-/// Runs `f` on each row of `r` in `data` (a picture `w` pixels wide, 4 bytes each), with the
-/// same row of `old` (its `snapshot`): `f(y, row, old_row)`. A large area's rows are shared out
-/// over the processor's cores (the far side of a big ring at 200 % is millions of pixels a
-/// frame, and one core alone made the ring lag at the larger menu sizes); a small one is done
-/// here, where starting threads would cost more than it saves.
+/// `glass::rows_par` with the same row of `old` (its `snapshot`) beside each: `f(y, row, old_row)`.
 fn rows_par(data: &mut [u8], w: i32, r: R, old: &[u8], f: impl Fn(i32, &mut [u8], &[u8]) + Sync) {
-    let (stride, row, h) = ((w * 4) as usize, (r.w().max(0) * 4) as usize, r.h().max(0) as usize);
-    if h == 0 || row == 0 {
-        return;
-    }
-    let (start, lx) = ((r.t * w) as usize * 4, (r.l * 4) as usize);
-    let region = &mut data[start..start + stride * h];
-    let cores = if row * h < 600_000 { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8) };
-    let per = h.div_ceil(cores);
-    let band = |k: usize, chunk: &mut [u8]| {
-        for (j, line) in chunk.chunks_mut(stride).enumerate() {
-            let i = k * per + j;
-            f(r.t + i as i32, &mut line[lx..lx + row], &old[i * row..(i + 1) * row]);
-        }
-    };
-    if cores == 1 {
-        band(0, region);
-        return;
-    }
-    std::thread::scope(|s| {
-        for (k, chunk) in region.chunks_mut(stride * per).enumerate() {
-            let band = &band;
-            s.spawn(move || band(k, chunk));
-        }
-    });
+    let row = (r.w().max(0) * 4) as usize;
+    glass::rows_par(data, w, [r.l, r.t, r.r, r.b], |i, line| f(r.t + i as i32, line, &old[i * row..(i + 1) * row]));
 }
 
 /// Lays the word picture along the circle of radius `rr` round (cx, cy), centred at `a`
@@ -2719,10 +2747,10 @@ const NAME_IN: f32 = 6.5;
 fn tool_name(t: Tool) -> &'static str {
     match t {
         Tool::Arrow => "Arrow",
-        Tool::Shape => "Shapes",
+        Tool::Shape => names::SHAPES,
         Tool::Pen => "Pen",
         Tool::Text => "Type",
-        Tool::Step => "Step",
+        Tool::Step => names::STEP,
         Tool::Hide => "Blur",
         Tool::Focus => "Spot",
         Tool::None => "",
@@ -2760,6 +2788,49 @@ fn short_name(b: Btn) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// A command has one name wherever it is named: the toolbar's tip begins with it, the ring's
+    /// middle, the list under "More" and the menu, the keys listed in Settings, the tray panel
+    /// (and with it Settings > Shortcuts and the welcome) say it as it is.
+    #[test]
+    fn one_name_for_each_command() {
+        let menu = |m: Mi| MENU.iter().find(|(x, _, _)| *x == m).map(|(_, name, _)| *name);
+        let keys: Vec<&str> = capture_keys().into_iter().map(|(n, _)| n).collect();
+        for (b, m, name) in [(Btn::Ocr, Mi::Ocr, "Copy text"), (Btn::Scroll, Mi::Scroll, "Whole page"), (Btn::Pin, Mi::Pin, "Pin"), (Btn::Record, Mi::Record, "Record video"), (Btn::Gif, Mi::Gif, "Record GIF")] {
+            assert_eq!(b.name(), name);
+            assert!(b.tip().starts_with(name), "the tip: {}", b.tip());
+            assert_eq!(act_words(b, false).0, name, "the ring's middle");
+            assert_eq!(menu(m), Some(name), "the menu and the list under More");
+            assert!(keys.contains(&name), "Settings > Shortcuts lists {name}");
+        }
+        for (b, m) in [(Btn::Copy, Mi::Copy), (Btn::Save, Mi::Save), (Btn::Print, Mi::Print)] {
+            assert!(b.tip().starts_with(b.name()) && act_words(b, false).0 == b.name() && menu(m) == Some(b.name()) && keys.contains(&b.name()));
+        }
+        for b in [Btn::Undo, Btn::Close, Btn::Private] {
+            assert!(b.tip().starts_with(b.name()) && act_words(b, false).0 == b.name(), "{b:?}");
+        }
+        // the panel's actions that a capture has too
+        let panel: Vec<&str> = crate::ui::panel::ACTS.iter().map(|a| a.0).collect();
+        for name in ["Record video", "Copy text", "Full screen"] {
+            assert!(panel.contains(&name) && keys.contains(&name), "{name}");
+        }
+        // the tools: Shapes and Step, on the ring's edge, in its middle and in the tip
+        assert_eq!((tool_words(Tool::Shape).0, tool_name(Tool::Shape)), ("Shapes", "Shapes"));
+        assert_eq!((tool_words(Tool::Step).0, tool_name(Tool::Step), var_name(Tool::Step, 0)), ("Step", "Step", "Step"));
+        assert!(Tool::Step.var(0).1.starts_with("Step"));
+        // and none of the old names is left on any of them
+        let all: Vec<String> = MENU.iter().map(|m| m.1.to_string()).chain(keys.iter().map(|k| k.to_string())).chain([Btn::Ocr, Btn::Scroll, Btn::Pin, Btn::Gif].iter().map(|b| b.tip().to_string())).collect();
+        for old in ["Select text to copy", "Scrolling capture", "Pin it", "Pin above", "Record a GIF", "Print Screen", "Numbered"] {
+            assert!(all.iter().all(|t| !t.contains(old)) && !Tool::Step.var(0).1.contains(old), "{old}");
+        }
+    }
+
+    /// The middle says that a click there hides the ring (Close and Esc end the capture).
+    #[test]
+    fn the_middle_says_hide() {
+        assert_eq!(HUB_CLOSE, "Click to hide");
+        assert!(hub_says().iter().any(|(_, sub)| sub == HUB_CLOSE));
+    }
+
     #[test]
     fn the_fast_angle_is_close_to_the_true_one() {
         for i in 0..720 {
@@ -2777,3 +2848,4 @@ mod tests {
         assert_eq!(turn(0.0, 90.0), 90.0);
     }
 }
+

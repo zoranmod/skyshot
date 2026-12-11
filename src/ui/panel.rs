@@ -18,10 +18,10 @@ pub const GAP: f32 = 10.0;
 
 pub const ACTS: [(&str, &str, Icon, u32); 6] = [
     ("Capture area", "Select, mark up, copy or save", Icon::Area, 0x7dacff),
-    ("Full screen", "Saved straight to your folder", Icon::Monitor, 0xb6a3ff),
-    ("Freeform area", "Draw around what you want", Icon::Lasso, 0xd99cf5),
-    ("Record video", "Select an area to record", Icon::Video, 0xf6809e),
-    ("Copy text", "From an area you select", Icon::Ocr, 0xf2c078),
+    (crate::ui::overlay::names::FULL, "Saved straight to your folder", Icon::Monitor, 0xb6a3ff),
+    ("Freeform area", "Any shape you draw", Icon::Lasso, 0xd99cf5),
+    (crate::ui::overlay::names::RECORD, "Select an area to record", Icon::Video, 0xf6809e),
+    (crate::ui::overlay::names::OCR, "From an area you select", Icon::Ocr, 0xf2c078),
     ("Clipboard history", "Text and pictures you copied", Icon::Copy, 0x7fd9a4),
 ];
 
@@ -152,6 +152,31 @@ pub fn folder(i: usize) -> std::path::PathBuf {
     } else {
         output::videos_dir()
     }
+}
+
+/// The text broken into lines of at most `max` design units, at its spaces, at most `lines` of
+/// them: what is said in full takes a second line instead of ending in an ellipsis. Only what
+/// would need more lines still (a long name) is cut, in its last line.
+pub fn wrap(t: &str, max: f32, font: Font, s: f32, lines: usize) -> Vec<String> {
+    let wide = |t: &str| text::measure(t, font, s).0 as f32 / s;
+    let mut out: Vec<String> = Vec::new();
+    let mut words = t.split(' ').peekable();
+    let mut line = String::new();
+    while let Some(w) = words.next() {
+        let longer = if line.is_empty() { w.to_string() } else { format!("{line} {w}") };
+        if line.is_empty() || wide(&longer) <= max {
+            line = longer;
+        } else if out.len() + 1 == lines {
+            // (the last line allowed: the rest goes on it, cut)
+            line = std::iter::once(longer).chain(words.by_ref().map(str::to_string)).collect::<Vec<_>>().join(" ");
+            break;
+        } else {
+            out.push(std::mem::take(&mut line));
+            line = w.to_string();
+        }
+    }
+    out.push(fit_end(&line, max, font, s));
+    out
 }
 
 /// The start of the text that fits in `max` design units, with an ellipsis after it.
@@ -504,6 +529,8 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
             match item {
                 Item::Act(i) => {
                     let (_, _, icon, tint) = ACTS[*i];
+                    // (the pastels are for dark glass: on the light theme, the same hues darker)
+                    let tint = tinted(tint);
                     // (each action a moment after the one above it, rising into its place)
                     let y = y + since.map(|t| (1.0 - crate::ui::anim::ease_out((t - *i as f32 * 0.03) / 0.2)) * 8.0).unwrap_or(0.0);
                     let (title, sub) = (act_text[*i].0.as_str(), act_text[*i].1.as_str());
@@ -658,6 +685,23 @@ mod tests {
     /// 8 units before it. A shortcut of five keys leaves too little for the title beside it:
     /// its chip gets a line of its own under the description, and only that row grows. The
     /// whole chord is written either way. (A long one used to lie over both lines.)
+    /// A text too long for its room goes on a second line at a space; only what would need a
+    /// third is cut, in the last line.
+    #[test]
+    fn a_long_line_wraps_before_it_is_cut() {
+        let wide = |t: &str| text::measure(t, Font::Small, 1.0).0 as f32;
+        assert_eq!(wrap("Short", 200.0, Font::Small, 1.0, 2), ["Short"]);
+        let t = "The printer did not take it";
+        let two = wrap(t, wide(t) * 0.6, Font::Small, 1.0, 2);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two.join(" "), t, "nothing is lost and nothing is cut");
+        assert!(two.iter().all(|l| wide(l) <= wide(t) * 0.6));
+        let long = wrap("Joined through OFFICE-PC, a very long name of a computer indeed", 90.0, Font::Small, 1.0, 2);
+        assert_eq!(long.len(), 2);
+        assert!(long[1].ends_with('…') && long.iter().all(|l| wide(l) <= 90.0));
+        assert_eq!(wrap(t, 10_000.0, Font::Small, 1.0, 1), [t]);
+    }
+
     #[test]
     fn a_shortcut_chip_never_meets_its_rows_words() {
         let keys: Vec<String> = ["PrtSc", "Shift+PrtSc", "Ctrl+Shift+Alt+Win+PrtSc", "Ctrl+PrtSc", "Ctrl+Shift+PrtSc", "Ctrl+Shift+Alt+Win+Scroll Lock"].iter().map(|k| k.to_string()).collect();
@@ -693,6 +737,13 @@ mod tests {
             }
             // only the two long ones grew
             assert_eq!(rows.iter().map(|r| r.h).collect::<Vec<_>>(), [ACT_H, ACT_H, ACT_TALL, ACT_H, ACT_H, ACT_TALL], "at {s}");
+        }
+        // with the shortcuts a fresh Skyshot has, every title and description is whole
+        let fresh: Vec<String> = config::default_hotkeys().iter().map(|h| crate::hotkey_name(*h)).collect();
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            for (i, r) in act_rows(&fresh, s).iter().enumerate() {
+                assert_eq!((fit_end(ACTS[i].0, r.words, Font::Strong, s), fit_end(ACTS[i].1, r.words, Font::Small, s)), (ACTS[i].0.to_string(), ACTS[i].1.to_string()), "beside {} at {s}", fresh[i]);
+            }
         }
         // with the shortcuts a fresh Skyshot has, no row grows
         let fresh: Vec<String> = ["PrtSc", "Shift+PrtSc", "Alt+PrtSc", "Ctrl+PrtSc", "Ctrl+Shift+T", "Ctrl+Shift+V"].iter().map(|k| k.to_string()).collect();

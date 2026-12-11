@@ -4317,7 +4317,7 @@ fn undo_from_the_ring_counts_as_a_use() {
 #[test]
 #[ignore]
 fn ring_frame_time() {
-    for (size, focus) in [(1.0f32, 1u8), (1.5, 1), (1.5, 0)] {
+    for (size, focus) in [(1.0f32, 1u8), (1.4, 1), (1.5, 1), (1.5, 0)] {
     let (w, h) = (3840, 2160);
     let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
     let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
@@ -4343,7 +4343,25 @@ fn ring_frame_time() {
         times.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(|a, b| a.total_cmp(b));
-    eprintln!("ring frame at 200 % on 4K, menu size {size}, see-through {focus}: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
+    eprintln!("ring frame at 200 % on 4K, menu size {size}, see-through {focus}, while the options and the arc fold away: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
+    // (and once nothing opens or folds: the pointer going round the band of commands)
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    o.tick();
+    o.compose(&mut frame, o.bounds());
+    o.compose(&mut frame, o.bounds());
+    let (cx, cy) = o.ring.as_ref().map(|r| (r.cx as f32, r.cy as f32)).unwrap();
+    let mut times = Vec::new();
+    for k in 0..60 {
+        let a = (k as f32 * 2.0).to_radians();
+        o.mouse_move((cx + a.cos() * 110.0 * o.ui()) as i32, (cy + a.sin() * 110.0 * o.ui()) as i32);
+        o.tick();
+        let e = o.ring_extent().unwrap();
+        let t0 = std::time::Instant::now();
+        o.compose(&mut frame, e);
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    eprintln!("    the pointer going round the commands: median {:.1} ms, 90th {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() * 9 / 10], times[times.len() - 1]);
     }
 }
 
@@ -5190,8 +5208,10 @@ fn the_menus_size_scales_the_toolbar_and_the_rings_together() {
             }
         }
     };
+    // (below 75 % the toolbar's buttons keep to `CELL_MIN`, so it is not as low as its size
+    // says: `at_a_small_menu_size_the_buttons_are_still_24_units_to_press`)
     let (b1, r1, p1) = measure(1.0, None);
-    for k in [0.5f32, 0.8, 1.5] {
+    for k in [0.8f32, 1.2, 1.5] {
         let (b, r, p) = measure(k, None);
         assert!((b / b1 - k).abs() < 0.06 && (r / r1 - k).abs() < 0.06 && (p / p1 - k).abs() < 0.08, "toolbar at {k}: {b}/{b1}, {r}/{r1}, {p}/{p1}");
     }
@@ -5217,7 +5237,7 @@ fn the_menus_size_scales_the_toolbar_and_the_rings_together() {
 #[ignore]
 fn open_frame_time() {
     let (w, h) = (3840, 2160);
-    for size in [1.0f32, 1.5] {
+    for size in [1.0f32, 1.4, 1.5] {
         for kind in [Some(radial::Kind::One), Some(radial::Kind::Two), None] {
             let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
             let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
@@ -5348,4 +5368,131 @@ fn on_a_small_screen_at_a_large_size_the_toolbar_still_fits() {
             assert!(bar.items.iter().any(|(b, _)| *b == Btn::Close) && bar.items.iter().any(|(b, _)| *b == Btn::More));
         }
     }
+}
+
+/// At a menu size of 60 % (and 50 %) every button of the toolbar and every part of its row is
+/// still at least 24 of the screen's units to press, in both directions; the icons are as
+/// small as the size says. From 75 % on a button is 32 units of the menu's size, as before.
+#[test]
+fn at_a_small_menu_size_the_buttons_are_still_24_units_to_press() {
+    for scale in [1.0f32, 1.5, 2.0] {
+        for size in [0.5f32, 0.6, 0.7, 0.75, 1.0, 1.4] {
+            let mut o = overlay_at(scale);
+            o.look.size = size;
+            select(&mut o, SEL);
+            o.tool = Tool::Arrow;
+            o.refresh();
+            let least = (CELL_MIN * scale).round() as i32;
+            let bar = o.layout().expect("the toolbar");
+            let row = o.row_layout().expect("the tool's row");
+            for (b, r) in bar.items.iter().chain(&row.items) {
+                assert!(r.w() >= least && r.h() >= least, "{b:?} is {} by {} at {scale} and {size}", r.w(), r.h());
+            }
+            // (and each is found where it is drawn)
+            for (b, r) in &bar.items {
+                assert_eq!(o.bar_hit((r.l + r.r) / 2, (r.t + r.b) / 2).0, Some(*b));
+            }
+            let want = (32.0 * scale * size).round() as i32;
+            assert_eq!(o.cell(), want.max(least));
+            assert_eq!(bar.items[0].1.w(), o.cell());
+            if size >= 0.75 {
+                assert_eq!(o.cell(), o.ux(32.0), "from 75 % on nothing changes");
+            }
+            // (the toolbar is on the screen)
+            assert!(bar.rect.l >= 0 && bar.rect.r <= SW && bar.rect.t >= 0 && bar.rect.b <= SH, "{:?} at {scale} and {size}", bar.rect);
+        }
+    }
+    // On a screen too small for the toolbar with such buttons, it fits before all else.
+    let (w, h) = (640, 400);
+    let shot = Shot { x: 0, y: 0, w, h, px: vec![40; (w * h * 4) as usize] };
+    let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+    o.look.size = 0.5;
+    select(&mut o, R { l: 100, t: 60, r: 500, b: 300 });
+    let bar = o.layout().expect("the toolbar");
+    assert!(bar.items.iter().all(|(_, r)| r.l >= 0 && r.r <= w && r.t >= 0 && r.b <= h), "{:?}", bar.rect);
+}
+
+/// The first time ever that a click in the ring's middle hides it, a line where it was says
+/// that a right-click brings it back; the next click or key takes the line away, the settings
+/// remember it, and it is never said again.
+#[test]
+fn the_hint_that_a_right_click_brings_the_ring_back_is_said_once() {
+    crate::config::update(|c| c.ring_hint_seen = false);
+    let mut o = ring_ov(radial::Kind::Two);
+    let (cx, cy) = o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+    assert!(o.ring_hint.is_none() && o.ring_hint_rect().is_none());
+    click(&mut o, cx, cy);
+    assert!(!o.ring_live(), "the click in the middle hid the ring");
+    assert_eq!(o.ring_hint, Some((cx, cy)));
+    assert!(crate::config::get().ring_hint_seen, "and the settings remember that it was said");
+    // (it stands where the ring was, on the screen, and is part of what is drawn)
+    let r = o.ring_hint_rect().expect("the hint");
+    let b = o.bounds();
+    assert!(r.l >= b.l && r.r <= b.r && r.t >= b.t && r.b <= b.b && r.w() > 0);
+    let mut with = vec![0u8; (SW * SH * 4) as usize];
+    o.compose(&mut with, o.bounds());
+    // the right-click brings the ring back, and the line goes
+    o.rbutton_up(cx - 40, cy - 40);
+    assert!(o.ring_live() && o.ring_hint.is_none());
+    assert_eq!(o.take_inval(), Some(o.bounds()), "all of it is drawn again without the line");
+    // hidden again: nothing is said a second time, in this capture or the next
+    let (cx, cy) = o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+    click(&mut o, cx, cy);
+    assert!(!o.ring_live() && o.ring_hint.is_none());
+    let mut without = vec![0u8; (SW * SH * 4) as usize];
+    o.compose(&mut without, o.bounds());
+    let row = (SW * 4) as usize;
+    let differ = (r.t..r.b).any(|y| with[y as usize * row + r.l as usize * 4..y as usize * row + r.r as usize * 4] != without[y as usize * row + r.l as usize * 4..y as usize * row + r.r as usize * 4]);
+    assert!(differ, "the line was drawn while it stood");
+    let mut next = ring_ov(radial::Kind::One);
+    let (cx, cy) = next.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+    click(&mut next, cx, cy);
+    assert!(next.ring_hint.is_none());
+    // a key takes it away too
+    crate::config::update(|c| c.ring_hint_seen = false);
+    let mut o = ring_ov(radial::Kind::Two);
+    let (cx, cy) = o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+    click(&mut o, cx, cy);
+    assert!(o.ring_hint.is_some());
+    o.key_down(Key::Left, false, false);
+    assert!(o.ring_hint.is_none());
+}
+
+/// Until a colour has been picked, the row under "Recent" holds a line of words and no empty
+/// places; with one picked, that colour and the places still free. The panel is as large
+/// either way, and the line fits it.
+#[test]
+fn the_empty_recent_row_says_what_fills_it() {
+    for scale in [1.0f32, 1.5, 2.0] {
+        for size in [0.6f32, 1.0, 1.4] {
+            let mut o = overlay_at(scale);
+            o.look.size = size;
+            select(&mut o, SEL);
+            o.tool = Tool::Arrow;
+            o.recent = Vec::new();
+            o.palette = true;
+            o.refresh();
+            let none = o.palette_parts().expect("the palette");
+            assert!(none.empty.is_empty() && none.dots.len() == colors::PALETTE.len());
+            let wide = crate::text::measure(colors::RECENT_NONE, Font::Small, o.ui()).0;
+            assert!(none.label.0 + wide <= none.rect.r - o.ux(6.0), "the line is {wide} wide in {} at {scale} and {size}", none.rect.w());
+            o.recent = vec![0x123456];
+            let one = o.palette_parts().expect("the palette");
+            assert_eq!((one.rect.w(), one.rect.h()), (none.rect.w(), none.rect.h()), "the panel keeps its size");
+            assert_eq!(one.dots.len(), colors::PALETTE.len() + 1);
+            assert_eq!(one.empty.len(), crate::config::RECENT_COLORS - 1);
+        }
+    }
+}
+
+/// What records is red in the list under "More" too, as on the toolbar.
+#[test]
+fn the_names_in_the_menu_are_the_commands_own() {
+    let o = ov();
+    let rows = o.menu_rows();
+    let name = |m: Mi| rows.iter().find(|(x, _, _)| *x == m).map(|(_, n, _)| *n);
+    assert_eq!(name(Mi::Ocr), Some(names::OCR));
+    assert_eq!(name(Mi::Scroll), Some(names::SCROLL));
+    assert_eq!(name(Mi::Pin), Some(names::PIN));
+    assert_eq!(name(Mi::Record), Some(names::RECORD));
 }

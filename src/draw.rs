@@ -102,6 +102,32 @@ pub fn contrast(a: u32, b: u32) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 pub const RED: u32 = 0xff453a;
+/// The fill behind white words on a button that removes or ends something, as `ACCENT_FILL`
+/// is for the accent: red's own hue, darker, so that white on it reads at 5.5 to 1 (on `RED`
+/// itself it was 3.4 to 1). `RED` stays for what carries no words: glows, the hover tile.
+pub const RED_FILL: u32 = 0xc4302b;
+
+/// The words and the icon (`Icon::Warn`) of something that went wrong, the same in every
+/// window: a red that reads at 4.5 to 1 or more on the theme's glass (the bright `RED` did
+/// not on the light theme, nor the amber some windows used).
+pub fn warn() -> u32 {
+    WARN[theme() as usize]
+}
+/// `warn` in the dark, the light and the OLED theme.
+pub const WARN: [u32; 3] = [0xff6b61, 0xa8221b, 0xff6b61];
+
+/// A colour of the panel's action icons (`ui::panel::ACTS`) as this theme shows it: the pastels
+/// are made for dark glass; on the light theme the same hues, darker, so that the icons stand
+/// at 3 to 1 or more.
+pub fn tinted(rgb: u32) -> u32 {
+    if theme() == 1 { tinted_light(rgb) } else { rgb }
+}
+
+/// `tinted` on the light theme.
+pub fn tinted_light(rgb: u32) -> u32 {
+    let ch = |sh: u32| ((rgb >> sh) & 0xff) * 56 / 100;
+    ch(16) << 16 | ch(8) << 8 | ch(0)
+}
 
 pub fn col(rgb: u32, a: u8) -> Color {
     Color::from_rgba8(
@@ -1273,6 +1299,12 @@ pub enum Icon {
     Lasso,
     /// An eyedropper: takes a colour from the picture.
     Dropper,
+    /// A triangle with an exclamation mark: something went wrong (drawn in `warn()`).
+    Warn,
+    /// A disc half light, half shaded: how Skyshot looks (the Appearance tab).
+    Look,
+    /// Four tiles: the Start menu.
+    Tiles,
     /// The word GIF in a frame, drawn in lines as the other icons (it was text, which sat low in
     /// its frame and drew heavier than its neighbours). Wider than the grid, as a word must be.
     Gif,
@@ -1803,6 +1835,33 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.line_to(10.0, 14.0);
             pb.move_to(10.0, 6.3);
             pb.line_to(10.0, 6.5);
+        }
+        Icon::Warn => {
+            pb.move_to(10.0, 3.2);
+            pb.line_to(17.6, 16.2);
+            pb.line_to(2.4, 16.2);
+            pb.close();
+            pb.move_to(10.0, 8.2);
+            pb.line_to(10.0, 11.6);
+            pb.move_to(10.0, 13.8);
+            pb.line_to(10.0, 14.0);
+        }
+        Icon::Look => {
+            // (the shaded half: three lines across it, each as long as the disc is wide there)
+            pb.push_circle(10.0, 10.0, 7.5);
+            pb.move_to(10.0, 2.5);
+            pb.line_to(10.0, 17.5);
+            for dy in [-3.6f32, 0.0, 3.6] {
+                pb.move_to(10.0, 10.0 + dy);
+                pb.line_to(10.0 + (7.5f32 * 7.5 - dy * dy).sqrt(), 10.0 + dy);
+            }
+        }
+        Icon::Tiles => {
+            for (x, y) in [(3.5, 3.5), (11.0, 3.5), (3.5, 11.0), (11.0, 11.0)] {
+                if let Some(p) = rrect(x, y, 5.5, 5.5, 1.2) {
+                    pb.push_path(&p);
+                }
+            }
         }
         Icon::Install => {
             pb.move_to(10.0, 4.0);

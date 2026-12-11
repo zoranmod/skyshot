@@ -48,7 +48,7 @@ Fast screenshots and screen recording from the tray: press Print Screen, drag, m
 
 ## What’s new in 2.4.0
 
-Choose Toolbar, One ring or Two rings from live previews on the welcome page. The ring lights the command under the pointer and returns beside your mark. Rest on a toolbar tool for its options. Sample a pixel with the colour loupe, make a tone on the Custom hue ring or reuse a Recent ink. Settings > Appearance now scales the menu and colour panel together from 50% to 150%.
+Choose Toolbar, Ring with tools or Compact ring from live previews on the welcome page. The ring lights the command under the pointer and returns beside your mark. Rest on a toolbar tool for its options. Sample a pixel with the colour loupe, make a tone on the Custom hue ring or reuse a Recent ink. Settings > Appearance now scales the menu and colour panel together from 50% to 150%.
 
 ## Product features (up to 20, max 200 characters each)
 
@@ -65,7 +65,7 @@ Choose Toolbar, One ring or Two rings from live previews on the welcome page. Th
 11. Share what you copy between your computers on your local network, no account
 12. No account, no upload, no telemetry; open source (GPLv3)
 13. A round menu around the pointer instead of the toolbar, if you like: every command a short move away
-14. Preview Toolbar, One ring and Two rings together on the welcome page
+14. Preview Toolbar, Ring with tools and Compact ring together on the welcome page
 15. Set the menu size from 50% to 150% for the toolbar, rings, options and colour panel
 16. Choose from twelve colours and Recent, sample a screen pixel, or make a custom ink on the hue ring
 17. Rest on a drawing tool to open its options, then keep editing from beside your mark
@@ -101,7 +101,7 @@ The ten cards use the same fictional Merrow Sound survey.
 3. `3-history.png` — **All you copied.** Pin a clipboard entry to keep it close when newer copies arrive.
 4. `4-trim.png` — **Keep the good part.** Drag the two handles to save just the section of the recording you need.
 5. `5-print.png` — **On paper.** See how the chart fits the sheet before you send it to the printer.
-6. `6-settings.png` — **Your menu.** Choose the toolbar, one ring or two rings and set the size that suits you.
+6. `6-settings.png` — **Your menu.** Choose the toolbar, the ring with tools or the compact ring and set the size that suits you.
 7. `7-toolbar.png` — **Rest to open.** Rest on Arrow to open its row of shapes, colours and line widths.
 8. `8-ring.png` — **Around the mark.** Choose Mark up to open the tools and point to Arrow for its own arc of options.
 9. `9-colours.png` — **Pick an ink.** Choose from the palette and Recent colours, or mix a tone on the Custom hue ring.

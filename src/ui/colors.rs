@@ -256,6 +256,10 @@ struct Dim {
     pick_w: i32,
 }
 
+/// What the row under "Recent" says until a colour has been picked from the screen or made on
+/// the ring of hues (it was six empty rings, which said nothing of what fills them).
+pub const RECENT_NONE: &str = "Colours you pick appear here";
+
 impl Overlay {
     fn pal_dim(&self) -> Dim {
         let sc = self.ui();
@@ -373,9 +377,12 @@ impl Overlay {
                 p.dots.push((*c, cell(i as i32 % PALETTE_COLS, y + d.pad + (i as i32 / PALETTE_COLS) * d.cell_h)));
             }
             let top = label.1 + d.line + self.ux(2.0);
+            // (with no colour picked yet the row holds a line of words, not six empty places:
+            // `RECENT_NONE`; the panel is as high either way)
             for i in 0..crate::config::RECENT_COLORS {
                 match self.recent.get(i) {
                     Some(c) => p.dots.push((*c, cell(i as i32, top))),
+                    None if self.recent.is_empty() => {}
                     None => p.empty.push(cell(i as i32, top)),
                 }
             }
@@ -855,6 +862,11 @@ impl Overlay {
             }
             let Some(wh) = &p.wheel else {
                 text::draw(pm.data_mut(), w, h, p.label.0, p.label.1, "Recent", Font::Small, muted(), 255, sc);
+                if self.recent.is_empty() {
+                    let d = self.pal_dim();
+                    let top = p.label.1 + d.line + self.ux(2.0);
+                    text::draw(pm.data_mut(), w, h, p.label.0, top + (d.cell_h - d.line) / 2, RECENT_NONE, Font::Small, faint(), 255, sc);
+                }
                 return;
             };
             let (cx, cy) = (wh.cx as f32, wh.cy as f32);

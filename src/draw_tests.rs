@@ -857,3 +857,36 @@ fn the_spectrum_dot_shows_a_custom_colour_in_its_middle() {
     let rim = [px(210, 150), px(200, 160), px(190, 150), px(200, 140)];
     assert!(rim.iter().all(|p| *p != [0xa0, 0xb8, 0x1a]) && rim[0] != rim[2] && rim[1] != rim[3]);
 }
+
+/// White words on the red of a button that removes, and the words of a failure on each theme's
+/// glass and plain surface, read at 4.5 to 1 or more; the panel's action icons stand at 3 to 1
+/// or more on the light theme's glass. (The colours of the glass are `glass_rgb` and
+/// `solid_rgb` in the dark, the light and the OLED theme.)
+#[test]
+fn the_red_fill_the_failure_colour_and_the_light_tints_are_readable() {
+    assert!(contrast(RED_FILL, 0xffffff) >= 4.5, "white on the red fill: {}", contrast(RED_FILL, 0xffffff));
+    assert!(contrast(RED, 0xffffff) < 4.5, "the bright red is still not for words");
+    let (glass, solid) = ([0x1e2127, 0xf3f4f7, 0x000000], [0x2a2e35, 0xf8f9fb, 0x0b0b0c]);
+    for t in 0..3 {
+        for under in [glass[t], solid[t]] {
+            assert!(contrast(WARN[t], under) >= 4.5, "theme {t}: {:06x} on {under:06x} is {}", WARN[t], contrast(WARN[t], under));
+        }
+    }
+    for (name, _, _, rgb) in crate::ui::panel::shortcut_acts() {
+        let c = tinted_light(*rgb);
+        assert!(contrast(c, glass[1]) >= 3.0, "{name}: {c:06x} on light glass is {}", contrast(c, glass[1]));
+        assert!(contrast(*rgb, glass[1]) < 3.0, "{name}: the pastel itself was too pale there");
+    }
+}
+
+/// The new icons draw something, inside their square.
+#[test]
+fn the_new_icons_draw() {
+    for icon in [Icon::Warn, Icon::Look, Icon::Tiles] {
+        let mut pix = tiny_skia::Pixmap::new(40, 40).unwrap();
+        draw_icon(&mut pix.as_mut(), icon, 20.0, 20.0, 20.0, 0xffffff);
+        let inked = |x: u32, y: u32| pix.pixel(x, y).map(|p| p.alpha() > 0).unwrap_or(false);
+        assert!((0..40).any(|y| (0..40).any(|x| inked(x, y))));
+        assert!((0..40).all(|i| !inked(i, 0) && !inked(i, 39) && !inked(0, i) && !inked(39, i)));
+    }
+}

@@ -261,8 +261,8 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
                 fill_rrect(&mut pm, u(at), u(by), part * s, 4.0 * s, 2.0 * s, ACCENT, 255);
             }
             Page::Failed => {
-                fill_circle(&mut pm, u(mid), u(CARD_Y + 38.0), 19.0 * s, RED, 255);
-                draw_icon(&mut pm, Icon::Close, u(mid), u(CARD_Y + 38.0), 18.0 * s, 0xffffff);
+                // (what went wrong: the one colour and icon of every failure)
+                draw_icon(&mut pm, Icon::Warn, u(mid), u(CARD_Y + 38.0), 38.0 * s, warn());
                 let t = "Skyshot could not be updated";
                 labels.push((t, mid - tw(t, Font::Strong) / 2.0, CARD_Y + 68.0, Font::Strong, ink()));
                 let t = "The download failed, or was not Skyshot's own";

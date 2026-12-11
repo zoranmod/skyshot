@@ -252,7 +252,8 @@ impl View {
     pub fn says(&self) -> String {
         match self.state {
             State::Saving => "Saving the trimmed recording…".to_string(),
-            State::Failed => "The trimmed recording could not be saved. Try again.".to_string(),
+            // (the button beside it says what to do next: "Try again")
+            State::Failed => "Couldn't save the clip".to_string(),
             State::Ready if !self.changed() => format!("Drag the handles to choose what to keep · {}", trim::length(self.clip.len_ms)),
             State::Ready => format!("{} to {} · keeps {} of {}", trim::clock(self.start_ms), trim::clock(self.end_ms), trim::length(self.end_ms - self.start_ms), trim::length(self.clip.len_ms)),
         }
@@ -387,9 +388,20 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
         let says = v.says();
         let room = W - 2.0 * P - 116.0 - 8.0 - 84.0 - 14.0 - 42.0;
-        let says = crate::ui::panel::fit_end(&says, room, Font::Small, s);
+        // (said in full: what does not fit beside the buttons takes a second line; what went
+        // wrong in the one colour and with the one icon of every failure)
+        let failed = v.state == State::Failed;
+        let lead = if failed { 20.0 } else { 0.0 };
+        let lines = crate::ui::panel::wrap(&says, room - lead, Font::Small, s, 2);
         let by = h - FOOT_H + (FOOT_H - 32.0) / 2.0 + 4.0;
-        labels.push((says, P + 42.0, by + (32.0 - th(Font::Small)) / 2.0, Font::Small, if v.state == State::Failed { 0xf2c078 } else { soft() }));
+        let step = th(Font::Small) + 1.0;
+        let top = by + (32.0 - step * lines.len() as f32 + 1.0) / 2.0;
+        if failed {
+            draw_icon(&mut pm, Icon::Warn, u(P + 42.0 + 7.0), u(by + 16.0), 14.0 * s, warn());
+        }
+        for (i, l) in lines.into_iter().enumerate() {
+            labels.push((l, P + 42.0 + lead, top + i as f32 * step, Font::Small, if failed { warn() } else { soft() }));
+        }
     }
     for (t, x, y, font, rgb) in labels {
         text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, &t, font, rgb, 255, s);
@@ -586,7 +598,7 @@ mod tests {
         v.state = State::Saving;
         assert!(v.says().starts_with("Saving"));
         v.state = State::Failed;
-        assert!(v.says().contains("could not be saved"));
+        assert_eq!(v.says(), "Couldn't save the clip");
     }
 
     #[test]

@@ -134,6 +134,9 @@ pub struct Config {
     /// The custom colours used lately (picked from the screen or made on the hue ring), the
     /// newest first, each once: the palette's "Recent" row.
     pub recent_colors: Vec<u32>,
+    /// The round menu was hidden by a click in its middle once, and the hint that a right-click
+    /// brings it back was shown: it is shown that once and never again.
+    pub ring_hint_seen: bool,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -308,6 +311,7 @@ impl Default for Config {
             menu_ranked_day: 0,
             desktop_menu: false,
             recent_colors: Vec::new(),
+            ring_hint_seen: false,
         }
     }
 }

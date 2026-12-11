@@ -112,7 +112,7 @@ impl Tool {
             (Tool::Text, 1) => (Icon::Callout, "Callout (click, then type)"),
             (Tool::Text, 2) => (Icon::Label, "Text label (click, then type)"),
             (Tool::Text, _) => (Icon::Text, "Text (click, then type)"),
-            (Tool::Step, _) => (Icon::Step, "Numbered step (click to place 1, 2, 3...)"),
+            (Tool::Step, _) => (Icon::Step, "Step: click to place 1, 2, 3..."),
             (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area"),
             (Tool::Hide, 2) => (Icon::Lasso, "Blur a shape you draw"),
             (Tool::Hide, _) => (Icon::Blur, "Blur an area"),
@@ -166,12 +166,57 @@ pub enum Btn {
     Close,
 }
 
+/// The one name of each command, wherever it is named: the toolbar's tips begin with it, the
+/// round menu's middle, the list under "More", the menus, the tray panel, Settings and the
+/// welcome say it as it is here (they said "Select text to copy" here and "Copy text" there,
+/// "Scrolling capture" and "Whole page"). A test goes through every surface
+/// (`one_name_for_each_command`).
+pub mod names {
+    pub const COPY: &str = "Copy";
+    pub const SAVE: &str = "Save";
+    pub const PRINT: &str = "Print";
+    pub const UNDO: &str = "Undo";
+    pub const CLOSE: &str = "Close";
+    pub const PRIVATE: &str = "Hide private";
+    pub const OCR: &str = "Copy text";
+    pub const PIN: &str = "Pin";
+    pub const SCROLL: &str = "Whole page";
+    pub const RECORD: &str = "Record video";
+    pub const GIF: &str = "Record GIF";
+    pub const FULL: &str = "Full screen";
+    pub const SHAPES: &str = "Shapes";
+    pub const STEP: &str = "Step";
+}
+
+/// The least a button of the toolbar or of its row measures to press, in the screen's own
+/// units, whatever the menu's size (`Overlay::cell_of`).
+pub const CELL_MIN: f32 = 24.0;
+
 impl Btn {
+    /// The command's one name (`names`), for those that have a button.
+    #[cfg(test)]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Btn::Copy => names::COPY,
+            Btn::Save => names::SAVE,
+            Btn::Print => names::PRINT,
+            Btn::Undo => names::UNDO,
+            Btn::Close => names::CLOSE,
+            Btn::Private => names::PRIVATE,
+            Btn::Ocr => names::OCR,
+            Btn::Pin => names::PIN,
+            Btn::Scroll => names::SCROLL,
+            Btn::Record => names::RECORD,
+            Btn::Gif => names::GIF,
+            _ => "",
+        }
+    }
+
     /// The tooltip (a tool's and a variant's come from `Overlay::tip`).
     pub fn tip(&self) -> &'static str {
         match self {
             Btn::Tool(_) | Btn::Var(_) => "",
-            Btn::Scroll => "Scrolling capture: the whole page (Ctrl+L)",
+            Btn::Scroll => "Whole page: captured by scrolling (Ctrl+L)",
             Btn::Color(_) => "Colour",
             Btn::Slider => "Size (drag, or use the mouse wheel)",
             Btn::Undo => "Undo (Ctrl+Z)",
@@ -180,10 +225,10 @@ impl Btn {
             Btn::Print => "Print (Ctrl+P)",
             Btn::Private => "Hide private details: e-mails, phone and card numbers, IBANs (Ctrl+H)",
             Btn::Pdf => PDF_TIP,
-            Btn::Ocr => "Select text to copy (Ctrl+T)",
-            Btn::Pin => "Pin it above the windows (Ctrl+F)",
+            Btn::Ocr => "Copy text: select it in the area (Ctrl+T)",
+            Btn::Pin => "Pin: stays above the windows (Ctrl+F)",
             Btn::Record => "Record video (Ctrl+R)",
-            Btn::Gif => "Record a GIF (Ctrl+G)",
+            Btn::Gif => "Record GIF (Ctrl+G)",
             Btn::Palette => "More colours",
             Btn::More => "More commands",
             Btn::Close => "Close (Esc)",
@@ -288,7 +333,7 @@ pub fn capture_keys() -> Vec<(&'static str, &'static str)> {
     if crate::ui::private::FINDS {
         v.push(("Hide private", "Ctrl+H"));
     }
-    v.extend([("Copy text", "Ctrl+T"), ("Pin", "Ctrl+F"), ("Whole page", "Ctrl+L"), ("Record video", "Ctrl+R"), ("Record GIF", "Ctrl+G"), ("Full screen", "Ctrl+A"), ("Undo", "Ctrl+Z"), ("Copy at once", "Ctrl+drag"), ("Freeform area", "Alt+drag")]);
+    v.extend([(names::OCR, "Ctrl+T"), (names::PIN, "Ctrl+F"), (names::SCROLL, "Ctrl+L"), (names::RECORD, "Ctrl+R"), (names::GIF, "Ctrl+G"), (names::FULL, "Ctrl+A"), (names::UNDO, "Ctrl+Z"), ("Copy at once", "Ctrl+drag"), ("Freeform area", "Alt+drag")]);
     v
 }
 
@@ -298,12 +343,12 @@ pub const MENU: [(Mi, &str, &str); 14] = [
     (Mi::Print, "Print", if PRINTS { "Ctrl+P" } else { "" }),
     (Mi::Pdf, "Save as PDF", if PRINTS { "Ctrl+Shift+P" } else { "Ctrl+P" }),
     (Mi::Private, "Hide private details", "Ctrl+H"),
-    (Mi::Ocr, "Select text to copy", "Ctrl+T"),
-    (Mi::Pin, "Pin above the windows", "Ctrl+F"),
+    (Mi::Ocr, names::OCR, "Ctrl+T"),
+    (Mi::Pin, names::PIN, "Ctrl+F"),
     (Mi::Edge, "Freeform edge", ""),
-    (Mi::Scroll, "Scrolling capture", "Ctrl+L"),
-    (Mi::Record, "Record video", "Ctrl+R"),
-    (Mi::Gif, "Record GIF", "Ctrl+G"),
+    (Mi::Scroll, names::SCROLL, "Ctrl+L"),
+    (Mi::Record, names::RECORD, "Ctrl+R"),
+    (Mi::Gif, names::GIF, "Ctrl+G"),
     (Mi::Full, "Select full screen", "Ctrl+A"),
     (Mi::Clear, "Clear selection", ""),
     (Mi::Cancel, "Cancel", "Esc"),
@@ -881,9 +926,12 @@ pub struct Overlay {
     /// what is under it stay as they are (by a key of its place, the marks, the selection, the
     /// theme and the scale), as the ring keeps its own: worked out anew for every move of the
     /// pointer it was most of a frame at the larger sizes.
-    bar_under: std::cell::RefCell<Option<(u64, Option<tiny_skia::Pixmap>)>>,
+    bar_under: std::cell::RefCell<Option<(u64, Option<std::rc::Rc<tiny_skia::Pixmap>>)>>,
+    /// Where the round menu was when a click in its middle hid it for the first time ever: the
+    /// hint that a right-click brings it back stands there until the next click or key.
+    pub ring_hint: Option<(i32, i32)>,
     /// The toolbar's scale as last worked out (`ui`), by a key of what it depends on.
-    ui_kept: std::cell::Cell<Option<(u64, f32)>>,
+    ui_kept: std::cell::Cell<Option<(u64, f32, bool)>>,
 }
 
 impl Drop for Overlay {
@@ -1159,6 +1207,7 @@ impl Overlay {
             row_peek: None,
             peek_blocked: None,
             bar_under: std::cell::RefCell::new(None),
+            ring_hint: None,
             ui_kept: std::cell::Cell::new(None),
         }
     }
@@ -1362,6 +1411,10 @@ impl Overlay {
         // (an area is being dragged with the middle button: this button is not heard)
         if self.quick.is_some() {
             return;
+        }
+        // (the hint that a right-click brings the ring back has been read)
+        if self.ring_hint.take().is_some() {
+            self.inval = Some(self.bounds());
         }
         self.mouse = (x, y);
         // (the eyedropper: this click takes the colour under it and nothing else)
@@ -1686,6 +1739,9 @@ impl Overlay {
     /// click takes that one).
     pub fn rbutton_up(&mut self, x: i32, y: i32) -> Action {
         self.mouse = (x, y);
+        if self.ring_hint.take().is_some() {
+            self.inval = Some(self.bounds());
+        }
         // (the right button puts the eyedropper away)
         if self.dropper {
             self.dropper = false;
@@ -1734,6 +1790,9 @@ impl Overlay {
 
     /// A key went down. `cmd` is Ctrl (Cmd on a Mac), `shift` is Shift.
     pub fn key_down(&mut self, k: Key, cmd: bool, shift: bool) -> Action {
+        if self.ring_hint.take().is_some() {
+            self.inval = Some(self.bounds());
+        }
         let a = self.key_action(k, cmd, shift);
         self.gate(a)
     }
@@ -1944,6 +2003,11 @@ impl Overlay {
     /// the size chosen for them in Settings > Appearance. (The selection, its handles and labels, the
     /// menus with words and the tooltips keep the screen's own.)
     pub fn ui(&self) -> f32 {
+        self.sizes().0
+    }
+
+    /// `ui`, and whether the buttons of the toolbar and its row keep to `CELL_MIN`.
+    fn sizes(&self) -> (f32, bool) {
         let want = self.want_ui();
         // (cheap to ask again: kept by what it depends on, worked out anew when that changes)
         let key = {
@@ -1953,26 +2017,56 @@ impl Overlay {
             self.sel.map(|s| self.monitor_of(s)).map(|m| (m.l, m.t, m.r, m.b)).hash(&mut hs);
             hs.finish()
         };
-        if let Some((k, v)) = self.ui_kept.get() {
+        if let Some((k, v, floor)) = self.ui_kept.get() {
             if k == key {
-                return v;
+                return (v, floor);
             }
         }
         // The size chosen, unless the toolbar would not fit the selection's screen even with
         // its less used commands under "More" (a small screen at a large size: 1280 by 720 at
         // 200 % with the menu at 140 %): then just as small as fits, 8 units free at each end,
         // lying or upright. It used to run off the screen there, Close and "More" with it.
-        let v = match self.sel {
+        // At a small size the buttons keep to `CELL_MIN` while the toolbar still fits so.
+        let (v, floor) = match self.sel {
             Some(sel) => {
                 let m = self.monitor_of(sel);
                 let room = (m.w().max(m.h()) as f32 - 16.0 * self.scale).max(1.0);
-                let units = Self::bar_units(&self.groups());
-                if units * want > room { (room / units).max(0.5 * self.scale).min(want) } else { want }
+                let groups = self.groups();
+                let units = Self::bar_units(&groups);
+                if Self::bar_px(&groups, want, self.scale) <= room {
+                    (want, true)
+                } else if units * want > room {
+                    ((room / units).max(0.5 * self.scale).min(want), false)
+                } else {
+                    (want, false)
+                }
             }
-            None => want,
+            None => (want, true),
         };
-        self.ui_kept.set(Some((key, v)));
-        v
+        self.ui_kept.set(Some((key, v, floor)));
+        (v, floor)
+    }
+
+    /// A button of the toolbar or its row that is `units` long: at the menu's size, but no
+    /// smaller to press than `CELL_MIN` of the screen's own units. At a menu size of 60 % a
+    /// button was 19 of them: the icons may be that small, what is pressed may not. (Not on a
+    /// screen so small that the toolbar would no longer fit: `sizes`.)
+    pub fn cell_of(&self, units: f32) -> i32 {
+        let (ui, floor) = self.sizes();
+        let c = (units * ui).round() as i32;
+        if floor { c.max(self.px(CELL_MIN)) } else { c }
+    }
+
+    /// A button of the toolbar: 32 units, or `CELL_MIN`.
+    pub fn cell(&self) -> i32 {
+        self.cell_of(32.0)
+    }
+
+    /// How long a toolbar of these groups is in pixels at the size `ui`, with its buttons no
+    /// smaller than `CELL_MIN` on a screen of scaling `scale`.
+    fn bar_px(groups: &[Vec<Btn>], ui: f32, scale: f32) -> f32 {
+        let n = groups.iter().map(|g| g.len()).sum::<usize>() as f32;
+        (Self::bar_units(groups) - n * 32.0) * ui + n * (32.0 * ui).max(CELL_MIN * scale)
     }
 
     /// The size chosen for the toolbar and the rings, before it is fitted to the screen.
@@ -2417,7 +2511,7 @@ impl Overlay {
     /// The row's parts along it (each button's offset and length, the separators) and how
     /// long it is in all.
     fn row_parts(&self, tool: Tool, style: u8) -> (Vec<(Btn, i32, i32)>, Vec<i32>, i32) {
-        let (bs, cw, pad, sep) = (self.ux(32.0), self.ux(24.0), self.ux(5.0), self.ux(9.0));
+        let (bs, cw, pad, sep) = (self.cell(), self.cell_of(24.0), self.ux(5.0), self.ux(9.0));
         let mut rel = Vec::new();
         let mut seps = Vec::new();
         let mut x = pad;
@@ -2569,7 +2663,7 @@ impl Overlay {
             None => self.row_open.go(0.0, 0.13, anim),
         }
         if self.tool != Tool::None {
-            let at = (self.ux(5.0) + self.ux(13.0) + self.tool.idx() as i32 * self.ux(32.0)) as f32;
+            let at = (self.ux(5.0) + self.ux(13.0) + self.tool.idx() as i32 * self.cell()) as f32;
             if self.pill_on.val() <= 0.0 {
                 self.pill = Glide::at(at);
             }
@@ -2697,7 +2791,7 @@ impl Overlay {
             return None;
         }
         let sel = self.sel?;
-        let (bs, pad, gap) = (self.ux(32.0), self.ux(5.0), self.ux(6.0));
+        let (bs, pad, gap) = (self.cell(), self.ux(5.0), self.ux(6.0));
         let (rel, seps_rel, full) = self.row_parts(self.row_shown, self.row_style);
         let long = (self.row_len.val().round() as i32).max(2 * pad);
         let thick = bs + 2 * pad;
@@ -3664,7 +3758,7 @@ impl Overlay {
 
     /// How long a toolbar of these groups is.
     fn bar_long(&self, groups: &[Vec<Btn>]) -> i32 {
-        let (bs, pad, sep) = (self.ux(32.0), self.ux(5.0), self.ux(9.0));
+        let (bs, pad, sep) = (self.cell(), self.ux(5.0), self.ux(9.0));
         let n: usize = groups.iter().map(|g| g.len()).sum();
         pad + self.ux(13.0) + n as i32 * bs + (groups.len() as i32 - 1) * sep + pad
     }
@@ -3679,7 +3773,7 @@ impl Overlay {
         let Some(sel) = self.sel else { return false };
         let m = self.monitor_of(sel);
         // (at the size chosen, before any fitting: `ui` fits to the outcome of this)
-        let need = Self::bar_units(&self.groups_all()) * self.want_ui() + 16.0 * self.scale;
+        let need = Self::bar_px(&self.groups_all(), self.want_ui(), self.scale) + 16.0 * self.scale;
         need > m.w() as f32 && need > m.h() as f32
     }
 
@@ -3706,7 +3800,7 @@ impl Overlay {
 
     /// How long and how thick the toolbar is.
     fn bar_size(&self) -> (i32, i32) {
-        (self.bar_long(&self.groups()), self.ux(32.0) + 2 * self.ux(5.0))
+        (self.bar_long(&self.groups()), self.cell() + 2 * self.ux(5.0))
     }
 
     /// Where the toolbar stands at a side of the selection (its corner, and whether upright),
@@ -3742,7 +3836,7 @@ impl Overlay {
         if matches!(self.drag, Drag::New { .. } | Drag::Lasso | Drag::Reshape { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
             return None;
         }
-        let bs = self.ux(32.0);
+        let bs = self.cell();
         let pad = self.ux(5.0);
         let sep = self.ux(9.0);
         let gap = self.ux(10.0);
@@ -3929,7 +4023,21 @@ impl Overlay {
         if let Some(r) = self.ring_extent() {
             add(r, 0);
         }
+        if let Some(r) = self.ring_hint_rect() {
+            add(r, self.px(40.0));
+        }
         e
+    }
+
+    /// Where the hint that a right-click brings the round menu back stands: centred where the
+    /// ring was, kept on the screen.
+    pub fn ring_hint_rect(&self) -> Option<R> {
+        let (x, y) = self.ring_hint?;
+        let (w, h) = self.pill_size(radial::RING_BACK);
+        let b = self.bounds();
+        let l = (x - w / 2).clamp(b.l, (b.r - w).max(b.l));
+        let t = (y - h / 2).clamp(b.t, (b.b - h).max(b.t));
+        Some(R { l, t, r: l + w, b: t + h })
     }
 
     /// Redraws only the part that changed (what was drawn before, and what is drawn now), so
@@ -4562,13 +4670,13 @@ impl Overlay {
                     match kept.as_ref() {
                         Some((k, bd)) if *k == key && born.is_none() => bd.clone(),
                         _ => {
-                            let bd = glass::backdrop(pm.as_ref().data(), w, h, shown.l, shown.t, shown.w(), shown.h());
+                            let bd = glass::backdrop(pm.as_ref().data(), w, h, shown.l, shown.t, shown.w(), shown.h()).map(std::rc::Rc::new);
                             *kept = Some((key, bd.clone()));
                             bd
                         }
                     }
                 };
-                glass::panel(&mut pm, bd.as_ref(), bx, by, bw, bh, 12.0 * sc, sc, 160);
+                glass::panel(&mut pm, bd.as_deref(), bx, by, bw, bh, 12.0 * sc, sc, 160);
                 for sp in &bar.seps {
                     let q = if bar.vertical { (*sp - r.t) as f32 } else { (*sp - r.l) as f32 };
                     if !inside(q) || self.look.halo {
@@ -4598,7 +4706,7 @@ impl Overlay {
                 } else {
                     None
                 };
-                let (bs, pad) = (self.ux(32.0) as f32, self.ux(5.0) as f32);
+                let (bs, pad) = (self.cell() as f32, self.ux(5.0) as f32);
                 // The halo look: each group of buttons in a hairline outline; the one the pointer
                 // is in lights up.
                 if self.look.halo && born.is_none() {
@@ -4697,8 +4805,9 @@ impl Overlay {
                         let hon = self.row_hov_on.val();
                         if hon > 0.01 {
                             let at = self.row_hov_at.val();
-                            let size = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(_, r)| if row.vertical { r.h() } else { r.w() } as f32).unwrap_or(32.0 * sc);
-                            let (x, y, tw_, th_) = if row.vertical { (rr.l as f32 + 5.0 * sc + 1.0, at - size / 2.0 + 1.0, 32.0 * sc - 2.0, size - 2.0) } else { (at - size / 2.0 + 1.0, rr.t as f32 + 5.0 * sc + 1.0, size - 2.0, 32.0 * sc - 2.0) };
+                            let size = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(_, r)| if row.vertical { r.h() } else { r.w() } as f32).unwrap_or(self.cell() as f32);
+                            let across = self.cell() as f32;
+                            let (x, y, tw_, th_) = if row.vertical { (rr.l as f32 + 5.0 * sc + 1.0, at - size / 2.0 + 1.0, across - 2.0, size - 2.0) } else { (at - size / 2.0 + 1.0, rr.t as f32 + 5.0 * sc + 1.0, size - 2.0, across - 2.0) };
                             hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, false, true, sc);
                         }
                         let n = row.items.len().max(1) as f32;
@@ -4769,6 +4878,10 @@ impl Overlay {
                 }
             }
             self.draw_ring(&mut pm, &mut labels);
+            if let Some(r) = self.ring_hint_rect() {
+                let (tx, ty) = self.pill(&mut pm, radial::RING_BACK, r.l, r.t);
+                labels.push((radial::RING_BACK.to_string(), tx, ty, Font::Small, ink()));
+            }
         }
         // The text so far goes on now, so that the menu covers it (the size label used to show
         // through the menu's first row).
@@ -4837,7 +4950,9 @@ impl Overlay {
                             ink()
                         };
                         let icon = if *mi == Mi::Private && self.private_hidden() { Icon::Eye } else { mi_icon(*mi) };
-                        draw_icon(pm, icon, (ir.l + self.px(18.0)) as f32, ((ir.t + ir.b) / 2 + dy) as f32, 18.0 * sc, fg);
+                        // (what records is red here too, as its button on the toolbar is)
+                        let icon_fg = if able && !hot && matches!(mi, Mi::Record | Mi::Gif) { VIDEO } else { fg };
+                        draw_icon(pm, icon, (ir.l + self.px(18.0)) as f32, ((ir.t + ir.b) / 2 + dy) as f32, 18.0 * sc, icon_fg);
                         text::draw(pm.data_mut(), w as i32, h as i32, ir.l + self.px(38.0), ir.t + (ir.h() - body_h) / 2 + dy, label, Font::Body, fg, 255, sc);
                         if !key.is_empty() {
                             let kw = text::measure(&key, Font::Small, sc).0;
@@ -4868,3 +4983,4 @@ pub mod colors;
 #[cfg(test)]
 #[path = "overlay_tests.rs"]
 mod tests;
+

@@ -73,7 +73,7 @@ pub fn pages() -> &'static [Page] {
 /// The permission rows (Mac): name, what it is for, whether Skyshot works without it.
 pub const ACCESS: [(&str, &str, bool); 3] = [
     ("Screen Recording", "Needed: without it nothing can be captured", true),
-    ("Accessibility", "For scrolling capture", false),
+    ("Accessibility", "For Whole page captures", false),
     ("Paste from Other Apps", "For sharing what you copy with your computers", false),
 ];
 
@@ -450,7 +450,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         if v.hover == Some(Item::Close) {
             hover_tile(&mut pm, u(W - 16.0 - 28.0), u(12.0), 28.0 * s, 28.0 * s, 7.0 * s, v.hover_a, true, true, s);
         }
-        draw_icon(&mut pm, Icon::Close, u(W - 16.0 - 14.0), u(26.0), 14.0 * s, muted());
+        draw_icon(&mut pm, Icon::Close, u(W - 16.0 - 14.0), u(26.0), 14.0 * s, if v.hover == Some(Item::Close) { lit_ink(true) } else { muted() });
 
         let card = |pm: &mut PixmapMut, y: f32, h: f32| {
             let top = u(y).round();
@@ -763,8 +763,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     if i > 0 {
                         line(&mut pm, y);
                     }
-                    fill_rrect(&mut pm, u(P + dx + 12.0), u(y + 3.5), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
-                    draw_icon(&mut pm, *icon, u(P + dx + 26.0), u(y + 17.5), 16.0 * s, *tint);
+                    let tint = tinted(*tint);
+                    fill_rrect(&mut pm, u(P + dx + 12.0), u(y + 3.5), 28.0 * s, 28.0 * s, 7.0 * s, tint, 46);
+                    draw_icon(&mut pm, *icon, u(P + dx + 26.0), u(y + 17.5), 16.0 * s, tint);
                     labels.push(((*name).into(), P + dx + 50.0, y + 1.0, Font::Body, soft(), 255));
                     labels.push(((*what).into(), P + dx + 50.0, y + 18.5, Font::Small, muted(), 255));
                     if let Some(k) = keys.get(i) {
