@@ -5496,3 +5496,163 @@ fn the_names_in_the_menu_are_the_commands_own() {
     assert_eq!(name(Mi::Pin), Some(names::PIN));
     assert_eq!(name(Mi::Record), Some(names::RECORD));
 }
+
+/// Where the frame painted in parts differs from the frame painted whole: how many pixels,
+/// and the box around them.
+fn leftovers(o: &Overlay, f: &[u8]) -> (usize, Option<R>) {
+    let whole = frame(o);
+    let (mut n, mut b): (usize, Option<R>) = (0, None);
+    for (i, (a, w)) in f.chunks_exact(4).zip(whole.chunks_exact(4)).enumerate() {
+        if (0..3).any(|k| (a[k] as i32 - w[k] as i32).abs() > 3) {
+            n += 1;
+            let (x, y) = (i as i32 % SW, i as i32 / SW);
+            b = Some(match b {
+                Some(r) => R { l: r.l.min(x), t: r.t.min(y), r: r.r.max(x + 1), b: r.b.max(y + 1) },
+                None => R { l: x, t: y, r: x + 1, b: y + 1 },
+            });
+        }
+    }
+    (n, b)
+}
+
+/// The window as Windows shows it: the overlay paints its frame, and the screen gets only the
+/// parts the window asked to have painted (`take_inval` after each message), as `WM_PAINT`
+/// copies only its rectangle.
+struct Screen {
+    frame: Vec<u8>,
+    shown: Vec<u8>,
+    asked: Vec<R>,
+}
+
+impl Screen {
+    fn new(o: &mut Overlay) -> Screen {
+        let mut frame = frame(o);
+        o.update_frame(&mut frame);
+        let _ = o.take_inval();
+        Screen { shown: frame.clone(), frame, asked: Vec::new() }
+    }
+    /// After a message: what the window asks to have painted.
+    fn message(&mut self, o: &mut Overlay) {
+        if let Some(r) = o.take_inval() {
+            self.asked.push(r);
+        }
+    }
+    /// The system paints: the frame is brought up to date and the asked parts are shown.
+    fn paint(&mut self, o: &mut Overlay) {
+        if self.asked.is_empty() {
+            return;
+        }
+        o.update_frame(&mut self.frame);
+        // (Windows paints the bounding box of the update region at once)
+        let r = self.asked.drain(..).reduce(|a, c| R { l: a.l.min(c.l), t: a.t.min(c.t), r: a.r.max(c.r), b: a.b.max(c.b) }).unwrap();
+        for y in r.t.max(0)..r.b.min(SH) {
+            let (a, e) = (((y * SW + r.l.max(0)) * 4) as usize, ((y * SW + r.r.min(SW)) * 4) as usize);
+            if e > a {
+                self.shown[a..e].copy_from_slice(&self.frame[a..e]);
+            }
+        }
+    }
+    /// Frames for at least `ms` milliseconds and until nothing moves (as the window stops its
+    /// frames then, after one last tick).
+    fn run(&mut self, o: &mut Overlay, ms: u64) {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_millis() < ms as u128 || (o.animating() && t0.elapsed().as_secs() < 4) {
+            o.tick();
+            self.message(o);
+            self.paint(o);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        o.tick();
+        self.message(o);
+        self.paint(o);
+    }
+    /// Frames for `ms` milliseconds, whether or not something still moves.
+    fn run_for(&mut self, o: &mut Overlay, ms: u64) {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_millis() < ms as u128 {
+            o.tick();
+            self.message(o);
+            self.paint(o);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }
+    fn glide(&mut self, o: &mut Overlay, to: (i32, i32)) {
+        let from = o.mouse;
+        for k in 1..=4 {
+            o.mouse_move(from.0 + (to.0 - from.0) * k / 4, from.1 + (to.1 - from.1) * k / 4);
+            self.message(o);
+        }
+        self.paint(o);
+    }
+}
+
+/// Takes the pointer round the ring (`kind`, at `scale` with the menu at `size`), as a hand
+/// does: over Mark up and its tools, resting on tools till their options open, off to the
+/// commands, out of the ring and back. With `quick` the pointer moves on before anything has
+/// settled. After each move (or, when quick, at the end) the screen must show exactly what a
+/// whole paint shows.
+fn ring_route_on_screen(kind: radial::Kind, scale: f32, size: f32, quick: bool) {
+    let mut o = overlay_at(scale);
+    o.animate = true;
+    o.look.size = size;
+    o.ring_kind = Some(kind);
+    select(&mut o, SEL);
+    let mut s = Screen::new(&mut o);
+    s.run(&mut o, 300);
+    let acts = o.ring.as_ref().unwrap().acts.clone();
+    let (cx, cy) = { let r = o.ring.as_ref().unwrap(); (r.cx, r.cy) };
+    let mut route: Vec<(String, (i32, i32))> = Vec::new();
+    for b in [radial::MARKUP, Btn::Copy, radial::MARKUP, Btn::Save, Btn::Close, radial::MARKUP, Btn::Gif, Btn::Copy] {
+        if acts.contains(&b) {
+            route.push((format!("{b:?}"), act_at(&o, b)));
+        }
+    }
+    // (a tool's options opened by resting on it, then left for a command)
+    let g = if kind == radial::Kind::Two { (138.0 + 182.0) / 2.0 } else { (47.0 + 91.0) / 2.0 };
+    for k in [0usize, 2, 5, 6] {
+        if kind == radial::Kind::Two {
+            route.push(("Mark up again".into(), act_at(&o, radial::MARKUP)));
+        }
+        let ang = o.ring.as_ref().unwrap().tool_angle(k);
+        let r = o.ring.as_ref().unwrap();
+        let a = ang.to_radians();
+        let k_at = ((r.cx as f32 + a.cos() * g * o.ui()).round() as i32, (r.cy as f32 + a.sin() * g * o.ui()).round() as i32);
+        route.push((format!("tool {k}"), k_at));
+        route.push(("Copy after options".into(), act_at(&o, Btn::Copy)));
+    }
+    route.push(("outside".into(), (cx - 500, cy - 400)));
+    route.push(("middle".into(), (cx, cy)));
+    let check = |o: &Overlay, s: &Screen, name: &str| {
+        let (n, bx) = leftovers(o, &s.shown);
+        assert_eq!(n, 0, "{kind:?} at {scale} and {size}: after {name}, {n} pixels on the screen differ from a whole paint, in {bx:?} (in the frame itself: {:?}; ring at {:?}, extent {:?})", leftovers(o, &s.frame), o.ring.as_ref().map(|r| (r.cx, r.cy)), o.ring_extent());
+    };
+    for (name, p) in route {
+        s.glide(&mut o, p);
+        if quick {
+            s.run_for(&mut o, if name.starts_with("tool") { 380 } else { 70 });
+        } else {
+            s.run(&mut o, 300);
+            check(&o, &s, &name);
+        }
+    }
+    s.run(&mut o, 300);
+    check(&o, &s, "the last move");
+}
+
+#[test]
+fn the_ring_on_the_screen_leaves_nothing_behind() {
+    // (on the screen: an empty piece of glass stayed above the compact ring, and bits of a
+    // ring of options beside it, after the options folded away: the part the window painted
+    // again did not reach as far as they had)
+    for kind in [radial::Kind::Two, radial::Kind::One] {
+        ring_route_on_screen(kind, 1.0, 1.0, false);
+    }
+}
+
+#[test]
+fn the_ring_on_a_large_screen_leaves_nothing_behind_even_in_a_hurry() {
+    ring_route_on_screen(radial::Kind::Two, 2.0, 1.0, true);
+    ring_route_on_screen(radial::Kind::One, 2.0, 1.0, true);
+    ring_route_on_screen(radial::Kind::Two, 1.0, 1.5, true);
+    ring_route_on_screen(radial::Kind::One, 1.5, 0.6, true);
+}

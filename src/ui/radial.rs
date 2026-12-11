@@ -644,7 +644,9 @@ impl Ring {
     fn reach(&self) -> f32 {
         let g = self.g();
         let mut reach = g.a1;
-        if self.opts.is_some() {
+        // (options folding away count too: their last frames lay outside, and stayed on the
+        // screen beside the ring once it was painted without them)
+        if self.opts.is_some() || self.gone.is_some() {
             reach = reach.max(self.opt_radii().1);
         }
         if self.kind == Kind::Two && self.sub.val() > 0.0 {
