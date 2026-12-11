@@ -303,6 +303,11 @@ fn perform(act: Act) {
     }
 }
 
+/// For the live test: Settings as an ordinary window (level 0), one the overlay can light up.
+pub fn test_ordinary() {
+    set_level(0);
+}
+
 fn set_level(level: isize) {
     WIN.with(|c| {
         if let Ok(g) = c.try_borrow() {

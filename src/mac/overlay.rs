@@ -966,6 +966,40 @@ pub fn test_rclick() -> bool {
     sel
 }
 
+/// For the live test: with nothing chosen, a right click on the middle of the first window lit
+/// up (`on_window`), or on a point under no window; gives where it was (if such a point was
+/// found) and whether an area was chosen before.
+pub fn test_rclick_where(on_window: bool) -> Option<((i32, i32), bool)> {
+    let at = OV.with(|o| {
+        let g = o.borrow();
+        let h = g.as_ref()?;
+        let b = h.ov.bounds();
+        let p = if on_window {
+            let r = *h.ov.wins.first()?;
+            ((r.l + r.r) / 2, (r.t + r.b) / 2)
+        } else {
+            let mut found = None;
+            'look: for y in (b.t + 8..b.b - 8).step_by(16) {
+                for x in (b.l + 8..b.r - 8).step_by(16) {
+                    if h.ov.win_at(x, y).is_none() {
+                        found = Some((x, y));
+                        break 'look;
+                    }
+                }
+            }
+            found?
+        };
+        Some((p, h.ov.sel.is_some()))
+    })?;
+    event(Ev::RightUp(at.0 .0, at.0 .1));
+    Some(at)
+}
+
+/// For the live test: how many windows the overlay can light up.
+pub fn test_wins() -> usize {
+    OV.with(|o| o.borrow().as_ref().map_or(0, |h| h.ov.wins.len()))
+}
+
 /// For the live test: the eyedropper taken out (as "Pick from screen" does), then whether its
 /// pointer was made and is the one the overlay asks for.
 pub fn test_dropper() -> (bool, bool) {

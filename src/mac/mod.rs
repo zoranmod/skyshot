@@ -1281,7 +1281,34 @@ fn tests(args: &[String]) {
             });
             later(3.0, || overlay::open(false));
             later(3.8, || log(&format!("rclick test: eyedropper (made, asked for) {:?}", overlay::test_dropper())));
+            later(4.5, || {
+                overlay::test_close();
+                let before = clip::test_png().map(|p| p.len());
+                log(&format!("rclick test: on the test pasteboard before {before:?}"));
+                // (a window of the test's own to light up: Settings)
+                settings::open(Some(1));
+                settings::test_ordinary();
+            });
+            later(5.0, || {
+                overlay::open(false);
+                log(&format!("rclick test: windows lit up under the overlay {}", overlay::test_wins()));
+            });
             later(5.5, || {
+                let at = overlay::test_rclick_where(true);
+                log(&format!("rclick test: right-click on a lit window at {at:?}"));
+            });
+            later(7.0, || {
+                let png = clip::test_png();
+                let size = png.as_deref().and_then(|p| (p.len() > 24).then(|| (u32::from_be_bytes(p[16..20].try_into().unwrap()), u32::from_be_bytes(p[20..24].try_into().unwrap()))));
+                log(&format!("rclick test: open after it {}; copied picture {size:?}", overlay::is_open()));
+                overlay::open(false);
+            });
+            later(8.0, || {
+                let at = overlay::test_rclick_where(false);
+                log(&format!("rclick test: right-click under no window at {at:?}; open after it {}", overlay::is_open()));
+                settings::close();
+            });
+            later(9.0, || {
                 overlay::test_close();
                 log(&format!("rclick test: closed {}", !overlay::is_open()));
                 quit();
