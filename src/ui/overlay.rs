@@ -877,6 +877,11 @@ pub struct Overlay {
     /// A tool just clicked (on, or off again): its row does not open by resting on it until the
     /// pointer has left it.
     peek_blocked: Option<Tool>,
+    /// The blurred picture behind the toolbar's glass, worked out once while the toolbar and
+    /// what is under it stay as they are (by a key of its place, the marks, the selection, the
+    /// theme and the scale), as the ring keeps its own: worked out anew for every move of the
+    /// pointer it was most of a frame at the larger sizes.
+    bar_under: std::cell::RefCell<Option<(u64, Option<tiny_skia::Pixmap>)>>,
 }
 
 impl Drop for Overlay {
@@ -1151,6 +1156,7 @@ impl Overlay {
             bar_dwell: None,
             row_peek: None,
             peek_blocked: None,
+            bar_under: std::cell::RefCell::new(None),
         }
     }
 
@@ -4479,9 +4485,27 @@ impl Overlay {
                 let fade_box = R { l: (r.l - self.ux(34.0)).max(0), t: (r.t - self.ux(34.0)).max(0), r: (r.r + self.ux(34.0)).min(w as i32), b: (r.b + self.ux(40.0)).min(h as i32) };
                 let focus_on = self.look.focus != 0 && self.hov_on.val() > 0.004 && born.is_none();
                 let old = focus_on.then(|| radial::snapshot(&mut pm, fade_box));
-                let bd = glass::backdrop(pm.as_ref().data(), w, h, shown.l, shown.t, shown.w(), shown.h());
-                glass::panel(&mut pm, bd.as_ref(), bx, by, bw, bh, 12.0 * sc, sc, 160);
                 let inside = |q: f32| q >= gl - 1.0 && q <= gr + 1.0;
+                // (while it grows, worked out each frame: its place changes)
+                let key = {
+                    use std::hash::{Hash, Hasher};
+                    let mut hs = std::collections::hash_map::DefaultHasher::new();
+                    (shown.l, shown.t, shown.r, shown.b, self.marks.len(), self.history.len(), self.selected).hash(&mut hs);
+                    (self.sel.map(|s| (s.l, s.t, s.r, s.b)), theme(), (sc * 100.0) as i32, self.privates.len(), born.is_none()).hash(&mut hs);
+                    hs.finish()
+                };
+                let bd = {
+                    let mut kept = self.bar_under.borrow_mut();
+                    match kept.as_ref() {
+                        Some((k, bd)) if *k == key && born.is_none() => bd.clone(),
+                        _ => {
+                            let bd = glass::backdrop(pm.as_ref().data(), w, h, shown.l, shown.t, shown.w(), shown.h());
+                            *kept = Some((key, bd.clone()));
+                            bd
+                        }
+                    }
+                };
+                glass::panel(&mut pm, bd.as_ref(), bx, by, bw, bh, 12.0 * sc, sc, 160);
                 for sp in &bar.seps {
                     let q = if bar.vertical { (*sp - r.t) as f32 } else { (*sp - r.l) as f32 };
                     if !inside(q) || self.look.halo {

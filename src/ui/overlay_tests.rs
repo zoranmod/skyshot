@@ -5209,3 +5209,51 @@ fn the_menus_size_scales_the_toolbar_and_the_rings_together() {
     assert_eq!(radial::size_of(20), 0.5);
     assert_eq!(radial::size_of(400), 1.5);
 }
+
+/// How long the frames of opening the ring and of the toolbar's hover take on a 4K screen at
+/// 200 %, at 100 and 150 % menu size: for 120 frames a second each must be under 8.3 ms.
+/// (`cargo test --release open_frame_time -- --ignored --nocapture`)
+#[test]
+#[ignore]
+fn open_frame_time() {
+    let (w, h) = (3840, 2160);
+    for size in [1.0f32, 1.5] {
+        for kind in [Some(radial::Kind::One), Some(radial::Kind::Two), None] {
+            let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+            let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+            o.look.size = size;
+            o.ring_kind = kind;
+            o.animate = true;
+            let mut frame = vec![0u8; (w * h * 4) as usize];
+            select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
+            o.compose(&mut frame, o.bounds());
+            let mut times = Vec::new();
+            if kind.is_some() {
+                // the opening: frames as fast as they come for half a second
+                o.rbutton_up(1800, 1100);
+                let t = std::time::Instant::now();
+                while t.elapsed().as_secs_f32() < 0.5 {
+                    o.tick();
+                    let e = o.ring_extent().unwrap();
+                    let t0 = std::time::Instant::now();
+                    o.compose(&mut frame, e);
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            } else {
+                // the toolbar: the pointer gliding along it
+                let bar = o.layout().unwrap().rect;
+                for k in 0..40 {
+                    o.mouse_move(bar.l + 20 + k * (bar.w() - 40) / 40, (bar.t + bar.b) / 2);
+                    o.tick();
+                    // (only what changed is drawn again, as the window does)
+                    let Some(dirty) = o.take_inval() else { continue };
+                    let t0 = std::time::Instant::now();
+                    o.compose(&mut frame, dirty);
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("{:?} at {size}: {} frames, median {:.1} ms, 90th {:.1} ms, worst {:.1} ms", kind, times.len(), times[times.len() / 2], times[times.len() * 9 / 10], times[times.len() - 1]);
+        }
+    }
+}

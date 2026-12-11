@@ -75,17 +75,65 @@ pub fn backdrop(src: &[u8], sw: usize, sh: usize, x: i32, y: i32, w: i32, h: i32
 /// `tint` is how dense the dark layer is (185 on the desktop; more over bright pages).
 pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32, tint: u8) {
     // A soft shadow that fades out with no visible edge, and a thin contact line.
-    for i in (1..=14).rev() {
-        let g = i as f32 * 2.0 * sc;
-        let f = 1.0 - i as f32 / 15.0;
-        let a = (14.0 * f * f).round().max(1.0) as u8;
-        fill_rrect(pm, x - g, y - g + 8.0 * sc, w + 2.0 * g, h + 2.0 * g, r + g, 0x000000, a);
-    }
+    shadow(pm, x, y, w, h, r, sc);
     stroke_rrect(pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 70);
     let Some(path) = rrect(x, y, w, h, r) else { return };
     fill(pm, bd, &path, x, y, w, h, sc, tint);
     // One hairline of one physical pixel, which also follows the rounded corners.
     stroke_rrect(pm, x, y, w, h, r, 1.0, layer(), la(30));
+}
+
+/// The panel's shadow: fourteen soft layers, each drawn round the panel only (the glass covers
+/// all of the inside; a hole 2 pixels in from its edge keeps that soft edge on its shadow). It
+/// depends on nothing but the panel's size, so it is drawn once into a picture of its own and
+/// laid down from there: drawn every frame it was most of a frame of the toolbar at the larger
+/// sizes (fourteen fills the size of the panel and more).
+fn shadow(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32) {
+    thread_local! {
+        // (a few: the toolbar, its row, the colour panel and a tooltip are on screen together)
+        static KEPT: std::cell::RefCell<Vec<([i32; 6], Pixmap)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let reach = 28.0 * sc;
+    let (ox, oy) = ((x - reach).floor(), (y - reach).floor());
+    let (fx, fy) = (x - reach - ox, y - reach - oy);
+    let q = |v: f32| (v * 64.0).round() as i32;
+    let key = [q(w), q(h), q(r), q(sc), q(fx), q(fy)];
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if let Some(i) = k.iter().position(|(kk, _)| *kk == key) {
+            let e = k.remove(i);
+            k.insert(0, e);
+        } else {
+            let (pw, ph) = ((w + 2.0 * reach + 2.0).ceil() as u32, (h + 2.0 * reach + 8.0 * sc + 2.0).ceil() as u32);
+            let Some(mut pix) = Pixmap::new(pw.max(1), ph.max(1)) else { return };
+            {
+                let mut p = pix.as_mut();
+                let (x, y) = (reach + fx, reach + fy);
+                let hole = rrect(x + 2.0, y + 2.0, (w - 4.0).max(0.1), (h - 4.0).max(0.1), (r - 2.0).max(0.01));
+                for i in (1..=14).rev() {
+                    let g = i as f32 * 2.0 * sc;
+                    let f = 1.0 - i as f32 / 15.0;
+                    let a = (14.0 * f * f).round().max(1.0) as u8;
+                    match (rrect(x - g, y - g + 8.0 * sc, w + 2.0 * g, h + 2.0 * g, r + g), &hole) {
+                        (Some(outer), Some(hole)) => {
+                            let mut pb = PathBuilder::new();
+                            pb.push_path(&outer);
+                            pb.push_path(hole);
+                            if let Some(ring) = pb.finish() {
+                                p.fill_path(&ring, &paint(0x000000, a), FillRule::EvenOdd, Transform::identity(), None);
+                            }
+                        }
+                        _ => fill_rrect(&mut p, x - g, y - g + 8.0 * sc, w + 2.0 * g, h + 2.0 * g, r + g, 0x000000, a),
+                    }
+                }
+            }
+            k.insert(0, (key, pix));
+            k.truncate(8);
+        }
+        if let Some((_, pix)) = k.first() {
+            pm.draw_pixmap(ox as i32, oy as i32, pix.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+    });
 }
 
 /// The glass itself in any shape (`path`), without the shadow and the edge: the blurred backdrop

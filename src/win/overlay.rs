@@ -28,12 +28,58 @@ struct Host {
     ov: Overlay,
     /// The frame timer is on (the toolbar is gliding).
     gliding: bool,
+    /// What asks for the frames while something glides: in step with the screen.
+    pacer: Option<Pacer>,
     /// The first half of a character Windows sends in two (WM_CHAR, UTF-16), waiting for the second.
     half: u32,
 }
 
-/// The timer that asks for frames while the toolbar glides.
-const T_GLIDE: usize = 0x611D;
+/// The message that asks for the next frame while something glides (`Pacer`).
+const WM_FRAME: u32 = WM_APP + 0x611D;
+
+/// Asks for a frame each time the screen is put together, as long as it lives: as many frames
+/// a second as the screen shows (60, 120, 144...). A timer ran at 15 ms at best, which is 64
+/// frames a second, too few for a fast screen. A frame is asked for only once the one before
+/// it was taken, so a slow frame never piles up more.
+struct Pacer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Pacer {
+    fn start(hwnd: HWND) -> Pacer {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (stop, pending) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (s, p, h) = (stop.clone(), pending.clone(), hwnd as isize);
+        std::thread::spawn(move || {
+            while !s.load(Ordering::Acquire) {
+                let t = std::time::Instant::now();
+                // (it waits for the screen's next frame; where it cannot, as with composition
+                // off, it would return at once: then no faster than 240 a second)
+                let ok = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } >= 0;
+                if !ok || t.elapsed() < std::time::Duration::from_millis(2) {
+                    std::thread::sleep(std::time::Duration::from_micros(4166));
+                }
+                if s.load(Ordering::Acquire) {
+                    break;
+                }
+                if !p.swap(true, Ordering::AcqRel) {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as HWND, WM_FRAME, 0, 0);
+                    }
+                }
+            }
+        });
+        Pacer { stop, pending }
+    }
+}
+
+impl Drop for Pacer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
 
 impl Host {
     /// The overlay and the bitmap the window is painted from (BGRA, the size of the shot),
@@ -521,7 +567,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
             p.now = (p.now.0 - ov.shot.x, p.now.1 - ov.shot.y);
             (p.held, ov.carry(p))
         });
-        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, half: 0 };
+        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0 };
         super::fade::sample_motion();
         host.ov.animate = true;
         {
@@ -1140,7 +1186,10 @@ impl Host {
                     }
                     (Some(0), Action::None)
                 }
-                WM_TIMER if wp == T_GLIDE => {
+                WM_FRAME => {
+                    if let Some(p) = &self.pacer {
+                        p.pending.store(false, std::sync::atomic::Ordering::Release);
+                    }
                     self.ov.tick();
                     (Some(0), Action::None)
                 }
@@ -1150,9 +1199,9 @@ impl Host {
             if self.ov.animating() != self.gliding {
                 self.gliding = !self.gliding;
                 if self.gliding {
-                    SetTimer(self.hwnd, T_GLIDE, 15, None);
+                    self.pacer = Some(Pacer::start(self.hwnd));
                 } else {
-                    KillTimer(self.hwnd, T_GLIDE);
+                    self.pacer = None;
                     self.ov.tick();
                 }
             }
