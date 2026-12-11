@@ -1886,6 +1886,8 @@ mod tests {
     #[test]
     fn a_last_word_is_read_though_the_other_side_had_more_to_say() {
         let (mut here, mut there) = pair();
+        // (set while the connection is whole: macOS refuses it once both sides are shut)
+        there.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         // (the other side says a good deal that is never read here, and is done)
         there.write_all(&vec![7u8; 32 * 1024]).unwrap();
         there.shutdown(Shutdown::Write).unwrap();
@@ -1896,7 +1898,6 @@ mod tests {
         part(&mut here);
         drop(here);
         assert!(t0.elapsed() < PART_FOR, "parting waited though the other side had closed");
-        there.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut got = Vec::new();
         there.read_to_end(&mut got).expect("the connection was reset before the word was read");
         assert_eq!(got, [&(word.len() as u32).to_be_bytes()[..], word].concat());

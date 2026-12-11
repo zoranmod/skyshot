@@ -704,6 +704,8 @@ pub fn test_drive(dir: std::path::PathBuf) {
             });
             let e = crate::history::entries();
             super::log(&format!("history test: pinned row {n}; the first entry now {:?}, pinned {}", e.first().map(|e| e.text.clone()), e.first().map(|e| e.pinned).unwrap_or(false)));
+            // (a pin refused: what the corner card says)
+            super::log(&format!("history test: the card says {:?}", super::toast::test_state().map(|t| (t.0, t.1))));
             WIN.with(|c| {
                 if let Some(w) = c.borrow().as_ref() {
                     let chosen = w.view.entries.get(w.view.selected).map(|e| (e.text.clone(), e.pinned));
