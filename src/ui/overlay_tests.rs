@@ -5695,11 +5695,13 @@ fn the_ring_on_a_large_screen_leaves_nothing_behind_even_in_a_hurry() {
 #[test]
 fn icons_with_a_direction_follow_the_ring_and_the_others_stand_upright() {
     use crate::draw::Icon;
-    // (at the top as drawn; a quarter round the ring, a quarter turned; never more than half)
+    // (drawn pointing up and right; along the ring, the way a clock's hands go: right at the
+    // top, down on the right, left at the bottom, up on the left)
     for icon in [Icon::Arrow, Icon::Double, Icon::Line] {
-        assert_eq!(radial::icon_turn(icon, -90.0), 0.0);
-        assert_eq!(radial::icon_turn(icon, 0.0), 90.0);
-        assert_eq!(radial::icon_turn(icon, 180.0), -90.0);
+        assert_eq!(radial::icon_turn(icon, -90.0), 45.0);
+        assert_eq!(radial::icon_turn(icon, 0.0), 135.0);
+        assert_eq!(radial::icon_turn(icon, 90.0), -135.0);
+        assert_eq!(radial::icon_turn(icon, 180.0), -45.0);
         for ang in (-180..=270).step_by(15) {
             let t = radial::icon_turn(icon, ang as f32);
             assert!((-180.0..180.0).contains(&t), "{ang} turns it {t}");

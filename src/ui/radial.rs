@@ -2740,12 +2740,15 @@ fn word_pixmap(s: &str, px: f32, rgb: u32) -> Option<tiny_skia::Pixmap> {
 }
 
 /// How far an icon at `ang` degrees round the ring (-90 is the top) is turned: an icon with a
-/// direction (the arrow, the two-way arrow, the line) follows the curve, so that it lies to
-/// the ring everywhere as it does at the top (straight, it looked askew on the sides); the
-/// others stand upright. Worked out from where the icon is now, wherever use has moved it.
+/// direction (the arrow, the two-way arrow, the line) lies along the ring, pointing as a
+/// clock's hands go (straight, it looked askew on the curve); the others stand upright.
+/// Worked out from where the icon is now, wherever use has moved it.
 pub fn icon_turn(icon: Icon, ang: f32) -> f32 {
     match icon {
-        Icon::Arrow | Icon::Double | Icon::Line => (ang + 90.0 + 180.0).rem_euclid(360.0) - 180.0,
+        // (drawn pointing up and right, at -45 degrees; turned to lie along the ring and point
+        // the way a clock's hands go: right at the top, down on the right, left at the bottom,
+        // up on the left)
+        Icon::Arrow | Icon::Double | Icon::Line => (ang + 135.0 + 180.0).rem_euclid(360.0) - 180.0,
         _ => 0.0,
     }
 }
