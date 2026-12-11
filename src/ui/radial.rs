@@ -779,7 +779,7 @@ fn opt_words(tool: Tool, style: u8, b: Btn, width: f32) -> (String, String) {
 /// nothing to undo, of the favourite that waits in the middle, of a command that keeps no marks.
 const HUB_DRAW: &str = "Click to draw";
 const HUB_CLOSE: &str = "Click to close";
-const HUB_NO_UNDO: &str = "Nothing yet";
+const HUB_NO_UNDO: &str = "No marks yet";
 const HUB_FAV: &str = "Most used";
 const HUB_WARN: (&str, &str) = ("No marks", "Click again");
 
