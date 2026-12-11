@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="https://zoranmod.github.io/skyshot/"><b>Website and a 57-second video</b></a>
+  <a href="https://zoranmod.github.io/skyshot/"><b>Website and release film</b></a>
 </p>
 
 ---
@@ -90,13 +90,33 @@ Applications to the Bin.
 ## What it does
 
 <p align="center">
-  <img src="site/assets/toolbar.webp" width="720" alt="A made-up chart, selected and marked up with a box, an arrow, a numbered step and a label; under it the toolbar: drawing tools on the left, then hide private details and undo, then copy, save, print, PDF, copy text, pin, whole page, record video, record a GIF and close">
+  <img src="site/assets/toolbar.webp" width="720" alt="The toolbar below Merrow Sound with the Arrow tool highlighted and its options open.">
 </p>
 
-The toolbar under a selection, button by button, is on the [website](https://zoranmod.github.io/skyshot/#toolbar).
+Rest on Arrow to open its row, then draw straight onto the chart. Find every toolbar command on the [website](https://zoranmod.github.io/skyshot/#toolbar).
 
 <p align="center">
-  <img src="site/assets/ring.webp" width="720" alt="The round menu instead of the toolbar: a ring of glass around the pointer with every command; Mark up has opened an arc of the drawing tools, Shapes a further ring of its shapes, the colours and the size; the green dot is lit and the middle says Green, colour">
+  <img src="site/assets/ring.webp" width="720" alt="Two rings over a coastal chart. The command ring, Mark up tools and Arrow options are open beside the selection.">
+</p>
+
+On first launch, **How should the menu look?** previews Toolbar, One ring and Two rings together. In **Settings > Menu**, set **Size** from 50% to 150% to scale the menu, its tool rows and its colour panel together.
+
+<p align="center">
+  <img src="site/assets/welcome.webp" width="355" alt="How should the menu look? The welcome page previews Toolbar, One ring and Two rings.">
+  <img src="site/assets/settings.webp" width="355" alt="Settings, Menu. One ring is selected and the Size slider reads 140%.">
+</p>
+
+Open the spectrum dot for twelve colours and your Recent inks. **Pick from screen** samples a pixel with a loupe. **Custom** gives you a hue ring and five tones. The chosen custom colour appears inside the dot.
+
+<p align="center">
+  <img src="site/assets/colours.webp" width="620" alt="Twelve colour swatches, Recent inks, Pick from screen and Custom in the open colour panel.">
+</p>
+
+Draw an arrow and the icon ring returns beside the mark. Copy the selection, pin it above your windows or find it again in clipboard history.
+
+<p align="center">
+  <img src="site/assets/markup.webp" width="465" alt="An arrow points to M03 on the field chart. The one-ring menu has returned beside its tip.">
+  <img src="site/assets/history.webp" width="225" alt="Clipboard history with a pinned entry and five text entries from the example computers.">
 </p>
 
 | | |

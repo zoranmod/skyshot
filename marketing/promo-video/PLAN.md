@@ -1,19 +1,7 @@
-# Skyshot 2.1 picture plan
+# Edit structure
 
-One bar lasts two seconds. Columns give bars for landscape / portrait.
+Follow the surveyor's pointer through the fictional Merrow Sound chart. Open on the two-ring tool arc, then cut back to a selection using one ring. Hold the single- and double-ring takes through the arrow and menu return. Follow the toolbar take into Arrow options, sampling a pixel and mixing a tone on the Custom wheel.
 
-| Scene | A · Retain the tour | B · Replace quick captures | Picture |
-|---|---|---|---|
-| Drag and copy | 2.5 / 2 | 2.5 / 2 | Release the chart onto the clipboard. |
-| Quick captures | 1.5 / 1 | — | Repeat the region, then capture the front window. |
-| Markup and private details | 4 / 3 | 5 / 3.5 | Select a fictional survey, then strike the eye to blur four sample fields. |
-| Print | 4 / 2.5 | 4.5 / 3 | Open Print, rotate the sheet, switch to black and white and confirm. |
-| PDF and drag | 2 / 1.5 | 2 / 1.5 | Drag the PDF card into a draft. |
-| Recording and trim | 4 / 2.5 | 4.5 / 3 | Open Trim from the recording card, pull the handles, preview and save. |
-| History | 1.5 / 1 | 1.5 / 1 | Pin an entry. |
-| Scroll | 1.5 / 1 | 1.5 / 1 | Stitch the field guide. |
-| Devices and remote pin | 6 / 3.5 | 5 / 3 | Pin the chart and send it to the Mac using the computer picker. |
-| End | 2 / 1.5 | 2 / 2 | Feather, platforms and project address. |
-| Total | 29 / 19.5 bars · 58 / 39 s | 28.5 / 20 bars · 57 / 40 s | |
+Group the three welcome previews and the two Size settings in a single chapter sequence. Match the camera position between the two filmed sizes. Close with the desktop and folder context-menu examples, clipboard history, a pinned chart and Devices.
 
-**Recommended: B.** Replacing the quick-shortcut demonstration gives the privacy and print actions a readable before-and-after. Both cuts shorten the old tool tour, clipboard history and scrolling demonstration. A retains the two shortcuts the website also explains. Both use the same scene drawings.
+Both edits run at 60 frames per second. Every 36 frames is a beat at 100 BPM. The final source ranges, frame-accurate cue sheet and chapter timings are in `edit.json`, `CUES.csv` and `RELEASE-REPORT.md`.

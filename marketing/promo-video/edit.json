@@ -1,0 +1,519 @@
+{
+  "fps": 60,
+  "bpm": 100,
+  "cuts": {
+    "wide": [
+      [
+        "opener",
+        "two",
+        216,
+        288
+      ],
+      [
+        "one",
+        "one",
+        0,
+        576
+      ],
+      [
+        "two",
+        "two",
+        0,
+        576
+      ],
+      [
+        "toolbar and colour",
+        "bar",
+        0,
+        1152
+      ],
+      [
+        "welcome",
+        "welcome0",
+        0,
+        72
+      ],
+      [
+        "welcome",
+        "welcome1",
+        0,
+        72
+      ],
+      [
+        "welcome",
+        "welcome2",
+        0,
+        72
+      ],
+      [
+        "size",
+        "settings60",
+        0,
+        108
+      ],
+      [
+        "size",
+        "size60",
+        0,
+        108
+      ],
+      [
+        "size",
+        "settings140",
+        0,
+        36
+      ],
+      [
+        "size",
+        "size140",
+        0,
+        144
+      ],
+      [
+        "right-click",
+        "explorer",
+        0,
+        36
+      ],
+      [
+        "right-click",
+        "desktop-wide",
+        0,
+        108
+      ],
+      [
+        "right-click",
+        "folder-wide",
+        0,
+        108
+      ],
+      [
+        "clipboard",
+        "menu",
+        0,
+        36
+      ],
+      [
+        "clipboard",
+        "history",
+        0,
+        72
+      ],
+      [
+        "pinned chart",
+        "pin",
+        0,
+        72
+      ],
+      [
+        "Devices",
+        "devices",
+        0,
+        108
+      ],
+      [
+        "end",
+        "end",
+        0,
+        72
+      ]
+    ],
+    "tall": [
+      [
+        "opener",
+        "two",
+        216,
+        288
+      ],
+      [
+        "one",
+        "one",
+        0,
+        504
+      ],
+      [
+        "two",
+        "two",
+        72,
+        576
+      ],
+      [
+        "toolbar and colour",
+        "bar",
+        0,
+        1008
+      ],
+      [
+        "welcome",
+        "welcome0",
+        0,
+        36
+      ],
+      [
+        "welcome",
+        "welcome1",
+        0,
+        36
+      ],
+      [
+        "welcome",
+        "welcome2",
+        0,
+        36
+      ],
+      [
+        "size",
+        "settings60",
+        0,
+        72
+      ],
+      [
+        "size",
+        "size60",
+        0,
+        72
+      ],
+      [
+        "size",
+        "settings140",
+        0,
+        72
+      ],
+      [
+        "size",
+        "size140",
+        0,
+        72
+      ],
+      [
+        "right-click",
+        "desktop-tall",
+        0,
+        72
+      ],
+      [
+        "right-click",
+        "folder-tall",
+        0,
+        72
+      ],
+      [
+        "clipboard",
+        "history",
+        0,
+        36
+      ],
+      [
+        "pinned chart",
+        "pin",
+        0,
+        36
+      ],
+      [
+        "Devices",
+        "devices",
+        0,
+        72
+      ],
+      [
+        "end",
+        "end",
+        0,
+        36
+      ]
+    ]
+  },
+  "cues": {
+    "one": [
+      [
+        "down 460 290",
+        "Start selection",
+        "press"
+      ],
+      [
+        "up 1340 820",
+        "Open one ring",
+        "open"
+      ],
+      [
+        "click 1340 682",
+        "Choose Arrow",
+        "click"
+      ],
+      [
+        "down 688 590",
+        "Start arrow",
+        "stroke"
+      ],
+      [
+        "up 938 784",
+        "Finish arrow / ring returns",
+        "confirm"
+      ],
+      [
+        "click 1188 752",
+        "Copy marked chart",
+        "copy"
+      ]
+    ],
+    "two": [
+      [
+        "down 460 290",
+        "Start selection",
+        "press"
+      ],
+      [
+        "up 1340 820",
+        "Open two rings",
+        "open"
+      ],
+      [
+        "click 1486 985",
+        "Choose Mark up",
+        "tap"
+      ],
+      [
+        "click 1659 806",
+        "Choose Arrow",
+        "click"
+      ],
+      [
+        "down 688 590",
+        "Start arrow",
+        "stroke"
+      ],
+      [
+        "up 938 784",
+        "Finish arrow / ring returns",
+        "confirm"
+      ],
+      [
+        "click 1176 759",
+        "Copy marked chart",
+        "copy"
+      ]
+    ],
+    "bar": [
+      [
+        "down 460 290",
+        "Start selection",
+        "press"
+      ],
+      [
+        "up 1340 820",
+        "Open toolbar",
+        "open"
+      ],
+      [
+        "click 558 977",
+        "Choose Arrow variant",
+        "click"
+      ],
+      [
+        "click 1000 978",
+        "Open colours",
+        "open"
+      ],
+      [
+        "click 912 1332",
+        "Activate eyedropper",
+        "switch"
+      ],
+      [
+        "click 939 791",
+        "Sample chart pixel",
+        "confirm"
+      ],
+      [
+        "click 1127 1332",
+        "Open Custom",
+        "open"
+      ],
+      [
+        "down 1000 1069",
+        "Grab hue",
+        "press"
+      ],
+      [
+        "up 1101 1163",
+        "Set hue",
+        "switch"
+      ],
+      [
+        "click 1000 1177",
+        "Choose custom tone",
+        "confirm"
+      ],
+      [
+        "down 680 570",
+        "Draw in custom ink",
+        "stroke"
+      ],
+      [
+        "up 940 784",
+        "Finish coloured arrow",
+        "confirm"
+      ]
+    ],
+    "size60": [
+      [
+        "up 1340 820",
+        "Open menu at 60%",
+        "open"
+      ]
+    ],
+    "size140": [
+      [
+        "up 1340 820",
+        "Open menu at 140%",
+        "open"
+      ]
+    ],
+    "desktop-wide": [
+      [
+        "up 879 610",
+        "Click Skyshot on the desktop",
+        "click"
+      ]
+    ],
+    "folder-wide": [
+      [
+        "up 879 642",
+        "Click Skyshot on the folder background",
+        "click"
+      ]
+    ],
+    "desktop-tall": [
+      [
+        "up 482 1109",
+        "Click Skyshot on the desktop",
+        "click"
+      ]
+    ],
+    "folder-tall": [
+      [
+        "up 482 1141",
+        "Click Skyshot on the folder background",
+        "click"
+      ]
+    ]
+  },
+  "captions": {
+    "one": [
+      [
+        0,
+        "Drag to capture."
+      ],
+      [
+        72,
+        "One ring around the pointer."
+      ],
+      [
+        171,
+        "Rest on Arrow for its options."
+      ],
+      [
+        252,
+        "Draw on the chart."
+      ],
+      [
+        360,
+        "The ring returns beside the mark."
+      ],
+      [
+        458,
+        "Copy."
+      ]
+    ],
+    "two": [
+      [
+        0,
+        "Try two rings."
+      ],
+      [
+        94,
+        "Mark up opens the tools."
+      ],
+      [
+        223,
+        "Arrow opens its own arc."
+      ],
+      [
+        289,
+        "Draw a route."
+      ],
+      [
+        360,
+        "Back beside the arrow."
+      ],
+      [
+        458,
+        "Copy the marked chart."
+      ]
+    ],
+    "bar": [
+      [
+        0,
+        "Prefer the toolbar?"
+      ],
+      [
+        75,
+        "It grows from the pointer."
+      ],
+      [
+        132,
+        "Rest on a tool."
+      ],
+      [
+        281,
+        "Open the spectrum dot."
+      ],
+      [
+        360,
+        "Twelve colours, plus Recent."
+      ],
+      [
+        432,
+        "Pick a pixel from the chart."
+      ],
+      [
+        504,
+        "That colour is yours."
+      ],
+      [
+        612,
+        "Or make your own."
+      ],
+      [
+        684,
+        "Turn the Custom hue ring."
+      ],
+      [
+        854,
+        "Choose a tone."
+      ],
+      [
+        936,
+        "See it inside the spectrum dot."
+      ],
+      [
+        1008,
+        "Draw with the new ink."
+      ]
+    ],
+    "welcome0": "Choose your menu on first launch.",
+    "welcome1": "Choose your menu on first launch.",
+    "welcome2": "Choose your menu on first launch.",
+    "settings60": "Settings  ›  Menu  ›  Size",
+    "settings140": "Settings  ›  Menu  ›  Size",
+    "size60": "Menu size  ·  60%",
+    "size140": "Menu size  ·  140%",
+    "explorer": "Enable the right-click entry on Windows.",
+    "desktop": "Right-click the desktop.",
+    "folder": "Or a folder background.",
+    "menu": "Open clipboard history.",
+    "history": "Pin an entry for later.",
+    "pin": "Keep a chart above your work.",
+    "devices": "Share with your own devices."
+  }
+}
