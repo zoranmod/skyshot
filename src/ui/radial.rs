@@ -1999,10 +1999,14 @@ impl Overlay {
             (sv > 0.001, (sv * 10_000.0).round() as i64).hash(&mut hs);
             r.markup().map(|m| q(r.act_angle(m))).hash(&mut hs);
             let arc = hs.finish();
+            // (and how far each has come, finely, besides where it lies: rounded, a ring of
+            // options all but open was kept as if open and put back for ever, a hair off)
             if let Some((o, k)) = r.gone_q() {
+                (k >= 1.0, (k * 10_000.0).round() as i64).hash(&mut hs);
                 r.opt_arc(o, k).map(|(a, b, c)| (q(a), q(b), q(c))).hash(&mut hs);
             }
             if let (Some(o), Some(k)) = (&r.opts, r.opt_q()) {
+                (k >= 1.0, (k * 10_000.0).round() as i64).hash(&mut hs);
                 r.opt_arc(o, k).map(|(a, b, c)| (q(a), q(b), q(c))).hash(&mut hs);
             }
             q(r.opt_radii().0).hash(&mut hs);
@@ -2174,8 +2178,9 @@ impl Overlay {
         if let Some((a0, a1, r1)) = tool_arc {
             if !look.halo && have < 2 {
                 arc_glass(pm, g.b0, r1, a0, a1, (sub / 0.3).clamp(0.0, 1.0));
-                // (kept too, as the bands are: once it has stayed for two frames)
-                if !glint {
+                // (kept too, as the bands are: once it has stayed for two frames, and only once
+                // it is all the way open; a picture of it on the way is never put back)
+                if !glint && sub >= 1.0 {
                     keep(pm, &mut same, 1);
                 }
             }
@@ -2185,7 +2190,9 @@ impl Overlay {
                 let (c0, _) = r.opt_radii();
                 arc_glass(pm, c0, *r1, *a0, *a1, 1.0);
             }
-            if !glint {
+            // (only once nothing in them moves any more: none folding away, the open ones all
+            // the way open)
+            if !glint && r.gone.is_none() && r.opt_q().map(|q| q >= 1.0).unwrap_or(true) {
                 keep(pm, &mut same, 2);
             }
         }
