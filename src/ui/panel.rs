@@ -516,14 +516,20 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                 Item::Key(i) => {
                     // The shortcut as a quiet chip; a click on it waits for new keys.
                     let waiting = capturing() == Some(*i);
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(if hot || waiting { 36 } else { 16 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(if waiting { 36 } else { 16 }));
+                    if hot && !waiting {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 1.0, false, true, s);
+                    }
                     if waiting {
                         stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 1.0, ACCENT, 255);
                     }
                     labels.push((keys[*i].as_str(), x + 7.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting || hot { ink() } else { muted() }));
                 }
                 Item::Install => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, if hot { 120 } else { 80 });
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
+                    }
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, 80);
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, 0x97c0ff, 90);
                     let lw_ = tw("Install", Font::Small);
                     let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
@@ -531,11 +537,14 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     labels.push(("Install", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::Uninstall => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, true, true, s);
+                    }
                     let lw_ = tw("Uninstall", Font::Small);
                     let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
-                    draw_icon(&mut pm, Icon::Trash, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, muted());
+                    draw_icon(&mut pm, Icon::Trash, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, if hot { lit_ink(true) } else { muted() });
                     labels.push(("Uninstall", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::Theme(i) => {
@@ -544,7 +553,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     if on {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
                     } else if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(26));
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, false, true, s);
                     }
                     labels.push((THEMES[*i], x + (w - tw(THEMES[*i], Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { 0xffffff } else { soft() }));
                 }
@@ -573,11 +582,14 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     labels.push((devices_line.as_str(), x + w - 12.0 - lw_, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { muted_hot() } else { muted() }));
                 }
                 Item::Settings => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
+                    }
                     let lw_ = tw("Settings", Font::Small);
                     let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
-                    draw_icon(&mut pm, Icon::Gear, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, muted());
+                    draw_icon(&mut pm, Icon::Gear, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, if hot { lit_ink(false) } else { muted() });
                     labels.push(("Settings", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::Devices => {
@@ -586,8 +598,11 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     labels.push((devices_line.as_str(), x + 52.0, y + 26.0, Font::Small, if hot { muted_hot() } else { muted() }));
                     // (a chip that says what a click does, as the folders' Change)
                     let (bw, bx, by) = (68.0, x + w - 10.0 - 68.0, y + 11.0);
-                    fill_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, 1.0, layer(), la(22));
+                    if hot {
+                        hover_tile(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, 1.0, false, true, s);
+                    }
                     labels.push(("Open", bx + (bw - tw("Open", Font::Small)) / 2.0, by + (26.0 - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::CheckNow if crate::update::checking() => {
@@ -600,21 +615,30 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                 }
                 Item::CheckNow => {
                     // A quiet chip, as the shortcuts': a click looks for a newer version now.
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(if hot { 36 } else { 16 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(16));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 1.0, false, true, s);
+                    }
                     let tx = x + (w - tw("Check now", Font::Small)) / 2.0;
                     labels.push(("Check now", tx, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { ink() } else { muted() }));
                 }
                 Item::Change(_) => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(22));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, false, true, s);
+                    }
                     labels.push(("Change", x + (w - tw("Change", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::Quit => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, true, true, s);
+                    }
                     let lw_ = tw("Quit", Font::Small);
                     let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
-                    draw_icon(&mut pm, Icon::Power, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, muted());
+                    draw_icon(&mut pm, Icon::Power, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, if hot { lit_ink(true) } else { muted() });
                     labels.push(("Quit", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
             }
