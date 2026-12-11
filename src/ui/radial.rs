@@ -2311,7 +2311,7 @@ impl Overlay {
         };
         enum Glyph {
             Act(Btn, f32, f32, f32, f32, bool),
-            Tool(Icon, f32, f32, f32, u32, f32),
+            Tool(Icon, f32, f32, f32, u32, f32, f32),
         }
         let mut glyphs: Vec<Glyph> = Vec::new();
         let mut names: Vec<(String, f32, f32, f32)> = Vec::new();
@@ -2359,7 +2359,7 @@ impl Overlay {
                 }
                 let fg = if lit { hot } else if *t == self.tool { tool_ink() } else { ink() };
                 let alpha = (l * 3.2).min(1.0) * quiet(a, lit);
-                glyphs.push(Glyph::Tool(t.var(self.vars[t.idx()]).0, x, y, 19.0 * sc * s, fg, alpha));
+                glyphs.push(Glyph::Tool(t.var(self.vars[t.idx()]).0, x, y, 19.0 * sc * s, fg, alpha, a));
                 if look.labels && (r.kind == Kind::One || sub > 0.92) {
                     names.push((tool_name(*t).to_string(), a, g.b1 - NAME_IN, alpha));
                 }
@@ -2388,7 +2388,7 @@ impl Overlay {
                                 stroke(pm, &path, edge, 90, 1.0);
                             }
                         }
-                        icon_alpha(pm, o.tool.var(*v).0, x, y, 18.0 * sc * s * if lit { 1.15 } else { 1.0 }, if lit { hot } else if cur { tool_ink() } else { ink() }, (l * 3.2).min(1.0));
+                        icon_alpha(pm, o.tool.var(*v).0, x, y, 18.0 * sc * s * if lit { 1.15 } else { 1.0 }, if lit { hot } else if cur { tool_ink() } else { ink() }, (l * 3.2).min(1.0), (a0 + a1) / 2.0);
                     }
                     Btn::Color(i) => {
                         let c = COLORS[*i];
@@ -2447,7 +2447,7 @@ impl Overlay {
             for gl in &glyphs {
                 match *gl {
                     Glyph::Act(b, x, y, s, alpha, lit) => self.ring_icon(pm, labels, b, x, y, s, alpha, lit, hot),
-                    Glyph::Tool(icon, x, y, size, fg, alpha) => icon_alpha(pm, icon, x, y, size, fg, alpha),
+                    Glyph::Tool(icon, x, y, size, fg, alpha, a) => icon_alpha(pm, icon, x, y, size, fg, alpha, a),
                 }
             }
             for (nm, a, rad, alpha) in &names {
@@ -2585,7 +2585,8 @@ impl Overlay {
         };
         let alpha = if b == Btn::Undo && !self.can_undo() { alpha.min(GLYPH_OFF) } else { alpha };
         match icon {
-            Some(i) => icon_alpha(pm, i, x, y, 20.0 * sc * s, fg, alpha),
+            // (the commands have no icon with a direction to turn)
+            Some(i) => icon_alpha(pm, i, x, y, 20.0 * sc * s, fg, alpha, -90.0),
             None => {
                 let half = (18.0 * sc * s).round() as i32;
                 let br = R { l: x.round() as i32 - half, t: y.round() as i32 - half, r: x.round() as i32 + half, b: y.round() as i32 + half };
@@ -2738,15 +2739,27 @@ fn word_pixmap(s: &str, px: f32, rgb: u32) -> Option<tiny_skia::Pixmap> {
     tiny_skia::Pixmap::from_vec(out, tiny_skia::IntSize::from_wh(w as u32, h as u32)?)
 }
 
-/// An icon with only `alpha` of it showing.
-fn icon_alpha(pm: &mut PixmapMut, icon: Icon, x: f32, y: f32, size: f32, rgb: u32, alpha: f32) {
+/// How far an icon at `ang` degrees round the ring (-90 is the top) is turned: an icon with a
+/// direction (the arrow, the two-way arrow, the line) follows the curve, so that it lies to
+/// the ring everywhere as it does at the top (straight, it looked askew on the sides); the
+/// others stand upright. Worked out from where the icon is now, wherever use has moved it.
+pub fn icon_turn(icon: Icon, ang: f32) -> f32 {
+    match icon {
+        Icon::Arrow | Icon::Double | Icon::Line => (ang + 90.0 + 180.0).rem_euclid(360.0) - 180.0,
+        _ => 0.0,
+    }
+}
+
+/// An icon with only `alpha` of it showing, at `ang` degrees round the ring (see `icon_turn`).
+fn icon_alpha(pm: &mut PixmapMut, icon: Icon, x: f32, y: f32, size: f32, rgb: u32, alpha: f32, ang: f32) {
+    let deg = icon_turn(icon, ang);
     if alpha >= 0.99 {
-        draw_icon(pm, icon, x, y, size, rgb);
+        draw_icon_turned(pm, icon, x, y, size, rgb, deg);
         return;
     }
     let m = (size * 0.8).ceil() as i32 + 2;
     let r = R { l: x as i32 - m, t: y as i32 - m, r: x as i32 + m, b: y as i32 + m };
-    ghost(pm, r, alpha, |pm| draw_icon(pm, icon, x, y, size, rgb));
+    ghost(pm, r, alpha, |pm| draw_icon_turned(pm, icon, x, y, size, rgb, deg));
 }
 
 /// The names on the ring ("Labels on the ring"): how high their letters are, and how far

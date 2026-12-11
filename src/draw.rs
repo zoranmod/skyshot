@@ -1335,8 +1335,18 @@ pub fn draw_spinner(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, a0: f32, w: f3
 
 /// The icon in a square of `size` centred on (cx, cy).
 pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rgb: u32) {
+    draw_icon_turned(pm, icon, cx, cy, size, rgb, 0.0);
+}
+
+/// An icon turned by `deg` degrees (clockwise) about its middle: those with a direction (an
+/// arrow, a line) follow the round menu's curve, so they lie the same way to it all round.
+pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rgb: u32, deg: f32) {
     let k = size / 20.0;
-    let t = Transform::from_scale(k, k).post_translate(cx - size / 2.0, cy - size / 2.0);
+    let t = if deg == 0.0 {
+        Transform::from_scale(k, k).post_translate(cx - size / 2.0, cy - size / 2.0)
+    } else {
+        Transform::from_scale(k, k).post_translate(-size / 2.0, -size / 2.0).post_rotate(deg).post_translate(cx, cy)
+    };
     let mut pb = PathBuilder::new();
     match icon {
         Icon::Arrow => {

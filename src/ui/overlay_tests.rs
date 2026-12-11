@@ -5526,6 +5526,10 @@ struct Screen {
     frame: Vec<u8>,
     shown: Vec<u8>,
     asked: Vec<R>,
+    /// The theme everything was painted in, and whether another test running meanwhile
+    /// changed it (it is the program's own, shared): then what is shown proves nothing.
+    theme: u8,
+    spoiled: bool,
 }
 
 impl Screen {
@@ -5533,7 +5537,7 @@ impl Screen {
         let mut frame = frame(o);
         o.update_frame(&mut frame);
         let _ = o.take_inval();
-        Screen { shown: frame.clone(), frame, asked: Vec::new() }
+        Screen { shown: frame.clone(), frame, asked: Vec::new(), theme: crate::draw::theme(), spoiled: false }
     }
     /// After a message: what the window asks to have painted.
     fn message(&mut self, o: &mut Overlay) {
@@ -5543,6 +5547,7 @@ impl Screen {
     }
     /// The system paints: the frame is brought up to date and the asked parts are shown.
     fn paint(&mut self, o: &mut Overlay) {
+        self.spoiled |= crate::draw::theme() != self.theme;
         if self.asked.is_empty() {
             return;
         }
@@ -5595,7 +5600,7 @@ impl Screen {
 /// commands, out of the ring and back. With `quick` the pointer moves on before anything has
 /// settled. After each move (or, when quick, at the end) the screen must show exactly what a
 /// whole paint shows; the first place it does not is returned.
-fn ring_route_on_screen(kind: radial::Kind, scale: f32, size: f32, quick: bool) -> Result<(), String> {
+fn ring_route_on_screen(kind: radial::Kind, scale: f32, size: f32, quick: bool) -> Result<(), (bool, String)> {
     let mut o = overlay_at(scale);
     o.animate = true;
     o.look.size = size;
@@ -5626,12 +5631,13 @@ fn ring_route_on_screen(kind: radial::Kind, scale: f32, size: f32, quick: bool) 
     }
     route.push(("outside".into(), (cx - 500, cy - 400)));
     route.push(("middle".into(), (cx, cy)));
-    let check = |o: &Overlay, s: &Screen, name: &str| -> Result<(), String> {
+    let check = |o: &Overlay, s: &Screen, name: &str| -> Result<(), (bool, String)> {
         let (n, bx) = leftovers(o, &s.shown);
         if n == 0 {
             return Ok(());
         }
-        Err(format!("{kind:?} at {scale} and {size}: after {name}, {n} pixels on the screen differ from a whole paint, in {bx:?} (in the frame itself: {:?}; ring at {:?}, extent {:?})", leftovers(o, &s.frame), o.ring.as_ref().map(|r| (r.cx, r.cy)), o.ring_extent()))
+        let spoiled = s.spoiled || crate::draw::theme() != s.theme;
+        Err((spoiled, format!("{kind:?} at {scale} and {size}: after {name}, {n} pixels on the screen differ from a whole paint, in {bx:?} (in the frame itself: {:?}; ring at {:?}, extent {:?})", leftovers(o, &s.frame), o.ring.as_ref().map(|r| (r.cx, r.cy)), o.ring_extent())))
     };
     for (name, p) in route {
         s.glide(&mut o, p);
@@ -5646,15 +5652,22 @@ fn ring_route_on_screen(kind: radial::Kind, scale: f32, size: f32, quick: bool) 
     check(&o, &s, "the last move")
 }
 
-/// Runs a route up to three times: what other tests running meanwhile change for the whole
-/// program (the theme, less motion) can spoil one run, but a part left unpainted is left
-/// every time.
+/// Runs a route till it holds. A run in which another test changed the theme meanwhile (it is
+/// the whole program's) proves nothing and is run again; a part left unpainted is left every
+/// time, so two runs that fail cleanly fail the test (one alone may be a machine too busy).
 fn ring_route_holds(kind: radial::Kind, scale: f32, size: f32, quick: bool) {
-    let mut last = String::new();
-    for _ in 0..3 {
+    let (mut failed, mut last) = (0, String::new());
+    for _ in 0..12 {
         match ring_route_on_screen(kind, scale, size, quick) {
             Ok(()) => return,
-            Err(e) => last = e,
+            Err((true, e)) => last = e,
+            Err((false, e)) => {
+                failed += 1;
+                last = e;
+                if failed == 2 {
+                    break;
+                }
+            }
         }
     }
     panic!("{last}");
@@ -5677,4 +5690,22 @@ fn the_ring_on_a_large_screen_leaves_nothing_behind_even_in_a_hurry() {
     ring_route_holds(radial::Kind::One, 2.0, 1.0, true);
     ring_route_holds(radial::Kind::Two, 1.0, 1.5, true);
     ring_route_holds(radial::Kind::One, 1.5, 0.6, true);
+}
+
+#[test]
+fn icons_with_a_direction_follow_the_ring_and_the_others_stand_upright() {
+    use crate::draw::Icon;
+    // (at the top as drawn; a quarter round the ring, a quarter turned; never more than half)
+    for icon in [Icon::Arrow, Icon::Double, Icon::Line] {
+        assert_eq!(radial::icon_turn(icon, -90.0), 0.0);
+        assert_eq!(radial::icon_turn(icon, 0.0), 90.0);
+        assert_eq!(radial::icon_turn(icon, 180.0), -90.0);
+        for ang in (-180..=270).step_by(15) {
+            let t = radial::icon_turn(icon, ang as f32);
+            assert!((-180.0..180.0).contains(&t), "{ang} turns it {t}");
+        }
+    }
+    for icon in [Icon::Copy, Icon::Save, Icon::Pen, Icon::Text, Icon::Undo] {
+        assert_eq!(radial::icon_turn(icon, 0.0), 0.0);
+    }
 }
