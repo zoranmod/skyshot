@@ -21,7 +21,7 @@ CAPTURE
 MARK IT UP
 • Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur, with a size slider and a palette.
 • The toolbar under your selection, or a round menu around the pointer: move towards a command and click. Mark up opens the drawing tools, a tool its shapes, colours and size. Glass or Halo look, your choice.
-• Choose your menu on the welcome page. In Settings > Menu, set its size from 50% to 150%.
+• Choose your menu on the welcome page. In Settings > Appearance, set its size from 50% to 150%.
 • The spectrum dot opens twelve colours and Recent. Sample a pixel with the loupe or mix a tone on the Custom hue ring.
 • Everything placed can be selected, moved, reshaped, recoloured or deleted.
 • Hide private details: one key blurs every e-mail address, phone number, card number and IBAN in the picture. The text is read on your computer.
@@ -48,7 +48,7 @@ Fast screenshots and screen recording from the tray: press Print Screen, drag, m
 
 ## What’s new in 2.4.0
 
-Choose Toolbar, One ring or Two rings from live previews on the welcome page. The ring lights the command under the pointer and returns beside your mark. Rest on a toolbar tool for its options. Sample a pixel with the colour loupe, make a tone on the Custom hue ring or reuse a Recent ink. Settings > Menu now scales the menu and colour panel together from 50% to 150%.
+Choose Toolbar, One ring or Two rings from live previews on the welcome page. The ring lights the command under the pointer and returns beside your mark. Rest on a toolbar tool for its options. Sample a pixel with the colour loupe, make a tone on the Custom hue ring or reuse a Recent ink. Settings > Appearance now scales the menu and colour panel together from 50% to 150%.
 
 ## Product features (up to 20, max 200 characters each)
 

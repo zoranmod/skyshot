@@ -28,10 +28,12 @@ const ROW: f32 = 42.0;
 const FOLD: f32 = 50.0;
 const GAP: f32 = 12.0;
 
-pub const TABS: [(&str, Icon); 6] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Menu", Icon::Spot), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
+pub const TABS: [(&str, Icon); 6] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Appearance", Icon::Spot), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
 pub const DEVICES_TAB: usize = 4;
 /// The tab of the round menu and the toolbar's look.
 pub const MENU_TAB: usize = 2;
+/// Where the Appearance tab's card of the menu begins: under its card of the theme.
+const MENU_TOP: f32 = TOP + ROW + GAP;
 /// The switch for the guide lines (after the panel's six).
 pub const GUIDES: usize = 6;
 /// The two switches of sharing, on the Devices tab while in a group.
@@ -441,15 +443,13 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
     let chip = |label: &str| text::measure(label, Font::Small, s).0 as f32 / s + 16.0;
     match v.tab {
         0 => {
-            // Start with the system, theme, the note. (Updates are on the About tab.)
-            cards.push([TOP, 3.0 * ROW]);
+            // Start with the system, the note. (The theme is on the Appearance tab, the updates
+            // on the About tab.)
+            cards.push([TOP, 2.0 * ROW]);
             it.push((Item::P(PItem::Toggle(5)), [cx, TOP, cw, ROW]));
-            for i in 0..THEMES.len() {
-                it.push((Item::P(PItem::Theme(i)), [cx + cw - 12.0 - (THEMES.len() - i) as f32 * 60.0, TOP + ROW + 8.0, 60.0, ROW - 16.0]));
-            }
-            it.push((Item::P(PItem::Toggle(1)), [cx, TOP + 2.0 * ROW, cw, ROW]));
+            it.push((Item::P(PItem::Toggle(1)), [cx, TOP + ROW, cw, ROW]));
             // The clipboard history: kept or not, and how many entries.
-            let y = TOP + 3.0 * ROW + GAP;
+            let y = TOP + 2.0 * ROW + GAP;
             cards.push([y, 2.0 * ROW]);
             it.push((Item::HistoryKeep, [cx, y, cw, ROW]));
             it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + ROW, 190.0, ROW]));
@@ -474,11 +474,15 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             }
         }
         MENU_TAB => {
-            // What shows after an area is chosen, its look, the far side, its size; then the
-            // switches.
-            cards.push([TOP, 5.0 * ROW]);
+            // The theme of all of Skyshot; then what shows after an area is chosen, its look,
+            // the far side, its size; then the switches.
+            cards.push([TOP, ROW]);
+            for i in 0..THEMES.len() {
+                it.push((Item::P(PItem::Theme(i)), [cx + cw - 12.0 - (THEMES.len() - i) as f32 * 60.0, TOP + 8.0, 60.0, ROW - 16.0]));
+            }
+            cards.push([MENU_TOP, 5.0 * ROW]);
             for (k, (_, n, chip)) in menu_rows().into_iter().enumerate() {
-                let y = TOP + k as f32 * ROW;
+                let y = MENU_TOP + k as f32 * ROW;
                 for i in 0..n {
                     let item = match k {
                         0 => Item::Menu(i as u8),
@@ -489,8 +493,8 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
                     it.push((item, [cx + cw - 12.0 - (n - i) as f32 * chip, y + 8.0, chip, ROW - 16.0]));
                 }
             }
-            it.push((Item::MenuSize, [cx + cw - 12.0 - 190.0, TOP + 4.0 * ROW, 190.0, ROW]));
-            let y = TOP + 5.0 * ROW + GAP;
+            it.push((Item::MenuSize, [cx + cw - 12.0 - 190.0, MENU_TOP + 4.0 * ROW, 190.0, ROW]));
+            let y = MENU_TOP + 5.0 * ROW + GAP;
             cards.push([y, 4.0 * 44.0]);
             for i in 0..MENU_SWITCHES.len() {
                 it.push((Item::MenuSw(i as u8), [cx, y + i as f32 * 44.0, cw, 44.0]));
@@ -714,17 +718,14 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             hover_tile(pm, u(x), u(y), w * s, h * s, 7.0 * s, hot, false, true, s);
         };
 
-        if v.tab == 0 {
+        if v.tab == MENU_TAB {
             // (the theme row has no item of its own: its label and the track of its segments)
-            let y = TOP + ROW;
-            line(&mut pm, y);
+            let y = TOP;
             labels.push(("Theme".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
             fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - THEMES.len() as f32 * 60.0 - 2.0), u(y + 6.0), (THEMES.len() as f32 * 60.0 + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
-        }
-        if v.tab == MENU_TAB {
             // (the rows of chips: each one's label and the track of its segments)
             for (k, (label, n, chip)) in menu_rows().into_iter().enumerate() {
-                let y = TOP + k as f32 * ROW;
+                let y = MENU_TOP + k as f32 * ROW;
                 if k > 0 {
                     line(&mut pm, y);
                 }

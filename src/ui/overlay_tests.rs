@@ -5165,7 +5165,7 @@ fn on_a_tiny_screen_the_palette_covers_least_of_what_matters() {
     }
 }
 
-/// The size chosen in Settings > Menu makes the toolbar, its row, the colour panel and the
+/// The size chosen in Settings > Appearance makes the toolbar, its row, the colour panel and the
 /// rings smaller or larger together, and leaves the selection's own handles as they are.
 #[test]
 fn the_menus_size_scales_the_toolbar_and_the_rings_together() {

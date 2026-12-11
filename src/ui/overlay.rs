@@ -1941,7 +1941,7 @@ impl Overlay {
     }
 
     /// The scale of the toolbar, its rows, the colour panel and the rings: the screen's, times
-    /// the size chosen for them in Settings > Menu. (The selection, its handles and labels, the
+    /// the size chosen for them in Settings > Appearance. (The selection, its handles and labels, the
     /// menus with words and the tooltips keep the screen's own.)
     pub fn ui(&self) -> f32 {
         let want = self.want_ui();

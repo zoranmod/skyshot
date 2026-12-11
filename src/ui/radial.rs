@@ -50,7 +50,7 @@ pub struct Look {
     /// The most used command is lit when it opens; the most used sit first.
     pub fav: bool,
     pub order: bool,
-    /// How big the toolbar and the rings are, 0.5 to 1.5 of their own size (Settings > Menu).
+    /// How big the toolbar and the rings are, 0.5 to 1.5 of their own size (Settings > Appearance).
     pub size: f32,
 }
 

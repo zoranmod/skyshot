@@ -416,7 +416,7 @@ fn perform(act: Act) {
                 }
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
-                // (the menu step's choices: saved at once, as Settings > Menu saves them)
+                // (the menu step's choices: saved at once, as Settings > Appearance saves them)
                 Item::Menu(_) | Item::Look(_) | Item::See(_) | Item::Fav => {
                     pick(item);
                 }
