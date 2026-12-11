@@ -99,6 +99,30 @@ struct Conn {
     sealer: Sealer,
 }
 
+/// A connection as the rest of sharing holds it: its writing side (one frame at a time) and a
+/// handle of its own that ends it. Ending it never waits for the writing side, which may be
+/// in the middle of a frame of 25 MB to a slow computer; whoever ends it (leaving the group,
+/// stopping) is often the window's thread, and may hold the state of sharing.
+struct Link {
+    conn: Mutex<Conn>,
+    end: TcpStream,
+}
+
+impl Link {
+    /// Ends the connection at once: a frame being written stops with an error, and the
+    /// connection's thread sees it end.
+    fn close(&self) {
+        let _ = self.end.shutdown(Shutdown::Both);
+    }
+
+    /// Ends it after what was sent: only writing is shut, so the other side reads all of it
+    /// before it hears the end, and the connection's thread reads on until the other side
+    /// closes (see `part`).
+    fn finish(&self) {
+        let _ = self.end.shutdown(Shutdown::Write);
+    }
+}
+
 struct Inner {
     me: Id,
     name: String,
@@ -108,7 +132,7 @@ struct Inner {
     peers: HashMap<Id, Peer>,
     /// Members with "Add device" open, as a newcomer sees them.
     joinable: HashMap<Id, (SocketAddr, Instant)>,
-    conns: HashMap<Id, Arc<Mutex<Conn>>>,
+    conns: HashMap<Id, Arc<Link>>,
     note: String,
     /// Computers taken out of the group: one that comes back is told so and not let in.
     removed: std::collections::HashSet<Id>,
@@ -175,14 +199,9 @@ pub fn take_pins(on: bool) {
     if TAKE_PINS.swap(on, Ordering::SeqCst) == on {
         return;
     }
-    let (name, conns): (String, Vec<Arc<Mutex<Conn>>>) = {
-        let i = lock();
-        (i.name.clone(), i.conns.values().cloned().collect())
-    };
-    let hello = Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true, pin: shows_pins() };
-    for c in &conns {
-        let _ = send_to(c, &hello);
-    }
+    // (told by the thread that tells, in turn: the switch is in the window, and a connection
+    // may be busy with a picture of 25 MB that its word would wait behind)
+    tell(Tell::Hello);
 }
 
 /// Whether this computer shows a picture it is asked to pin.
@@ -396,7 +415,11 @@ fn test_ports() -> Option<Vec<u16>> {
 
 /// Where announcements go: the port on the whole local network (broadcast and multicast).
 fn targets() -> Vec<SocketAddr> {
-    if let Some(ports) = test_ports() {
+    if let Some(mut ports) = test_ports() {
+        // (with no list of ports: this run's own, which the unit tests choose for themselves)
+        if std::env::var_os("SKYSHOT_SYNC_PORTS").is_none() {
+            ports = vec![lock().port];
+        }
         return ports.into_iter().map(|p| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)).collect();
     }
     let mut out = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), PORT), SocketAddr::new(IpAddr::V4(MULTICAST), PORT)];
@@ -453,6 +476,29 @@ pub fn note(n: &str) {
 
 // ---- starting and stopping ----
 
+/// The threads that hold a run's sockets (the announcer and the listener) and have not ended
+/// yet. After a stop they end within half a second; a start waits for them, up to
+/// `LET_GO_WITHIN`, or it would find its own port in use.
+static HOLDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const LET_GO_WITHIN: Duration = Duration::from_secs(2);
+
+/// One of `HOLDING`, for as long as it lives (raised before its thread starts, so that a stop
+/// and a start straight after it see it).
+struct Holding;
+
+impl Holding {
+    fn new() -> Holding {
+        HOLDING.fetch_add(1, Ordering::SeqCst);
+        Holding
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        HOLDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Starts announcing, listening and connecting. False when the port could not be had.
 pub fn start() -> bool {
     if RUNNING.load(Ordering::SeqCst) {
@@ -460,6 +506,12 @@ pub fn start() -> bool {
     }
     let p = lock().port;
     let ip = if test_ports().is_some() { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+    // (a run stopped a moment ago may hold the port still: its threads see the stop within
+    // half a second and let go of it. Started again sooner, sharing said the port was in use.)
+    let until = Instant::now() + LET_GO_WITHIN;
+    while HOLDING.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let udp = UdpSocket::bind((ip, p));
     let tcp = TcpListener::bind((ip, p));
     let (Ok(udp), Ok(tcp)) = (udp, tcp) else {
@@ -473,8 +525,16 @@ pub fn start() -> bool {
     let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     RUNNING.store(true, Ordering::SeqCst);
     log(&format!("started on port {p} as {}", lock().name));
-    std::thread::spawn(move || announcer(udp, gen));
-    std::thread::spawn(move || listener(tcp, gen));
+    // (each thread lets the count go only after its socket: see `HOLDING`)
+    let (a, b) = (Holding::new(), Holding::new());
+    std::thread::spawn(move || {
+        announcer(udp, gen);
+        drop(a);
+    });
+    std::thread::spawn(move || {
+        listener(tcp, gen);
+        drop(b);
+    });
     std::thread::spawn(move || pinger(gen));
     if OUTBOX.get().is_none() {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Out)>(8);
@@ -508,15 +568,17 @@ fn alive(gen: u64) -> bool {
 }
 
 fn drop_all() {
-    let mut i = lock();
-    for c in i.conns.values() {
-        if let Ok(c) = c.lock() {
-            let _ = c.stream.shutdown(Shutdown::Both);
+    // (taken out while the state is held, ended once it is let go; and ended without waiting
+    // for a frame being written: see `Link`)
+    let links: Vec<Arc<Link>> = {
+        let mut i = lock();
+        for p in i.peers.values_mut() {
+            p.connected = false;
         }
-    }
-    i.conns.clear();
-    for p in i.peers.values_mut() {
-        p.connected = false;
+        i.conns.drain().map(|(_, c)| c).collect()
+    };
+    for c in links {
+        c.close();
     }
 }
 
@@ -607,6 +669,8 @@ enum Tell {
     Name(Id, String, Option<Id>),
     /// `id` was taken out of the group: everyone hears it, then its connection ends.
     Remove(Id),
+    /// Whether this computer shows pictures pinned from the others changed: a Hello says so.
+    Hello,
 }
 
 /// (on a connection's thread) A computer of the group was taken out; this one, perhaps.
@@ -633,9 +697,7 @@ fn received_remove(id: &str, from: &Id) {
         i.conns.remove(&target)
     };
     if let Some(c) = conn {
-        if let Ok(c) = c.lock() {
-            let _ = c.stream.shutdown(Shutdown::Both);
-        }
+        c.close();
     }
     log(&format!("{} was taken out of the group", hex(&target)));
 }
@@ -699,9 +761,9 @@ fn tell(t: Tell) {
             for t in rx {
                 let not = match &t {
                     Tell::Name(_, _, not) => *not,
-                    Tell::Remove(_) => None,
+                    Tell::Remove(_) | Tell::Hello => None,
                 };
-                let conns: Vec<(Id, Arc<Mutex<Conn>>)> = lock().conns.iter().filter(|(c, _)| Some(**c) != not).map(|(c, conn)| (*c, conn.clone())).collect();
+                let conns: Vec<(Id, Arc<Link>)> = lock().conns.iter().filter(|(c, _)| Some(**c) != not).map(|(c, conn)| (*c, conn.clone())).collect();
                 match t {
                     Tell::Name(id, name, _) => {
                         for (c, conn) in conns {
@@ -714,11 +776,20 @@ fn tell(t: Tell) {
                         for (_, conn) in &conns {
                             let _ = send_to(conn, &Msg::Remove { id: hex(&id) });
                         }
-                        // (then its connection ends: it is no member any more)
-                        if let Some(c) = lock().conns.remove(&id) {
-                            if let Ok(c) = c.lock() {
-                                let _ = c.stream.shutdown(Shutdown::Both);
-                            }
+                        // Then its connection ends: it is no member any more. Only writing is
+                        // shut here, after the word. Closed outright while frames of its own
+                        // were still unread, the connection would be reset, and a reset can
+                        // throw the word away before it is read. It leaves when it reads it,
+                        // and its connection's thread ends with it (see `session`).
+                        let gone = lock().conns.remove(&id);
+                        if let Some(c) = gone {
+                            c.finish();
+                        }
+                    }
+                    Tell::Hello => {
+                        let hello = Msg::Hello { name: lock().name.clone(), version: env!("CARGO_PKG_VERSION").into(), pictures: true, pin: shows_pins() };
+                        for (_, conn) in &conns {
+                            let _ = send_to(conn, &hello);
                         }
                     }
                 }
@@ -820,7 +891,11 @@ fn announcer(udp: UdpSocket, gen: u64) {
 
 /// Takes in an announcement. Returns where to answer it directly, when it should be.
 fn heard(b: &[u8], from: SocketAddr, gen: u64) -> Option<SocketAddr> {
-    let mut i = lock();
+    heard_by(&mut lock(), b, from, gen)
+}
+
+/// As `heard`, with the state given (held).
+fn heard_by(i: &mut Inner, b: &[u8], from: SocketAddr, gen: u64) -> Option<SocketAddr> {
     let a = read_announce(b, i.group.as_ref())?;
     if a.id == i.me {
         return None;
@@ -847,6 +922,12 @@ fn heard(b: &[u8], from: SocketAddr, gen: u64) -> Option<SocketAddr> {
         }
         map.insert(from.ip(), Instant::now());
         return Some(addr);
+    }
+    // (a computer taken out of the group still holds its key until it hears so, and goes on
+    // announcing itself: it is not met again, nor shown and kept as a new "Computer". It is
+    // told when it connects; see `session`.)
+    if i.removed.contains(&a.id) {
+        return None;
     }
     if !i.peers.contains_key(&a.id) && i.peers.len() >= MAX_PEERS {
         return None;
@@ -949,7 +1030,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     let down = hkdf(&g.key, &salt, b"skyshot hi->lo");
     let (send, recv) = if me < them { (up, down) } else { (down, up) };
 
-    let conn = Arc::new(Mutex::new(Conn { stream: s.try_clone().map_err(e)?, sealer: Sealer::new(&send) }));
+    let conn = Arc::new(Link { conn: Mutex::new(Conn { stream: s.try_clone().map_err(e)?, sealer: Sealer::new(&send) }), end: s.try_clone().map_err(e)? });
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = send_to(&conn, &Msg::Hello { name, version: env!("CARGO_PKG_VERSION").into(), pictures: true, pin: shows_pins() });
 
@@ -972,6 +1053,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         if i.removed.contains(&them) {
             drop(i);
             let _ = send_to(&conn, &Msg::Remove { id: hex(&them) });
+            part(&mut s);
             return Err("taken out of the group".into());
         }
         if i.conns.contains_key(&them) {
@@ -1004,7 +1086,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
         let shared = |picture: bool| if picture { takes_pictures } else { takes_text };
         let items = crate::history::summary().into_iter().filter(|h| shared(h.0)).collect();
         let unpinned = crate::history::unpinned().into_iter().filter(|u| shared(u.0)).collect();
-        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), pins: true, items, unpinned });
+        let _ = send_to(&conn, &Msg::Have { text: takes_text, pictures: takes_pictures, since: crate::history::cleared_at(), pins: true, keeps: crate::history::max_items(), items, unpinned });
     }
     // A name given to it on this computer while it was away: it is told now.
     let untold = lock().peers.get(&them).map(|p| p.nick.clone()).filter(|n| !n.is_empty());
@@ -1030,8 +1112,21 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
             Ok(f) => f,
             Err(x) => break x.to_string(),
         };
-        if lock().group.as_ref() != Some(&g) {
-            break "left the group".into();
+        let gone = {
+            let i = lock();
+            if i.group.as_ref() != Some(&g) {
+                break "left the group".into();
+            }
+            i.removed.contains(&them)
+        };
+        // (taken out of the group while connected: nothing more it says counts. It is told
+        // here too, in case this frame came before the word from `tell` went: once writing is
+        // shut, that word could not go. Told twice, it leaves at the first and drops the rest.
+        // What it still sends is let go until it closes.)
+        if gone {
+            let _ = send_to(&conn, &Msg::Remove { id: hex(&them) });
+            part(&mut s);
+            break "taken out of the group".into();
         }
         let Some(plain) = opener.open(&frame) else { break "a frame that was not sealed with the group's key".into() };
         match decode(&plain) {
@@ -1042,7 +1137,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
                     p.pin = pin;
                 }
             }
-            Some(Msg::Have { text, pictures, since, pins, items, unpinned }) => {
+            Some(Msg::Have { text, pictures, since, pins, keeps, items, unpinned }) => {
                 // (once for each connection, on a thread of its own: pictures take a while)
                 if !caught_up {
                     caught_up = true;
@@ -1059,7 +1154,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
                         }
                     }
                     let (conn, g) = (conn.clone(), g.clone());
-                    std::thread::spawn(move || send_past(conn, g, gen, text, pictures, since, pins, items));
+                    std::thread::spawn(move || send_past(conn, g, gen, Wants { text, pictures, since, pins, keeps }, items));
                 }
             }
             Some(Msg::PinnedText { at, pin_at, from, text }) => {
@@ -1102,21 +1197,41 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     Ok(())
 }
 
-fn send_to(conn: &Arc<Mutex<Conn>>, m: &Msg) -> std::io::Result<()> {
-    let mut c = conn.lock().unwrap_or_else(|e| e.into_inner());
+fn send_to(conn: &Link, m: &Msg) -> std::io::Result<()> {
+    let mut c = conn.conn.lock().unwrap_or_else(|e| e.into_inner());
     let sealed = c.sealer.seal(&encode(m));
     write_frame(&mut c.stream, &sealed)
+}
+
+/// How long a connection that ends after a last word waits for the other side to close it.
+const PART_FOR: Duration = Duration::from_secs(3);
+
+/// Ends a connection after a last word (Remove) was written to it. Writing is shut first, so
+/// the word goes out before the end; then whatever the other side still sends is read and
+/// let go until it closes (or for `PART_FOR`). Closed with its frames unread, the connection
+/// is reset, and a reset can throw the word away on the other side before it is read.
+fn part(s: &mut TcpStream) {
+    let _ = s.shutdown(Shutdown::Write);
+    let until = Instant::now() + PART_FOR;
+    let mut buf = [0u8; 16 * 1024];
+    while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        if s.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
 }
 
 fn pinger(gen: u64) {
     while alive(gen) {
         std::thread::sleep(PING_EVERY);
-        let conns: Vec<Arc<Mutex<Conn>>> = lock().conns.values().cloned().collect();
+        let conns: Vec<Arc<Link>> = lock().conns.values().cloned().collect();
         for c in conns {
             if send_to(&c, &Msg::Ping).is_err() {
-                if let Ok(c) = c.lock() {
-                    let _ = c.stream.shutdown(Shutdown::Both);
-                }
+                c.close();
             }
         }
     }
@@ -1254,15 +1369,25 @@ fn received_picture(png: Vec<u8>, from: &Id) {
 /// The most pictures' bytes sent to one computer to bring its history up to date.
 const PAST_PICTURES_MAX: usize = 150 * 1024 * 1024;
 
+/// What the other computer said in its Have about what it takes (see `Msg::Have`).
+struct Wants {
+    text: bool,
+    pictures: bool,
+    since: u64,
+    pins: bool,
+    keeps: usize,
+}
+
 /// (a thread of its own) Sends the other computer what its history lacks of this one's:
 /// text if both share text, screenshots if both share screenshots; newest first.
-fn send_past(conn: Arc<Mutex<Conn>>, g: Group, gen: u64, text: bool, pictures: bool, since: u64, pins: bool, theirs: Vec<crate::history::Held>) {
+fn send_past(conn: Arc<Link>, g: Group, gen: u64, wants: Wants, theirs: Vec<crate::history::Held>) {
+    let Wants { text, pictures, since, pins, keeps } = wants;
     let my_name = lock().name.clone();
     let mut sent = (0usize, 0usize);
     let mut bytes = 0usize;
     // The pinned entries first (they are the ones meant to be kept), then the rest.
     let pinned = if pins { crate::history::pinned_lacking(&theirs) } else { Vec::new() };
-    for e in pinned.into_iter().chain(crate::history::lacking(&theirs, since)) {
+    for e in pinned.into_iter().chain(crate::history::lacking(&theirs, since, keeps)) {
         if !alive(gen) || lock().group.as_ref() != Some(&g) {
             return;
         }
@@ -1321,10 +1446,10 @@ fn received_pinned_picture(png: Vec<u8>, at: u64, pin_at: u64, from: &str) {
         Some((w, h)) if w as u64 * h as u64 <= MAX_PICTURE_PIXELS => {}
         _ => return,
     }
+    // (unpacked only when the history does not hold it already: it knows it by its checksum)
     let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(img) = crate::output::decode_png(&png) else { return };
-    if crate::history::merge_pinned_image(&img, &png, at, pin_at, from) {
-        log(&format!("a pinned screenshot came into the history ({} x {})", img.w, img.h));
+    if crate::history::merge_pinned_image(&png, at, pin_at, from, || crate::output::decode_png(&png)) {
+        log(&format!("a pinned screenshot came into the history ({} bytes)", png.len()));
     }
 }
 
@@ -1336,7 +1461,7 @@ pub fn pin_changed(e: &crate::history::Entry) {
     }
     let e = e.clone();
     std::thread::spawn(move || {
-        let (conns, my_name): (Vec<Arc<Mutex<Conn>>>, String) = {
+        let (conns, my_name): (Vec<Arc<Link>>, String) = {
             let i = lock();
             let picture = e.is_image();
             (i.conns.iter().filter(|(id, _)| i.peers.get(*id).map(|p| p.connected && (p.pictures || !picture)).unwrap_or(false)).map(|(_, c)| c.clone()).collect(), i.name.clone())
@@ -1368,10 +1493,11 @@ fn received_past_picture(png: Vec<u8>, at: u64, from: &str) {
         Some((w, h)) if w as u64 * h as u64 <= MAX_PICTURE_PIXELS => {}
         _ => return,
     }
+    // (unpacked only when it would be taken: a catch-up brings many a picture that is here
+    // already, and the history knows it by its checksum)
     let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(img) = crate::output::decode_png(&png) else { return };
-    if crate::history::merge_image(&img, &png, at, from) {
-        log(&format!("an older screenshot came into the history ({} x {})", img.w, img.h));
+    if crate::history::merge_image(&png, at, from, || crate::output::decode_png(&png)) {
+        log(&format!("an older screenshot came into the history ({} bytes)", png.len()));
     }
 }
 
@@ -1392,9 +1518,7 @@ fn deliver_out(group: u64, o: Out) {
             return;
         };
         if send_to(&c, &Msg::Pin { png }).is_err() {
-            if let Ok(c) = c.try_lock() {
-                let _ = c.stream.shutdown(Shutdown::Both);
-            }
+            c.close();
         }
         log("a picture went to be pinned on another computer");
         return;
@@ -1406,7 +1530,7 @@ fn deliver_out(group: u64, o: Out) {
         log("something that waited to be sent is dropped (the group or the sharing changed)");
         return;
     }
-    let conns: Vec<Arc<Mutex<Conn>>> = {
+    let conns: Vec<Arc<Link>> = {
         let i = lock();
         i.conns.iter().filter(|(id, _)| i.peers.get(*id).map(|p| p.connected && (p.pictures || !pictures)).unwrap_or(false)).map(|(_, c)| c.clone()).collect()
     };
@@ -1417,9 +1541,7 @@ fn deliver_out(group: u64, o: Out) {
     };
     for c in &conns {
         if send_to(c, &msg).is_err() {
-            if let Ok(c) = c.try_lock() {
-                let _ = c.stream.shutdown(Shutdown::Both);
-            }
+            c.close();
         }
     }
     log(&format!("{} sent to {} computer(s)", if pictures { "a screenshot" } else { "copied text" }, conns.len()));
@@ -1717,4 +1839,100 @@ pub fn test_main() {
     let peers: Vec<String> = v.peers.iter().map(|p| format!("{}{}", p.name, if p.connected { " (connected)" } else { "" })).collect();
     log(&format!("{} at the end: in a group {}, computers: [{}]", v.name, v.in_group, peers.join(", ")));
     stop();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (the tests here share the state of sharing: one at a time)
+    static ONE: Mutex<()> = Mutex::new(());
+
+    fn one() -> std::sync::MutexGuard<'static, ()> {
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The two ends of a connection on this computer.
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, _) = l.accept().unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn ending_every_connection_does_not_wait_for_a_frame_being_written() {
+        let _one = one();
+        let (a, mut b) = pair();
+        let link = Arc::new(Link { conn: Mutex::new(Conn { stream: a.try_clone().unwrap(), sealer: Sealer::new(&random()) }), end: a });
+        let id: Id = random();
+        lock().conns.insert(id, link.clone());
+        // (a frame of 25 MB is being written to a slow computer: its writing side is held)
+        let writing = link.conn.lock().unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop_all();
+            let _ = done.send(());
+        });
+        assert!(ended.recv_timeout(Duration::from_secs(5)).is_ok(), "leaving the group waited for the frame being written");
+        assert!(!lock().conns.contains_key(&id));
+        drop(writing);
+        // (and the connection was ended: the other side hears it)
+        b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 8];
+        assert!(matches!(b.read(&mut buf), Ok(0)), "the connection was not ended");
+    }
+
+    #[test]
+    fn a_last_word_is_read_though_the_other_side_had_more_to_say() {
+        let (mut here, mut there) = pair();
+        // (the other side says a good deal that is never read here, and is done)
+        there.write_all(&vec![7u8; 32 * 1024]).unwrap();
+        there.shutdown(Shutdown::Write).unwrap();
+        // (the last word, then the end)
+        let word = b"you were taken out of the group";
+        write_frame(&mut here, word).unwrap();
+        let t0 = Instant::now();
+        part(&mut here);
+        drop(here);
+        assert!(t0.elapsed() < PART_FOR, "parting waited though the other side had closed");
+        there.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut got = Vec::new();
+        there.read_to_end(&mut got).expect("the connection was reset before the word was read");
+        assert_eq!(got, [&(word.len() as u32).to_be_bytes()[..], word].concat());
+    }
+
+    #[test]
+    fn a_computer_taken_out_that_still_announces_itself_does_not_come_back() {
+        let g = Group { id: random(), key: random() };
+        let mut i = Inner { me: [0xff; 16], name: "Here".into(), port: 0, group: Some(g.clone()), pairing: None, peers: HashMap::new(), joinable: HashMap::new(), conns: HashMap::new(), note: String::new(), removed: Default::default() };
+        let gone: Id = [1; 16];
+        i.removed.insert(gone);
+        let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+        // (it still holds the group's key until it hears it was taken out: a member's announcement)
+        assert_eq!(heard_by(&mut i, &announce(&gone, 9, false, Some(&g)), from, 0), None);
+        assert!(i.peers.is_empty(), "a computer taken out came back as a new one");
+        assert!(!snapshot(&i).devices.contains_key(&hex(&gone)), "and would be written to sync.json");
+        // (another member is met as before; this side waits for it to connect, as its id is lower)
+        let other: Id = [2; 16];
+        heard_by(&mut i, &announce(&other, 9, false, Some(&g)), from, 0);
+        assert!(i.peers.contains_key(&other));
+    }
+
+    #[test]
+    fn sharing_started_again_straight_after_a_stop_gets_its_port() {
+        let _one = one();
+        // (on this computer only, on a port of its own: see `test_ports` and `targets`)
+        let loopback = TEST_LOOPBACK.swap(true, Ordering::SeqCst);
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        let port = std::mem::replace(&mut lock().port, free);
+        assert!(start(), "{}", view().note);
+        stop();
+        let again = start();
+        let note = view().note;
+        stop();
+        lock().port = port;
+        TEST_LOOPBACK.store(loopback, Ordering::SeqCst);
+        assert!(again, "started again at once: {note}");
+    }
 }

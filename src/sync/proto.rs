@@ -190,8 +190,10 @@ pub enum Msg {
     /// `since`: when the sender last cleared its history (0: never); it takes nothing copied
     /// up to then. Each entry also says whether it is pinned and since when; `unpinned` are
     /// entries the sender unpinned and no longer holds; `pins`: the sender knows the pinned
-    /// messages below (a Skyshot before 1.8 does not, and is sent none).
-    Have { text: bool, pictures: bool, since: u64, pins: bool, items: Vec<(bool, String, u64, bool, u64)>, unpinned: Vec<(bool, String, u64)> },
+    /// messages below (a Skyshot before 1.8 does not, and is sent none). `keeps`: how many
+    /// entries the sender keeps, its pinned ones apart (0 from a Skyshot before 2.4, which
+    /// does not say).
+    Have { text: bool, pictures: bool, since: u64, pins: bool, keeps: usize, items: Vec<(bool, String, u64, bool, u64)>, unpinned: Vec<(bool, String, u64)> },
     /// Text from the sender's history that the other one lacks: it goes into the history at
     /// its own time, and not onto the clipboard.
     Past { at: u64, from: String, text: String },
@@ -242,11 +244,11 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             out
         }
         Msg::Ping => vec![2u8],
-        Msg::Have { text, pictures, since, pins, items, unpinned } => {
+        Msg::Have { text, pictures, since, pins, keeps, items, unpinned } => {
             let mut out = vec![5u8];
             let list: Vec<serde_json::Value> = items.iter().map(|(p, id, at, pinned, pin_at)| serde_json::json!([p, id, at, pinned, pin_at])).collect();
             let gone: Vec<serde_json::Value> = unpinned.iter().map(|(p, id, at)| serde_json::json!([p, id, at])).collect();
-            out.extend_from_slice(serde_json::json!({ "text": text, "pictures": pictures, "since": since, "pins": pins, "items": list, "unpinned": gone }).to_string().as_bytes());
+            out.extend_from_slice(serde_json::json!({ "text": text, "pictures": pictures, "since": since, "pins": pins, "keeps": keeps, "items": list, "unpinned": gone }).to_string().as_bytes());
             out
         }
         Msg::PinnedText { at, pin_at, from, text } => pinned(8, *at, *pin_at, from, text.as_bytes()),
@@ -308,10 +310,18 @@ fn unpast(b: &[u8]) -> Option<(u64, String, &[u8])> {
     Some((at, name, b.get(10 + n..)?))
 }
 
+/// The most entries of a history that are read from a Have: as many as a history can hold.
+/// (It was 200 while histories kept up to 1000: everything past the 200th looked missing, and
+/// was sent again at every connection.)
+pub const HAVE_ITEMS: usize = crate::history::MOST_ITEMS + crate::history::MAX_PINNED;
+/// The largest Have: `HAVE_ITEMS` entries of about 70 bytes each, and the unpinned ones, with
+/// room to spare. (64 KiB held only about a thousand.)
+pub const HAVE_MAX: usize = 256 * 1024;
+
 /// None for a message this version does not know (a newer computer may send more kinds).
 pub fn decode(b: &[u8]) -> Option<Msg> {
     match b.first()? {
-        5 if b.len() <= 65_536 => {
+        5 if b.len() <= HAVE_MAX => {
             let v: serde_json::Value = serde_json::from_slice(&b[1..]).ok()?;
             let flag = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
             let yes = |x: Option<&serde_json::Value>| x.and_then(|x| x.as_bool()).unwrap_or(false);
@@ -320,7 +330,7 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
                 .get("items")?
                 .as_array()?
                 .iter()
-                .take(200)
+                .take(HAVE_ITEMS)
                 .filter_map(|i| {
                     let id = i.get(1)?.as_str()?;
                     is_name(id).then(|| (yes(i.get(0)), id.to_string(), num(i.get(2)), yes(i.get(3)), num(i.get(4))))
@@ -331,7 +341,9 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
                 .and_then(|x| x.as_array())
                 .map(|a| a.iter().take(200).filter_map(|i| { let id = i.get(1)?.as_str()?; is_name(id).then(|| (yes(i.get(0)), id.to_string(), num(i.get(2)))) }).collect())
                 .unwrap_or_default();
-            Some(Msg::Have { text: flag("text"), pictures: flag("pictures"), since: num(v.get("since")), pins: flag("pins"), items, unpinned })
+            // (a number no history keeps is taken as not said)
+            let keeps = usize::try_from(num(v.get("keeps"))).ok().filter(|k| *k <= crate::history::MOST_ITEMS).unwrap_or(0);
+            Some(Msg::Have { text: flag("text"), pictures: flag("pictures"), since: num(v.get("since")), pins: flag("pins"), keeps, items, unpinned })
         }
         8 | 9 => {
             let (at, rest) = (u64::from_le_bytes(b.get(1..9)?.try_into().ok()?), b.get(9..)?);
@@ -437,6 +449,32 @@ mod tests {
         match decode(&old) {
             Some(Msg::Hello { pictures, pin, .. }) => assert!(pictures && !pin),
             _ => panic!("no Hello"),
+        }
+    }
+
+    #[test]
+    fn a_full_history_is_read_whole_with_how_many_it_keeps() {
+        // (the largest a history can be, with numbers longer than any real time)
+        let big = u64::from(u32::MAX) * 4;
+        let items: Vec<(bool, String, u64, bool, u64)> = (0..HAVE_ITEMS).map(|i| (i % 2 == 0, format!("{:024x}", u64::MAX - i as u64), big + i as u64, i < crate::history::MAX_PINNED, big)).collect();
+        let unpinned: Vec<(bool, String, u64)> = (0..100u64).map(|i| (i % 2 == 0, format!("{i:024x}"), big)).collect();
+        let b = encode(&Msg::Have { text: true, pictures: true, since: big, pins: true, keeps: 1000, items: items.clone(), unpinned: unpinned.clone() });
+        assert!(b.len() <= HAVE_MAX, "{} bytes", b.len());
+        match decode(&b) {
+            Some(Msg::Have { keeps, since, items: got, unpinned: gone, .. }) => {
+                assert_eq!((keeps, since), (1000, big));
+                assert!(got == items, "{} of {} entries read", got.len(), items.len());
+                assert!(gone == unpinned);
+            }
+            _ => panic!("the Have was not read"),
+        }
+        // (a Skyshot before 2.4 says nothing of how many it keeps; nor is a number past any
+        // history's limit taken)
+        for json in [r#"{"text":true,"items":[],"unpinned":[]}"#, r#"{"text":true,"keeps":99999,"items":[]}"#] {
+            match decode(&[&[5u8][..], json.as_bytes()].concat()) {
+                Some(Msg::Have { keeps, .. }) => assert_eq!(keeps, 0),
+                _ => panic!("the Have was not read"),
+            }
         }
     }
 
