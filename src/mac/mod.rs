@@ -111,7 +111,12 @@ pub enum Timer {
     Trim,
     /// The print window's frames while something glides.
     Print,
+    /// For the tests: counts the frames it is given (see `test_frame_rate`).
+    Probe,
 }
+
+/// The frames counted by `Timer::Probe`.
+static PROBED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 define_class!(
     // The one object the system calls back: the menu bar icon, timers, things put off.
@@ -197,6 +202,11 @@ define_class!(
         #[unsafe(method(overlayFrame:))]
         fn overlay_frame(&self, _t: Option<&AnyObject>) {
             overlay::frame();
+        }
+
+        #[unsafe(method(probeTick:))]
+        fn probe_tick(&self, _t: Option<&AnyObject>) {
+            PROBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         #[unsafe(method(welcomeTick:))]
@@ -516,7 +526,17 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Thumb => sel!(thumbTick:),
         Timer::Trim => sel!(trimTick:),
         Timer::Print => sel!(printTick:),
+        Timer::Probe => sel!(probeTick:),
     };
+    // Frames (a timer of a frame's length or less) come with the screen's own refresh, as
+    // often as it shows a new picture: 120 times a second on a ProMotion screen, 60 on most
+    // others. The rest, and a frame timer where that cannot be had, is an ordinary timer.
+    if secs <= FRAME_SECS {
+        if let Some(link) = unsafe { frame_link(&t, sel) } {
+            TIMERS.with(|m| m.borrow_mut().insert(which, link));
+            return;
+        }
+    }
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
         // (in the common modes, so it also fires while a menu or a drag is being tracked)
@@ -524,6 +544,68 @@ pub fn start_timer(which: Timer, secs: f64) {
         let _: () = msg_send![&*rl, addTimer: &*timer, forMode: objc2_foundation::NSRunLoopCommonModes];
         TIMERS.with(|m| m.borrow_mut().insert(which, timer));
     }
+}
+
+/// The longest timer that is taken for frames (see `start_timer`).
+const FRAME_SECS: f64 = 1.0 / 59.0;
+
+/// The range of frame rates a display link may run at (`CAFrameRateRange`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FrameRateRange {
+    minimum: f32,
+    maximum: f32,
+    preferred: f32,
+}
+
+unsafe impl objc2::Encode for FrameRateRange {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct("CAFrameRateRange", &[f32::ENCODING, f32::ENCODING, f32::ENCODING]);
+}
+
+/// The screen the pointer is on (the one a frame timer is started for: what moves is under
+/// the pointer), or the main screen.
+unsafe fn screen_under_pointer() -> Option<Retained<AnyObject>> {
+    let p: objc2_foundation::NSPoint = msg_send![class!(NSEvent), mouseLocation];
+    let screens: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![class!(NSScreen), screens];
+    for i in 0..screens.count() {
+        let sc = screens.objectAtIndex(i);
+        let f: NSRect = msg_send![&*sc, frame];
+        if p.x >= f.origin.x && p.x < f.origin.x + f.size.width && p.y >= f.origin.y && p.y < f.origin.y + f.size.height {
+            return Some(sc);
+        }
+    }
+    msg_send![class!(NSScreen), mainScreen]
+}
+
+/// A display link calling `sel` on `t` at each refresh of the screen under the pointer, at
+/// the screen's full rate, in the run loop's common modes (it also runs while a menu or a drag
+/// is being tracked). None where the system has none.
+unsafe fn frame_link(t: &Target, sel: objc2::runtime::Sel) -> Option<Retained<AnyObject>> {
+    let screen = screen_under_pointer()?;
+    if !msg_send![&*screen, respondsToSelector: sel!(displayLinkWithTarget:selector:)] {
+        return None;
+    }
+    let link: Option<Retained<AnyObject>> = msg_send![&*screen, displayLinkWithTarget: t, selector: sel];
+    let link = link?;
+    let most: isize = msg_send![&*screen, maximumFramesPerSecond];
+    let most = (most.max(60)) as f32;
+    let _: () = msg_send![&*link, setPreferredFrameRateRange: FrameRateRange { minimum: 60.0_f32.min(most), maximum: most, preferred: most }];
+    let rl: Retained<AnyObject> = msg_send![class!(NSRunLoop), mainRunLoop];
+    let _: () = msg_send![&*link, addToRunLoop: &*rl, forMode: objc2_foundation::NSRunLoopCommonModes];
+    Some(link)
+}
+
+/// For the tests: how many frames a frame timer gives in `secs` seconds (counted while the
+/// main loop runs; read it once that time has passed), and the screen's most per second.
+pub fn test_frame_rate(secs: f64) {
+    PROBED.store(0, std::sync::atomic::Ordering::Relaxed);
+    start_timer(Timer::Probe, 0.015);
+    let most: isize = unsafe { screen_under_pointer().map(|s| msg_send![&*s, maximumFramesPerSecond]).unwrap_or(0) };
+    later(secs, move || {
+        stop_timer(Timer::Probe);
+        let n = PROBED.load(std::sync::atomic::Ordering::Relaxed);
+        log(&format!("frame rate test: {n} frames in {secs} s ({:.0} per second); the screen shows up to {most} per second", n as f64 / secs));
+    });
 }
 
 /// For the tests: whether that timer runs.
@@ -1167,13 +1249,23 @@ fn tests(args: &[String]) {
                 overlay::open(false);
                 log(&format!("ring test: opened (open, moving, frames) {:?}", overlay::test_ring(false)));
             });
-            later(2.0, || log(&format!("ring test: still mouse (open, moving, frames) {:?}", overlay::test_ring(false))));
+            later(2.0, || {
+                log(&format!("ring test: still mouse (open, moving, frames) {:?}", overlay::test_ring(false)));
+                let (n, ms, most) = overlay::test_draws();
+                log(&format!("ring test: opening drawn {n} times over {ms:.0} ms ({:.0} per second), the longest drawing {most:.1} ms", if ms > 0.0 { (n.saturating_sub(1)) as f32 * 1000.0 / ms } else { 0.0 }));
+            });
             later(2.5, || log(&format!("ring test: Esc (open, moving, frames) {:?}; overlay open {}", overlay::test_ring(true), overlay::is_open())));
             later(3.5, || log(&format!("ring test: Esc again (open, moving, frames) {:?}; overlay open {}", overlay::test_ring(true), overlay::is_open())));
             later(4.5, || {
                 overlay::test_close();
                 quit();
             });
+        }
+        // `SKYSHOT_FPS_TEST=seconds`: frames counted for that long, then Skyshot quits; the log
+        // says how many came each second and how many the screen can show.
+        if let Some(secs) = test_env("SKYSHOT_FPS_TEST").and_then(|v| v.parse::<f64>().ok()) {
+            later(0.5, move || test_frame_rate(secs));
+            later(secs + 1.0, quit);
         }
         // `SKYSHOT_RCLICK_TEST=1` (with no kept area): the overlay opens and is right-clicked
         // before an area is chosen (it closes, as Esc); then it opens again and the eyedropper

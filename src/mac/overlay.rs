@@ -283,8 +283,10 @@ impl Host {
         }
         let a = match ev {
             Ev::Draw(dirty) => {
+                let t0 = std::time::Instant::now();
                 self.ov.update_frame(&mut self.surface.buf);
                 self.surface.blit(dirty);
+                DRAWS.with(|d| d.borrow_mut().push((t0, t0.elapsed().as_secs_f32() * 1000.0)));
                 return Action::None;
             }
             Ev::MouseDown(x, y) => {
@@ -977,6 +979,28 @@ pub fn test_dropper() -> (bool, bool) {
         h.invalidate();
         h.set_cursor();
         (h.dropper.is_some(), h.ov.cursor() == Cursor::Dropper)
+    })
+}
+
+thread_local! {
+    /// When each picture of the overlay was drawn, and how long drawing it took (ms): for the
+    /// live tests' frame rate.
+    static DRAWS: RefCell<Vec<(std::time::Instant, f32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// For the live test: the pictures drawn since the last call, as (how many, over how many
+/// milliseconds from the first to the last, the longest drawing in ms).
+pub fn test_draws() -> (usize, f32, f32) {
+    DRAWS.with(|d| {
+        let v = std::mem::take(&mut *d.borrow_mut());
+        let span = match (v.first(), v.last()) {
+            (Some(a), Some(b)) => b.0.duration_since(a.0).as_secs_f32() * 1000.0,
+            _ => 0.0,
+        };
+        let gaps: Vec<String> = v.windows(2).map(|w| format!("{:.1}", w[1].0.duration_since(w[0].0).as_secs_f32() * 1000.0)).collect();
+        let took: Vec<String> = v.iter().map(|x| format!("{:.1}", x.1)).collect();
+        super::log(&format!("ring test: gaps between drawings (ms) {}; each drawing took {}", gaps.join(" "), took.join(" ")));
+        (v.len(), span, v.iter().map(|x| x.1).fold(0.0, f32::max))
     })
 }
 
