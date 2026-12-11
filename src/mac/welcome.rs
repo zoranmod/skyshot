@@ -14,7 +14,7 @@ use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
 use crate::config;
 use crate::glass;
 use crate::ui::anim;
-use crate::ui::welcome::{draw, items, knob_targets, pages, Access, Item, Page, View, H, HEAD, M, W};
+use crate::ui::welcome::{draw, items, key, knob_targets, pages, pick, Access, Item, Key, Page, Press, View, H, HEAD, M, W};
 use objc2::msg_send;
 use objc2_foundation::{NSPoint, NSRect};
 use std::cell::RefCell;
@@ -166,6 +166,10 @@ impl Win {
         }
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
+        // (the menu step's small pictures begin to move while they are drawn: asked again)
+        if !anim::reduced() {
+            moving |= self.view.moving();
+        }
         if self.cross < 1.0 {
             if let Some(old) = &self.old {
                 anim::blend_from(&mut self.surface.buf, old, anim::ease_out(self.cross));
@@ -206,6 +210,8 @@ impl Win {
         self.view.time = 0.0;
         self.view.hover = None;
         self.view.warn = false;
+        // (the keyboard's place was on a part of the step that is gone)
+        self.view.focus = None;
         self.render();
     }
 
@@ -379,6 +385,7 @@ fn perform(act: Act) {
                 w.view.page = next;
                 w.view.dot = next as f32;
                 w.view.time = 0.0;
+                w.view.focus = None;
                 w.render();
                 w.surface.show(true);
             }
@@ -409,6 +416,10 @@ fn perform(act: Act) {
                 }
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
+                // (the menu step's choices: saved at once, as Settings > Appearance saves them)
+                Item::Menu(_) | Item::Look(_) | Item::See(_) | Item::Fav => {
+                    pick(item);
+                }
                 // ("Set up now" opens Devices at once, above the welcome, which stays where it
                 // was to be finished afterwards)
                 Item::Devices(on) => {
@@ -526,14 +537,40 @@ pub fn event(ev: Ev) {
                 Some(i) => Act::Do(i),
                 None => Act::None,
             },
-            // Esc closes (as skipping everything would); Return and the arrows go through the
-            // steps.
-            Ev::Key(k) => match k.code {
-                53 => Act::Close,
-                36 | 76 | 124 => w.step(1),
-                123 => w.step(-1),
-                _ => Act::None,
-            },
+            // The keys as the shared welcome reads them: Esc closes (as skipping everything
+            // would), Tab goes through the parts, Space or Return works the one reached, and
+            // the arrows go through the steps or along a row of choices.
+            Ev::Key(k) => {
+                let kk = match k.code {
+                    53 => Some(Key::Esc),
+                    48 if k.cmd || k.opt => None,
+                    48 if k.shift => Some(Key::BackTab),
+                    48 => Some(Key::Tab),
+                    123 => Some(Key::Left),
+                    124 => Some(Key::Right),
+                    36 | 76 => Some(Key::Enter),
+                    49 => Some(Key::Space),
+                    _ => None,
+                };
+                let before = w.view.focus;
+                match kk.map(|kk| key(&mut w.view, w.s, kk)).unwrap_or(Press::Nothing) {
+                    Press::Close => Act::Close,
+                    // (Skip reached by the keyboard goes on without the warning, as its click)
+                    Press::Step(by) => {
+                        if by > 0 && before == Some(Item::Skip) {
+                            w.view.warn = true;
+                        }
+                        w.step(by)
+                    }
+                    Press::Do(item) => Act::Do(item),
+                    Press::Nothing => {
+                        if w.view.focus != before {
+                            w.render();
+                        }
+                        Act::None
+                    }
+                }
+            }
             _ => Act::None,
         }
     });
@@ -555,6 +592,16 @@ pub fn test_click(item: Item) {
     if let Some(a) = act {
         perform(a);
     }
+}
+
+/// For the tests: as if that key was pressed in the open window (Shift with `shift`).
+pub fn test_key(code: u16, shift: bool) {
+    event(Ev::Key(super::surface::KeyEv { code, chars: String::new(), plain: String::new(), cmd: false, shift, ctrl: false, opt: false }));
+}
+
+/// For the tests: where the keyboard is, and whether frames are being given.
+pub fn test_focus() -> Option<(Option<Item>, bool)> {
+    WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.focus, w.ticking)))
 }
 
 /// For the tests: which step is showing, and whether the warning line is.

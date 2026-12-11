@@ -22,6 +22,8 @@ struct Host {
     /// The app that was in front, to hand the keyboard back to.
     before: Option<Retained<AnyObject>>,
     cross: Option<Retained<AnyObject>>,
+    /// The eyedropper of "Pick from screen" (made when first needed).
+    dropper: Option<Retained<AnyObject>>,
     /// The frame timer runs (the toolbar glides).
     ticking: bool,
     /// A button went down in the overlay and has not been let go: a drag may be going on.
@@ -107,11 +109,17 @@ pub fn open(video: bool) {
         msg_send![&*ws, frontmostApplication]
     };
     let cross = cross_cursor(scale);
-    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, ticking: false, held: false }));
+    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, dropper: None, ticking: false, held: false }));
     OV.with(|o| {
-        if let Some(h) = o.borrow().as_ref() {
+        if let Some(h) = o.borrow_mut().as_mut() {
             h.surface.show(true);
             h.set_cursor();
+            // (opened with an area already chosen, the round menu opens at once: its frames
+            // start now, not at the first movement of the mouse)
+            if h.ov.animating() && !h.ticking {
+                super::start_timer(super::Timer::OverlayFrame, 0.015);
+                h.ticking = true;
+            }
         }
     });
     // `SKYSHOT_BENCH=file` appends how long each step of opening took.
@@ -133,6 +141,19 @@ fn cross_cursor(scale: f32) -> Option<Retained<AnyObject>> {
     unsafe {
         let cur: Allocated<AnyObject> = msg_send![class!(NSCursor), alloc];
         let cur: Retained<AnyObject> = msg_send![cur, initWithImage: &*img, hotSpot: NSPoint::new(mid, mid)];
+        Some(cur)
+    }
+}
+
+/// The eyedropper of "Pick from screen" (see `overlay::colors::dropper_pixmap`) as the system's cursor,
+/// its hot spot at the tip.
+fn dropper_cursor(scale: f32) -> Option<Retained<AnyObject>> {
+    let (pix, hx, hy) = crate::ui::overlay::colors::dropper_pixmap(scale)?;
+    let (w, h) = (pix.width() as usize, pix.height() as usize);
+    let img = super::surface::image(pix.data(), w, h, scale as f64)?;
+    unsafe {
+        let cur: Allocated<AnyObject> = msg_send![class!(NSCursor), alloc];
+        let cur: Retained<AnyObject> = msg_send![cur, initWithImage: &*img, hotSpot: NSPoint::new(hx as f64 / scale as f64, hy as f64 / scale as f64)];
         Some(cur)
     }
 }
@@ -186,11 +207,16 @@ impl Host {
         }
     }
 
-    fn set_cursor(&self) {
+    fn set_cursor(&mut self) {
+        let c = self.ov.cursor();
+        if c == Cursor::Dropper && self.dropper.is_none() {
+            self.dropper = dropper_cursor(self.ov.scale);
+        }
         unsafe {
-            let c = self.ov.cursor();
             let cur: Retained<AnyObject> = match c {
-                Cursor::Cross => match &self.cross {
+                // (the eyedropper of "Pick from screen"; the cross stands in if it cannot be made)
+                Cursor::Dropper if self.dropper.is_some() => self.dropper.clone().unwrap(),
+                Cursor::Cross | Cursor::Dropper => match &self.cross {
                     Some(c) => c.clone(),
                     None => msg_send![class!(NSCursor), crosshairCursor],
                 },
@@ -270,10 +296,7 @@ impl Host {
                 Action::None
             }
             Ev::MouseUp(x, y) => self.ov.lbutton_up(x, y),
-            Ev::RightUp(x, y) => {
-                self.ov.rbutton_up(x, y);
-                Action::None
-            }
+            Ev::RightUp(x, y) => self.ov.rbutton_up(x, y),
             Ev::Wheel(dy, precise) => {
                 // A wheel's notch is one step; a trackpad's fine movement adds up to steps.
                 self.wheel += if precise { dy / 12.0 } else { dy.signum() };
@@ -920,6 +943,41 @@ pub fn test_select(crop_to: &std::path::Path) {
             let _ = std::fs::write(crop_to, output::encode_png(&img).unwrap_or_default());
         }
     });
+}
+
+/// For the ring test: whether the round menu is open, still moving, and given frames; then
+/// `key` (Esc) pressed when asked, and what it asked for done.
+pub fn test_ring(key: bool) -> (bool, bool, bool) {
+    // (Esc as the system sends it, through the window's own events)
+    if key {
+        event(Ev::Key(super::surface::KeyEv { code: 53, chars: "\u{1b}".into(), plain: "\u{1b}".into(), cmd: false, shift: false, ctrl: false, opt: false }));
+    }
+    OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.ring.is_some(), h.ov.ring.as_ref().map(|r| r.busy()).unwrap_or(false), h.ticking)).unwrap_or((false, false, false)))
+}
+
+/// For the live test: whether an area is chosen, then a right-click in the middle of the
+/// screen through the window's own events (as the system sends it).
+pub fn test_rclick() -> bool {
+    let at = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.sel.is_some(), (h.ov.bounds().r / 2, h.ov.bounds().b / 2))));
+    let Some((sel, (x, y))) = at else { return false };
+    event(Ev::RightUp(x, y));
+    sel
+}
+
+/// For the live test: the eyedropper taken out (as "Pick from screen" does), then whether its
+/// pointer was made and is the one the overlay asks for.
+pub fn test_dropper() -> (bool, bool) {
+    OV.with(|o| {
+        let mut g = o.borrow_mut();
+        let Some(h) = g.as_mut() else { return (false, false) };
+        h.ov.palette = false;
+        h.ov.dropper = true;
+        let (x, y) = (h.ov.bounds().r / 2, h.ov.bounds().b / 2);
+        h.ov.mouse_move(x, y);
+        h.invalidate();
+        h.set_cursor();
+        (h.dropper.is_some(), h.ov.cursor() == Cursor::Dropper)
+    })
 }
 
 /// For the live test: closes the overlay as Esc does.

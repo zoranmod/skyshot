@@ -204,7 +204,7 @@ impl View {
             hover: None,
             state: State::Ready,
             animate: false,
-            opened: std::time::Instant::now(),
+            opened: crate::ui::anim::now(),
             sheet: [Glide::at(0.0); 2],
             shot: [Glide::at(0.0); 4],
             pills: [Glide::at(0.0); 3],
@@ -322,7 +322,7 @@ impl View {
         if !self.animate {
             return 1.0;
         }
-        anim::ease_out(anim::progress(self.opened.elapsed().as_secs_f32(), 0.18))
+        anim::ease_out(anim::progress(crate::ui::anim::since(self.opened).as_secs_f32(), 0.18))
     }
 
     /// Whether anything is still on its way (the window asks for frames meanwhile).
@@ -428,9 +428,10 @@ impl View {
     pub fn says(&self) -> String {
         match (&self.state, &self.printers) {
             (State::Printing, _) => "Sending to the printer…".to_string(),
-            (State::Failed, _) => "The printer did not take it. Try again.".to_string(),
+            // (the button beside it says what to do next: "Try again")
+            (State::Failed, _) => "The printer did not take it".to_string(),
             (_, None) => "Looking for printers…".to_string(),
-            (_, Some(l)) if l.is_empty() => "No printer is installed on this computer.".to_string(),
+            (_, Some(l)) if l.is_empty() => "No printer installed".to_string(),
             _ if self.papers.is_none() => "Asking the printer about its paper…".to_string(),
             _ => {
                 let turned = if self.is_landscape() { "Landscape" } else { "Portrait" };
@@ -545,7 +546,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             stroke_rrect(&mut pm, u(x), u(y), w * s, ROW * s, 8.0 * s, 1.0, layer(), edge());
             let cell = w / n as f32;
             let at = v.pills[k].val().clamp(0.0, (chosen[k] - 1) as f32);
-            fill_rrect(&mut pm, u(x + cell * at + 3.0), u(y + 3.0), (cell - 6.0) * s, (ROW - 6.0) * s, 6.0 * s, ACCENT, 255);
+            fill_rrect(&mut pm, u(x + cell * at + 3.0), u(y + 3.0), (cell - 6.0) * s, (ROW - 6.0) * s, 6.0 * s, ACCENT_FILL, 255);
         }
         for (item, [x, y, w, h]) in v.items() {
             let hot = v.hover == Some(item) && v.enabled(item);
@@ -553,13 +554,16 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             match item {
                 Item::Close => {
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(34));
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, true, true, s);
                     }
-                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), 14.0 * s, if hot { ink() } else { soft() });
+                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), 14.0 * s, if hot { lit_ink(true) } else { soft() });
                 }
                 Item::Printer => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot { 30 } else { 16 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(16));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
+                    }
                     draw_icon(&mut pm, Icon::Print, u(x + 16.0), u(y + h / 2.0), 15.0 * s, soft());
                     // (a small arrow down at its right end: it opens a list)
                     let (ax, ay) = (u(x + w - 16.0), u(y + h / 2.0));
@@ -582,7 +586,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::Settings => {
                     let t = "Printer settings…";
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), (tw(t, Font::Small) + 8.0) * s, h * s, 6.0 * s, layer(), la(24));
+                        hover_tile(&mut pm, u(x), u(y), (tw(t, Font::Small) + 8.0) * s, h * s, 6.0 * s, 1.0, false, false, s);
                     }
                     labels.push((t.to_string(), x + 4.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ACCENT } else { faint() }));
                 }
@@ -598,14 +602,17 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         _ => ("Black and white", !v.in_color()),
                     };
                     if hot && !lit {
-                        fill_rrect(&mut pm, u(x + 3.0), u(y + 3.0), (w - 6.0) * s, (h - 6.0) * s, 6.0 * s, layer(), la(22));
+                        hover_tile(&mut pm, u(x + 3.0), u(y + 3.0), (w - 6.0) * s, (h - 6.0) * s, 6.0 * s, 1.0, false, true, s);
                     }
                     let rgb = if lit { 0xffffff } else if on { soft() } else { faint() };
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, rgb));
                 }
                 Item::Fewer | Item::More => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot { 34 } else { 16 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(16));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
+                    }
                     let rgb = if on { ink() } else { faint() };
                     let (cx, cy) = (u(x + w / 2.0).round(), u(y + h / 2.0).round());
                     fill_rect(&mut pm, cx - 5.0 * s, cy - 0.75 * s, 10.0 * s, 1.5 * s, rgb, 255);
@@ -615,15 +622,21 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Print => {
                     let t = if v.state == State::Failed { "Try again" } else { "Print" };
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT, if on { 255 } else { 96 });
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, 36);
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
+                    }
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT_FILL, if on { 255 } else { 96 });
+                    if hot {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, FILL_LIT);
                     }
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }
                 Item::Cancel => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
+                    }
                     labels.push(("Cancel".to_string(), x + (w - tw("Cancel", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { faint() }));
                 }
             }
@@ -634,8 +647,19 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 
         // The foot: what will happen, left of the buttons.
         fill_rect(&mut pm, u(PREV_W), u(H - FOOT).round(), (W - PREV_W) * s - 1.0, 1.0, layer(), la(18));
-        let says = crate::ui::panel::fit_end(&v.says(), W - PREV_W - 2.0 * P - 104.0 - 8.0 - 88.0 - 12.0, Font::Small, s);
-        labels.push((says, lx, H - FOOT + (FOOT - th(Font::Small)) / 2.0, Font::Small, if v.state == State::Failed { 0xf2c078 } else { soft() }));
+        // (said in full: what does not fit beside the buttons takes a second line; what went
+        // wrong in the one colour and with the one icon of every failure)
+        let failed = v.state == State::Failed;
+        let lead = if failed { 20.0 } else { 0.0 };
+        let lines = crate::ui::panel::wrap(&v.says(), W - PREV_W - 2.0 * P - 104.0 - 8.0 - 88.0 - 12.0 - lead, Font::Small, s, 2);
+        let step = th(Font::Small) + 1.0;
+        let top = H - FOOT + (FOOT - step * lines.len() as f32 + 1.0) / 2.0;
+        if failed {
+            draw_icon(&mut pm, Icon::Warn, u(lx + 7.0), u(H - FOOT / 2.0), 14.0 * s, warn());
+        }
+        for (i, l) in lines.into_iter().enumerate() {
+            labels.push((l, lx + lead, top + i as f32 * step, Font::Small, if failed { warn() } else { soft() }));
+        }
     }
     for (t, x, y, font, rgb) in labels {
         text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, &t, font, rgb, 255, s);

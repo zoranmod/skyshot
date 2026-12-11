@@ -428,9 +428,16 @@ macro_rules! place_tests {
                 press(&mut o, Btn::Palette);
                 let (r, swatches) = o.palette_layout().expect("the palette");
                 assert!(inside(r, SCREEN), "{} {} {} {}", r.l, r.t, r.r, r.b);
-                assert_eq!(swatches.len(), 60);
+                assert_eq!(swatches.len(), 12);
                 assert!(swatches.iter().all(|(_, s)| inside(*s, r)));
                 assert!(apart(r, o.layout().unwrap().rect) && apart(r, o.row_layout().unwrap().rect));
+                // (and with the ring of hues, which is taller)
+                o.palette_custom(true);
+                let p = o.palette_parts().expect("the palette");
+                let wh = p.wheel.as_ref().expect("the ring of hues");
+                assert!(inside(p.rect, SCREEN), "{:?}", p.rect);
+                assert!(inside(wh.sat, p.rect) && inside(p.pick, p.rect) && inside(p.custom, p.rect));
+                assert!(apart(p.rect, o.layout().unwrap().rect) && apart(p.rect, o.row_layout().unwrap().rect));
             }
 
             #[test]
@@ -907,10 +914,14 @@ fn a_colour_from_the_palette_is_set_and_the_palette_closes() {
     let mut o = ov();
     press(&mut o, Btn::Tool(Tool::Arrow));
     press(&mut o, Btn::Palette);
-    let (c, r) = o.palette_layout().unwrap().1[37];
+    let (c, r) = o.palette_layout().unwrap().1[9];
     click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2);
     assert_eq!(o.color, c);
+    assert_eq!(c, colors::PALETTE[9]);
     assert!(!o.palette && o.palette_layout().is_none());
+    // (one of the palette's own twelve is not a custom colour: "Recent" stays as it was)
+    assert!(o.recent.is_empty());
+    assert_eq!(o.tool, Tool::Arrow);
 }
 
 #[test]
@@ -927,11 +938,424 @@ fn a_click_beside_the_palette_closes_it() {
 }
 
 #[test]
-fn the_palette_has_sixty_colours_all_different() {
-    let c = palette_colors();
-    assert_eq!(c.len(), 60);
-    assert_eq!(c.iter().collect::<std::collections::HashSet<_>>().len(), 60);
+fn the_palette_has_twelve_colours_and_the_rows_five_are_among_them() {
+    let c = colors::PALETTE;
+    assert_eq!(c.iter().collect::<std::collections::HashSet<_>>().len(), 12);
     assert!(c.iter().all(|v| *v <= 0xffffff));
+    assert!(COLORS.iter().all(|q| c.contains(q)), "a colour of the row is not the palette's");
+    // white, grey and near-black first; then the hues in the order of the rainbow, brown last
+    assert_eq!(c[0], 0xffffff);
+    let hues: Vec<f32> = c[3..11].iter().map(|v| to_hsl(*v).0).collect();
+    assert!(hues.windows(2).all(|w| w[0] < w[1]), "{hues:?}");
+}
+
+/// The palette open on the toolbar's row, at a scaling.
+fn palette_at(scale: f32) -> Overlay {
+    let mut o = overlay_at(scale);
+    select(&mut o, SEL);
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    press(&mut o, Btn::Palette);
+    assert!(o.palette, "the palette did not open");
+    o
+}
+
+fn mid(r: R) -> (i32, i32) {
+    ((r.l + r.r) / 2, (r.t + r.b) / 2)
+}
+
+/// The colour of the frame's pixel at (x, y).
+fn pixel(f: &[u8], x: i32, y: i32) -> u32 {
+    let i = ((y * SW + x) * 4) as usize;
+    (f[i + 2] as u32) << 16 | (f[i + 1] as u32) << 8 | f[i] as u32
+}
+
+/// The colour of the made-up screen's pixel at (x, y) (see `shot`).
+fn screen_pixel(x: i32, y: i32) -> u32 {
+    let i = y * SW + x;
+    (((i * 7) % 239) as u32) << 16 | ((i / SW % 241) as u32) << 8 | (i % 251) as u32
+}
+
+#[test]
+fn the_palette_is_two_rows_of_six_dots_a_recent_row_and_two_pills_at_every_scaling() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let mut o = palette_at(scale);
+        o.recent = vec![0x7a5cff, 0x2f6f4f];
+        let p = o.palette_parts().unwrap();
+        assert_eq!((p.dots.len(), p.empty.len()), (14, 4), "twelve colours, two recent, four places free");
+        assert!(p.wheel.is_none());
+        // the twelve: two rows of six, each row level and evenly spaced
+        for row in 0..2 {
+            let cells: Vec<R> = p.dots[row * 6..row * 6 + 6].iter().map(|d| d.1).collect();
+            assert!(cells.iter().all(|c| c.t == cells[0].t && c.b == cells[0].b && c.w() == cells[0].w()));
+            assert!(cells.windows(2).all(|w| w[0].r == w[1].l));
+        }
+        assert_eq!(p.dots[6].1.t, p.dots[0].1.b);
+        // the recent row lies under them with its word between, in the same columns
+        assert!(p.label.1 >= p.dots[6].1.b && p.dots[12].1.t > p.label.1);
+        assert_eq!((p.dots[12].1.l, p.dots[13].1.l, p.empty[0].l), (p.dots[0].1.l, p.dots[1].1.l, p.dots[2].1.l));
+        // the pills side by side under everything, all inside the panel, nothing over anything
+        assert!(p.pick.t >= p.dots[12].1.b && p.pick.t == p.custom.t && p.pick.r < p.custom.l);
+        let mut all: Vec<R> = p.dots.iter().map(|d| d.1).chain(p.empty.iter().copied()).collect();
+        all.extend([p.pick, p.custom]);
+        assert!(all.iter().all(|r| inside(*r, p.rect)), "scale {scale}");
+        for (i, a) in all.iter().enumerate() {
+            assert!(all[i + 1..].iter().all(|b| apart(*a, *b)), "scale {scale}");
+        }
+        // every part is hit over the whole of its box and nowhere else
+        for (i, (_, r)) in p.dots.iter().enumerate() {
+            for (x, y) in [(r.l, r.t), (r.r - 1, r.b - 1), mid(*r)] {
+                assert_eq!(p.hit(x, y), Some(PalHit::Dot(i)));
+            }
+            // (the glowing tile keeps inside the dot's cell)
+            assert!(inside(p.tile(PalHit::Dot(i), scale).unwrap().0, *r));
+        }
+        assert_eq!(p.hit(p.pick.l, p.pick.t), Some(PalHit::Pick));
+        assert_eq!(p.hit(p.custom.r - 1, p.custom.b - 1), Some(PalHit::Custom));
+        assert_eq!(p.hit(p.pick.r, p.pick.t), None, "between the pills");
+        assert_eq!(p.hit(p.label.0, p.label.1), None, "the word is no button");
+        assert_eq!(p.hit(mid(p.empty[0]).0, mid(p.empty[0]).1), None, "a free place is no button");
+        assert_eq!(p.hit(p.rect.l - 1, p.rect.t), None);
+        // what is drawn is where the mouse finds it: each dot's colour in the middle of its cell
+        let f = frame(&o);
+        for (c, r) in &p.dots {
+            let (x, y) = mid(*r);
+            assert_eq!(pixel(&f, x, y), *c, "scale {scale}");
+        }
+        // a click on the panel between its parts changes nothing and leaves it open
+        let before = o.color;
+        click(&mut o, p.label.0, p.label.1);
+        assert!(o.palette && o.color == before);
+    }
+}
+
+#[test]
+fn the_eyedropper_takes_the_captured_pixel_under_the_pointer_at_a_scaling_of_two() {
+    let mut o = palette_at(2.0);
+    let p = o.palette_parts().unwrap();
+    let (x, y) = mid(p.pick);
+    assert_eq!(click(&mut o, x, y), Action::None);
+    assert!(o.dropper && !o.palette, "Pick from screen did not put the eyedropper out");
+    // over the picture the pointer is the eyedropper, over the toolbar the toolbar's hand
+    let at = (SEL.l + 333, SEL.t + 77);
+    o.mouse_move(at.0, at.1);
+    assert!(o.cursor() == Cursor::Dropper);
+    let bar = mid(o.layout().unwrap().items[1].1);
+    o.mouse_move(bar.0, bar.1);
+    assert!(o.cursor() == Cursor::Hand && o.loupe().is_none());
+    o.mouse_move(at.0, at.1);
+    // the loupe: on the screen, clear of the pointer, its middle cell the pixel under the pointer
+    let l = o.loupe().expect("the loupe");
+    assert!(inside(l.whole, SCREEN) && !l.whole.has(at.0, at.1));
+    assert_eq!(l.cell, 16, "a pixel shows eight units large");
+    assert_eq!(o.loupe_pixel(&l, l.cx, l.cy), at);
+    assert_eq!(o.loupe_pixel(&l, l.cx - 1, l.cy - 1), at);
+    assert_eq!(o.loupe_pixel(&l, l.cx + l.cell / 2, l.cy), (at.0 + 1, at.1));
+    assert_eq!(o.loupe_pixel(&l, l.cx - l.cell / 2 - 1, l.cy - l.cell / 2 - 1), (at.0 - 1, at.1 - 1));
+    // and it is drawn so: the captured pixels, not the dimmed or marked picture
+    let f = frame(&o);
+    assert_eq!(pixel(&f, l.cx + 3, l.cy - 3), screen_pixel(at.0, at.1));
+    assert_eq!(pixel(&f, l.cx + l.cell, l.cy + 2 * l.cell), screen_pixel(at.0 + 1, at.1 + 2));
+    // a click takes that pixel's colour: it is the colour now and the first under "Recent";
+    // the tool stays in use and the click itself drew nothing
+    assert_eq!(click(&mut o, at.0, at.1), Action::None);
+    assert_eq!(o.color, screen_pixel(at.0, at.1));
+    assert_eq!(o.recent, vec![screen_pixel(at.0, at.1)]);
+    assert!(!o.dropper && o.tool == Tool::Arrow && o.marks.is_empty() && o.sel == Some(SEL));
+    assert!(o.cursor() != Cursor::Dropper && o.loupe().is_none());
+    drag(&mut o, (450, 300), (700, 450));
+    assert!(matches!(o.marks[0], Mark::Arrow(a) if a.color == screen_pixel(at.0, at.1)));
+    // outside the selection too: the whole captured screen can be picked from
+    press(&mut o, Btn::Palette);
+    let p = o.palette_parts().unwrap();
+    click(&mut o, mid(p.pick).0, mid(p.pick).1);
+    click(&mut o, 31, 17);
+    assert_eq!(o.color, screen_pixel(31, 17));
+    assert_eq!(o.sel, Some(SEL), "picking a colour beside the selection threw it away");
+    assert_eq!(o.recent, vec![screen_pixel(31, 17), screen_pixel(at.0, at.1)]);
+}
+
+#[test]
+fn esc_and_the_right_button_put_the_eyedropper_away() {
+    for esc in [true, false] {
+        let mut o = palette_at(1.0);
+        let before = o.color;
+        let p = o.palette_parts().unwrap();
+        click(&mut o, mid(p.pick).0, mid(p.pick).1);
+        o.mouse_move(SEL.l + 50, SEL.t + 50);
+        assert!(o.dropper);
+        if esc {
+            assert_eq!(o.key_down(Key::Esc, false, false), Action::None, "Esc closed the capture");
+        } else {
+            o.rbutton_up(SEL.l + 50, SEL.t + 50);
+            assert!(o.menu.is_none(), "the right button opened the menu");
+        }
+        assert!(!o.dropper && o.color == before && o.recent.is_empty() && o.tool == Tool::Arrow);
+        // (Esc once more closes as always)
+        assert_eq!(o.key_down(Key::Esc, false, false), Action::Close);
+    }
+}
+
+#[test]
+fn recent_colours_are_kept_once_each_the_newest_first_and_saved() {
+    let mut o = palette_at(1.0);
+    for c in [0x123456, 0x234567, 0x123456, colors::PALETTE[4], 0x345678] {
+        o.remember_color(c);
+    }
+    assert_eq!(o.recent, vec![0x345678, 0x123456, 0x234567], "twice the same, or one of the palette's own");
+    for c in 0..7 {
+        o.remember_color(0x500000 + c);
+    }
+    assert_eq!(o.recent.len(), 6);
+    assert_eq!(o.recent[0], 0x500006);
+    assert_eq!(config::get().recent_colors, o.recent, "not saved");
+    // the next capture has them, and shows them as dots that pick
+    let mut o = palette_at(1.0);
+    assert_eq!(o.recent[0], 0x500006);
+    let p = o.palette_parts().unwrap();
+    assert_eq!((p.dots.len(), p.empty.len()), (18, 0));
+    let (c, r) = p.dots[12 + 3];
+    assert_eq!(c, 0x500003);
+    click(&mut o, mid(r).0, mid(r).1);
+    assert_eq!(o.color, 0x500003);
+    // (used again, it comes first and is still there once)
+    assert_eq!(o.recent, vec![0x500003, 0x500006, 0x500005, 0x500004, 0x500002, 0x500001]);
+}
+
+#[test]
+fn the_ring_of_hues_follows_a_drag_and_a_tone_of_it_is_picked() {
+    for scale in [1.0, 2.0] {
+        let mut o = palette_at(scale);
+        let p = o.palette_parts().unwrap();
+        click(&mut o, mid(p.custom).0, mid(p.custom).1);
+        let p = o.palette_parts().unwrap();
+        let wh = p.wheel.clone().expect("Custom did not open the ring of hues");
+        assert!(o.palette && p.dots.is_empty());
+        assert!(inside(p.rect, SCREEN) && inside(wh.sat, p.rect) && wh.tones.iter().all(|t| inside(t.1, p.rect)));
+        // the ring is hit between its radii and nowhere else; the tones lie inside its disc
+        let on = |deg: f32, rad: f32| {
+            let a = (deg - 90.0).to_radians();
+            ((wh.cx as f32 + a.cos() * rad).floor() as i32, (wh.cy as f32 + a.sin() * rad).floor() as i32)
+        };
+        let rm = (wh.r0 + wh.r1) / 2.0;
+        for deg in (0..360).step_by(15) {
+            let (x, y) = on(deg as f32, rm);
+            assert_eq!(p.hit(x, y), Some(PalHit::Hue));
+            assert_ne!(p.hit(on(deg as f32, wh.r1 + 2.0).0, on(deg as f32, wh.r1 + 2.0).1), Some(PalHit::Hue));
+            assert_ne!(p.hit(on(deg as f32, wh.r0 - 2.0).0, on(deg as f32, wh.r0 - 2.0).1), Some(PalHit::Hue));
+        }
+        assert!(wh.tones.iter().all(|(_, r)| [(r.l, r.t), (r.r, r.t), (r.l, r.b), (r.r, r.b)].iter().all(|(x, y)| ((*x - wh.cx) as f32).hypot((*y - wh.cy) as f32) < wh.disc)));
+        // the ring as drawn has the hue the mouse would get there (away from the handle)
+        o.pal_hue = 0.0;
+        o.mouse_move(p.rect.l + 2, p.rect.t + 2);
+        let f = frame(&o);
+        for deg in (45..330).step_by(15) {
+            let (x, y) = on(deg as f32, rm);
+            let (h, s, _) = to_hsl(pixel(&f, x, y));
+            assert!(s > 0.7 && (h - deg as f32).abs() < 4.0, "at {deg} degrees the ring shows hue {h}");
+        }
+        // pressed on the ring, the hue is the one there; dragged, it follows, also off the panel
+        let (x, y) = on(120.0, rm);
+        o.mouse_move(x, y);
+        o.lbutton_down(x, y);
+        assert!((o.pal_hue - 120.0).abs() < 2.0, "{}", o.pal_hue);
+        let far = on(240.0, wh.r1 * 4.0);
+        o.mouse_move(far.0, far.1);
+        assert!((o.pal_hue - 240.0).abs() < 1.0, "{}", o.pal_hue);
+        assert!(o.cursor() == Cursor::Hand);
+        assert_eq!(o.lbutton_up(far.0, far.1), Action::None);
+        assert!(o.palette && o.sel == Some(SEL) && o.marks.is_empty(), "the drag on the ring did something else too");
+        // the saturation: its left end is grey
+        let (x0, x1) = wh.sat_x;
+        let ym = (wh.sat.t + wh.sat.b) / 2;
+        drag(&mut o, (x1 as i32, ym), (x0 as i32 - 30, ym));
+        assert_eq!(o.pal_sat, 0.0);
+        assert!(o.palette_parts().unwrap().wheel.unwrap().tones.iter().all(|(c, _)| to_hsl(*c).1 < 0.01));
+        click(&mut o, ((x0 + x1) / 2.0) as i32, ym);
+        assert!((o.pal_sat - 0.5).abs() < 0.02, "{}", o.pal_sat);
+        // five tones of that hue, lighter to darker; a click on one picks it
+        let tones = o.palette_parts().unwrap().wheel.unwrap().tones;
+        assert_eq!(tones.len(), 5);
+        assert!(tones.windows(2).all(|w| to_hsl(w[0].0).2 > to_hsl(w[1].0).2));
+        assert!(tones.iter().all(|(c, _)| (to_hsl(*c).0 - o.pal_hue).abs() < 3.0));
+        let (c, r) = tones[1];
+        assert_eq!(c, hsl(o.pal_hue, o.pal_sat, colors::TONES[1]));
+        click(&mut o, mid(r).0, mid(r).1);
+        assert_eq!(o.color, c);
+        assert_eq!(o.recent.first(), Some(&c), "the custom colour is not under Recent");
+        assert!(!o.palette && o.tool == Tool::Arrow);
+        // opened again it starts with the dots, and Custom starts at the colour in use
+        press(&mut o, Btn::Palette);
+        let p = o.palette_parts().unwrap();
+        assert!(p.wheel.is_none() && p.dots.len() == 13);
+        click(&mut o, mid(p.custom).0, mid(p.custom).1);
+        assert!((o.pal_hue - to_hsl(c).0).abs() < 1.0 && (o.pal_sat - to_hsl(c).1).abs() < 0.02);
+        // (and Custom once more goes back to the dots)
+        let p = o.palette_parts().unwrap();
+        click(&mut o, mid(p.custom).0, mid(p.custom).1);
+        assert!(o.palette && o.palette_parts().unwrap().wheel.is_none());
+    }
+}
+
+#[test]
+fn the_arrows_go_through_the_palette_enter_picks_and_esc_closes() {
+    let mut o = palette_at(1.0);
+    let sel = o.sel;
+    // the first arrow starts at the colour in use (red, the fourth); then they go dot by dot
+    assert_eq!(o.key_down(Key::Right, false, false), Action::None);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(3)));
+    o.key_down(Key::Right, false, false);
+    o.key_down(Key::Down, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(10)));
+    o.key_down(Key::Up, false, false);
+    o.key_down(Key::Up, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(4)), "up from the top row stays there");
+    for _ in 0..9 {
+        o.key_down(Key::Right, false, false);
+    }
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(5)), "right from the last of a row stays there");
+    assert_eq!(o.sel, sel, "the arrows moved the selection behind the palette");
+    // what the keys reached is lit as what the mouse points at
+    let p = o.palette_parts().unwrap();
+    let lit = frame(&o);
+    let (r, _) = p.tile(PalHit::Dot(5), 1.0).unwrap();
+    o.pal_focus = None;
+    o.refresh();
+    assert_ne!(pixel(&lit, r.l + 3, r.t + 3), pixel(&frame(&o), r.l + 3, r.t + 3), "no tile under the dot the keys reached");
+    o.pal_focus = Some(PalHit::Dot(5));
+    // Enter picks it
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::None);
+    assert_eq!(o.color, colors::PALETTE[5]);
+    assert!(!o.palette);
+    // with nothing reached, Enter is the capture's own; Esc closes the palette, not the capture
+    press(&mut o, Btn::Palette);
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert!(!o.palette && o.sel == sel);
+    press(&mut o, Btn::Palette);
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::Copy);
+    // down past the dots: the recent row when it has any, then the pills
+    let mut o = palette_at(1.0);
+    o.recent = vec![0x7a5cff];
+    o.key_down(Key::Down, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(3)));
+    o.key_down(Key::Down, false, false);
+    o.key_down(Key::Down, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Dot(12)), "the one recent colour");
+    o.key_down(Key::Down, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Pick));
+    o.key_down(Key::Right, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Custom));
+    // Enter on Custom opens the ring; up from the pills: the saturation, the tones, the ring
+    o.key_down(Key::Enter, false, false);
+    assert!(o.palette && o.pal_custom && o.pal_focus == Some(PalHit::Custom));
+    o.key_down(Key::Up, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Sat));
+    (o.pal_hue, o.pal_sat) = (100.0, 0.5);
+    o.key_down(Key::Left, false, false);
+    assert!((o.pal_sat - 0.4).abs() < 0.001);
+    o.key_down(Key::Up, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Tone(2)));
+    o.key_down(Key::Right, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Tone(3)));
+    o.key_down(Key::Up, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Hue));
+    o.key_down(Key::Right, false, false);
+    o.key_down(Key::Right, false, true);
+    assert!((o.pal_hue - 107.0).abs() < 0.001, "six degrees a step, one with Shift: {}", o.pal_hue);
+    // Enter on a tone picks it
+    o.key_down(Key::Down, false, false);
+    o.key_down(Key::Left, false, false);
+    assert_eq!(o.pal_focus, Some(PalHit::Tone(1)));
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::None);
+    assert_eq!(o.color, hsl(107.0, 0.4, colors::TONES[1]));
+    assert_eq!(o.recent[0], o.color);
+    assert!(!o.palette);
+    // Enter on "Pick from screen" puts the eyedropper out
+    press(&mut o, Btn::Palette);
+    o.pal_focus = Some(PalHit::Pick);
+    o.key_down(Key::Enter, false, false);
+    assert!(o.dropper && !o.palette);
+}
+
+#[test]
+fn the_round_menu_has_the_same_palette_and_a_colour_from_it_starts_the_tool() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        for scale in [1.0, 2.0] {
+            let mut o = overlay_at(scale);
+            o.ring_kind = Some(kind);
+            select(&mut o, SEL);
+            o.tool = Tool::Pen;
+            o.selftest_palette();
+            let p = o.palette_parts().expect("the palette beside the ring");
+            assert!(inside(p.rect, SCREEN) && p.dots.len() >= 12 && inside(p.pick, p.rect) && inside(p.custom, p.rect));
+            // the keys are the palette's while it is open, not the ring's
+            o.key_down(Key::Right, false, false);
+            assert_eq!(o.pal_focus, Some(PalHit::Dot(3)));
+            // the ring of hues opens in it, and a drag on it that leaves the panel is still its own
+            click(&mut o, mid(p.custom).0, mid(p.custom).1);
+            let p = o.palette_parts().unwrap();
+            let wh = p.wheel.clone().expect("the ring of hues");
+            assert!(inside(p.rect, SCREEN) && o.ring_live());
+            let top = (wh.cx, wh.cy - ((wh.r0 + wh.r1) / 2.0) as i32);
+            o.mouse_move(top.0, top.1);
+            o.lbutton_down(top.0, top.1);
+            let ring_middle = o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+            o.mouse_move(ring_middle.0, ring_middle.1);
+            o.lbutton_up(ring_middle.0, ring_middle.1);
+            assert!(o.palette && o.pal_custom && o.ring_live(), "the drag on the ring of hues went to the round menu");
+            // a tone picks: the colour is set and kept, the tool is in use, the menu goes
+            let (c, r) = o.palette_parts().unwrap().wheel.unwrap().tones[3];
+            click(&mut o, mid(r).0, mid(r).1);
+            assert_eq!((o.color, o.recent.first().copied()), (c, Some(c)));
+            assert!(!o.palette && !o.ring_live() && o.tool == Tool::Pen);
+            // Pick from screen: the menu steps away, the click takes the captured pixel
+            o.selftest_palette();
+            let p = o.palette_parts().unwrap();
+            click(&mut o, mid(p.pick).0, mid(p.pick).1);
+            assert!(o.dropper && !o.palette && !o.ring_live());
+            click(&mut o, SEL.l + 40, SEL.t + 60);
+            assert_eq!(o.color, screen_pixel(SEL.l + 40, SEL.t + 60));
+            assert!(o.tool == Tool::Pen && o.marks.is_empty() && !o.ring_live());
+        }
+    }
+}
+
+#[test]
+fn the_palette_fades_away_when_it_closes_and_only_with_frames() {
+    let mut o = palette_at(1.0);
+    let open = o.palette_parts().unwrap().rect;
+    o.key_down(Key::Esc, false, false);
+    assert!(!o.animating() || o.bar_dwell.is_some(), "without frames nothing is left to move");
+    assert_eq!(frame(&o), {
+        let mut again = ov();
+        press(&mut again, Btn::Tool(Tool::Arrow));
+        again.mouse_move(o.mouse.0, o.mouse.1);
+        frame(&again)
+    });
+    // with frames: it is still drawn, fading, for a moment, and that part is painted again
+    let mut o = palette_at(1.0);
+    o.animate = true;
+    o.refresh();
+    o.key_down(Key::Esc, false, false);
+    assert!(o.animating());
+    let e = o.extent().unwrap();
+    assert!(inside(open, e), "the fading panel is not painted again");
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    o.tick();
+    let gone = frame(&o);
+    o.animate = false;
+    assert_eq!(gone, frame(&o), "the panel did not go");
+}
+
+#[test]
+fn the_eyedropper_pointer_has_its_point_inside_its_picture() {
+    for scale in [1.0, 1.5, 2.0] {
+        let (pix, hx, hy) = colors::dropper_pixmap(scale).expect("the pointer");
+        assert!(pix.width() == pix.height() && hx < pix.width() && hy < pix.height());
+        // (the point is at the lower left, where the dropper's tube ends)
+        assert!(hx < pix.width() / 2 && hy > pix.height() / 2);
+        let near = |x: u32, y: u32| pix.pixel(x, y).map(|p| p.alpha() > 0).unwrap_or(false);
+        assert!((0..3).any(|d| near(hx + d, hy - d)), "nothing is drawn at the hot spot");
+    }
 }
 
 #[test]
@@ -1587,24 +2011,24 @@ fn a_click_beside_the_menu_closes_it_and_does_nothing_else() {
 }
 
 #[test]
-fn without_a_selection_only_full_screen_and_cancel_can_be_picked() {
+fn without_a_selection_a_right_click_closes() {
+    // (the quick way out, as Esc: before any area is chosen)
     let mut o = overlay_at(1.0);
-    o.rbutton_up(600, 400);
-    for (mi, _, _) in MENU {
-        assert_eq!(o.menu_enabled(mi), matches!(mi, Mi::Full | Mi::Cancel));
-    }
-    let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == Mi::Copy).unwrap().1;
-    assert!(click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2) == Action::None);
-}
-
-#[test]
-fn a_right_click_on_a_lit_window_takes_it_first() {
+    assert_eq!(o.rbutton_up(600, 400), Action::Close);
+    assert!(o.menu.is_none());
+    // also over a window that is only lit up (a left click takes that one)
     let win = R { l: 300, t: 200, r: 900, b: 700 };
     let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
     o.mouse_move(500, 400);
-    o.rbutton_up(500, 400);
-    assert_eq!(o.sel, Some(win));
-    assert!(o.menu_enabled(Mi::Copy));
+    assert_eq!(o.rbutton_up(500, 400), Action::Close);
+    assert_eq!(o.sel, None);
+}
+
+#[test]
+fn with_a_selection_a_right_click_still_opens_the_menu() {
+    let mut o = ov();
+    assert_eq!(o.rbutton_up(600, 400), Action::None);
+    assert!(o.menu.is_some());
 }
 
 #[test]
@@ -3492,4 +3916,1798 @@ fn a_pin_zooms_by_parts_of_a_notch_and_stretches_its_last_drawing_while_it_does(
     let mut small = vec![0u8; 4];
     stretch(&src, 2, 2, &mut small, 1, 1);
     assert_eq!(small[3], 255);
+}
+
+// ── The round menu ──
+
+/// An overlay with the round menu `kind`, and `SEL` chosen: the ring opens where it was let go.
+fn ring_ov(kind: radial::Kind) -> Overlay {
+    let mut o = overlay_at(1.0);
+    o.ring_kind = Some(kind);
+    select(&mut o, SEL);
+    o
+}
+
+/// The point `d` units from the ring's centre at `ang` degrees (-90 is the top).
+fn polar(o: &Overlay, ang: f32, d: f32) -> (i32, i32) {
+    let r = o.ring.as_ref().expect("the ring is open");
+    let a = ang.to_radians();
+    ((r.cx as f32 + a.cos() * d * o.scale).round() as i32, (r.cy as f32 + a.sin() * d * o.scale).round() as i32)
+}
+
+/// Moves the mouse there in a few steps, as a hand does.
+fn glide_to(o: &mut Overlay, to: (i32, i32)) {
+    let from = o.mouse;
+    for k in 1..=4 {
+        o.mouse_move(from.0 + (to.0 - from.0) * k / 4, from.1 + (to.1 - from.1) * k / 4);
+    }
+}
+
+fn act_at(o: &Overlay, b: Btn) -> (i32, i32) {
+    let r = o.ring.as_ref().unwrap();
+    let i = r.acts.iter().position(|x| *x == b).expect("the command is on the ring");
+    polar(o, r.act_angle(i), 110.0)
+}
+
+#[test]
+fn the_round_menu_opens_where_an_area_is_chosen_instead_of_the_toolbar() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let o = ring_ov(kind);
+        let r = o.ring.as_ref().expect("the ring opened");
+        assert_eq!((r.cx, r.cy), (SEL.r, SEL.b));
+        assert!(o.layout().is_none(), "no toolbar beside the ring");
+        // every command of the toolbar is on it
+        for b in [Btn::Copy, Btn::Save, Btn::Pdf, Btn::Undo, Btn::Scroll, Btn::Record, Btn::Gif, Btn::Close] {
+            assert!(r.acts.contains(&b));
+        }
+    }
+}
+
+#[test]
+fn a_command_on_the_ring_runs_with_a_click_and_with_a_let_go() {
+    let mut o = ring_ov(radial::Kind::Two);
+    let p = act_at(&o, Btn::Copy);
+    glide_to(&mut o, p);
+    assert_eq!(click(&mut o, p.0, p.1), Action::Copy);
+    // pressed in the middle, dragged to Save and let go there
+    let mut o = ring_ov(radial::Kind::One);
+    let r = o.ring.as_ref().unwrap();
+    let (c, s) = ((r.cx, r.cy), act_at(&o, Btn::Save));
+    o.mouse_move(c.0, c.1);
+    o.lbutton_down(c.0, c.1);
+    glide_to(&mut o, s);
+    assert_eq!(o.lbutton_up(s.0, s.1), Action::Save);
+    // Close closes the capture
+    let mut o = ring_ov(radial::Kind::One);
+    let p = act_at(&o, Btn::Close);
+    glide_to(&mut o, p);
+    assert_eq!(click(&mut o, p.0, p.1), Action::Close);
+}
+
+#[test]
+fn mark_up_opens_the_tools_and_a_tool_its_options() {
+    let mut o = ring_ov(radial::Kind::Two);
+    let mk = act_at(&o, radial::MARKUP);
+    glide_to(&mut o, mk);
+    let (k, shape) = (Tool::Shape.idx(), Tool::Shape);
+    let a = o.ring.as_ref().unwrap().tool_angle(k);
+    let p = polar(&o, a, 160.0);
+    glide_to(&mut o, p);
+    assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Tool(k)));
+    assert_eq!(click(&mut o, p.0, p.1), Action::None);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("the shapes' options opened");
+    assert_eq!(opts.tool, shape);
+    // the star, then the tool draws stars and the rings are gone
+    let star = opts.segs.iter().find(|(b, _, _)| *b == Btn::Var(4)).copied().expect("the star is among them");
+    let q = polar(&o, (star.1 + star.2) / 2.0, 208.0);
+    glide_to(&mut o, q);
+    click(&mut o, q.0, q.1);
+    assert!(o.ring.is_none());
+    assert_eq!((o.tool, o.vars[k]), (shape, 4));
+}
+
+#[test]
+fn in_one_ring_the_tools_are_the_inner_band_and_a_colour_starts_the_tool() {
+    let mut o = ring_ov(radial::Kind::One);
+    let k = Tool::Arrow.idx();
+    let a = o.ring.as_ref().unwrap().tool_angle(k);
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("the arrow's options opened");
+    let green = opts.segs.iter().find(|(b, _, _)| *b == Btn::Color(2)).copied().unwrap();
+    // out to the green dot, between the tools and the commands, which have stepped out
+    let q = polar(&o, (green.1 + green.2) / 2.0, 117.0);
+    glide_to(&mut o, q);
+    assert_eq!(o.ring.as_ref().unwrap().hover.map(|h| matches!(h, radial::Slot::Opt(_))), Some(true));
+    click(&mut o, q.0, q.1);
+    assert!(o.ring.is_none());
+    assert_eq!((o.tool, o.color), (Tool::Arrow, COLORS[2]));
+}
+
+#[test]
+fn the_size_is_dragged_along_its_arc() {
+    let mut o = ring_ov(radial::Kind::Two);
+    let mk = act_at(&o, radial::MARKUP);
+    glide_to(&mut o, mk);
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 160.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    let opts = o.ring.as_ref().unwrap().opts.clone().unwrap();
+    let (_, s0, s1) = opts.segs.iter().find(|(b, _, _)| *b == Btn::Slider).copied().unwrap();
+    let lo = polar(&o, s0 + 2.0, 208.0);
+    let hi = polar(&o, s1 - 2.0, 208.0);
+    glide_to(&mut o, lo);
+    o.lbutton_down(lo.0, lo.1);
+    assert_eq!(o.width, 1.0);
+    glide_to(&mut o, hi);
+    assert_eq!(o.width, SIZE_MAX);
+    o.lbutton_up(hi.0, hi.1);
+    // (a drag of the size runs nothing: the ring stays)
+    assert!(o.ring.is_some());
+}
+
+#[test]
+fn the_middle_closes_the_ring_and_right_click_brings_it_back_with_the_tool_ready() {
+    let mut o = ring_ov(radial::Kind::Two);
+    let r = o.ring.as_ref().unwrap();
+    let c = (r.cx, r.cy);
+    click(&mut o, c.0, c.1);
+    assert!(o.ring.is_none());
+    o.tool = Tool::Pen;
+    o.rbutton_up(500, 400);
+    let r = o.ring.as_ref().expect("right-click opened it");
+    assert_eq!((r.cx, r.cy), (500, 400));
+    assert_eq!(r.hover, Some(radial::Slot::Tool(Tool::Pen.idx())));
+    assert_eq!(r.opts.as_ref().map(|o| o.tool), Some(Tool::Pen));
+    // no text menu with the round menu
+    assert!(o.menu.is_none());
+}
+
+#[test]
+fn esc_shuts_one_ring_at_a_time() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.tool = Tool::Shape;
+    o.rbutton_up(700, 400);
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert!(o.ring.as_ref().unwrap().opts.is_none());
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert!(o.ring.is_none());
+    // and with no ring, Esc closes the capture as always
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::Close);
+}
+
+#[test]
+fn the_keyboard_goes_round_the_ring() {
+    let mut o = ring_ov(radial::Kind::One);
+    o.key_down(Key::Right, false, false);
+    o.key_down(Key::Right, false, false);
+    assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Act(1)));
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::Save);
+    // the shortcuts still work with the ring open
+    let mut o = ring_ov(radial::Kind::Two);
+    assert_eq!(o.key_down(Key::Letter(b'C'), true, false), Action::Copy);
+}
+
+#[test]
+fn the_ring_steps_aside_while_the_selection_is_moved_or_resized() {
+    let mut o = ring_ov(radial::Kind::Two);
+    // a handle of the selection, away from the ring
+    o.mouse_move(SEL.l, SEL.t);
+    o.lbutton_down(SEL.l, SEL.t);
+    assert!(o.ring.is_none(), "it steps aside");
+    o.mouse_move(SEL.l - 50, SEL.t - 30);
+    o.lbutton_up(SEL.l - 50, SEL.t - 30);
+    let r = o.ring.as_ref().expect("it is back");
+    // (where the button was let go, moved in from the screen's edge as far as it must be)
+    assert!(r.cx >= SEL.l - 50 && r.cy >= SEL.t - 30);
+    assert_eq!(o.sel.unwrap().l, SEL.l - 50);
+    // a press outside the selection makes a new area, and the ring opens at its end
+    let mut o = ring_ov(radial::Kind::One);
+    drag(&mut o, (20, 20), (150, 120));
+    let r = o.ring.as_ref().expect("open on the new area");
+    assert!(r.cx >= 150 && r.cy >= 120);
+}
+
+#[test]
+fn scrolling_with_marks_placed_warns_in_the_middle_of_the_ring_first() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.marks.push(Mark::Rect { l: 300.0, t: 200.0, r: 400.0, b: 300.0, color: COLORS[0], width: 4.0 });
+    let p = act_at(&o, Btn::Scroll);
+    glide_to(&mut o, p);
+    assert_eq!(click(&mut o, p.0, p.1), Action::None);
+    assert!(o.ring.is_some(), "the ring stays, saying so");
+    assert_eq!(o.warned, Some(Btn::Scroll));
+    assert_eq!(click(&mut o, p.0, p.1), Action::Scroll);
+}
+
+#[test]
+fn the_ring_is_drawn_without_trouble_at_every_scale_and_edge() {
+    for sc in [1.0, 1.5, 2.0] {
+        for (x, y) in [(5, 5), (SW - 5, SH - 5), (SW / 2, SH / 2)] {
+            let mut o = overlay_at(sc);
+            o.ring_kind = Some(radial::Kind::Two);
+            select(&mut o, R { l: 100, t: 100, r: 400, b: 300 });
+            o.open_ring(x, y);
+            let r = o.ring.as_ref().unwrap();
+            // kept on the screen
+            assert!(r.cx >= 0 && r.cy >= 0 && r.cx <= SW && r.cy <= SH);
+            let mut frame = vec![0u8; (SW * SH * 4) as usize];
+            o.compose(&mut frame, o.bounds());
+        }
+    }
+}
+
+#[test]
+fn the_far_side_fades_smoothly_down_to_its_floor() {
+    use radial::focus_alpha;
+    assert_eq!(focus_alpha(0.0, 30.0, 120.0, 0.7, 1.0), 1.0);
+    assert_eq!(focus_alpha(30.0, 30.0, 120.0, 0.7, 1.0), 1.0);
+    assert!((focus_alpha(180.0, 30.0, 120.0, 0.7, 1.0) - 0.7).abs() < 1e-6);
+    let mid = focus_alpha(90.0, 30.0, 120.0, 0.7, 1.0);
+    assert!(mid < 1.0 && mid > 0.7);
+    // with no strength, nothing fades
+    assert_eq!(focus_alpha(180.0, 30.0, 120.0, 0.3, 0.0), 1.0);
+}
+
+#[test]
+fn most_used_first_puts_the_used_commands_at_the_front_and_close_last() {
+    config::update(|c| {
+        c.menu_uses.clear();
+        c.menu_uses.insert("pin".into(), 9);
+        c.menu_uses.insert("save".into(), 4);
+        c.menu_ranked.clear();
+        c.menu_ranked_day = 0;
+    });
+    let v = radial::by_use(vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Close, Btn::Pdf], true);
+    assert_eq!(v, vec![Btn::Pin, Btn::Save, Btn::Copy, Btn::Pdf, Btn::Close]);
+    // off: as it is
+    assert_eq!(radial::by_use(vec![Btn::Copy, Btn::Close, Btn::Pin], false), vec![Btn::Copy, Btn::Close, Btn::Pin]);
+    // the order holds for the day, whatever is used meanwhile
+    config::update(|c| *c.menu_uses.get_mut("save").unwrap() = 99);
+    assert_eq!(radial::by_use(vec![Btn::Save, Btn::Pin], true), vec![Btn::Pin, Btn::Save]);
+    config::update(|c| {
+        c.menu_uses.clear();
+        c.menu_ranked.clear();
+        c.menu_ranked_day = 0;
+    });
+}
+
+#[test]
+fn the_favourite_waits_in_the_middle_and_a_click_there_runs_it() {
+    config::update(|c| {
+        c.menu_uses.clear();
+        c.menu_uses.insert("pin".into(), 5);
+        c.menu_ranked.clear();
+        c.menu_ranked_day = 0;
+    });
+    let mut o = overlay_at(1.0);
+    o.ring_kind = Some(radial::Kind::Two);
+    o.look.fav = true;
+    select(&mut o, SEL);
+    let r = o.ring.as_ref().unwrap();
+    let pin = r.acts.iter().position(|b| *b == Btn::Pin).unwrap();
+    assert_eq!(r.hover, Some(radial::Slot::Act(pin)), "the favourite is lit at once");
+    let c = (r.cx, r.cy);
+    assert_eq!(click(&mut o, c.0, c.1), Action::Pin);
+    config::update(|c| {
+        c.menu_uses.clear();
+        c.menu_ranked.clear();
+        c.menu_ranked_day = 0;
+    });
+}
+
+#[test]
+fn every_look_of_the_ring_and_the_toolbar_is_drawn_without_trouble() {
+    for halo in [false, true] {
+        for focus in 0..4u8 {
+            for labels in [false, true] {
+                for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+                    let mut o = overlay_at(1.5);
+                    o.animate = true;
+                    o.ring_kind = kind;
+                    o.look = radial::Look { halo, focus, far: 0.5, labels, keys: labels, fav: false, order: false, size: 1.0 };
+                    select(&mut o, SEL);
+                    o.mouse_move(SEL.r + 40, SEL.b + 30);
+                    o.mouse_move(SEL.l + 100, SEL.b + 30);
+                    let mut frame = vec![0u8; (SW * SH * 4) as usize];
+                    o.compose(&mut frame, o.bounds());
+                    o.tick();
+                    o.compose(&mut frame, o.bounds());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_toolbar_lights_the_button_under_the_pointer() {
+    let mut o = ov();
+    let p = spot(&o, Btn::Save);
+    o.mouse_move(p.0, p.1);
+    assert!(o.hov_on.val() > 0.9);
+    let bar = o.layout().unwrap();
+    let r = bar.items.iter().find(|(b, _)| *b == Btn::Save).unwrap().1;
+    assert_eq!(o.hov_at.val(), ((r.l + r.r) / 2) as f32);
+    // red for Close
+    let p = spot(&o, Btn::Close);
+    o.mouse_move(p.0, p.1);
+    assert!(o.hov_red);
+}
+
+#[test]
+fn the_row_beside_the_toolbar_lights_the_button_under_the_pointer_too() {
+    let mut o = ov();
+    let p = spot(&o, Btn::Tool(Tool::Shape));
+    click(&mut o, p.0, p.1);
+    let q = spot(&o, Btn::Color(1));
+    o.mouse_move(q.0, q.1);
+    o.mouse_move(q.0 + 1, q.1);
+    assert!(o.row_hov_on.val() > 0.9, "lit");
+    let row = o.row_layout().unwrap();
+    let r = row.items.iter().find(|(b, _)| *b == Btn::Color(1)).unwrap().1;
+    assert_eq!(o.row_hov_at.val(), ((r.l + r.r) / 2) as f32);
+}
+
+#[test]
+fn a_drag_along_the_size_arc_is_one_change_to_undo() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.marks.push(Mark::Rect { l: 300.0, t: 200.0, r: 400.0, b: 300.0, color: COLORS[0], width: 4.0 });
+    o.selected = Some(0);
+    o.tool = Tool::Shape;
+    o.rbutton_up(700, 400);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("the options are open");
+    let (_, s0, s1) = opts.segs.iter().find(|(b, _, _)| *b == Btn::Slider).copied().unwrap();
+    let before = o.history.len();
+    // (out from the tool, as a hand goes, not across the commands)
+    let t = o.ring.as_ref().unwrap().tool_angle(Tool::Shape.idx());
+    let from = polar(&o, t, 160.0);
+    o.mouse_move(from.0, from.1);
+    let a = polar(&o, s0 + 2.0, 208.0);
+    glide_to(&mut o, a);
+    o.lbutton_down(a.0, a.1);
+    for k in 1..=30 {
+        let p = polar(&o, s0 + 2.0 + (s1 - s0 - 4.0) * k as f32 / 30.0, 208.0);
+        o.mouse_move(p.0, p.1);
+    }
+    o.lbutton_up(o.mouse.0, o.mouse.1);
+    assert_eq!(o.history.len(), before + 1, "one step back, whatever the drag");
+}
+
+#[test]
+fn a_ring_moved_to_a_screen_with_other_scaling_stays_on_it() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.open_ring(150, 150);
+    o.set_scale(2.0);
+    let r = o.ring.as_ref().unwrap();
+    // the band of commands (132 units) stays inside the screen at the new scaling
+    assert!(r.cx - 264 >= 0 && r.cy - 264 >= 0, "centre {:?}", (r.cx, r.cy));
+}
+
+#[test]
+fn esc_on_a_tools_options_gives_the_keys_back_to_the_tool() {
+    let mut o = ring_ov(radial::Kind::Two);
+    for _ in 0..3 {
+        o.key_down(Key::Down, false, false);
+    }
+    assert!(matches!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(_))));
+    o.key_down(Key::Esc, false, false);
+    let r = o.ring.as_ref().unwrap();
+    assert!(r.opts.is_none());
+    assert_eq!(r.hover, Some(radial::Slot::Tool(0)));
+    // and Right goes on to the next tool
+    o.key_down(Key::Right, false, false);
+    assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Tool(1)));
+}
+
+#[test]
+fn undo_from_the_ring_counts_as_a_use() {
+    let mut o = ring_ov(radial::Kind::One);
+    let p = act_at(&o, Btn::Undo);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    assert!(o.uses.contains(&Btn::Undo));
+}
+
+/// How long a frame of the open ring takes at 200 % on a 4K screen (run by hand:
+/// `cargo test --release ring_frame_time -- --ignored --nocapture`).
+#[test]
+#[ignore]
+fn ring_frame_time() {
+    for (size, focus) in [(1.0f32, 1u8), (1.4, 1), (1.5, 1), (1.5, 0)] {
+    let (w, h) = (3840, 2160);
+    let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+    let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+    o.look.size = size;
+    o.look.focus = focus;
+    o.ring_kind = Some(radial::Kind::Two);
+    o.animate = true;
+    select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
+    o.tool = Tool::Shape;
+    o.rbutton_up(1800, 1100);
+    let mut frame = vec![0u8; (w * h * 4) as usize];
+    o.compose(&mut frame, o.bounds());
+    // (open: the frames measured are those of the pointer moving over it)
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    o.compose(&mut frame, o.bounds());
+    o.compose(&mut frame, o.bounds());
+    let mut times = Vec::new();
+    for k in 0..20 {
+        o.mouse_move(1800 + 300 + k * 3, 1100 - 100 + k);
+        let e = o.ring_extent().unwrap();
+        let t0 = std::time::Instant::now();
+        o.compose(&mut frame, e);
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    eprintln!("ring frame at 200 % on 4K, menu size {size}, see-through {focus}, while the options and the arc fold away: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
+    // (and once nothing opens or folds: the pointer going round the band of commands)
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    o.tick();
+    o.compose(&mut frame, o.bounds());
+    o.compose(&mut frame, o.bounds());
+    let (cx, cy) = o.ring.as_ref().map(|r| (r.cx as f32, r.cy as f32)).unwrap();
+    let mut times = Vec::new();
+    for k in 0..60 {
+        let a = (k as f32 * 2.0).to_radians();
+        o.mouse_move((cx + a.cos() * 110.0 * o.ui()) as i32, (cy + a.sin() * 110.0 * o.ui()) as i32);
+        o.tick();
+        let e = o.ring_extent().unwrap();
+        let t0 = std::time::Instant::now();
+        o.compose(&mut frame, e);
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    eprintln!("    the pointer going round the commands: median {:.1} ms, 90th {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() * 9 / 10], times[times.len() - 1]);
+    }
+}
+
+#[test]
+fn the_ring_comes_back_after_a_mark_is_drawn() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.close_ring();
+    o.tool = Tool::Arrow;
+    drag(&mut o, (300, 300), (500, 420));
+    assert_eq!(o.marks.len(), 1);
+    let r = o.ring.as_ref().expect("the ring is back");
+    assert!((r.cx - 500).abs() < 300 && (r.cy - 420).abs() < 300);
+    // a new drag away from it draws the next mark, and the ring comes back again
+    drag(&mut o, (250, 200), (280, 260));
+    assert_eq!(o.marks.len(), 2);
+    assert!(o.ring.is_some());
+    // numbered steps are placed one after the other: no ring after each
+    o.close_ring();
+    o.tool = Tool::Step;
+    click(&mut o, 900, 300);
+    assert!(o.ring.is_none());
+}
+
+/// How many of the points along the arrow from `a` to `b` lie under the ring's disc (its band
+/// of commands) when the ring is centred at `c`.
+fn arrow_under(o: &Overlay, a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> usize {
+    let rad = o.ring.as_ref().unwrap().radii_now().0.max(132.0) * o.scale;
+    (0..=40).filter(|i| {
+        let t = *i as f32 / 40.0;
+        let (x, y) = (a.0 as f32 + (b.0 - a.0) as f32 * t, a.1 as f32 + (b.1 - a.1) as f32 * t);
+        (x - c.0 as f32).hypot(y - c.1 as f32) < rad
+    }).count()
+}
+
+#[test]
+fn the_ring_that_comes_back_does_not_cover_the_mark_just_drawn() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        // arrows in every direction, short and long, and one that ends in the screen's corner
+        for (a, b) in [((300, 300), (500, 420)), ((700, 400), (640, 380)), ((900, 500), (400, 200)), ((600, 300), (600, 560)), ((400, 500), (1100, 480)), ((900, 400), (SW - 6, SH - 6))] {
+            let mut o = overlay_at(1.0);
+            o.ring_kind = Some(kind);
+            select(&mut o, R { l: 200, t: 150, r: SW, b: SH });
+            o.close_ring();
+            o.tool = Tool::Arrow;
+            drag(&mut o, a, b);
+            let r = o.ring.as_ref().expect("the ring is back");
+            let c = (r.cx, r.cy);
+            let (rad, hover) = ((if kind == radial::Kind::One { 140.0 } else { 132.0 }) * o.scale, r.hover);
+            // the end of the arrow is in view, and none of the arrow is under the ring; around
+            // the pointer it covered the end and more
+            assert!(((b.0 - c.0) as f32).hypot((b.1 - c.1) as f32) > rad, "{kind:?} {a:?} {b:?}: the end is under the ring at {c:?}");
+            assert_eq!(arrow_under(&o, a, b, c), 0, "{kind:?} {a:?} {b:?} at {c:?}");
+            assert!(arrow_under(&o, a, b, b) > 0);
+            // it is on the screen, and the pointer has little way to it
+            assert!(c.0 - rad as i32 >= 0 && c.1 - rad as i32 >= 0 && c.0 + rad as i32 <= SW && c.1 + rad as i32 <= SH, "{c:?} is off the screen");
+            if b.0 < SW - 200 {
+                assert!(((b.0 - c.0) as f32).hypot((b.1 - c.1) as f32) < rad + 40.0, "{kind:?} {a:?} {b:?}: {c:?} is far from the pointer");
+            }
+            // the pointer, beside the ring, lights nothing: not where it is, nor on its way off
+            // to draw the next mark
+            assert_eq!(hover, None);
+            assert!(!o.on_ring(b.0, b.1));
+            let off = (b.0 + (b.0 - c.0).signum() * 8, b.1 + (b.1 - c.1).signum() * 8);
+            o.mouse_move(off.0, off.1);
+            assert_eq!(o.ring.as_ref().unwrap().hover, None, "{kind:?} {a:?} {b:?}");
+            assert!(o.ring_live());
+        }
+    }
+}
+
+#[test]
+fn the_ring_beside_a_mark_is_used_once_the_pointer_is_on_it() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = ring_ov(kind);
+        o.close_ring();
+        o.tool = Tool::Arrow;
+        drag(&mut o, (300, 300), (500, 420));
+        assert_eq!(o.ring.as_ref().unwrap().hover, None);
+        // onto Copy: it lights, and a click runs it
+        let p = act_at(&o, Btn::Copy);
+        glide_to(&mut o, p);
+        let r = o.ring.as_ref().unwrap();
+        assert_eq!(r.hover, r.acts.iter().position(|b| *b == Btn::Copy).map(radial::Slot::Act), "{kind:?}");
+        assert!(click(&mut o, p.0, p.1) == Action::Copy);
+    }
+    // a press beside the ring, near where the pointer was left, draws the next mark and runs nothing
+    let mut o = ring_ov(radial::Kind::One);
+    o.close_ring();
+    o.tool = Tool::Arrow;
+    drag(&mut o, (300, 300), (500, 420));
+    assert!(drag(&mut o, (480, 440), (420, 520)) == Action::None);
+    assert_eq!(o.marks.len(), 2);
+    // right-click still opens it around the pointer
+    o.rbutton_up(700, 400);
+    let r = o.ring.as_ref().unwrap();
+    assert_eq!((r.cx, r.cy), (700, 400));
+}
+
+#[test]
+fn a_box_and_a_scribble_are_left_clear_too_and_a_full_one_gets_the_ring_at_its_start() {
+    // a box drawn from its top left corner: the ring lies outside the box
+    let mut o = ring_ov(radial::Kind::One);
+    o.close_ring();
+    o.tool = Tool::Hide;
+    drag(&mut o, (400, 250), (700, 450));
+    assert_eq!(o.marks.len(), 1);
+    let r = o.ring.as_ref().expect("the ring is back");
+    let (nx, ny) = (r.cx.clamp(400, 700), r.cy.clamp(250, 450));
+    assert!(((nx - r.cx) as f32).hypot((ny - r.cy) as f32) > 140.0, "the ring at ({}, {}) lies on the box", r.cx, r.cy);
+    // nowhere clear (the points are all over the place): where the drag began
+    let all: Vec<(f32, f32)> = (0..40).flat_map(|i| (0..30).map(move |j| (i as f32 * 40.0, j as f32 * 40.0))).collect();
+    let c = radial::clear_spot(&all, (320.0, 240.0), (900.0, 600.0), 146.0, 12.0, |c| c, |c| c.0 > 150.0 && c.0 < 1400.0 && c.1 > 150.0 && c.1 < 1000.0);
+    assert_eq!(c, (320.0, 240.0));
+    // straight on from a line is preferred to beside it, at the same distance
+    let line: Vec<(f32, f32)> = (0..=20).map(|i| (100.0 + i as f32 * 10.0, 300.0)).collect();
+    let c = radial::clear_spot(&line, (100.0, 300.0), (300.0, 300.0), 146.0, 12.0, |c| c, |_| true);
+    assert!((c.0 - 458.0).abs() < 1.0 && (c.1 - 300.0).abs() < 1.0, "{c:?}");
+}
+
+#[test]
+fn the_ring_comes_back_after_drawing_with_a_tool_picked_from_it() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.animate = true;
+    // Mark up, then the arrow tool's options, then its first variant
+    let wait = |o: &mut Overlay| {
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        o.tick();
+    };
+    wait(&mut o);
+    let mk = act_at(&o, radial::MARKUP);
+    glide_to(&mut o, mk);
+    wait(&mut o);
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Arrow.idx());
+    let p = polar(&o, a, 160.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    wait(&mut o);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("options");
+    let v0 = opts.segs.iter().find(|(b, _, _)| *b == Btn::Var(0)).copied().unwrap();
+    let q = polar(&o, (v0.1 + v0.2) / 2.0, 208.0);
+    glide_to(&mut o, q);
+    click(&mut o, q.0, q.1);
+    assert_eq!(o.tool, Tool::Arrow);
+    // draw right away, while the ring is still fading out
+    drag(&mut o, (300, 300), (500, 420));
+    assert_eq!(o.marks.len(), 1);
+    assert!(o.ring.as_ref().map(|r| r.closing_is_none()).unwrap_or(false), "the ring is back");
+}
+
+#[test]
+fn resting_on_a_tool_opens_its_row_and_a_variant_from_it_puts_it_in_use() {
+    let mut o = ov();
+    assert_eq!(o.tool, Tool::None);
+    let p = spot(&o, Btn::Tool(Tool::Shape));
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    assert_eq!(o.row_peek, Some(Tool::Shape), "the shapes' row is open");
+    assert!(o.row_layout().map(|r| r.items.iter().any(|(b, _)| *b == Btn::Var(3))).unwrap_or(false));
+    assert_eq!(o.tool, Tool::None, "nothing is in use yet");
+    // down into the row and the triangle
+    let q = spot(&o, Btn::Var(3));
+    o.mouse_move(p.0, q.1);
+    click(&mut o, q.0, q.1);
+    assert_eq!((o.tool, o.vars[Tool::Shape.idx()]), (Tool::Shape, 3));
+    assert_eq!(o.row_peek, None);
+    // the pointer leaving both goes back to the row of the tool in use
+    let r = spot(&o, Btn::Tool(Tool::Pen));
+    o.mouse_move(r.0, r.1);
+    o.mouse_move(r.0 + 1, r.1);
+    assert_eq!(o.row_peek, Some(Tool::Pen));
+    o.mouse_move(SEL.l + 50, SEL.t + 50);
+    assert_eq!(o.row_peek, None);
+}
+
+#[test]
+fn in_one_ring_the_commands_step_out_for_a_tools_options_and_still_work() {
+    let mut o = ring_ov(radial::Kind::One);
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+    // Copy now stands further out (its band was 96 to 140, now 142 to 186)
+    let i = o.ring.as_ref().unwrap().acts.iter().position(|b| *b == Btn::Copy).unwrap();
+    let ca = o.ring.as_ref().unwrap().act_angle(i);
+    let c = polar(&o, ca, 164.0);
+    o.mouse_move(c.0, c.1);
+    assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Act(i)));
+    assert!(o.ring.as_ref().unwrap().opts.is_some(), "the options stay open");
+    assert_eq!(click(&mut o, c.0, c.1), Action::Copy);
+}
+
+#[test]
+fn in_one_ring_the_commands_step_out_at_once_when_a_click_opens_the_options() {
+    let mut o = ring_ov(radial::Kind::One);
+    let before = o.ring_extent().unwrap();
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    // the click, and no move after it
+    o.lbutton_down(p.0, p.1);
+    o.lbutton_up(p.0, p.1);
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+    let after = o.ring_extent().unwrap();
+    assert!(after.w() > before.w(), "the commands stood out: {:?} -> {:?}", before, after);
+    // and Esc, still without a move, brings them back
+    o.key_down(Key::Esc, false, false);
+    assert_eq!(o.ring_extent().unwrap().w(), before.w());
+}
+
+#[test]
+fn in_one_ring_the_options_unfold_into_the_room_the_commands_make_and_fold_away_before_they_step_back() {
+    let mut o = ring_ov(radial::Kind::One);
+    o.animate = true;
+    std::thread::sleep(std::time::Duration::from_millis(480));
+    o.tick();
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    let opts = o.ring.as_ref().unwrap().opts.clone().expect("the pen's options");
+    // right after the click: the commands have hardly moved, and no options are drawn yet
+    let (a0, open, _) = o.ring.as_ref().unwrap().radii_now();
+    assert!(a0 < 110.0 && open.is_none(), "at the start: {a0} {open:?}");
+    // the pointer where a colour will lie does not mean the colour yet (a command still
+    // stands there)
+    let c = opts.segs.iter().find(|(b, _, _)| *b == Btn::Color(2)).copied().unwrap();
+    let on_colour = polar(&o, (c.1 + c.2) / 2.0, 117.0);
+    o.mouse_move(on_colour.0, on_colour.1);
+    assert!(!matches!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(_))));
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+    // all the way: the options never reach the commands, and both arrive within 0.4 s
+    let t0 = std::time::Instant::now();
+    let mut done = None;
+    while t0.elapsed().as_secs_f32() < 0.6 {
+        o.tick();
+        let (a0, open, _) = o.ring.as_ref().unwrap().radii_now();
+        if let Some(r1) = open {
+            assert!(r1 <= a0 - 4.9, "the options ({r1}) lie over the commands ({a0})");
+            if done.is_none() && r1 >= 136.9 && a0 >= 141.9 {
+                done = Some(t0.elapsed().as_secs_f32());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert!(done.map(|t| t < 0.42).unwrap_or(false), "open after {done:?}");
+    // (the pointer has not moved: now it means the colour under it)
+    assert!(matches!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(_))));
+    // Esc: the options fold away first, the commands still out; then the commands step back
+    o.key_down(Key::Esc, false, false);
+    let (a0, open, folding) = o.ring.as_ref().unwrap().radii_now();
+    assert!(o.ring.as_ref().unwrap().opts.is_none() && open.is_none());
+    assert!(a0 >= 141.9 && folding.is_some(), "at the start of closing: {a0} {folding:?}");
+    let t0 = std::time::Instant::now();
+    let mut done = None;
+    while t0.elapsed().as_secs_f32() < 0.6 {
+        o.tick();
+        let (a0, _, folding) = o.ring.as_ref().unwrap().radii_now();
+        if let Some(r1) = folding {
+            assert!(r1 <= a0 - 4.9, "the folding options ({r1}) lie over the commands ({a0})");
+            assert!(t0.elapsed().as_secs_f32() < 0.2, "they fold away quickly");
+        }
+        if done.is_none() && folding.is_none() && a0 <= 96.1 {
+            done = Some(t0.elapsed().as_secs_f32());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert!(done.map(|t| t < 0.42).unwrap_or(false), "shut after {done:?}");
+    // (the loop ran 0.6 s with the pointer at rest: Esc's options did not open again)
+    assert!(o.ring.as_ref().unwrap().opts.is_none(), "they stay shut");
+}
+
+#[test]
+fn in_one_ring_nothing_waits_when_nothing_is_animated() {
+    let mut o = ring_ov(radial::Kind::One);
+    let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
+    let p = polar(&o, a, 69.0);
+    glide_to(&mut o, p);
+    click(&mut o, p.0, p.1);
+    assert_eq!(o.ring.as_ref().unwrap().radii_now(), (142.0, Some(137.0), None));
+    o.key_down(Key::Esc, false, false);
+    assert_eq!(o.ring.as_ref().unwrap().radii_now(), (96.0, None, None));
+    // the pointer still rests on the pen: its options do not open again by themselves
+    o.tick();
+    assert!(o.ring.as_ref().unwrap().opts.is_none());
+    // a click on it opens them again
+    click(&mut o, p.0, p.1);
+    assert!(o.ring.as_ref().unwrap().opts.is_some());
+}
+
+#[test]
+fn a_row_looked_at_ahead_is_gone_at_once_on_a_button_without_a_row_and_away_from_the_toolbar() {
+    let rest = |o: &mut Overlay, t: Tool| {
+        let p = spot(o, Btn::Tool(t));
+        o.mouse_move(p.0, p.1);
+        std::thread::sleep(std::time::Duration::from_millis(280));
+        o.tick();
+        assert_eq!(o.row_peek, Some(t));
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        o.tick();
+        assert!(o.row_layout().map(|r| r.open >= 1.0).unwrap_or(false), "the row is open");
+        p
+    };
+    // no tool in use: on Copy the row is gone with the same move
+    let mut o = ov();
+    o.animate = true;
+    rest(&mut o, Tool::Pen);
+    let c = spot(&o, Btn::Copy);
+    o.mouse_move(c.0, c.1);
+    assert_eq!(o.row_peek, None);
+    assert!(o.row_layout().is_none(), "no row glides shut beside Copy");
+    // and away from the toolbar and the row
+    rest(&mut o, Tool::Pen);
+    o.mouse_move(SEL.l + 50, SEL.t + 50);
+    assert_eq!(o.row_peek, None);
+    assert!(o.row_layout().is_none());
+    // on the way to the row it stays: half way from the tool to the far end of its row
+    let p = rest(&mut o, Tool::Pen);
+    let q = spot(&o, Btn::Slider);
+    o.mouse_move((p.0 + q.0) / 2, (p.1 + q.1) / 2);
+    assert_eq!(o.row_peek, Some(Tool::Pen));
+    o.mouse_move(q.0, q.1);
+    assert_eq!(o.row_peek, Some(Tool::Pen));
+    assert!(o.row_layout().map(|r| r.open >= 1.0).unwrap_or(false));
+    // past the row's far end is not on the way
+    let row = o.row_layout().unwrap().rect;
+    let far = if (row.r - p.0).abs() > (row.l - p.0).abs() { row.r + 40 } else { row.l - 40 };
+    let side = (far, (row.t + row.b) / 2);
+    assert!(o.layout().map(|b| !b.rect.has(side.0, side.1)).unwrap_or(true));
+    o.mouse_move(side.0, side.1);
+    assert_eq!(o.row_peek, None);
+    assert!(o.row_layout().is_none());
+    // a tool in use: its own row comes back, opening anew, not the other's row changing length
+    let s = spot(&o, Btn::Tool(Tool::Shape));
+    click(&mut o, s.0, s.1);
+    assert_eq!(o.tool, Tool::Shape);
+    rest(&mut o, Tool::Pen);
+    let c = spot(&o, Btn::Copy);
+    o.mouse_move(c.0, c.1);
+    assert_eq!(o.row_peek, None);
+    assert!(o.row_layout().map(|r| r.open < 0.5).unwrap_or(true), "the pen's row did not stay");
+    assert!(!o.row_len.busy(), "no row changes its length");
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    o.tick();
+    let row = o.row_layout().expect("the row of the tool in use");
+    assert!(row.open >= 1.0 && row.items.iter().any(|(b, _)| *b == Btn::Var(3)));
+}
+
+/// A press made before the overlay was there, as the window that listened meanwhile hands it on.
+fn caught(down: (i32, i32), path: &[(i32, i32)], up: Option<(i32, i32)>) -> Carried {
+    let mut p = Carried::press(down.0, down.1, false, false, false);
+    for m in path {
+        p.moved(m.0, m.1);
+    }
+    if let Some(u) = up {
+        p.up(u.0, u.1);
+    }
+    p
+}
+
+#[test]
+fn a_drag_begun_before_the_overlay_was_there_goes_on_in_it() {
+    let mut o = overlay_at(1.0);
+    let p = caught((SEL.l, SEL.t), &[(SEL.l + 40, SEL.t + 30), (SEL.l + 300, SEL.t + 200)], None);
+    assert!(p.held && p.now == (SEL.l + 300, SEL.t + 200));
+    assert_eq!(o.carry(p), Action::None);
+    // the area is under way from where the button went down to where the mouse is now
+    assert!(matches!(o.drag, Drag::New { .. }));
+    assert_eq!(o.sel, Some(R { l: SEL.l, t: SEL.t, r: SEL.l + 300, b: SEL.t + 200 }));
+    assert!(o.layout().is_none(), "no toolbar while the area is dragged");
+    // and the rest of the drag, which the overlay's own window now sees, ends it as any other
+    o.mouse_move(SEL.r, SEL.b);
+    o.lbutton_up(SEL.r, SEL.b);
+    assert_eq!(o.sel, Some(SEL));
+    assert!(matches!(o.drag, Drag::None) && o.layout().is_some());
+}
+
+#[test]
+fn a_press_held_still_before_the_overlay_was_there_is_a_drag_about_to_begin() {
+    let mut o = overlay_at(1.0);
+    assert_eq!(o.carry(caught((SEL.l, SEL.t), &[], None)), Action::None);
+    o.mouse_move(SEL.r, SEL.b);
+    o.lbutton_up(SEL.r, SEL.b);
+    assert_eq!(o.sel, Some(SEL));
+}
+
+#[test]
+fn a_click_made_before_the_overlay_was_there_takes_the_window_under_it() {
+    let win = R { l: 300, t: 200, r: 900, b: 700 };
+    let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+    assert_eq!(o.carry(caught((500, 400), &[], Some((500, 400)))), Action::None);
+    assert_eq!(o.sel, Some(win));
+    assert!(matches!(o.drag, Drag::None));
+    // on nothing, it selects nothing, as a click does
+    let mut o = overlay_at(1.0);
+    o.carry(caught((500, 400), &[], Some((500, 400))));
+    assert!(o.sel.is_none() && o.layout().is_none());
+}
+
+#[test]
+fn a_whole_drag_made_before_the_overlay_was_there_is_the_selection() {
+    let mut o = overlay_at(1.0);
+    let p = caught((SEL.l, SEL.t), &[(SEL.l + 90, SEL.t + 90)], Some((SEL.r, SEL.b)));
+    assert!(!p.held);
+    assert_eq!(o.carry(p), Action::None);
+    assert_eq!(o.sel, Some(SEL));
+    assert!(matches!(o.drag, Drag::None) && o.layout().is_some());
+}
+
+#[test]
+fn only_the_first_press_is_carried_over() {
+    // let go, the listener takes nothing more in: a second press waits for the overlay
+    let mut p = caught((100, 100), &[], Some((180, 160)));
+    p.moved(700, 700);
+    p.up(710, 710);
+    assert_eq!((p.down, p.now, p.held), ((100, 100), (180, 160), false));
+}
+
+#[test]
+fn ctrl_held_at_a_carried_press_copies_the_area_at_once() {
+    let mut o = overlay_at(1.0);
+    let mut p = Carried::press(SEL.l, SEL.t, false, true, false);
+    p.moved(SEL.l + 50, SEL.t + 50);
+    p.up(SEL.r, SEL.b);
+    assert_eq!(o.carry(p), Action::Copy);
+    assert_eq!(o.sel, Some(SEL));
+}
+
+/// Everything the hub of the ring can say is written whole, at every scaling, in the smaller
+/// room one ring has: the name at the strong or the small size, the helper under it at the
+/// small one. Nothing ends in an ellipsis ("Copy" over "to the clipboa…" did), and no helper
+/// is left out for want of room. The shortcuts of "Show shortcuts" fit too.
+#[test]
+fn everything_the_hub_says_fits_it() {
+    for sc in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+        let room = (radial::HUB_ROOM * sc) as i32;
+        for (name, helper) in radial::hub_says() {
+            let (n, _, h) = radial::hub_fit(&name, &helper, room, sc);
+            assert_eq!(n, name, "the name is cut at {sc}");
+            assert_eq!(h, helper, "the helper under {name:?} does not fit at {sc}: it is {} wide, the room {room}", text::measure(&helper, Font::Small, sc).0);
+            assert!(!helper.is_empty());
+        }
+        for b in [Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Private, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif, Btn::Undo, Btn::Close] {
+            if let Some(k) = radial::shortcut(b) {
+                let keys = crate::ui::keys(k);
+                assert_eq!(radial::hub_fit("Copy", &keys, room, sc).2, keys, "at {sc}");
+            }
+        }
+    }
+    // what cannot fit is left out, not cut; a name too wide even small is cut
+    let (n, f, h) = radial::hub_fit("Copy", "to the clipboard and far beyond it", 72, 1.0);
+    assert_eq!((n.as_str(), h.as_str()), ("Copy", ""));
+    assert!(matches!(f, Font::Strong));
+    assert!(radial::hub_fit("A name much too long for the hub", "", 72, 1.0).0.ends_with('…'));
+    // (that room is the hub's of one ring; two rings have more)
+    for (kind, least) in [(radial::Kind::One, radial::HUB_ROOM), (radial::Kind::Two, radial::HUB_ROOM + 8.0)] {
+        assert_eq!(radial::hub_room(kind), least);
+    }
+}
+
+/// The names on the ring say one thing each: the text tool is "Type" and reading text is
+/// "OCR" (both were "Text").
+#[test]
+fn the_names_on_the_ring_are_all_different() {
+    let names = radial::ring_names();
+    for (i, a) in names.iter().enumerate() {
+        assert!(!a.is_empty());
+        assert!(!names[i + 1..].contains(a), "{a} is there twice");
+    }
+    assert!(names.contains(&"Type") && names.contains(&"OCR") && !names.contains(&"Text"));
+}
+
+/// An overlay with an area in a corner of the screen (0 top left, 1 top right, 2 bottom left,
+/// 3 bottom right), the ring `kind` opened by a right-click in that very corner with the
+/// arrow tool in use (so its options are open), and "More colours" open.
+fn ring_in_corner(kind: radial::Kind, scale: f32, corner: usize) -> Overlay {
+    let m = (20.0 * scale) as i32;
+    let (w, h) = ((500.0 * scale) as i32, (300.0 * scale) as i32);
+    let sel = [R { l: m, t: m, r: m + w, b: m + h }, R { l: SW - m - w, t: m, r: SW - m, b: m + h }, R { l: m, t: SH - m - h, r: m + w, b: SH - m }, R { l: SW - m - w, t: SH - m - h, r: SW - m, b: SH - m }][corner];
+    let mut o = overlay_at(scale);
+    o.ring_kind = Some(kind);
+    select(&mut o, sel);
+    o.tool = Tool::Arrow;
+    // (right-click in the very corner of the area: the ring is moved in from the screen's edges)
+    let at = [(sel.l + 5, sel.t + 5), (sel.r - 5, sel.t + 5), (sel.l + 5, sel.b - 5), (sel.r - 5, sel.b - 5)][corner];
+    o.rbutton_up(at.0, at.1);
+    o.palette = true;
+    o.refresh();
+    o
+}
+
+/// The palette opened from the ring lies on nothing of the ring that takes the mouse, in every
+/// corner of the screen and at both scalings: not on a command, a tool or an option, and not
+/// on the dot it was opened from (in the upper corners it covered that dot and half the ring).
+/// It keeps 8 units from the screen's edges and 12 from the nearest arc, and it is beside
+/// the ring, not somewhere far off.
+#[test]
+fn the_palette_keeps_clear_of_the_ring_in_every_corner() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        for scale in [1.0f32, 1.25, 2.0] {
+            for corner in 0..4 {
+                let o = ring_in_corner(kind, scale, corner);
+                let what = format!("{kind:?} at {scale} in corner {corner}");
+                let p = o.palette_parts().unwrap_or_else(|| panic!("no palette: {what}")).rect;
+                let e = (8.0 * scale).round() as i32;
+                assert!(inside(p, R { l: e, t: e, r: SW - e, b: SH - e }), "{what}: {p:?} is off the screen");
+                // nothing that takes the mouse lies within 12 units of it (a pixel for rounding)
+                let gap = 12.0 * scale - 1.0;
+                for k in o.palette_keep() {
+                    assert!(!k.meets(p.l as f32 - gap, p.t as f32 - gap, p.r as f32 + gap, p.b as f32 + gap), "{what}: {p:?} lies on {k:?}");
+                }
+                // (counted again without `Keep`: points all over the bands of commands and of
+                // tools, and over the options with their dot of "More colours")
+                let r = o.ring.as_ref().unwrap();
+                let opts = r.opts.as_ref().expect("the options are open");
+                let (tools, opt_mid) = if kind == radial::Kind::One { (69.0, 117.0) } else { (160.0, 208.0) };
+                for a in (0..360).step_by(3) {
+                    let (x, y) = polar(&o, a as f32, r.act_mid());
+                    assert!(!p.has(x, y), "{what}: a command is under the palette");
+                    if kind == radial::Kind::One {
+                        let (x, y) = polar(&o, a as f32, tools);
+                        assert!(!p.has(x, y), "{what}: a tool is under the palette");
+                    }
+                }
+                for k in 0..Tool::ALL.len() {
+                    let (x, y) = polar(&o, r.tool_angle(k), tools);
+                    assert!(!p.has(x, y), "{what}: tool {k} is under the palette");
+                }
+                let mut dot = None;
+                for (b, a0, a1) in &opts.segs {
+                    for a in [*a0, (a0 + a1) / 2.0, *a1] {
+                        let (x, y) = polar(&o, a, opt_mid);
+                        assert!(!p.has(x, y), "{what}: {b:?} is under the palette");
+                    }
+                    if *b == Btn::Palette {
+                        dot = Some(polar(&o, (a0 + a1) / 2.0, opt_mid));
+                    }
+                }
+                // beside the ring: the dot it was opened from is no further off than the ring is wide
+                let (dx, dy) = dot.expect("the dot of More colours");
+                let (nx, ny) = (dx.clamp(p.l, p.r), dy.clamp(p.t, p.b));
+                let far = ((nx - dx) as f32).hypot((ny - dy) as f32) / scale;
+                assert!(far < 2.0 * 190.0, "{what}: the palette is {far} units from its dot");
+            }
+        }
+    }
+}
+
+/// The same for the toolbar, with its row: the palette never lies on a button of either, in
+/// every corner and beside a standing toolbar, and it is on the screen with 8 units to spare.
+#[test]
+fn the_palette_keeps_clear_of_the_toolbar_in_every_corner() {
+    for scale in [1.0f32, 2.0] {
+        let m = (12.0 * scale) as i32;
+        let (w, h) = (700, 300);
+        for (n, sel) in [R { l: m, t: m, r: m + w, b: m + h }, R { l: SW - m - w, t: m, r: SW - m, b: m + h }, R { l: m, t: SH - m - h, r: m + w, b: SH - m }, R { l: SW - m - w, t: SH - m - h, r: SW - m, b: SH - m }, R { l: 300, t: m, r: 1300, b: SH - m }].into_iter().enumerate() {
+            let mut o = overlay_at(scale);
+            select(&mut o, sel);
+            press(&mut o, Btn::Tool(Tool::Arrow));
+            press(&mut o, Btn::Palette);
+            for custom in [false, true] {
+                o.palette_custom(custom);
+                let p = o.palette_parts().expect("the palette").rect;
+                let e = (8.0 * scale).round() as i32;
+                assert!(inside(p, R { l: e, t: e, r: SW - e, b: SH - e }), "at {scale}, area {n}: {p:?} is off the screen");
+                let (bar, row) = (o.layout().unwrap(), o.row_layout().unwrap());
+                assert!(apart(p, bar.rect) && apart(p, row.rect), "at {scale}, area {n}: {p:?} lies on the toolbar");
+                let (bx, by) = spot(&o, Btn::Palette);
+                assert!(!p.has(bx, by));
+                // beside its button, not across the screen
+                let (nx, ny) = (bx.clamp(p.l, p.r), by.clamp(p.t, p.b));
+                assert!(((nx - bx) as f32).hypot((ny - by) as f32) / scale < 140.0, "at {scale}, area {n}");
+            }
+        }
+    }
+}
+
+/// `panel_spot` by itself: the side asked for when it is free, the opposite one when it is not,
+/// a side across when neither is; the nearest clear place wins; nowhere clear is None.
+#[test]
+fn a_panel_goes_to_the_nearest_clear_side_of_its_button() {
+    let screen = R { l: 0, t: 0, r: 1000, b: 800 };
+    let ring = [Keep::Disc(500.0, 400.0, 100.0)];
+    let spot = |from: (f32, f32), prefer: (f32, f32), keep: &[Keep], m: R| panel_spot(200, 100, from, prefer, keep, 12.0, m, 8, 2.0);
+    let clear = |at: (i32, i32), keep: &[Keep]| !keep.iter().any(|k| k.meets(at.0 as f32 - 11.0, at.1 as f32 - 11.0, at.0 as f32 + 211.0, at.1 as f32 + 111.0));
+    // from the top of the ring, upward: straight above it, 12 clear of it
+    let at = spot((500.0, 310.0), (0.0, -1.0), &ring, screen).unwrap();
+    assert!(clear(at, &ring) && at.0 == 400 && (at.1 + 100 - (300 - 12)).abs() <= 2, "{at:?}");
+    // a low screen with no room above the ring: the opposite side is no better, so beside it
+    let low = R { l: 0, t: 250, r: 1000, b: 550 };
+    let at = spot((500.0, 310.0), (0.0, -1.0), &ring, low).unwrap();
+    // (beside it, not over it: clear of the disc itself, which is round, so a corner may come
+    // nearer than its widest point)
+    assert!(clear(at, &ring) && (at.0 + 200 <= 500 || at.0 >= 500), "{at:?}");
+    assert!(at.1 >= 258 && at.1 + 100 <= 542);
+    // a box in the way on the side asked for: the other side of the button
+    let bar = [Keep::Box(R { l: 0, t: 380, r: 1000, b: 420 }), Keep::Box(R { l: 300, t: 430, r: 700, b: 470 })];
+    let at = spot((500.0, 450.0), (0.0, 1.0), &bar, screen).unwrap();
+    assert_eq!(at, (400, 482));
+    let at = spot((500.0, 450.0), (0.0, 1.0), &bar, R { l: 0, t: 0, r: 1000, b: 560 }).unwrap();
+    assert_eq!(at, (400, 268));
+    // an arc is kept clear of as it is: beside its end there is room, on it there is not
+    let arc = Keep::Arc(500.0, 400.0, 150.0, 200.0, -120.0, -60.0);
+    assert!(arc.meets(480.0, 210.0, 520.0, 240.0) && !arc.meets(480.0, 260.0, 520.0, 300.0) && !arc.meets(680.0, 300.0, 720.0, 340.0));
+    assert!(arc.meets(300.0, 100.0, 700.0, 500.0), "a box round all of the arc meets it");
+    // nowhere clear, or a screen smaller than the panel: nothing
+    assert_eq!(spot((500.0, 400.0), (0.0, -1.0), &[Keep::Box(screen)], screen), None);
+    assert_eq!(spot((50.0, 40.0), (0.0, -1.0), &[], R { l: 0, t: 0, r: 150, b: 90 }), None);
+}
+
+/// A screen of 1280 by 720 at 200 %: all nineteen buttons of the toolbar are 1332 pixels long
+/// with their margins, too long for it lying or upright, and they used to be laid out all
+/// the same with the last 52 pixels (Close among them) beyond the edge. Now the commands that
+/// send the picture somewhere, Copy and Save apart, are under one button, "More": the toolbar
+/// is on the screen, and the list that button opens has them, for the mouse and for the keys.
+#[test]
+fn on_a_small_screen_the_toolbar_keeps_some_commands_under_more() {
+    let (w, h) = (1280, 720);
+    let screen = R { l: 0, t: 0, r: w, b: h };
+    let small = || {
+        let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+        Overlay::new(shot, 2.0, false, None, Vec::new(), vec![screen], COLORS[0], 5.0)
+    };
+    let edge = R { l: 16, t: 16, r: w - 16, b: h - 16 };
+    for sel in [R { l: 200, t: 100, r: 900, b: 400 }, R { l: 0, t: 0, r: w, b: h }, R { l: 900, t: 500, r: 1270, b: 700 }, R { l: 10, t: 300, r: 400, b: 420 }] {
+        let mut o = small();
+        select(&mut o, sel);
+        let bar = o.layout().expect("the toolbar");
+        assert!(inside(bar.rect, edge), "{sel:?}: the toolbar is at {:?}", bar.rect);
+        assert!(bar.items.iter().all(|(_, r)| inside(*r, bar.rect)));
+        let has = |b: Btn| bar.items.iter().any(|(x, _)| *x == b);
+        assert!(has(Btn::Copy) && has(Btn::Save) && has(Btn::Close) && has(Btn::More) && has(Btn::Undo));
+        assert!(Tool::ALL.iter().all(|t| has(Btn::Tool(*t))), "every tool keeps its button");
+        let under = o.overflow();
+        assert!(under.contains(&Btn::Pdf) && under.contains(&Btn::Scroll) && under.contains(&Btn::Record) && under.contains(&Btn::Gif));
+        assert!(under.iter().all(|b| !has(*b)) && !under.contains(&Btn::Copy) && !under.contains(&Btn::Save));
+        assert_eq!(bar.items.len() + under.len(), o.groups_all().iter().map(|g| g.len()).sum::<usize>() + 1, "every command, and More");
+        // "More" opens the list: on the screen, one row for each command, and not on its button
+        assert!(press(&mut o, Btn::More) == Action::None);
+        assert!(o.more_open());
+        let (list, rows) = o.menu_layout().expect("the list under More");
+        assert_eq!(rows.len(), under.len());
+        assert!(inside(list, edge), "{sel:?}: the list is at {list:?}");
+        assert!(rows.iter().all(|(_, r)| inside(*r, list)));
+        for (i, (_, a)) in rows.iter().enumerate() {
+            assert!(rows[i + 1..].iter().all(|(_, b)| apart(*a, *b)), "two rows of the list lie on each other");
+        }
+        let (mx, my) = spot(&o, Btn::More);
+        assert!(!list.has(mx, my), "{sel:?}: the list covers its own button");
+        // (drawn without trouble, the list open)
+        let mut f = vec![0u8; (w * h * 4) as usize];
+        o.compose(&mut f, screen);
+        // the pointer lights the row it is on, and a click runs it and puts the list away
+        let at = rows.iter().find(|(m, _)| *m == Mi::Pdf).map(|(_, r)| mid(*r)).expect("Save as PDF");
+        o.mouse_move(at.0, at.1);
+        assert_eq!(o.menu_hot(), rows.iter().position(|(m, _)| *m == Mi::Pdf));
+        assert!(click(&mut o, at.0, at.1) == Action::SavePdf);
+        assert!(!o.more_open() && o.menu.is_none());
+        // the keys: Down and Up go through the rows, Enter takes the one reached
+        press(&mut o, Btn::More);
+        o.mouse_move(sel.l.max(20) + 2, sel.t.max(20) + 2);
+        assert_eq!(o.menu_hot(), None);
+        o.key_down(Key::Down, false, false);
+        assert_eq!(o.menu_hot(), Some(0));
+        o.key_down(Key::Down, false, false);
+        o.key_down(Key::Down, false, false);
+        o.key_down(Key::Up, false, false);
+        assert_eq!(o.menu_hot(), Some(1));
+        o.key_down(Key::Up, false, false);
+        o.key_down(Key::Up, false, false);
+        assert_eq!(o.menu_hot(), Some(rows.len() - 1), "Up from the first row goes round to the last");
+        o.key_down(Key::Down, false, false);
+        let first = rows[0].0;
+        let a = o.key_down(Key::Enter, false, false);
+        let want = match first {
+            Mi::Print => Action::Print,
+            Mi::Pdf => Action::SavePdf,
+            Mi::Ocr => Action::Ocr,
+            Mi::Pin => Action::Pin,
+            Mi::Scroll => Action::Scroll,
+            Mi::Record => Action::Record,
+            _ => Action::Gif,
+        };
+        assert!(a == want, "Enter runs the first row");
+        assert!(!o.more_open());
+        // Esc puts the list away and leaves the capture open; so does a second click on More
+        press(&mut o, Btn::More);
+        assert!(o.key_down(Key::Esc, false, false) == Action::None && !o.more_open() && o.sel.is_some());
+        press(&mut o, Btn::More);
+        assert!(o.more_open());
+        assert!(press(&mut o, Btn::More) == Action::None && !o.more_open());
+        // a command under More still has its shortcut
+        assert!(o.key_down(Key::Letter(b'L'), true, false) == Action::Scroll);
+    }
+    // where the whole toolbar fits there is no such button, and the right-click menu is whole
+    let mut o = ov();
+    assert!(o.overflow().is_empty() && o.layout().unwrap().items.iter().all(|(b, _)| *b != Btn::More));
+    o.rbutton_up(600, 400);
+    assert_eq!(o.menu_layout().unwrap().1.len(), MENU.len() - 1);
+    assert!(!o.more_open());
+    // (its rows answer to the arrow keys too)
+    o.key_down(Key::Down, false, false);
+    assert_eq!(o.menu_hot(), Some(0));
+    assert!(o.key_down(Key::Enter, false, false) == Action::Copy);
+}
+
+/// The ring opens with its whole entrance the first time and with the right button; after a
+/// mark was drawn it comes back by itself with a short fade (140 ms, its icons moving 3 units
+/// at most) and its commands work at once.
+#[test]
+fn the_ring_that_comes_back_after_a_mark_fades_in_at_once() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = overlay_at(1.0);
+        o.ring_kind = Some(kind);
+        o.animate = true;
+        select(&mut o, SEL);
+        let whole = o.ring.as_ref().expect("the ring opened").entrance();
+        if crate::ui::anim::reduced() {
+            // (with less motion asked for it only dissolves, every time)
+            assert_eq!(whole.1, 0.0);
+            continue;
+        }
+        assert!((whole.0 - 0.43).abs() < 1e-6 && whole.1 == 10.0, "{whole:?}");
+        o.rbutton_up(700, 400);
+        assert_eq!(o.ring.as_ref().unwrap().entrance(), whole, "the right button opens it whole");
+        o.close_ring();
+        o.tool = Tool::Arrow;
+        drag(&mut o, (300, 300), (500, 420));
+        let back = o.ring.as_ref().expect("the ring is back").entrance();
+        assert!(back.0 <= 0.14 + 1e-6 && back.1 <= 3.0 && back.0 > 0.0, "{back:?}");
+        // drawn in its first moment without trouble, and a click on Copy at once runs it
+        frame(&o);
+        let p = act_at(&o, Btn::Copy);
+        assert!(click(&mut o, p.0, p.1) == Action::Copy, "{kind:?}");
+        // moved aside for a resize and let go, or opened by the right button again: whole
+        let mut o = overlay_at(1.0);
+        o.ring_kind = Some(kind);
+        o.animate = true;
+        select(&mut o, SEL);
+        o.tool = Tool::Arrow;
+        drag(&mut o, (300, 300), (500, 420));
+        o.rbutton_up(700, 400);
+        assert_eq!(o.ring.as_ref().unwrap().entrance(), whole);
+        // by a quarter of a second the ring that came back stands still; the whole entrance
+        // is still under way then
+        o.close_ring();
+        drag(&mut o, (320, 500), (420, 560));
+        assert!(o.ring.as_ref().unwrap().entrance().0 <= 0.14 + 1e-6);
+        o.mouse_move(0, 0);
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        o.tick();
+        assert!(!o.ring.as_ref().unwrap().busy(), "{kind:?}: still moving after 260 ms");
+    }
+}
+
+/// From the list under "More", a recording with marks placed says once that the marks are not
+/// kept, with the list still open, and a second click on the same row goes on. (Closed, the
+/// list's button had to be clicked again, which took the warning back: it was said again.)
+#[test]
+fn from_the_list_under_more_a_recording_warns_once_and_then_goes_on() {
+    let (w, h) = (1280, 720);
+    let screen = R { l: 0, t: 0, r: w, b: h };
+    for (mi, act, btn) in [(Mi::Record, Action::Record, Btn::Record), (Mi::Gif, Action::Gif, Btn::Gif), (Mi::Scroll, Action::Scroll, Btn::Scroll)] {
+        let shot = Shot { x: 0, y: 0, w, h, px: vec![40; (w * h * 4) as usize] };
+        let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![screen], COLORS[0], 5.0);
+        select(&mut o, R { l: 200, t: 100, r: 900, b: 400 });
+        o.marks.push(Mark::Rect { l: 250.0, t: 150.0, r: 400.0, b: 300.0, color: COLORS[0], width: 4.0 });
+        press(&mut o, Btn::More);
+        let row = |o: &Overlay| o.menu_layout().and_then(|(_, rows)| rows.into_iter().find(|(m, _)| *m == mi)).map(|(_, r)| mid(r)).expect("the row");
+        let at = row(&o);
+        o.mouse_move(at.0, at.1);
+        assert!(click(&mut o, at.0, at.1) == Action::None, "{btn:?}: the first click only warns");
+        assert_eq!(o.warned, Some(btn));
+        assert!(o.more_open(), "{btn:?}: the list stays open");
+        let mut f = vec![0u8; (w * h * 4) as usize];
+        o.compose(&mut f, screen);
+        let at = row(&o);
+        assert!(click(&mut o, at.0, at.1) == act, "{btn:?}: the second click goes on");
+        assert_eq!(o.warned, None);
+    }
+}
+
+/// A screen too small for the ring with its options and the palette together (1280 by 720 at
+/// 200 %): the palette still never covers the dot that opened it, and covers as few of the
+/// options as the screen allows (at most a quarter of them).
+#[test]
+fn on_a_tiny_screen_the_palette_covers_least_of_what_matters() {
+    let (w, h) = (1280, 720);
+    let screen = R { l: 0, t: 0, r: w, b: h };
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        for corner in 0..4 {
+            let shot = Shot { x: 0, y: 0, w, h, px: vec![40; (w * h * 4) as usize] };
+            let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![screen], COLORS[0], 5.0);
+            o.ring_kind = Some(kind);
+            let sel = [R { l: 20, t: 20, r: 620, b: 320 }, R { l: 660, t: 20, r: 1260, b: 320 }, R { l: 20, t: 400, r: 620, b: 700 }, R { l: 660, t: 400, r: 1260, b: 700 }][corner];
+            select(&mut o, sel);
+            o.tool = Tool::Arrow;
+            let at = [(sel.l + 5, sel.t + 5), (sel.r - 5, sel.t + 5), (sel.l + 5, sel.b - 5), (sel.r - 5, sel.b - 5)][corner];
+            o.rbutton_up(at.0, at.1);
+            o.palette = true;
+            o.refresh();
+            let what = format!("{kind:?} in corner {corner}");
+            let Some(p) = o.palette_parts().map(|p| p.rect) else { panic!("no palette: {what}") };
+            assert!(inside(p, screen), "{what}: {p:?} is off the screen");
+            let r = o.ring.as_ref().unwrap();
+            let opts = r.opts.as_ref().expect("the options are open");
+            let opt_mid = if kind == radial::Kind::One { 117.0 } else { 208.0 };
+            let (mut under, mut all) = (0, 0);
+            for (b, a0, a1) in &opts.segs {
+                let (x, y) = polar(&o, (a0 + a1) / 2.0, opt_mid);
+                if *b == Btn::Palette {
+                    assert!(!p.has(x, y), "{what}: the palette covers its own dot");
+                }
+                all += 1;
+                under += p.has(x, y) as i32;
+            }
+            assert!(under * 4 <= all, "{what}: {under} of {all} options under the palette");
+        }
+    }
+}
+
+/// The size chosen in Settings > Appearance makes the toolbar, its row, the colour panel and the
+/// rings smaller or larger together, and leaves the selection's own handles as they are.
+#[test]
+fn the_menus_size_scales_the_toolbar_and_the_rings_together() {
+    let measure = |k: f32, kind: Option<radial::Kind>| {
+        let mut o = ov();
+        o.look.size = k;
+        o.ring_kind = kind;
+        o.tool = Tool::Arrow;
+        o.palette = kind.is_none();
+        o.refresh();
+        match kind {
+            None => {
+                let bar = o.layout().unwrap().rect;
+                let row = o.row_layout().unwrap().rect;
+                let pal = o.palette_parts().unwrap().rect;
+                (bar.h() as f32, row.h() as f32, pal.w() as f32)
+            }
+            Some(_) => {
+                o.rbutton_up(600, 400);
+                let e = o.ring_extent().unwrap();
+                (e.w() as f32, 0.0, 0.0)
+            }
+        }
+    };
+    // (below 75 % the toolbar's buttons keep to `CELL_MIN`, so it is not as low as its size
+    // says: `at_a_small_menu_size_the_buttons_are_still_24_units_to_press`)
+    let (b1, r1, p1) = measure(1.0, None);
+    for k in [0.8f32, 1.2, 1.5] {
+        let (b, r, p) = measure(k, None);
+        assert!((b / b1 - k).abs() < 0.06 && (r / r1 - k).abs() < 0.06 && (p / p1 - k).abs() < 0.08, "toolbar at {k}: {b}/{b1}, {r}/{r1}, {p}/{p1}");
+    }
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let (e1, _, _) = measure(1.0, Some(kind));
+        let (e, _, _) = measure(0.6, Some(kind));
+        assert!((e / e1 - 0.6).abs() < 0.08, "{kind:?}: {e}/{e1}");
+    }
+    // the settings slider: 50 to 150 in steps of 5, from end to end of its track
+    let track = [100.0, 0.0, 190.0, 42.0];
+    assert_eq!(crate::ui::settings::menu_size_at(track, 0.0), 50);
+    assert_eq!(crate::ui::settings::menu_size_at(track, 400.0), 150);
+    assert_eq!(crate::ui::settings::menu_size_at(track, 195.0), 100);
+    assert_eq!(crate::ui::settings::menu_size_at(track, 140.0) % 5, 0);
+    assert_eq!(radial::size_of(20), 0.5);
+    assert_eq!(radial::size_of(400), 1.5);
+}
+
+/// How long the frames of opening the ring and of the toolbar's hover take on a 4K screen at
+/// 200 %, at 100 and 150 % menu size: for 120 frames a second each must be under 8.3 ms.
+/// (`cargo test --release open_frame_time -- --ignored --nocapture`)
+#[test]
+#[ignore]
+fn open_frame_time() {
+    let (w, h) = (3840, 2160);
+    for size in [1.0f32, 1.4, 1.5] {
+        for kind in [Some(radial::Kind::One), Some(radial::Kind::Two), None] {
+            let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+            let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+            o.look.size = size;
+            o.ring_kind = kind;
+            o.animate = true;
+            let mut frame = vec![0u8; (w * h * 4) as usize];
+            select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
+            o.compose(&mut frame, o.bounds());
+            let mut times = Vec::new();
+            if kind.is_some() {
+                // the opening: frames as fast as they come for half a second
+                o.rbutton_up(1800, 1100);
+                let t = std::time::Instant::now();
+                while t.elapsed().as_secs_f32() < 0.5 {
+                    o.tick();
+                    let e = o.ring_extent().unwrap();
+                    let t0 = std::time::Instant::now();
+                    o.compose(&mut frame, e);
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            } else {
+                // the toolbar: the pointer gliding along it
+                let bar = o.layout().unwrap().rect;
+                for k in 0..40 {
+                    o.mouse_move(bar.l + 20 + k * (bar.w() - 40) / 40, (bar.t + bar.b) / 2);
+                    o.tick();
+                    // (only what changed is drawn again, as the window does)
+                    let Some(dirty) = o.take_inval() else { continue };
+                    let t0 = std::time::Instant::now();
+                    o.compose(&mut frame, dirty);
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("{:?} at {size}: {} frames, median {:.1} ms, 90th {:.1} ms, worst {:.1} ms", kind, times.len(), times[times.len() / 2], times[times.len() * 9 / 10], times[times.len() - 1]);
+        }
+    }
+}
+
+/// With the round menu, a text being typed is part of what the ring then copies: a right-click
+/// brings the ring back, and the text becomes a mark first (it was left out of the copy).
+#[test]
+fn a_text_typed_is_in_the_copy_made_from_the_ring() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.close_ring();
+    o.tool = Tool::Text;
+    click(&mut o, 400, 300);
+    type_text(&mut o, "Hi");
+    assert!(o.typing.is_some());
+    o.rbutton_up(600, 400);
+    assert!(o.typing.is_none(), "the text is a mark now");
+    assert!(o.marks.iter().any(|m| matches!(m, Mark::Text { text, .. } if text == "Hi")));
+    let n = o.marks.len();
+    // and Undo from the ring takes it away once, not twice over an edit
+    o.undo();
+    assert_eq!(o.marks.len(), n - 1);
+}
+
+/// With the eyedropper out, the arrows move the point it samples and Enter takes the colour
+/// there, as a click would (Enter copied the whole capture, the arrows moved the selection).
+#[test]
+fn the_eyedropper_works_by_keyboard() {
+    let mut o = ov();
+    let sel = o.sel;
+    o.dropper = true;
+    o.mouse_move(400, 300);
+    o.key_down(Key::Right, false, false);
+    o.key_down(Key::Down, false, true);
+    assert_eq!(o.mouse, (401, 310));
+    assert_eq!(o.sel, sel, "the selection stays where it was");
+    let want = o.color_at(401, 310).unwrap();
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::None, "Enter does not copy");
+    assert!(!o.dropper);
+    assert_eq!(o.color, want);
+    assert_eq!(o.sel, sel);
+}
+
+/// The blurred picture kept behind the toolbar's glass follows a mark moved under it: the same
+/// frame drawn with the kept picture thrown away is the same (it showed the mark at its old
+/// place while it was dragged).
+#[test]
+fn the_toolbar_glass_follows_a_mark_moved_under_it() {
+    let mut o = ov();
+    // (the whole screen chosen: the toolbar lies over the picture, and marks under it show)
+    let all = o.bounds();
+    select(&mut o, all);
+    o.refresh();
+    let bar = o.layout().unwrap().rect;
+    let (w, h) = (o.shot.w, o.shot.h);
+    o.marks.push(Mark::Rect { l: (bar.l - 40) as f32, t: (bar.t - 10) as f32, r: (bar.l + 120) as f32, b: (bar.b + 10) as f32, color: COLORS[0], width: 30.0 });
+    let mut f = vec![0u8; (w * h * 4) as usize];
+    o.compose(&mut f, o.bounds());
+    o.compose(&mut f, o.bounds());
+    // (moved as a drag moves it: no new step of history, the same number of marks)
+    if let Mark::Rect { l, r, .. } = &mut o.marks[0] {
+        *l += 300.0;
+        *r += 300.0;
+    }
+    o.compose(&mut f, o.bounds());
+    *o.bar_under.borrow_mut() = None;
+    let mut fresh = vec![0u8; (w * h * 4) as usize];
+    o.compose(&mut fresh, o.bounds());
+    let row = (w * 4) as usize;
+    let mut differ = 0;
+    for y in bar.t.max(0)..bar.b.min(h) {
+        let a = y as usize * row + bar.l.max(0) as usize * 4;
+        let e = y as usize * row + bar.r.min(w) as usize * 4;
+        differ += f[a..e].iter().zip(&fresh[a..e]).filter(|(p, q)| p != q).count();
+    }
+    assert_eq!(differ, 0, "the toolbar's glass shows the mark where it was");
+}
+
+/// On a small screen at a large menu size the toolbar is made as small as fits, its less used
+/// commands under "More": every button on the screen (Close and "More" ran off it).
+#[test]
+fn on_a_small_screen_at_a_large_size_the_toolbar_still_fits() {
+    let (w, h) = (1280, 720);
+    let screen = R { l: 0, t: 0, r: w, b: h };
+    for size in [1.0f32, 1.4, 1.5] {
+        let shot = Shot { x: 0, y: 0, w, h, px: vec![40; (w * h * 4) as usize] };
+        let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![screen], COLORS[0], 5.0);
+        o.look.size = size;
+        for sel in [R { l: 200, t: 100, r: 900, b: 400 }, R { l: 0, t: 0, r: w, b: h }, R { l: 900, t: 500, r: 1270, b: 700 }] {
+            select(&mut o, sel);
+            let bar = o.layout().expect("the toolbar");
+            assert!(bar.items.iter().all(|(_, r)| r.l >= 0 && r.r <= w && r.t >= 0 && r.b <= h), "at {size}, {sel:?}: a button off the screen, {:?}", bar.rect);
+            assert!(bar.items.iter().any(|(b, _)| *b == Btn::Close) && bar.items.iter().any(|(b, _)| *b == Btn::More));
+        }
+    }
+}
+
+/// At a menu size of 60 % (and 50 %) every button of the toolbar and every part of its row is
+/// still at least 24 of the screen's units to press, in both directions; the icons are as
+/// small as the size says. From 75 % on a button is 32 units of the menu's size, as before.
+#[test]
+fn at_a_small_menu_size_the_buttons_are_still_24_units_to_press() {
+    for scale in [1.0f32, 1.5, 2.0] {
+        for size in [0.5f32, 0.6, 0.7, 0.75, 1.0, 1.4] {
+            let mut o = overlay_at(scale);
+            o.look.size = size;
+            select(&mut o, SEL);
+            o.tool = Tool::Arrow;
+            o.refresh();
+            let least = (CELL_MIN * scale).round() as i32;
+            let bar = o.layout().expect("the toolbar");
+            let row = o.row_layout().expect("the tool's row");
+            for (b, r) in bar.items.iter().chain(&row.items) {
+                assert!(r.w() >= least && r.h() >= least, "{b:?} is {} by {} at {scale} and {size}", r.w(), r.h());
+            }
+            // (and each is found where it is drawn)
+            for (b, r) in &bar.items {
+                assert_eq!(o.bar_hit((r.l + r.r) / 2, (r.t + r.b) / 2).0, Some(*b));
+            }
+            let want = (32.0 * scale * size).round() as i32;
+            assert_eq!(o.cell(), want.max(least));
+            assert_eq!(bar.items[0].1.w(), o.cell());
+            if size >= 0.75 {
+                assert_eq!(o.cell(), o.ux(32.0), "from 75 % on nothing changes");
+            }
+            // (the toolbar is on the screen)
+            assert!(bar.rect.l >= 0 && bar.rect.r <= SW && bar.rect.t >= 0 && bar.rect.b <= SH, "{:?} at {scale} and {size}", bar.rect);
+        }
+    }
+    // On a screen too small for the toolbar with such buttons, it fits before all else.
+    let (w, h) = (640, 400);
+    let shot = Shot { x: 0, y: 0, w, h, px: vec![40; (w * h * 4) as usize] };
+    let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+    o.look.size = 0.5;
+    select(&mut o, R { l: 100, t: 60, r: 500, b: 300 });
+    let bar = o.layout().expect("the toolbar");
+    assert!(bar.items.iter().all(|(_, r)| r.l >= 0 && r.r <= w && r.t >= 0 && r.b <= h), "{:?}", bar.rect);
+}
+
+/// The first time ever that a click in the ring's middle hides it, a line where it was says
+/// that a right-click brings it back; the next click or key takes the line away, the settings
+/// remember it, and it is never said again.
+#[test]
+fn the_hint_that_a_right_click_brings_the_ring_back_is_said_once() {
+    crate::config::update(|c| c.ring_hint_seen = false);
+    let mut o = ring_ov(radial::Kind::Two);
+    let (cx, cy) = o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+    assert!(o.ring_hint.is_none() && o.ring_hint_rect().is_none());
+    click(&mut o, cx, cy);
+    assert!(!o.ring_live(), "the click in the middle hid the ring");
+    assert_eq!(o.ring_hint, Some((cx, cy)));
+    assert!(crate::config::get().ring_hint_seen, "and the settings remember that it was said");
+    // (it stands where the ring was, on the screen, and is part of what is drawn)
+    let r = o.ring_hint_rect().expect("the hint");
+    let b = o.bounds();
+    assert!(r.l >= b.l && r.r <= b.r && r.t >= b.t && r.b <= b.b && r.w() > 0);
+    let mut with = vec![0u8; (SW * SH * 4) as usize];
+    o.compose(&mut with, o.bounds());
+    // the right-click brings the ring back, and the line goes
+    o.rbutton_up(cx - 40, cy - 40);
+    assert!(o.ring_live() && o.ring_hint.is_none());
+    assert_eq!(o.take_inval(), Some(o.bounds()), "all of it is drawn again without the line");
+    // hidden again: nothing is said a second time, in this capture or the next
+    let (cx, cy) = o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+    click(&mut o, cx, cy);
+    assert!(!o.ring_live() && o.ring_hint.is_none());
+    let mut without = vec![0u8; (SW * SH * 4) as usize];
+    o.compose(&mut without, o.bounds());
+    let row = (SW * 4) as usize;
+    let differ = (r.t..r.b).any(|y| with[y as usize * row + r.l as usize * 4..y as usize * row + r.r as usize * 4] != without[y as usize * row + r.l as usize * 4..y as usize * row + r.r as usize * 4]);
+    assert!(differ, "the line was drawn while it stood");
+    let mut next = ring_ov(radial::Kind::One);
+    let (cx, cy) = next.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+    click(&mut next, cx, cy);
+    assert!(next.ring_hint.is_none());
+    // a key takes it away too
+    crate::config::update(|c| c.ring_hint_seen = false);
+    let mut o = ring_ov(radial::Kind::Two);
+    let (cx, cy) = o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+    click(&mut o, cx, cy);
+    assert!(o.ring_hint.is_some());
+    o.key_down(Key::Left, false, false);
+    assert!(o.ring_hint.is_none());
+}
+
+/// Until a colour has been picked, the row under "Recent" holds a line of words and no empty
+/// places; with one picked, that colour and the places still free. The panel is as large
+/// either way, and the line fits it.
+#[test]
+fn the_empty_recent_row_says_what_fills_it() {
+    for scale in [1.0f32, 1.5, 2.0] {
+        for size in [0.6f32, 1.0, 1.4] {
+            let mut o = overlay_at(scale);
+            o.look.size = size;
+            select(&mut o, SEL);
+            o.tool = Tool::Arrow;
+            o.recent = Vec::new();
+            o.palette = true;
+            o.refresh();
+            let none = o.palette_parts().expect("the palette");
+            assert!(none.empty.is_empty() && none.dots.len() == colors::PALETTE.len());
+            let wide = crate::text::measure(colors::RECENT_NONE, Font::Small, o.ui()).0;
+            assert!(none.label.0 + wide <= none.rect.r - o.ux(6.0), "the line is {wide} wide in {} at {scale} and {size}", none.rect.w());
+            o.recent = vec![0x123456];
+            let one = o.palette_parts().expect("the palette");
+            assert_eq!((one.rect.w(), one.rect.h()), (none.rect.w(), none.rect.h()), "the panel keeps its size");
+            assert_eq!(one.dots.len(), colors::PALETTE.len() + 1);
+            assert_eq!(one.empty.len(), crate::config::RECENT_COLORS - 1);
+        }
+    }
+}
+
+/// What records is red in the list under "More" too, as on the toolbar.
+#[test]
+fn the_names_in_the_menu_are_the_commands_own() {
+    let o = ov();
+    let rows = o.menu_rows();
+    let name = |m: Mi| rows.iter().find(|(x, _, _)| *x == m).map(|(_, n, _)| *n);
+    assert_eq!(name(Mi::Ocr), Some(names::OCR));
+    assert_eq!(name(Mi::Scroll), Some(names::SCROLL));
+    assert_eq!(name(Mi::Pin), Some(names::PIN));
+    assert_eq!(name(Mi::Record), Some(names::RECORD));
+}
+
+/// Where the frame painted in parts differs from the frame painted whole: how many pixels,
+/// and the box around them.
+fn leftovers(o: &Overlay, f: &[u8]) -> (usize, Option<R>) {
+    // (drawn afresh: a picture the ring kept of itself must not stand for what is there now)
+    if let Some(r) = &o.ring {
+        r.forget_kept();
+    }
+    let whole = frame(o);
+    let (mut n, mut b): (usize, Option<R>) = (0, None);
+    for (i, (a, w)) in f.chunks_exact(4).zip(whole.chunks_exact(4)).enumerate() {
+        if (0..3).any(|k| (a[k] as i32 - w[k] as i32).abs() > 3) {
+            n += 1;
+            let (x, y) = (i as i32 % SW, i as i32 / SW);
+            b = Some(match b {
+                Some(r) => R { l: r.l.min(x), t: r.t.min(y), r: r.r.max(x + 1), b: r.b.max(y + 1) },
+                None => R { l: x, t: y, r: x + 1, b: y + 1 },
+            });
+        }
+    }
+    (n, b)
+}
+
+/// The window as Windows shows it: the overlay paints its frame, and the screen gets only the
+/// parts the window asked to have painted (`take_inval` after each message), as `WM_PAINT`
+/// copies only its rectangle.
+struct Screen {
+    frame: Vec<u8>,
+    shown: Vec<u8>,
+    asked: Vec<R>,
+    /// The theme everything was painted in, and whether another test running meanwhile
+    /// changed it (it is the program's own, shared): then what is shown proves nothing.
+    theme: u8,
+    spoiled: bool,
+}
+
+impl Screen {
+    fn new(o: &mut Overlay) -> Screen {
+        let mut frame = frame(o);
+        o.update_frame(&mut frame);
+        let _ = o.take_inval();
+        Screen { shown: frame.clone(), frame, asked: Vec::new(), theme: crate::draw::theme(), spoiled: false }
+    }
+    /// After a message: what the window asks to have painted.
+    fn message(&mut self, o: &mut Overlay) {
+        if let Some(r) = o.take_inval() {
+            self.asked.push(r);
+        }
+    }
+    /// The system paints: the frame is brought up to date and the asked parts are shown.
+    fn paint(&mut self, o: &mut Overlay) {
+        self.spoiled |= crate::draw::theme() != self.theme;
+        if self.asked.is_empty() {
+            return;
+        }
+        o.update_frame(&mut self.frame);
+        // (Windows paints the bounding box of the update region at once)
+        let r = self.asked.drain(..).reduce(|a, c| R { l: a.l.min(c.l), t: a.t.min(c.t), r: a.r.max(c.r), b: a.b.max(c.b) }).unwrap();
+        for y in r.t.max(0)..r.b.min(SH) {
+            let (a, e) = (((y * SW + r.l.max(0)) * 4) as usize, ((y * SW + r.r.min(SW)) * 4) as usize);
+            if e > a {
+                self.shown[a..e].copy_from_slice(&self.frame[a..e]);
+            }
+        }
+    }
+    /// Frames for at least `ms` milliseconds and until nothing moves (as the window stops its
+    /// frames then, after one last tick).
+    fn run(&mut self, o: &mut Overlay, ms: u64) {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_millis() < ms as u128 || (o.animating() && t0.elapsed().as_secs() < 4) {
+            o.tick();
+            self.message(o);
+            self.paint(o);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        o.tick();
+        self.message(o);
+        self.paint(o);
+    }
+    /// Frames for `ms` milliseconds, whether or not something still moves.
+    fn run_for(&mut self, o: &mut Overlay, ms: u64) {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_millis() < ms as u128 {
+            o.tick();
+            self.message(o);
+            self.paint(o);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }
+    fn glide(&mut self, o: &mut Overlay, to: (i32, i32)) {
+        let from = o.mouse;
+        for k in 1..=4 {
+            o.mouse_move(from.0 + (to.0 - from.0) * k / 4, from.1 + (to.1 - from.1) * k / 4);
+            self.message(o);
+        }
+        self.paint(o);
+    }
+}
+
+/// Takes the pointer round the ring (`kind`, at `scale` with the menu at `size`), as a hand
+/// does: over Mark up and its tools, resting on tools till their options open, off to the
+/// commands, out of the ring and back. With `quick` the pointer moves on before anything has
+/// settled. After each move (or, when quick, at the end) the screen must show exactly what a
+/// whole paint shows; the first place it does not is returned.
+fn ring_route_on_screen(kind: radial::Kind, scale: f32, size: f32, quick: bool) -> Result<(), (bool, String)> {
+    let mut o = overlay_at(scale);
+    o.animate = true;
+    o.look.size = size;
+    o.ring_kind = Some(kind);
+    select(&mut o, SEL);
+    let mut s = Screen::new(&mut o);
+    s.run(&mut o, 300);
+    let acts = o.ring.as_ref().unwrap().acts.clone();
+    let (cx, cy) = { let r = o.ring.as_ref().unwrap(); (r.cx, r.cy) };
+    let mut route: Vec<(String, (i32, i32))> = Vec::new();
+    for b in [radial::MARKUP, Btn::Copy, radial::MARKUP, Btn::Save, Btn::Close, radial::MARKUP, Btn::Gif, Btn::Copy, radial::MARKUP, Btn::Pin, radial::MARKUP, Btn::Undo] {
+        if acts.contains(&b) {
+            route.push((format!("{b:?}"), act_at(&o, b)));
+        }
+    }
+    // (a tool's options opened by resting on it, then left for a command)
+    let g = if kind == radial::Kind::Two { (138.0 + 182.0) / 2.0 } else { (47.0 + 91.0) / 2.0 };
+    for k in [0usize, 2, 5, 6] {
+        if kind == radial::Kind::Two {
+            route.push(("Mark up again".into(), act_at(&o, radial::MARKUP)));
+        }
+        let ang = o.ring.as_ref().unwrap().tool_angle(k);
+        let r = o.ring.as_ref().unwrap();
+        let a = ang.to_radians();
+        let k_at = ((r.cx as f32 + a.cos() * g * o.ui()).round() as i32, (r.cy as f32 + a.sin() * g * o.ui()).round() as i32);
+        route.push((format!("tool {k}"), k_at));
+        route.push(("Copy after options".into(), act_at(&o, Btn::Copy)));
+    }
+    route.push(("outside".into(), (cx - 500, cy - 400)));
+    route.push(("middle".into(), (cx, cy)));
+    let check = |o: &Overlay, s: &Screen, name: &str| -> Result<(), (bool, String)> {
+        let (n, bx) = leftovers(o, &s.shown);
+        if n == 0 {
+            return Ok(());
+        }
+        let spoiled = s.spoiled || crate::draw::theme() != s.theme;
+        Err((spoiled, format!("{kind:?} at {scale} and {size}: after {name}, {n} pixels on the screen differ from a whole paint, in {bx:?} (in the frame itself: {:?}; ring at {:?}, extent {:?})", leftovers(o, &s.frame), o.ring.as_ref().map(|r| (r.cx, r.cy)), o.ring_extent())))
+    };
+    for (name, p) in route {
+        s.glide(&mut o, p);
+        if quick {
+            s.run_for(&mut o, if name.starts_with("tool") { 380 } else { 70 });
+        } else {
+            s.run(&mut o, 300);
+            check(&o, &s, &name)?;
+        }
+    }
+    s.run(&mut o, 300);
+    check(&o, &s, "the last move")
+}
+
+/// Runs a route till it holds. A run in which another test changed the theme meanwhile (it is
+/// the whole program's) proves nothing and is run again; a part left unpainted is left every
+/// time, so two runs that fail cleanly fail the test (one alone may be a machine too busy).
+fn ring_route_holds(kind: radial::Kind, scale: f32, size: f32, quick: bool) {
+    let (mut failed, mut last) = (0, String::new());
+    for _ in 0..12 {
+        match ring_route_on_screen(kind, scale, size, quick) {
+            Ok(()) => return,
+            Err((true, e)) => last = e,
+            Err((false, e)) => {
+                failed += 1;
+                last = e;
+                if failed == 2 {
+                    break;
+                }
+            }
+        }
+    }
+    panic!("{last}");
+}
+
+#[test]
+fn the_ring_on_the_screen_leaves_nothing_behind() {
+    // (on the screen an empty tile stayed above the compact ring once Mark up's tools folded
+    // away: the ring put back a picture it had kept of an arc all but folded, as the same as
+    // none. And bits of a ring of options stayed beside it: the part painted again did not
+    // reach as far as the options folding away)
+    for kind in [radial::Kind::Two, radial::Kind::One] {
+        ring_route_holds(kind, 1.0, 1.0, false);
+    }
+}
+
+#[test]
+fn the_ring_on_a_large_screen_leaves_nothing_behind_even_in_a_hurry() {
+    ring_route_holds(radial::Kind::Two, 2.0, 1.0, true);
+    ring_route_holds(radial::Kind::One, 2.0, 1.0, true);
+    ring_route_holds(radial::Kind::Two, 1.0, 1.5, true);
+    ring_route_holds(radial::Kind::One, 1.5, 0.6, true);
+}
+
+#[test]
+fn icons_with_a_direction_follow_the_ring_and_the_others_stand_upright() {
+    use crate::draw::Icon;
+    // (drawn pointing up and right; along the ring, the way a clock's hands go: right at the
+    // top, down on the right, left at the bottom, up on the left)
+    for icon in [Icon::Arrow, Icon::Double, Icon::Line] {
+        assert_eq!(radial::icon_turn(icon, -90.0), 45.0);
+        assert_eq!(radial::icon_turn(icon, 0.0), 135.0);
+        assert_eq!(radial::icon_turn(icon, 90.0), -135.0);
+        assert_eq!(radial::icon_turn(icon, 180.0), -45.0);
+        for ang in (-180..=270).step_by(15) {
+            let t = radial::icon_turn(icon, ang as f32);
+            assert!((-180.0..180.0).contains(&t), "{ang} turns it {t}");
+        }
+    }
+    for icon in [Icon::Copy, Icon::Save, Icon::Pen, Icon::Text, Icon::Undo] {
+        assert_eq!(radial::icon_turn(icon, 0.0), 0.0);
+    }
 }

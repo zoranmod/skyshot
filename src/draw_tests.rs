@@ -748,8 +748,19 @@ fn a_filled_box_fills_exactly_its_pixels() {
 }
 
 #[test]
-fn the_colour_wheel_and_the_spinner_draw() {
-    assert!(!changed(&canvas(), &after(|pm| draw_color_wheel(pm, 200.0, 150.0, 8.0))).is_empty());
+fn the_spectrum_dot_and_the_spinner_draw() {
+    // The dot keeps to its circle, and has red at the top and the hues clockwise from it.
+    let px = changed(&canvas(), &after(|pm| draw_spectrum_dot(pm, 200.0, 150.0, 8.0)));
+    assert!(!px.is_empty());
+    assert!(px.iter().all(|(x, y)| ((*x as f32 + 0.5 - 200.0).powi(2) + (*y as f32 + 0.5 - 150.0).powi(2)).sqrt() < 9.6), "the dot spills over its rim");
+    assert!(hue_at(0.0, -1.0) < 1.0 && (hue_at(1.0, 0.0) - 90.0).abs() < 0.01 && (hue_at(-1.0, 0.0) - 270.0).abs() < 0.01);
+    // A colour taken apart and put together is itself.
+    for c in [0xff3b30u32, 0x34c759, 0x0a84ff, 0x8e8e93, 0x111111, 0xffffff, 0xa2845e] {
+        let (h, s, l) = to_hsl(c);
+        let back = hsl(h, s, l);
+        let far = (0..3).map(|i| ((c >> (8 * i)) & 0xff).abs_diff((back >> (8 * i)) & 0xff)).max().unwrap();
+        assert!(far <= 1, "{c:06x} came back as {back:06x}");
+    }
     assert!(!changed(&canvas(), &after(|pm| draw_spinner(pm, 200.0, 150.0, 6.0, 1.0, 2.0, 0xffffff))).is_empty());
 }
 
@@ -785,4 +796,97 @@ fn a_blur_over_a_whole_4k_screen_is_drawn_quickly_enough() {
     let ms = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
     println!("a blur over a whole 4K screen: {ms:.1} ms");
     assert!(ms < 150.0, "{ms:.1} ms");
+}
+
+/// White words on a filled blue (a chosen chip, the chosen tab, a main button) read at 4.5 to
+/// 1 or better, also while the button is pointed at and a little lighter; on the accent itself
+/// they did not, which is why those fills have a colour of their own. Its hue is the accent's.
+#[test]
+fn white_words_on_a_filled_blue_read_well() {
+    assert!(contrast(0xffffff, ACCENT) < 4.5, "the accent alone is too light for white words");
+    assert!(contrast(0xffffff, ACCENT_FILL) >= 4.5, "{}", contrast(0xffffff, ACCENT_FILL));
+    // (pointed at: FILL_LIT parts of white in 255 over the fill)
+    let k = FILL_LIT as u32;
+    let mix = |sh: u32| ((ACCENT_FILL >> sh) & 0xff) + (255 - ((ACCENT_FILL >> sh) & 0xff)) * k / 255;
+    let lit = (mix(16) << 16) | (mix(8) << 8) | mix(0);
+    assert!(contrast(0xffffff, lit) >= 4.5, "{}", contrast(0xffffff, lit));
+    let (h0, _, _) = to_hsl(ACCENT);
+    let (h1, _, _) = to_hsl(ACCENT_FILL);
+    assert!((h0 - h1).abs() < 4.0, "the fill's hue {h1} is not the accent's {h0}");
+    // (black on white, and a colour on itself, as the measure has them)
+    assert!((contrast(0x000000, 0xffffff) - 21.0).abs() < 0.01);
+    assert!((contrast(0x4a90ff, 0x4a90ff) - 1.0).abs() < 0.001);
+}
+
+/// The colour in use wears one outline everywhere: blue, 2 units thick, with 1 unit of the
+/// ground showing between it and the dot.
+#[test]
+fn the_chosen_colour_has_a_blue_outline_with_a_gap() {
+    let (cx, cy, r, sc) = (200.0, 150.0, 16.0, 2.0);
+    let before = canvas();
+    let buf = after(|pm| chosen_ring(pm, cx, cy, r, sc, false));
+    let px = |b: &[u8], x: f32, y: f32| {
+        let i = ((y as i32 * W + x as i32) * 4) as usize;
+        [b[i], b[i + 1], b[i + 2], b[i + 3]]
+    };
+    // in the middle of the outline: the accent (BGRA)
+    assert_eq!(px(&buf, cx + r + 0.5 + 2.0 + 2.0, cy), [0xff, 0x90, 0x4a, 0xff]);
+    assert_eq!(px(&buf, cx, cy - (r + 0.5 + 2.0 + 2.0)), [0xff, 0x90, 0x4a, 0xff]);
+    // the gap between the dot and the outline, the dot itself and beyond the outline: untouched
+    for d in [0.0, r - 1.0, r + 1.2, r + 8.0] {
+        assert_eq!(px(&buf, cx + d, cy), px(&before, cx + d, cy), "{d} from the middle");
+    }
+    // the outline is 2 units thick: gone 3 units from its middle
+    let changed_at = |d: f32| px(&buf, cx + d, cy) != px(&before, cx + d, cy);
+    assert!(changed_at(r + 3.0) && changed_at(r + 6.0) && !changed_at(r + 7.6));
+}
+
+/// "More colours" with a colour of the palette's own in use: that colour in the dot's middle,
+/// every hue round it.
+#[test]
+fn the_spectrum_dot_shows_a_custom_colour_in_its_middle() {
+    let buf = after(|pm| draw_spectrum_dot_of(pm, 200.0, 150.0, 12.0, 0x1ab8a0, 4.0));
+    let px = |x: i32, y: i32| {
+        let i = ((y * W + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    for (x, y) in [(200, 150), (204, 150), (200, 145), (196, 153)] {
+        assert_eq!(px(x, y), [0xa0, 0xb8, 0x1a], "the middle at {x}, {y}");
+    }
+    // (the rim: different hues round it, none of them the colour in the middle)
+    let rim = [px(210, 150), px(200, 160), px(190, 150), px(200, 140)];
+    assert!(rim.iter().all(|p| *p != [0xa0, 0xb8, 0x1a]) && rim[0] != rim[2] && rim[1] != rim[3]);
+}
+
+/// White words on the red of a button that removes, and the words of a failure on each theme's
+/// glass and plain surface, read at 4.5 to 1 or more; the panel's action icons stand at 3 to 1
+/// or more on the light theme's glass. (The colours of the glass are `glass_rgb` and
+/// `solid_rgb` in the dark, the light and the OLED theme.)
+#[test]
+fn the_red_fill_the_failure_colour_and_the_light_tints_are_readable() {
+    assert!(contrast(RED_FILL, 0xffffff) >= 4.5, "white on the red fill: {}", contrast(RED_FILL, 0xffffff));
+    assert!(contrast(RED, 0xffffff) < 4.5, "the bright red is still not for words");
+    let (glass, solid) = ([0x1e2127, 0xf3f4f7, 0x000000], [0x2a2e35, 0xf8f9fb, 0x0b0b0c]);
+    for t in 0..3 {
+        for under in [glass[t], solid[t]] {
+            assert!(contrast(WARN[t], under) >= 4.5, "theme {t}: {:06x} on {under:06x} is {}", WARN[t], contrast(WARN[t], under));
+        }
+    }
+    for (name, _, _, rgb) in crate::ui::panel::shortcut_acts() {
+        let c = tinted_light(*rgb);
+        assert!(contrast(c, glass[1]) >= 3.0, "{name}: {c:06x} on light glass is {}", contrast(c, glass[1]));
+        assert!(contrast(*rgb, glass[1]) < 3.0, "{name}: the pastel itself was too pale there");
+    }
+}
+
+/// The new icons draw something, inside their square.
+#[test]
+fn the_new_icons_draw() {
+    for icon in [Icon::Warn, Icon::Look, Icon::Tiles] {
+        let mut pix = tiny_skia::Pixmap::new(40, 40).unwrap();
+        draw_icon(&mut pix.as_mut(), icon, 20.0, 20.0, 20.0, 0xffffff);
+        let inked = |x: u32, y: u32| pix.pixel(x, y).map(|p| p.alpha() > 0).unwrap_or(false);
+        assert!((0..40).any(|y| (0..40).any(|x| inked(x, y))));
+        assert!((0..40).all(|i| !inked(i, 0) && !inked(i, 39) && !inked(0, i) && !inked(39, i)));
+    }
 }

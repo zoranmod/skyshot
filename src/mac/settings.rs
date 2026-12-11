@@ -109,6 +109,8 @@ impl Win {
         if tab == self.view.tab {
             return;
         }
+        // (what Tab had reached belongs to the tab that goes)
+        self.view.focus = None;
         // (the picture as it is now stays under the new tab while that comes in)
         self.old = Some(self.surface.buf.clone());
         self.cross = 0.0;
@@ -160,7 +162,7 @@ pub fn open(tab: Option<usize>) {
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Settings, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
-    let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0 };
+    let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
     let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, old: None, cross: 1.0, ticking: false, drag: None, sliding: false };
     w.render();
@@ -252,6 +254,8 @@ fn perform(act: Act) {
                 }
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
+                // (Windows only: never offered on a Mac)
+                Item::DesktopMenu => {}
                 Item::ResetKeys => {
                     flyout::end_capture();
                     // (all four together: if another app holds one of the defaults, the ones
@@ -282,6 +286,8 @@ fn perform(act: Act) {
                 }
                 Item::OpenDevices => super::devices::open(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
+                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) => crate::ui::settings::pick_menu(item),
+                Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),
                 Item::Welcome => {
                     close();
                     super::welcome::open(0);
@@ -319,20 +325,22 @@ pub fn event(ev: Ev) {
                 Act::None
             }
             // (the history's size: the number follows the pointer, and is written once let go)
-            Ev::MouseDown(x, y) if w.item_at(x, y) == Some(Item::HistoryMax) => {
+            Ev::MouseDown(x, y) if w.item_at(x, y).map(crate::ui::settings::is_slider).unwrap_or(false) => {
                 w.sliding = true;
-                crate::ui::settings::slide_history_max(&w.view, w.s, x as f32 / w.s - M);
+                if let Some(i) = w.item_at(x, y) {
+                    crate::ui::settings::slide_start(i, &w.view, w.s, x as f32 / w.s - M);
+                }
                 w.render();
                 Act::None
             }
             Ev::MouseMove(x, _) if w.sliding => {
-                crate::ui::settings::slide_history_max(&w.view, w.s, x as f32 / w.s - M);
+                crate::ui::settings::slide(&w.view, w.s, x as f32 / w.s - M);
                 w.render();
                 Act::None
             }
             Ev::MouseUp(..) | Ev::ResignKey if w.sliding => {
                 w.sliding = false;
-                crate::ui::settings::commit_history_max();
+                crate::ui::settings::commit_slide();
                 w.render();
                 Act::None
             }
@@ -394,12 +402,30 @@ pub fn event(ev: Ev) {
                 48 if k.ctrl && k.shift => Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len()),
                 48 if k.ctrl => Act::Tab((w.view.tab + 1) % TABS.len()),
                 126 => Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len()),
+                // Tab (Shift+Tab back) goes through the switches, choices and buttons; Space or
+                // Return works the one reached.
+                48 if !k.cmd && !k.opt => {
+                    w.view.focus = crate::ui::settings::focus_step(&w.view, w.s, k.shift);
+                    w.render();
+                    Act::None
+                }
+                49 | 36 | 76 if !k.cmd => match w.view.focus {
+                    Some(f) => Act::Do(f),
+                    None => Act::None,
+                },
                 _ => Act::None,
             },
             _ => Act::None,
         }
     });
     perform(act);
+}
+
+/// For the tests: a key pressed in the window (`shift`, `ctrl` held), then what Tab has reached
+/// and the tab shown.
+pub fn test_key(code: u16, shift: bool, ctrl: bool) -> (Option<Item>, usize) {
+    event(Ev::Key(super::surface::KeyEv { code, chars: String::new(), plain: String::new(), cmd: false, shift, ctrl, opt: false }));
+    WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.focus, w.view.tab)).unwrap_or((None, 0)))
 }
 
 /// For the tests: as if that part of the open window was clicked.

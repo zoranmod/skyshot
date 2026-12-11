@@ -285,8 +285,8 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::RowPin(i) if !right => {
             let Some(e) = w.view.entries.get(i).cloned() else { return Act::None };
             let (pic, id) = e.id();
-            match crate::history::set_pin(pic, &id, !e.pinned) {
-                Some(now) => {
+            match crate::history::pin(pic, &id, !e.pinned) {
+                Ok(now) => {
                     // (the other computers of the group hold it pinned, or not, too)
                     crate::sync::pin_changed(&now);
                     // The entry goes to its new place in the list: its row says what was
@@ -299,8 +299,9 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
                     w.flash = Some(((pic, id), 0.0, if now.pinned { Did::Pinned } else { Did::Unpinned }));
                     w.last = Instant::now();
                 }
-                None => {
-                    crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED));
+                // (why it was not pinned: too many pinned, or the picture not written to the disk)
+                Err(why) => {
+                    crate::notify("Skyshot", &why.message());
                     w.reload();
                 }
             }
@@ -629,6 +630,8 @@ pub fn selftest(path: &str) {
         ]
     };
     let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
+    // (the pills count these made-up rows, not what this computer's history holds)
+    crate::ui::history::count_shown();
     let view = View { entries, scroll: 0, selected: 2, hover: if pinned { None } else { Some(Item::Row(2)) }, this: "This PC", pinned, flash: pinned.then_some((1, 0.2, Did::Pasted)) };
     unsafe {
         let s = crate::selftest_scale();

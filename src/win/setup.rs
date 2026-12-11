@@ -315,15 +315,36 @@ fn install_with(fresh: bool, now: bool) -> bool {
 pub fn install_silent() -> i32 {
     let had = program_dir().join("skyshot.exe").exists();
     let autostart = if had { crate::autostart_on() } else { true };
-    let code = match elevated(&format!("--install-elevated {}", std::process::id()), true) {
-        None => return 2,
-        // (still at work after two minutes: STILL_ACTIVE, 259, counts as failed)
-        Some(c) if c > 3 => return 1,
-        Some(c) => c as i32,
+    // (already run as administrator, as winget runs a machine-wide installer: the work is done
+    // here, with no second process and no consent prompt that no one could answer)
+    let code = if running_as_admin() {
+        install_elevated(std::process::id())
+    } else {
+        match elevated(&format!("--install-elevated {}", std::process::id()), true) {
+            None => return 2,
+            // (still at work after two minutes: STILL_ACTIVE, 259, counts as failed)
+            Some(c) if c > 3 => return 1,
+            Some(c) => c as i32,
+        }
     };
     if code != 0 {
         return code;
     }
+    install_silent_rest(had, autostart)
+}
+
+/// This process runs as administrator (an elevated token).
+fn running_as_admin() -> bool {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn IsUserAnAdmin() -> i32;
+    }
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+/// What a silent install does once the program is in place: the shortcuts left by an older
+/// install, starting with Windows, and Skyshot started again after an update.
+fn install_silent_rest(had: bool, autostart: bool) -> i32 {
     let dst = program_dir().join("skyshot.exe");
     let _ = std::fs::remove_file(user_shortcut());
     if old_dir().is_dir() {
@@ -335,7 +356,15 @@ pub fn install_silent() -> i32 {
         crate::remove_run_entry();
     }
     if had {
-        let _ = std::process::Command::new(&dst).spawn();
+        if running_as_admin() {
+            // (run as administrator, as from winget in an administrator's terminal: started
+            // by Explorer, at the user's own level. Started from here it ran as administrator,
+            // and then the right-click entry, which runs at the user's level, could not reach
+            // it, and all it opened had administrator's rights)
+            let _ = std::process::Command::new("explorer.exe").arg(&dst).spawn();
+        } else {
+            let _ = std::process::Command::new(&dst).spawn();
+        }
     }
     0
 }
@@ -392,6 +421,7 @@ pub fn uninstall() {
         return; // permission was declined: nothing is removed
     }
     crate::remove_run_entry();
+    crate::desktop_menu(false);
     let _ = std::fs::remove_file(user_shortcut());
     let _ = std::fs::remove_dir_all(env_dir("APPDATA").join("Skyshot"));
     if !in_program_files {

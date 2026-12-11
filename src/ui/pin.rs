@@ -90,8 +90,15 @@ pub fn zoomed_by(zoom: f32, notches: f32, w: u32, h: u32) -> f32 {
 /// times made a window of 12000 x 27000 pixels on a Mac: over a gigabyte, and every drawing
 /// of it held Skyshot up.
 pub fn most_zoom(w: u32, h: u32) -> f32 {
-    (MOST_PX / w.max(h).max(1) as f32).clamp(least_zoom(w, h), ZOOM_MAX)
+    // (and no more than `MOST_AREA` pixels in all: a 4K picture at 6144 across was still 21
+    // million pixels, 85 MB to draw, and as much again while it is being zoomed)
+    let by_area = (MOST_AREA / (w.max(1) as f32 * h.max(1) as f32)).sqrt();
+    (MOST_PX / w.max(h).max(1) as f32).min(by_area).clamp(least_zoom(w, h), ZOOM_MAX)
 }
+
+/// The most pixels a pinned picture can cover when zoomed in (about 4000 x 3000: 48 MB to
+/// draw). A picture pinned larger than that at its own size is not made larger still.
+pub const MOST_AREA: f32 = 12_000_000.0;
 
 /// The longest side a pinned picture can be made, in pixels (see `most_zoom`).
 pub const MOST_PX: f32 = 6144.0;
@@ -333,8 +340,12 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
         // (in the chosen theme, as the toolbar and the card in the corner: a dark plate with
         // light icons, a light one with dark icons, or black on OLED)
         let plate = [0x10131a, 0xf4f5f7, 0x000000][crate::draw::theme() as usize % 3];
-        fill_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, plate, if hot { 240 } else { 205 });
-        stroke_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, layer(), la(if hot { 70 } else { 40 }));
+        fill_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, plate, 205);
+        stroke_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, layer(), la(40));
+        // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
+        if hot {
+            hover_tile(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, it == Item::Close, true, s);
+        }
         let icon = match it {
             Item::Copy => Icon::Copy,
             Item::Save => Icon::Save,
@@ -342,7 +353,7 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
             Item::Send => Icon::Monitor,
             Item::Print => Icon::Print,
         };
-        draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { ink() } else { soft() });
+        draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { lit_ink(it == Item::Close) } else { soft() });
     }
 }
 
@@ -359,6 +370,10 @@ mod tests {
         assert!(zoom_for(1e6, 1e6, 3024, 6906) <= most_zoom(3024, 6906));
         // (a small picture still goes to four times)
         assert_eq!(most_zoom(300, 200), ZOOM_MAX);
+        // (a 4K picture stops at about 12 million pixels, not at 6144 across)
+        let z = most_zoom(3840, 2160);
+        let (w, h) = size(3840, 2160, z);
+        assert!((w as f32) * (h as f32) <= MOST_AREA * 1.01, "{w} x {h}");
         // (and never below the least zoom, however long the picture)
         assert!(most_zoom(200, 100_000) >= least_zoom(200, 100_000));
     }

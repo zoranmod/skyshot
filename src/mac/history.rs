@@ -323,14 +323,15 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::RowPin(i) if !right => {
             let Some(e) = w.view.entries.get(i).cloned() else { return Act::None };
             let (pic, id) = e.id();
-            let done = match crate::history::set_pin(pic, &id, !e.pinned) {
+            let done = match crate::history::pin(pic, &id, !e.pinned) {
                 // (the other computers of the group hold it pinned, or not, too)
-                Some(now) => {
+                Ok(now) => {
                     crate::sync::pin_changed(&now);
                     true
                 }
-                None => {
-                    crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED));
+                // (why it was not pinned: too many pinned, or the picture not written to disk)
+                Err(why) => {
+                    crate::notify("Skyshot", &why.message());
                     false
                 }
             };
@@ -703,6 +704,8 @@ pub fn test_drive(dir: std::path::PathBuf) {
             });
             let e = crate::history::entries();
             super::log(&format!("history test: pinned row {n}; the first entry now {:?}, pinned {}", e.first().map(|e| e.text.clone()), e.first().map(|e| e.pinned).unwrap_or(false)));
+            // (a pin refused: what the corner card says)
+            super::log(&format!("history test: the card says {:?}", super::toast::test_state().map(|t| (t.0, t.1))));
             WIN.with(|c| {
                 if let Some(w) = c.borrow().as_ref() {
                     let chosen = w.view.entries.get(w.view.selected).map(|e| (e.text.clone(), e.pinned));

@@ -85,7 +85,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         for (i, _) in v.rows.iter().enumerate() {
             let y = HEAD_H + i as f32 * ROW_H;
             if v.hover == Some(i) {
-                fill_rrect(&mut pm, u(PAD), u(y + 2.0), (W - 2.0 * PAD) * s, (ROW_H - 4.0) * s, 7.0 * s, layer(), la(30));
+                hover_tile(&mut pm, u(PAD), u(y + 2.0), (W - 2.0 * PAD) * s, (ROW_H - 4.0) * s, 7.0 * s, 1.0, false, false, s);
             }
             draw_icon(&mut pm, Icon::Monitor, u(PAD + 18.0), u(y + ROW_H / 2.0), 15.0 * s, if v.hover == Some(i) { ACCENT } else { soft() });
             if v.marked(i) {

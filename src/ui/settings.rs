@@ -28,8 +28,12 @@ const ROW: f32 = 42.0;
 const FOLD: f32 = 50.0;
 const GAP: f32 = 12.0;
 
-pub const TABS: [(&str, Icon); 5] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
-pub const DEVICES_TAB: usize = 3;
+pub const TABS: [(&str, Icon); 6] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Appearance", Icon::Look), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
+pub const DEVICES_TAB: usize = 4;
+/// The tab of the round menu and the toolbar's look.
+pub const MENU_TAB: usize = 2;
+/// Where the Appearance tab's card of the menu begins: under its card of the theme.
+const MENU_TOP: f32 = TOP + ROW + GAP;
 /// The switch for the guide lines (after the panel's six).
 pub const GUIDES: usize = 6;
 /// The two switches of sharing, on the Devices tab while in a group.
@@ -40,14 +44,16 @@ pub const SHARE_PICTURES: usize = 8;
 pub const HISTORY_KEEP: usize = 9;
 /// "Show pictures pinned from my other computers", on the Devices tab while in a group.
 pub const SHARE_PINS: usize = 10;
-pub const SWITCHES: usize = 11;
+/// The four switches of the Menu tab (`MENU_SWITCHES`), after the rest.
+pub const MENU_SW: usize = 11;
+pub const SWITCHES: usize = 16;
 pub const LINKS: [(&str, &str); 3] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
     ("Licence", "https://github.com/zoranmod/skyshot/blob/main/LICENSE"),
 ];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
     Tab(usize),
     /// The × at the top right.
@@ -75,6 +81,93 @@ pub enum Item {
     HistoryKeep,
     /// The slider for how many entries the clipboard history keeps (its track).
     HistoryMax,
+    /// The slider for the size of the toolbar and the round menu (its track), 50 to 150 %.
+    MenuSize,
+    /// What shows after an area is chosen: 0 the toolbar, 1 the round menu with one ring, 2 with
+    /// two (`MENUS`).
+    Menu(u8),
+    /// The look of the menu and the toolbar (`LOOKS`).
+    Look(u8),
+    /// How the far side goes see-through (`FOCUSES`).
+    Focus(u8),
+    /// How solid the far side stays (`FARS`).
+    Far(u8),
+    /// One of `MENU_SWITCHES`.
+    MenuSw(u8),
+    /// "Skyshot" (capture an area) in the right-click menu of the desktop and of the background of
+    /// folders (Windows, not the Store copy).
+    DesktopMenu,
+}
+
+/// Whether Settings offers the right-click entry of the desktop and folders (Windows, and not
+/// from the Store: a Store copy's registry is its own, and Explorer would not see the entry).
+pub fn offers_desktop_menu() -> bool {
+    cfg!(windows) && !crate::ui::store_copy()
+}
+
+/// The switch of the desktop's right-click entry, after the Menu tab's.
+pub const DESKTOP_SW: usize = 15;
+/// What that switch says: its title, and under it where the entry shows up and, on Windows
+/// 11, behind which step (the entry is in the old menu there, and nothing else says so).
+pub const DESKTOP_TITLE: &str = "Show Skyshot in right-click menus";
+pub const DESKTOP_SUB: [&str; 2] = ["Desktop and folder backgrounds", "Show more options on Windows 11"];
+
+/// The second line of the desktop switch as it is written at scaling `s`: both halves on one
+/// line when they fit beside the switch (12 units before it), else one under the other; and
+/// the height the row takes for it.
+pub fn desktop_lines(s: f32) -> (Vec<String>, f32) {
+    let one = format!("{} · {}", DESKTOP_SUB[0], DESKTOP_SUB[1]);
+    // (the row's own 12 at the left, the switch with 12 on both its sides at the right)
+    let room = content().1 - 12.0 - (12.0 + 36.0 + 12.0);
+    if text::measure(&one, Font::Small, s).0 as f32 / s <= room {
+        (vec![one], ROW)
+    } else {
+        (DESKTOP_SUB.iter().map(|l| l.to_string()).collect(), ROW + 18.0)
+    }
+}
+
+pub const LOOKS: [&str; 2] = ["Glass", "Halo"];
+pub const FOCUSES: [&str; 4] = ["Off", "Spotlight", "Near only", "Lens"];
+pub const FARS: [u8; 5] = [50, 60, 70, 80, 90];
+/// The switches of the menu, each with the line under it. The last two are told apart there:
+/// the favourite moves the menu so that one command is at the pointer, the order moves the
+/// commands themselves.
+pub const MENU_SWITCHES: [(&str, &str); 4] = [
+    ("Names on the ring", "Small names beside the icons"),
+    ("Shortcuts in the middle", "The key of what is pointed at"),
+    ("Favourite under the pointer", "Opens on your most used command; the order stays"),
+    ("Most used first", "Your most used commands move to the front, once a day"),
+];
+/// How many of `MENU_SWITCHES`, from the first, only the rings have: the toolbar wears no names
+/// and has no middle. The rest of the tab (see-through, the favourite, the order) serves the
+/// toolbar too.
+pub const RING_ONLY: usize = 2;
+/// What such a row says under its name while the toolbar is the menu chosen.
+pub const RING_ONLY_SUB: &str = "Applies to the rings, not the toolbar";
+/// Under "Away from pointer": what its per cent measure.
+pub const FAR_SUB: &str = "How solid it stays";
+/// Under "Menu": when it shows.
+pub const MENU_SUB: &str = "After you select";
+
+/// Whether a row of the tab does nothing with the menu chosen now, and is shown dimmed.
+pub fn dimmed_row(item: Item, capture_menu: u8) -> bool {
+    capture_menu == 0 && matches!(item, Item::MenuSw(i) if (i as usize) < RING_ONLY)
+}
+
+/// The choices for what shows after an area is chosen (`config.capture_menu`): the toolbar,
+/// the ring that has the drawing tools in an inner band, the smaller ring that opens them from
+/// "Mark up". (They were "One ring" and "Two rings", which said how they are built and not
+/// what they are for.)
+pub const MENUS: [&str; 3] = ["Toolbar", "Ring with tools", "Compact ring"];
+/// How wide each of them is (design units), and the chips of the other rows.
+const MENU_KIND_CHIP: f32 = 96.0;
+const MENU_CHIP: f32 = 84.0;
+const FOCUS_CHIP: f32 = 76.0;
+const FAR_CHIP: f32 = 52.0;
+
+/// The rows of chips on the Menu tab: their label, how many chips, how wide each is.
+fn menu_rows() -> [(&'static str, usize, f32); 4] {
+    [("Menu", MENUS.len(), MENU_KIND_CHIP), ("Look", LOOKS.len(), MENU_CHIP), ("See-through", FOCUSES.len(), FOCUS_CHIP), ("Away from pointer", FARS.len(), FAR_CHIP)]
 }
 
 /// The number the slider shows while it is being dragged (0: it is not): the settings are
@@ -123,6 +216,15 @@ fn fixed_keys() -> [f32; 2] {
     [TOP + n * KEY_ROW + GAP + 28.0 + 30.0, rows * FIXED_ROW + 16.0]
 }
 
+/// The column of the `i`th of `n` keys of an open capture, in a card `cw` wide: how wide it is
+/// and where it begins. Three across; a last row with fewer shares the width among those it
+/// has, which are the longest names ("Copy at once", "Freeform area": they ended in "…").
+fn fixed_col(i: usize, n: usize, cw: f32) -> (f32, f32) {
+    let in_row = if i / 3 == (n - 1) / 3 { n - i / 3 * 3 } else { 3 };
+    let col = (cw - 24.0) / in_row as f32;
+    (col, (i % 3) as f32 * col)
+}
+
 /// The number of entries the slider shows now.
 pub fn history_max_shown() -> usize {
     match SLIDING.load(std::sync::atomic::Ordering::SeqCst) {
@@ -132,11 +234,26 @@ pub fn history_max_shown() -> usize {
 }
 
 /// The number at `x` on the slider (design units, as the rectangles of `items`); `track` is
-/// the rectangle of `Item::HistoryMax`.
+/// the rectangle of `Item::HistoryMax`. The track runs on a curve, 1 to `MOST_ITEMS` (1000):
+/// the first half up to about 30, so that small numbers are as easy to set as large ones; the
+/// number is rounded to a round one (to 5 from 20, to 10 from 50, to 25 from 200, to 50 from 500).
 pub fn history_max_at(track: [f32; 4], x: f32) -> usize {
     let most = crate::history::MOST_ITEMS as f32;
     let t = ((x - track[0] - SLIDER_PAD) / (track[2] - 2.0 * SLIDER_PAD).max(1.0)).clamp(0.0, 1.0);
-    (1.0 + t * (most - 1.0)).round() as usize
+    let v = (t * most.ln()).exp();
+    let step = match v {
+        v if v < 20.0 => 1.0,
+        v if v < 50.0 => 5.0,
+        v if v < 200.0 => 10.0,
+        v if v < 500.0 => 25.0,
+        _ => 50.0,
+    };
+    ((v / step).round() * step).clamp(1.0, most) as usize
+}
+
+/// Where `n` lies along the history's slider, 0 to 1 (the curve of `history_max_at`).
+pub fn history_max_along(n: usize) -> f32 {
+    ((n.max(1) as f32).ln() / (crate::history::MOST_ITEMS as f32).ln()).clamp(0.0, 1.0)
 }
 
 /// The slider is pressed or dragged at `x`: it shows that number (nothing is written yet).
@@ -157,10 +274,97 @@ pub fn commit_history_max() {
     }
 }
 
-/// The settings window is closing: a drag of the slider that was under way ends as if the
+/// The size of the toolbar and the round menu shown while its slider is dragged (0: it is
+/// not), in per cent; written once, when it is let go.
+static MENU_SLIDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Which slider the button went down on: 0 none, 1 the history's, 2 the menu's size.
+static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The smallest and largest size of the toolbar and the round menu, and the step between.
+pub const MENU_SIZE_MIN: u16 = 50;
+pub const MENU_SIZE_MAX: u16 = 150;
+const MENU_SIZE_STEP: f32 = 5.0;
+
+/// The size of the toolbar and the round menu the slider shows now, in per cent.
+pub fn menu_size_shown() -> u16 {
+    match MENU_SLIDING.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => crate::config::get().menu_size.clamp(MENU_SIZE_MIN, MENU_SIZE_MAX),
+        n => n as u16,
+    }
+}
+
+/// The size at `x` on its slider (design units); `track` is the rectangle of `Item::MenuSize`.
+/// Steps of 5 %, so 100 is easy to find again.
+pub fn menu_size_at(track: [f32; 4], x: f32) -> u16 {
+    let t = ((x - track[0] - SLIDER_PAD) / (track[2] - 2.0 * SLIDER_PAD).max(1.0)).clamp(0.0, 1.0);
+    let v = MENU_SIZE_MIN as f32 + t * (MENU_SIZE_MAX - MENU_SIZE_MIN) as f32;
+    ((v / MENU_SIZE_STEP).round() * MENU_SIZE_STEP) as u16
+}
+
+/// Whether `i` is a slider: pressed, it follows the pointer until let go (`slide_start`).
+pub fn is_slider(i: Item) -> bool {
+    matches!(i, Item::HistoryMax | Item::MenuSize)
+}
+
+/// The button went down on the slider `i` at `x`: it shows the value there.
+pub fn slide_start(i: Item, v: &View, s: f32, x: f32) {
+    // The history's slider, pressed beside its knob: one step towards the press, and no more
+    // while the button is held. Its knob is taken and dragged as any. (A press anywhere on the
+    // track used to set that number at once, and letting go removed every entry over it: one
+    // stray click could empty most of the history.)
+    if i == Item::HistoryMax {
+        let mut still = v.clone();
+        still.slide = 0.0;
+        if let Some((_, track)) = items(&still, s).into_iter().find(|(it, _)| *it == Item::HistoryMax) {
+            let n = history_max_shown();
+            let knob = track[0] + SLIDER_PAD + history_max_along(n) * (track[2] - 2.0 * SLIDER_PAD);
+            if (x - knob).abs() > 12.0 {
+                let dir = if x > knob { 1.0 } else { -1.0 };
+                let mut at = knob;
+                let mut next = n;
+                while next == n && (track[0]..=track[0] + track[2]).contains(&at) {
+                    at += dir * 0.5;
+                    next = history_max_at(track, at);
+                }
+                SLIDING.store(next, std::sync::atomic::Ordering::SeqCst);
+                HELD.store(0, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+    HELD.store(if i == Item::MenuSize { 2 } else { 1 }, std::sync::atomic::Ordering::SeqCst);
+    slide(v, s, x);
+}
+
+/// The slider held follows the pointer to `x` (nothing is written yet).
+pub fn slide(v: &View, s: f32, x: f32) {
+    match HELD.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => slide_history_max(v, s, x),
+        2 => {
+            let mut still = v.clone();
+            still.slide = 0.0;
+            if let Some((_, track)) = items(&still, s).into_iter().find(|(i, _)| *i == Item::MenuSize) {
+                MENU_SLIDING.store(menu_size_at(track, x) as usize, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The slider is let go: what it shows is the setting now.
+pub fn commit_slide() {
+    HELD.store(0, std::sync::atomic::Ordering::SeqCst);
+    commit_history_max();
+    let n = MENU_SLIDING.swap(0, std::sync::atomic::Ordering::SeqCst) as u16;
+    if n != 0 && n != crate::config::get().menu_size {
+        crate::config::update(|c| c.menu_size = n);
+    }
+}
+
+/// The settings window is closing: a drag of a slider that was under way ends as if the
 /// button was let go (the number it showed must not stay on show without being the setting).
 pub fn end_slide() {
-    commit_history_max();
+    commit_slide();
 }
 
 /// The switch "Keep the clipboard history after a restart" is clicked.
@@ -184,6 +388,31 @@ pub struct View {
     /// How high the panel is drawn at this moment (design units): it glides to the tab's own
     /// height when the tab changes. 0: the tab's own height at once.
     pub height: f32,
+    /// What the keyboard has reached with Tab (Space or Enter then works it), if anything.
+    pub focus: Option<Item>,
+}
+
+/// What Tab goes through on the tab shown, in order: every switch, choice, button and link
+/// (not the tabs: Ctrl+Tab and the arrows go through those).
+pub fn focusable(v: &View, s: f32) -> Vec<Item> {
+    items(v, s).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Tab(_) | Item::Close | Item::HistoryMax | Item::MenuSize)).collect()
+}
+
+/// The next part for Tab (Shift+Tab: the one before), round the tab.
+pub fn focus_step(v: &View, s: f32, back: bool) -> Option<Item> {
+    let all = focusable(v, s);
+    if all.is_empty() {
+        return None;
+    }
+    let at = v.focus.and_then(|f| all.iter().position(|i| *i == f));
+    let n = all.len();
+    let k = match (at, back) {
+        (None, false) => 0,
+        (None, true) => n - 1,
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+    };
+    Some(all[k])
 }
 
 /// The height a tab needs: down to its lowest card or part, with room under it, and never
@@ -208,7 +437,28 @@ pub fn shown_height(v: &View, s: f32) -> f32 {
 pub fn switches() -> [bool; SWITCHES] {
     let t = panel::toggles();
     let c = crate::config::get();
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, c.desktop_menu]
+}
+
+/// A switch of the Menu tab is clicked.
+pub fn toggle_menu_switch(i: u8) {
+    crate::config::update(|c| match i {
+        0 => c.menu_labels = !c.menu_labels,
+        1 => c.menu_keys = !c.menu_keys,
+        2 => c.menu_fav = !c.menu_fav,
+        _ => c.menu_order = !c.menu_order,
+    });
+}
+
+/// A chip of the Menu tab is clicked.
+pub fn pick_menu(item: Item) {
+    crate::config::update(|c| match item {
+        Item::Menu(i) => c.capture_menu = i.min(2),
+        Item::Look(i) => c.menu_look = i.min(1),
+        Item::Focus(i) => c.menu_focus = i.min(3),
+        Item::Far(i) => c.menu_far = FARS[(i as usize).min(FARS.len() - 1)],
+        _ => {}
+    });
 }
 
 /// The content's left edge and width.
@@ -224,33 +474,64 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
     let chip = |label: &str| text::measure(label, Font::Small, s).0 as f32 / s + 16.0;
     match v.tab {
         0 => {
-            // Start with the system, theme, the note. (Updates are on the About tab.)
-            cards.push([TOP, 3.0 * ROW]);
+            // Start with the system, the note. (The theme is on the Appearance tab, the updates
+            // on the About tab.)
+            cards.push([TOP, 2.0 * ROW]);
             it.push((Item::P(PItem::Toggle(5)), [cx, TOP, cw, ROW]));
-            for i in 0..THEMES.len() {
-                it.push((Item::P(PItem::Theme(i)), [cx + cw - 12.0 - (THEMES.len() - i) as f32 * 60.0, TOP + ROW + 8.0, 60.0, ROW - 16.0]));
-            }
-            it.push((Item::P(PItem::Toggle(1)), [cx, TOP + 2.0 * ROW, cw, ROW]));
+            it.push((Item::P(PItem::Toggle(1)), [cx, TOP + ROW, cw, ROW]));
             // The clipboard history: kept or not, and how many entries.
-            let y = TOP + 3.0 * ROW + GAP;
+            let y = TOP + 2.0 * ROW + GAP;
             cards.push([y, 2.0 * ROW]);
             it.push((Item::HistoryKeep, [cx, y, cw, ROW]));
             it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + ROW, 190.0, ROW]));
         }
         1 => {
-            cards.push([TOP, 4.0 * ROW]);
+            // (with the desktop's right-click entry on offer, one row more)
+            // (and that row grows when its second line needs two)
+            let desk = if offers_desktop_menu() { desktop_lines(s).1 } else { 0.0 };
+            cards.push([TOP, 4.0 * ROW + desk]);
             it.push((Item::Guides, [cx, TOP, cw, ROW]));
             for (k, i) in [0usize, 2, 3].into_iter().enumerate() {
                 it.push((Item::P(PItem::Toggle(i)), [cx, TOP + (k + 1) as f32 * ROW, cw, ROW]));
             }
-            let y = TOP + 4.0 * ROW + GAP;
+            if offers_desktop_menu() {
+                it.push((Item::DesktopMenu, [cx, TOP + 4.0 * ROW, cw, desk]));
+            }
+            let y = TOP + 4.0 * ROW + desk + GAP;
             cards.push([y, 2.0 * FOLD]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
                 it.push((Item::P(PItem::Folder(i)), [cx, y + i as f32 * FOLD, cw, FOLD]));
             }
         }
-        2 => {
+        MENU_TAB => {
+            // The theme of all of Skyshot; then what shows after an area is chosen, its look,
+            // the far side, its size; then the switches.
+            cards.push([TOP, ROW]);
+            for i in 0..THEMES.len() {
+                it.push((Item::P(PItem::Theme(i)), [cx + cw - 12.0 - (THEMES.len() - i) as f32 * 60.0, TOP + 8.0, 60.0, ROW - 16.0]));
+            }
+            cards.push([MENU_TOP, 5.0 * ROW]);
+            for (k, (_, n, chip)) in menu_rows().into_iter().enumerate() {
+                let y = MENU_TOP + k as f32 * ROW;
+                for i in 0..n {
+                    let item = match k {
+                        0 => Item::Menu(i as u8),
+                        1 => Item::Look(i as u8),
+                        2 => Item::Focus(i as u8),
+                        _ => Item::Far(i as u8),
+                    };
+                    it.push((item, [cx + cw - 12.0 - (n - i) as f32 * chip, y + 8.0, chip, ROW - 16.0]));
+                }
+            }
+            it.push((Item::MenuSize, [cx + cw - 12.0 - 190.0, MENU_TOP + 4.0 * ROW, 190.0, ROW]));
+            let y = MENU_TOP + 5.0 * ROW + GAP;
+            cards.push([y, 4.0 * 44.0]);
+            for i in 0..MENU_SWITCHES.len() {
+                it.push((Item::MenuSw(i as u8), [cx, y + i as f32 * 44.0, cw, 44.0]));
+            }
+        }
+        3 => {
             let n = panel::shortcut_acts().count() as f32;
             cards.push([TOP, n * KEY_ROW]);
             for (i, k) in panel::key_labels().iter().enumerate() {
@@ -263,7 +544,7 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             let [y, h] = fixed_keys();
             cards.push([y, h]);
         }
-        3 => {
+        4 => {
             let n = crate::sync::view();
             let rows = if n.in_group { (1 + n.peers.len()).min(5) } else { 2 };
             cards.push([TOP, rows as f32 * 38.0 + 8.0]);
@@ -424,9 +705,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let [x, y, w, h] = [12.0, TOP + i as f32 * 40.0, SIDE - 24.0, 36.0];
             let chosen = v.tab == i;
             if chosen {
-                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT, 255);
+                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT_FILL, 255);
             } else if v.hover == Some(Item::Tab(i)) {
-                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), (la(22) as f32 * v.hover_a) as u8);
+                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, v.hover_a, false, true, s);
             }
             draw_icon(&mut pm, *icon, u(x + 20.0), u(y + h / 2.0), 17.0 * s, if chosen { 0xffffff } else { muted() });
             labels.push(((*name).into(), x + 40.0, y + (h - th(Font::Body)) / 2.0, Font::Body, if chosen { 0xffffff } else { soft() }));
@@ -435,9 +716,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         // The tab's title and the ×.
         big.push((TABS[v.tab.min(TABS.len() - 1)].0.into(), cx + dx, 20.0, 20.0, ink()));
         if v.hover == Some(Item::Close) {
-            fill_rrect(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, layer(), (la(24) as f32 * v.hover_a) as u8);
+            hover_tile(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, v.hover_a, true, true, s);
         }
-        draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), 14.0 * s, muted());
+        draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), 14.0 * s, if v.hover == Some(Item::Close) { lit_ink(true) } else { muted() });
 
         // Cards, and a hairline over every row but a card's first.
         for [y, h] in &cards {
@@ -463,23 +744,46 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             fill_circle(pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, 0xffffff, (255.0 * k) as u8);
         };
         let button = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, hot: f32| {
-            fill_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18) + ((la(36) - la(18)) as f32 * hot) as u8);
+            fill_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
             stroke_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(22));
+            hover_tile(pm, u(x), u(y), w * s, h * s, 7.0 * s, hot, false, true, s);
         };
 
-        if v.tab == 0 {
+        if v.tab == MENU_TAB {
             // (the theme row has no item of its own: its label and the track of its segments)
-            let y = TOP + ROW;
-            line(&mut pm, y);
+            let y = TOP;
             labels.push(("Theme".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
             fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - THEMES.len() as f32 * 60.0 - 2.0), u(y + 6.0), (THEMES.len() as f32 * 60.0 + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
+            // (the rows of chips: each one's label and the track of its segments)
+            for (k, (label, n, chip)) in menu_rows().into_iter().enumerate() {
+                let y = MENU_TOP + k as f32 * ROW;
+                if k > 0 {
+                    line(&mut pm, y);
+                }
+                // (two of the rows say under their label what it means)
+                let sub = match k {
+                    0 => Some(MENU_SUB),
+                    3 => Some(FAR_SUB),
+                    _ => None,
+                };
+                match sub {
+                    Some(sub) => {
+                        labels.push((label.into(), cx + dx + 12.0, y + 4.0, Font::Body, soft()));
+                        labels.push((sub.into(), cx + dx + 12.0, y + 22.0, Font::Small, muted()));
+                    }
+                    None => labels.push((label.into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft())),
+                }
+                fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - n as f32 * chip - 2.0), u(y + 6.0), (n as f32 * chip + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
+            }
         }
-        if v.tab == 2 {
+        if v.tab == 3 {
             for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
                 let y = TOP + i as f32 * KEY_ROW;
                 line(&mut pm, y);
-                fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 28.0) / 2.0), 28.0 * s, 28.0 * s, 7.0 * s, *tint, 46);
-                draw_icon(&mut pm, *icon, u(cx + dx + 26.0), u(y + KEY_ROW / 2.0), 16.0 * s, *tint);
+                // (the pastels are for dark glass: on the light theme, the same hues darker)
+                let tint = tinted(*tint);
+                fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 28.0) / 2.0), 28.0 * s, 28.0 * s, 7.0 * s, tint, 46);
+                draw_icon(&mut pm, *icon, u(cx + dx + 26.0), u(y + KEY_ROW / 2.0), 16.0 * s, tint);
                 labels.push(((*title).into(), cx + dx + 50.0, y + 3.0, Font::Body, soft()));
                 labels.push(((*sub).into(), cx + dx + 50.0, y + 21.0, Font::Small, muted()));
             }
@@ -488,16 +792,17 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             // The keys of an open capture: what each does, then its keys, three across.
             let [fy, _] = fixed_keys();
             labels.push(("In a capture".into(), cx + dx + 2.0, fy - 20.0, Font::Small, faint()));
-            let col = (cw - 24.0) / 3.0;
-            for (i, (name, k)) in crate::ui::overlay::capture_keys().into_iter().enumerate() {
-                let (x, y) = (cx + dx + 12.0 + (i % 3) as f32 * col, fy + 8.0 + (i / 3) as f32 * FIXED_ROW);
+            let all = crate::ui::overlay::capture_keys();
+            for (i, (name, k)) in all.iter().copied().enumerate() {
+                let (col, x) = fixed_col(i, all.len(), cw);
+                let (x, y) = (cx + dx + 12.0 + x, fy + 8.0 + (i / 3) as f32 * FIXED_ROW);
                 let k = crate::ui::keys(k);
                 let kw = tw(&k, Font::Small);
                 labels.push((crate::ui::panel::fit_end(name, col - kw - 22.0, Font::Small, s), x, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, muted()));
                 labels.push((k, x + col - 14.0 - kw, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, soft()));
             }
         }
-        if v.tab == 3 {
+        if v.tab == 4 {
             if sync.in_group {
                 let mut rows: Vec<(String, &str, bool)> = vec![(sync.name.clone(), "This computer", true)];
                 rows.extend(sync.peers.iter().map(|p| (p.name.clone(), if p.connected { "Connected" } else { "Not connected" }, p.connected)));
@@ -518,7 +823,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push(("In a group, what you copy goes to your other computers".into(), cx + dx + 52.0, TOP + 43.0, Font::Small, muted()));
             }
         }
-        if v.tab == 4 {
+        if v.tab == 5 {
             draw_logo(&mut pm, u(cx + dx + 4.0), u(TOP + 4.0), 72.0 * s);
             big.push(("Skyshot".into(), cx + dx + 94.0, TOP + 12.0, 26.0, ink()));
             labels.push((concat!("Version ", env!("CARGO_PKG_VERSION"), " · free and open source (GPL-3.0)").into(), cx + dx + 94.0, TOP + 50.0, Font::Small, muted()));
@@ -558,13 +863,15 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             }
         }
 
+        // What the keyboard has reached: a ring round it.
+        if let Some((_, [x, y, w, h])) = its.iter().find(|(i, _)| v.focus == Some(*i)) {
+            stroke_rrect(&mut pm, u(*x + dx - 2.0), u(*y - 2.0), (w + 4.0) * s, (h + 4.0) * s, 9.0 * s, (2.0 * s).max(1.0), ACCENT, 230);
+        }
         for (item, [x, y, w, h]) in &its {
             let (x, y, w, h) = (*x + dx, *y, *w, *h);
             let hot = if v.hover == Some(*item) { v.hover_a } else { 0.0 };
             let row_light = |pm: &mut PixmapMut| {
-                if hot > 0.0 {
-                    fill_rrect(pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, layer(), (la(14) as f32 * hot) as u8);
-                }
+                hover_tile(pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
             };
             match item {
                 Item::P(PItem::Toggle(i)) => {
@@ -579,6 +886,21 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                     switch(&mut pm, x, y, w, h, v.knobs[*i]);
                 }
+                Item::MenuSize => {
+                    line(&mut pm, y);
+                    let n = menu_size_shown();
+                    labels.push(("Size".into(), cx + dx + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    let num = format!("{n} %");
+                    labels.push((num.clone(), x - 10.0 - tw(&num, Font::Body), y + (h - th(Font::Body)) / 2.0, Font::Body, ink()));
+                    let (x0, x1, cy) = (x + SLIDER_PAD, x + w - SLIDER_PAD, y + h / 2.0);
+                    let at = x0 + (x1 - x0) * (n - MENU_SIZE_MIN) as f32 / (MENU_SIZE_MAX - MENU_SIZE_MIN) as f32;
+                    fill_rrect(&mut pm, u(x0), u(cy - 2.0), (x1 - x0) * s, 4.0 * s, 2.0 * s, layer(), la(40));
+                    fill_rrect(&mut pm, u(x0), u(cy - 2.0), (at - x0).max(0.0) * s, 4.0 * s, 2.0 * s, ACCENT, 255);
+                    // (a small mark where 100 % is, the size it was made at)
+                    let mid = x0 + (x1 - x0) * (100 - MENU_SIZE_MIN) as f32 / (MENU_SIZE_MAX - MENU_SIZE_MIN) as f32;
+                    fill_rect(&mut pm, u(mid) - 0.5 * s, u(cy + 6.0), 1.0 * s, 4.0 * s, layer(), la(70));
+                    fill_circle(&mut pm, u(at), u(cy), (7.0 + 1.5 * hot) * s, 0xffffff, 255);
+                }
                 Item::HistoryKeep => {
                     row_light(&mut pm);
                     labels.push(("Keep the clipboard history after a restart".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
@@ -587,12 +909,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::HistoryMax => {
                     line(&mut pm, y);
                     let n = history_max_shown();
-                    labels.push(("Entries kept".into(), cx + dx + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    // (a number under what the history holds says, before it is let go, how
+                    // many older entries it will remove)
+                    let sliding = SLIDING.load(std::sync::atomic::Ordering::SeqCst) != 0;
+                    let goes = if sliding && n < crate::history::max_items() {
+                        let (texts, pictures) = crate::history::counts();
+                        (texts + pictures).saturating_sub(n)
+                    } else {
+                        0
+                    };
+                    let (label, rgb) = if goes > 0 { (format!("Removes {goes} older"), RED) } else { ("Entries kept".to_string(), soft()) };
+                    labels.push((label, cx + dx + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, rgb));
                     // The number, then the track with its filled part and the knob.
                     let num = n.to_string();
                     labels.push((num.clone(), x - 10.0 - tw(&num, Font::Body), y + (h - th(Font::Body)) / 2.0, Font::Body, ink()));
                     let (x0, x1, cy) = (x + SLIDER_PAD, x + w - SLIDER_PAD, y + h / 2.0);
-                    let at = x0 + (x1 - x0) * (n as f32 - 1.0) / (crate::history::MOST_ITEMS as f32 - 1.0);
+                    let at = x0 + (x1 - x0) * history_max_along(n);
                     fill_rrect(&mut pm, u(x0), u(cy - 2.0), (x1 - x0) * s, 4.0 * s, 2.0 * s, layer(), la(40));
                     fill_rrect(&mut pm, u(x0), u(cy - 2.0), (at - x0).max(0.0) * s, 4.0 * s, 2.0 * s, ACCENT, 255);
                     fill_circle(&mut pm, u(at), u(cy), (7.0 + 1.5 * hot) * s, 0xffffff, 255);
@@ -615,12 +947,53 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push(("Guide lines and a magnifier while selecting".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[GUIDES]);
                 }
+                Item::DesktopMenu => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    labels.push((DESKTOP_TITLE.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    for (k, l) in desktop_lines(s).0.into_iter().enumerate() {
+                        labels.push((l, x + 12.0, y + 24.0 + k as f32 * 16.0, Font::Small, muted()));
+                    }
+                    switch(&mut pm, x, y, w, h, v.knobs[DESKTOP_SW]);
+                }
+                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) => {
+                    let c = crate::config::get();
+                    let (chosen, name) = match item {
+                        Item::Menu(i) => (c.capture_menu.min(2) == *i, MENUS[*i as usize].to_string()),
+                        Item::Look(i) => (c.menu_look.min(1) == *i, LOOKS[*i as usize].to_string()),
+                        Item::Focus(i) => (c.menu_focus.min(3) == *i, FOCUSES[*i as usize].to_string()),
+                        Item::Far(i) => {
+                            let v = FARS[*i as usize];
+                            // (the stored value, or the nearest chip to it)
+                            let near = FARS.iter().min_by_key(|f| (**f as i32 - c.menu_far as i32).abs()).copied() == Some(v);
+                            (near, format!("{v} %"))
+                        }
+                        _ => (false, String::new()),
+                    };
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
+                    }
+                    labels.push((name.clone(), x + (w - tw(&name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
+                Item::MenuSw(i) => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    let (title, sub) = MENU_SWITCHES[*i as usize];
+                    // (with the toolbar chosen, what only the rings have is dimmed and says so;
+                    // it can still be set, for the ring chosen later)
+                    let off = dimmed_row(*item, crate::config::get().capture_menu);
+                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, if off { dimmed() } else { soft() }));
+                    labels.push((if off { RING_ONLY_SUB } else { sub }.into(), x + 12.0, y + 24.0, Font::Small, if off { dimmed() } else { muted() }));
+                    switch(&mut pm, x, y, w, h, v.knobs[MENU_SW + *i as usize] * if off { 0.45 } else { 1.0 });
+                }
                 Item::P(PItem::Theme(i)) => {
                     let chosen = theme() as usize == *i;
                     if chosen {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT, 255);
-                    } else if hot > 0.0 {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), (la(26) as f32 * hot) as u8);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
                     }
                     labels.push((THEMES[*i].into(), x + (w - tw(THEMES[*i], Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
                 }
@@ -649,7 +1022,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::P(PItem::Key(i)) => {
                     let waiting = panel::capturing() == Some(*i);
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT_FILL } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(24));
                     let k = keys[*i].as_str();
                     labels.push((k.into(), x + (w - tw(k, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else { ink() }));
@@ -676,9 +1049,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push((label.into(), tx + if icon.is_some() { 22.0 } else { 0.0 }, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::OpenDevices => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, 255);
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, hot, false, true, s);
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT_FILL, 255);
                     if hot > 0.0 {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, (36.0 * hot) as u8);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, (FILL_LIT as f32 * hot) as u8);
                     }
                     let t = if sync.in_group { "Manage devices" } else { "Set up devices" };
                     labels.push((t.into(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
@@ -700,35 +1074,167 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 mod tests {
     use super::*;
 
+    /// With the toolbar chosen, the two switches only the rings have are dimmed; the rest of
+    /// the tab serves the toolbar too and stays as it is. With a ring chosen nothing is dimmed.
+    #[test]
+    fn what_only_the_rings_have_is_dimmed_for_the_toolbar() {
+        let v = View { tab: MENU_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let its = items(&v, 1.0);
+        let dim: Vec<Item> = its.iter().map(|(i, _)| *i).filter(|i| dimmed_row(*i, 0)).collect();
+        assert_eq!(dim, [Item::MenuSw(0), Item::MenuSw(1)]);
+        assert_eq!((MENU_SWITCHES[0].0, MENU_SWITCHES[1].0), ("Names on the ring", "Shortcuts in the middle"));
+        for menu in [1, 2] {
+            assert!(its.iter().all(|(i, _)| !dimmed_row(*i, menu)));
+        }
+        // (see-through, the far side, the favourite and the order work on the toolbar)
+        for i in [Item::Focus(1), Item::Far(2), Item::MenuSw(2), Item::MenuSw(3), Item::Menu(0), Item::Look(1), Item::MenuSize] {
+            assert!(!dimmed_row(i, 0), "{i:?}");
+        }
+    }
+
+    /// Every word of the Appearance tab has its room: the ring kinds in their chips, the helper
+    /// lines left of the chips and of the switches. And the ring kinds have their new names.
+    #[test]
+    fn the_appearance_tabs_words_fit() {
+        assert_eq!(MENUS, ["Toolbar", "Ring with tools", "Compact ring"]);
+        let (_, cw) = content();
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let wide = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+            for (k, (label, n, chip)) in menu_rows().into_iter().enumerate() {
+                let names: Vec<String> = match k {
+                    0 => MENUS.iter().map(|m| m.to_string()).collect(),
+                    1 => LOOKS.iter().map(|m| m.to_string()).collect(),
+                    2 => FOCUSES.iter().map(|m| m.to_string()).collect(),
+                    _ => FARS.iter().map(|f| format!("{f} %")).collect(),
+                };
+                for name in names {
+                    assert!(wide(&name, Font::Small) <= chip - 8.0, "{name} in a chip of {chip} at {s}");
+                }
+                // (left of the chips' track, 8 units clear of it)
+                let room = cw - 12.0 - n as f32 * chip - 2.0 - 12.0 - 8.0;
+                let sub = [Some(MENU_SUB), None, None, Some(FAR_SUB)][k];
+                assert!(wide(label, Font::Body) <= room, "{label} at {s}");
+                if let Some(sub) = sub {
+                    assert!(wide(sub, Font::Small) <= room, "{sub} at {s}: {} in {room}", wide(sub, Font::Small));
+                }
+            }
+            for (title, sub) in MENU_SWITCHES.iter().copied().chain([("", RING_ONLY_SUB)]) {
+                let room = cw - 12.0 - (12.0 + 36.0 + 12.0);
+                assert!(wide(title, Font::Body) <= room && wide(sub, Font::Small) <= room, "{title}: {sub} at {s}");
+            }
+        }
+        assert!(TABS[MENU_TAB].1 != Icon::Spot, "the tab has an icon of its own, not the Spotlight tool's");
+        assert!(TABS.iter().enumerate().all(|(i, a)| TABS.iter().skip(i + 1).all(|b| a.1 != b.1)));
+    }
+
+    /// The keys of an open capture are named in full, the long ones of the last row too.
+    #[test]
+    fn the_keys_of_a_capture_are_named_in_full() {
+        let (_, cw) = content();
+        let all = crate::ui::overlay::capture_keys();
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            for (i, (name, k)) in all.iter().copied().enumerate() {
+                let (col, x) = fixed_col(i, all.len(), cw);
+                let kw = text::measure(&crate::ui::keys(k), Font::Small, s).0 as f32 / s;
+                assert_eq!(fit_end(name, col - kw - 22.0, Font::Small, s), name, "at {s}");
+                assert!(x + col <= cw - 24.0 + 0.01);
+            }
+        }
+        // (three across; a last row of two shares the width between the two)
+        assert_eq!(fixed_col(4, 14, 424.0), (400.0 / 3.0, 400.0 / 3.0));
+        assert_eq!(fixed_col(13, 14, 424.0), (200.0, 200.0));
+        assert_eq!(fixed_col(12, 13, 424.0), (400.0, 0.0));
+    }
+
+    /// A press on the history's track beside its knob moves it one step towards the press, not
+    /// to the press: one stray click no longer removes most of the history.
+    #[test]
+    fn a_press_beside_the_knob_moves_it_one_step() {
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let track = items(&v, 1.0).into_iter().find(|(i, _)| *i == Item::HistoryMax).expect("the slider").1;
+        let n = history_max_shown();
+        let low = n.saturating_sub(1).max(1);
+        slide_start(Item::HistoryMax, &v, 1.0, track[0] + 2.0);
+        let shown = history_max_shown();
+        SLIDING.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(shown < n && shown >= low.min(n - 1).saturating_sub(10), "{n} went to {shown}");
+        // and further on the far left is not reached at once
+        assert!(shown > 1, "{n} went to {shown}");
+    }
+
     const TRACK: [f32; 4] = [400.0, 300.0, 190.0, 42.0];
 
     #[test]
-    fn the_slider_runs_from_one_to_a_hundred() {
+    fn the_slider_runs_from_one_to_a_thousand() {
         assert_eq!(history_max_at(TRACK, TRACK[0]), 1);
         assert_eq!(history_max_at(TRACK, TRACK[0] - 500.0), 1);
         assert_eq!(history_max_at(TRACK, TRACK[0] + SLIDER_PAD), 1);
-        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] - SLIDER_PAD), 100);
-        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] + 500.0), 100);
+        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] - SLIDER_PAD), 1000);
+        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] + 500.0), 1000);
+        // (the knob stands where its number is: the usual 50 and 100 can be found again)
+        for n in [1usize, 10, 50, 100, 250, 1000] {
+            let x = TRACK[0] + SLIDER_PAD + history_max_along(n) * (TRACK[2] - 2.0 * SLIDER_PAD);
+            assert_eq!(history_max_at(TRACK, x), n);
+        }
     }
 
     #[test]
-    fn every_number_can_be_reached_and_they_rise_with_the_pointer() {
+    fn the_numbers_rise_with_the_pointer_and_are_round() {
         let mut seen = std::collections::BTreeSet::new();
         let mut last = 0;
         let mut x = TRACK[0];
         while x <= TRACK[0] + TRACK[2] {
             let n = history_max_at(TRACK, x);
-            assert!(n >= last && (1..=100).contains(&n));
+            assert!(n >= last && (1..=1000).contains(&n));
+            let round = match n {
+                n if n < 20 => 1,
+                n if n < 50 => 5,
+                n if n < 200 => 10,
+                n if n < 500 => 25,
+                _ => 50,
+            };
+            assert_eq!(n % round, 0, "{n}");
             last = n;
             seen.insert(n);
             x += 0.25;
         }
-        assert_eq!(seen.len(), 100);
+        // (every number from 1 to 20 can be set, and the round ones above)
+        assert!((1..=20).all(|n| seen.contains(&n)));
+        assert!([25, 50, 100, 200, 500, 1000].iter().all(|n| seen.contains(n)));
+    }
+
+    /// The switch of the right-click entry says where the entry shows and, on Windows 11,
+    /// behind which step: under its title, on one line where that fits beside the switch, else
+    /// on two, and then the row grows to hold them. Offered only where the entry can be made.
+    #[test]
+    fn the_right_click_switch_says_where_the_entry_is() {
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let wide = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+            let room = content().1 - 12.0 - 60.0;
+            let (lines, h) = desktop_lines(s);
+            assert!(wide(DESKTOP_TITLE, Font::Body) <= room);
+            assert!(lines.iter().all(|l| wide(l, Font::Small) <= room), "a line runs under the switch at {s}");
+            assert!((lines.len() == 1 && h == ROW) || (lines.len() == 2 && h == ROW + 18.0), "{lines:?} in {h}");
+            assert!(lines.concat().contains("Desktop and folder backgrounds") && lines.concat().contains("Show more options on Windows 11"));
+            // the row in the window is that high, and the card under it begins after it
+            let v = View { tab: 1, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+            let (cards, its) = build(&v, s);
+            match its.iter().find(|(i, _)| *i == Item::DesktopMenu) {
+                Some((_, r)) => {
+                    assert!(offers_desktop_menu());
+                    assert_eq!((r[1], r[3]), (TOP + 4.0 * ROW, h));
+                    assert_eq!(cards[0], [TOP, 4.0 * ROW + h]);
+                    assert_eq!(cards[1][0], TOP + 4.0 * ROW + h + GAP);
+                }
+                // (a Store copy, and a Mac: no such switch, and no room left for one)
+                None => assert!(!offers_desktop_menu() && cards[0] == [TOP, 4.0 * ROW]),
+            }
+        }
     }
 
     #[test]
     fn the_general_tab_has_the_history_rows() {
-        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let its = items(&v, 1.0);
         let keep = its.iter().find(|(i, _)| *i == Item::HistoryKeep).expect("the switch").1;
         let max = its.iter().find(|(i, _)| *i == Item::HistoryMax).expect("the slider").1;
@@ -745,7 +1251,7 @@ mod tests {
 
     #[test]
     fn checking_for_updates_is_on_the_about_tab_and_everything_there_is_inside() {
-        let v = View { tab: 4, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+        let v = View { tab: 5, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let (cards, its) = build(&v, 1.0);
         let switch = its.iter().find(|(i, _)| *i == Item::P(PItem::Toggle(UPDATES))).expect("the switch").1;
         let now = its.iter().find(|(i, _)| *i == Item::P(PItem::CheckNow)).expect("Check now").1;
@@ -783,7 +1289,7 @@ mod tests {
     fn every_tab_is_as_high_as_it_needs_and_nothing_lies_below_its_foot() {
         let mut heights = Vec::new();
         for tab in 0..TABS.len() {
-            let v = View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+            let v = View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
             let h = tab_height(&v, 1.0);
             assert!(h <= H, "tab {tab}: {h}");
             let (cards, its) = build(&v, 1.0);
@@ -800,7 +1306,7 @@ mod tests {
         let most = heights.iter().copied().fold(0.0f32, f32::max);
         assert!(heights[0] < most - 120.0, "{heights:?}");
         // (a height being glided to is drawn as it is; none drawn taller than the window)
-        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 400.0 };
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 400.0, focus: None };
         assert_eq!(shown_height(&v, 1.0), 400.0);
         assert_eq!(shown_height(&View { height: 9_000.0, ..v.clone() }, 1.0), H);
     }
@@ -814,7 +1320,7 @@ mod tests {
 
     #[test]
     fn the_shortcuts_tab_lists_every_shortcut_inside_the_window() {
-        let v = View { tab: 2, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0 };
+        let v = View { tab: 3, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let its = items(&v, 1.0);
         let keys: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::P(PItem::Key(_)))).map(|(_, r)| *r).collect();
         assert_eq!(keys.len(), crate::config::HOTKEYS);
@@ -832,4 +1338,20 @@ mod tests {
         assert_eq!(switches().len(), SWITCHES);
         assert!(HISTORY_KEEP < SWITCHES && SHARE_PINS < SWITCHES && HISTORY_KEEP != SHARE_PINS);
     }
+
+    #[test]
+    fn tab_goes_through_the_menu_tabs_choices_and_switches() {
+        let v = View { tab: MENU_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let all = focusable(&v, 1.0);
+        assert!(all.contains(&Item::Menu(2)) && all.contains(&Item::Look(1)) && all.contains(&Item::Focus(3)) && all.contains(&Item::Far(4)) && all.contains(&Item::MenuSw(3)));
+        assert!(!all.iter().any(|i| matches!(i, Item::Tab(_))));
+        // round, both ways
+        let first = focus_step(&v, 1.0, false).unwrap();
+        assert_eq!(first, all[0]);
+        let last = focus_step(&v, 1.0, true).unwrap();
+        assert_eq!(last, *all.last().unwrap());
+        let v2 = View { focus: Some(last), ..v.clone() };
+        assert_eq!(focus_step(&v2, 1.0, false), Some(all[0]));
+    }
+
 }

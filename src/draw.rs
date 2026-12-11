@@ -13,7 +13,7 @@ pub fn theme() -> u8 {
     THEME.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn pick(dark: u32, light: u32, oled: u32) -> u32 {
+pub fn pick(dark: u32, light: u32, oled: u32) -> u32 {
     [dark, light, oled][theme() as usize]
 }
 
@@ -78,7 +78,56 @@ pub fn solid_rgb() -> u32 {
     pick(0x2a2e35, 0xf8f9fb, 0x0b0b0c)
 }
 pub const ACCENT: u32 = 0x4a90ff;
+/// The fill behind white words: a chosen chip or segment, the chosen tab, a main button, the
+/// lit row of a menu. It is the accent's own hue, darker, so that white on it reads at 5.5 to 1
+/// (on `ACCENT` itself it was 3.1 to 1, too little for small words). `ACCENT` stays for what
+/// carries no words: glows, outlines, the hover tile, sliders and switches.
+pub const ACCENT_FILL: u32 = 0x2466c9;
+/// How much white a main button takes on while it is pointed at (of 255): as much as leaves
+/// its white word above 4.5 to 1.
+pub const FILL_LIT: u8 = 20;
+
+/// How far apart two colours are in lightness, as WCAG counts it: 1 (the same) to 21 (black on
+/// white). Small words want 4.5 or more.
+#[cfg(test)]
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let lum = |rgb: u32| {
+        let ch = |v: u32| {
+            let c = (v & 0xff) as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(rgb >> 16) + 0.7152 * ch(rgb >> 8) + 0.0722 * ch(rgb)
+    };
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
 pub const RED: u32 = 0xff453a;
+/// The fill behind white words on a button that removes or ends something, as `ACCENT_FILL`
+/// is for the accent: red's own hue, darker, so that white on it reads at 5.5 to 1 (on `RED`
+/// itself it was 3.4 to 1). `RED` stays for what carries no words: glows, the hover tile.
+pub const RED_FILL: u32 = 0xc4302b;
+
+/// The words and the icon (`Icon::Warn`) of something that went wrong, the same in every
+/// window: a red that reads at 4.5 to 1 or more on the theme's glass (the bright `RED` did
+/// not on the light theme, nor the amber some windows used).
+pub fn warn() -> u32 {
+    WARN[theme() as usize]
+}
+/// `warn` in the dark, the light and the OLED theme.
+pub const WARN: [u32; 3] = [0xff6b61, 0xa8221b, 0xff6b61];
+
+/// A colour of the panel's action icons (`ui::panel::ACTS`) as this theme shows it: the pastels
+/// are made for dark glass; on the light theme the same hues, darker, so that the icons stand
+/// at 3 to 1 or more.
+pub fn tinted(rgb: u32) -> u32 {
+    if theme() == 1 { tinted_light(rgb) } else { rgb }
+}
+
+/// `tinted` on the light theme.
+pub fn tinted_light(rgb: u32) -> u32 {
+    let ch = |sh: u32| ((rgb >> sh) & 0xff) * 56 / 100;
+    ch(16) << 16 | ch(8) << 8 | ch(0)
+}
 
 pub fn col(rgb: u32, a: u8) -> Color {
     Color::from_rgba8(
@@ -177,6 +226,54 @@ pub fn stroke_rrect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, 
         let stroke = Stroke { width: sw, ..Default::default() };
         pm.stroke_path(&p, &paint(rgb, a), &stroke, Transform::identity(), None);
     }
+}
+
+/// The glowing tile under what the pointer is on, the same everywhere in Skyshot (the capture's
+/// toolbar and round menu, the panel, Settings, the history, Devices, the welcome): the accent
+/// colour (red for what ends or records) with a soft glow round it. `on` is how much it shows
+/// (0 to 1); `strong` for a single button, softer for a whole row; `sc` the scaling.
+pub fn hover_tile(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, on: f32, danger: bool, strong: bool, sc: f32) {
+    if on <= 0.01 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let (hl, edge, k) = lit_colors(danger);
+    let glow: &[(f32, f32)] = if strong { &[(10.0, 6.0), (6.0, 11.0), (3.0, 20.0)] } else { &[(7.0, 5.0), (3.5, 10.0)] };
+    if let Some(path) = rrect(x, y, w, h, r) {
+        for (wd, a) in glow {
+            pm.stroke_path(&path, &paint(hl, (a * on) as u8), &Stroke { width: wd * sc, ..Default::default() }, Transform::identity(), None);
+        }
+    }
+    let fill = if strong { 110.0 } else { 52.0 } * k;
+    fill_rrect(pm, x, y, w, h, r, hl, (fill * on) as u8);
+    stroke_rrect(pm, x, y, w, h, r, 1.0, edge, ((if strong { 150.0 } else { 110.0 }) * on) as u8);
+}
+
+/// The colours of a lit or in-use tile in the current theme: the colour, its edge, and how much
+/// of the colour a fill takes (a light theme needs less of it for the same weight).
+pub fn lit_colors(danger: bool) -> (u32, u32, f32) {
+    let hl = if danger { RED } else { ACCENT };
+    if theme() == 1 {
+        (hl, hl, 0.7)
+    } else {
+        (hl, if danger { 0xff8a80 } else { 0x97c0ff }, 1.0)
+    }
+}
+
+/// The colour of an icon on a lit tile: white on the dark themes; on the light one, where the
+/// tile is pale, a deep blue (a deep red on a red tile).
+pub fn lit_ink(danger: bool) -> u32 {
+    match (theme() == 1, danger) {
+        (true, true) => 0xb3261e,
+        (true, false) => 0x0d5be0,
+        _ => 0xffffff,
+    }
+}
+
+/// The tile under what is in use (the tool, its variant): the accent, quieter than the hover tile.
+pub fn in_use_tile(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, on: f32) {
+    let (hl, edge, k) = lit_colors(false);
+    fill_rrect(pm, x, y, w, h, r, hl, (64.0 * k * on) as u8);
+    stroke_rrect(pm, x, y, w, h, r, 1.0, edge, (90.0 * on) as u8);
 }
 
 pub fn fill_rect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, rgb: u32, a: u8) {
@@ -1200,6 +1297,17 @@ pub enum Icon {
     Ocr,
     /// A loop drawn by hand, with its rope's end: a freeform area.
     Lasso,
+    /// An eyedropper: takes a colour from the picture.
+    Dropper,
+    /// A triangle with an exclamation mark: something went wrong (drawn in `warn()`).
+    Warn,
+    /// A disc half light, half shaded: how Skyshot looks (the Appearance tab).
+    Look,
+    /// Four tiles: the Start menu.
+    Tiles,
+    /// The word GIF in a frame, drawn in lines as the other icons (it was text, which sat low in
+    /// its frame and drew heavier than its neighbours). Wider than the grid, as a word must be.
+    Gif,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1227,8 +1335,18 @@ pub fn draw_spinner(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, a0: f32, w: f3
 
 /// The icon in a square of `size` centred on (cx, cy).
 pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rgb: u32) {
+    draw_icon_turned(pm, icon, cx, cy, size, rgb, 0.0);
+}
+
+/// An icon turned by `deg` degrees (clockwise) about its middle: those with a direction (an
+/// arrow, a line) follow the round menu's curve, so they lie the same way to it all round.
+pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rgb: u32, deg: f32) {
     let k = size / 20.0;
-    let t = Transform::from_scale(k, k).post_translate(cx - size / 2.0, cy - size / 2.0);
+    let t = if deg == 0.0 {
+        Transform::from_scale(k, k).post_translate(cx - size / 2.0, cy - size / 2.0)
+    } else {
+        Transform::from_scale(k, k).post_translate(-size / 2.0, -size / 2.0).post_rotate(deg).post_translate(cx, cy)
+    };
     let mut pb = PathBuilder::new();
     match icon {
         Icon::Arrow => {
@@ -1300,6 +1418,22 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.cubic_to(17.0, 11.6, 13.6, 13.6, 9.6, 13.8);
             pb.move_to(8.2, 12.2);
             pb.cubic_to(6.2, 13.8, 6.4, 15.6, 8.0, 17.0);
+        }
+        Icon::Dropper => {
+            // Slanted, its point at the lower left: the tube, the collar across it, the bulb.
+            pb.move_to(4.0, 16.0);
+            pb.line_to(4.6, 13.2);
+            pb.line_to(10.6, 7.2);
+            pb.line_to(12.8, 9.4);
+            pb.line_to(6.8, 15.4);
+            pb.close();
+            pb.move_to(9.4, 5.8);
+            pb.line_to(14.2, 10.6);
+            pb.move_to(11.8, 6.0);
+            pb.line_to(13.2, 4.6);
+            pb.cubic_to(14.0, 3.8, 15.4, 3.8, 16.2, 4.6);
+            pb.cubic_to(17.0, 5.4, 17.0, 6.8, 16.2, 7.6);
+            pb.line_to(14.8, 9.0);
         }
         Icon::Monitor => {
             if let Some(p) = rrect(2.5, 3.5, 15.0, 10.5, 2.0) {
@@ -1712,6 +1846,33 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.move_to(10.0, 6.3);
             pb.line_to(10.0, 6.5);
         }
+        Icon::Warn => {
+            pb.move_to(10.0, 3.2);
+            pb.line_to(17.6, 16.2);
+            pb.line_to(2.4, 16.2);
+            pb.close();
+            pb.move_to(10.0, 8.2);
+            pb.line_to(10.0, 11.6);
+            pb.move_to(10.0, 13.8);
+            pb.line_to(10.0, 14.0);
+        }
+        Icon::Look => {
+            // (the shaded half: three lines across it, each as long as the disc is wide there)
+            pb.push_circle(10.0, 10.0, 7.5);
+            pb.move_to(10.0, 2.5);
+            pb.line_to(10.0, 17.5);
+            for dy in [-3.6f32, 0.0, 3.6] {
+                pb.move_to(10.0, 10.0 + dy);
+                pb.line_to(10.0 + (7.5f32 * 7.5 - dy * dy).sqrt(), 10.0 + dy);
+            }
+        }
+        Icon::Tiles => {
+            for (x, y) in [(3.5, 3.5), (11.0, 3.5), (3.5, 11.0), (11.0, 11.0)] {
+                if let Some(p) = rrect(x, y, 5.5, 5.5, 1.2) {
+                    pb.push_path(&p);
+                }
+            }
+        }
         Icon::Install => {
             pb.move_to(10.0, 4.0);
             pb.line_to(10.0, 13.0);
@@ -1720,6 +1881,32 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.line_to(14.0, 9.5);
             pb.move_to(4.5, 16.0);
             pb.line_to(15.5, 16.0);
+        }
+        Icon::Gif => {
+            // (a frame 23 units wide, its middle on the grid's, in the icons' own line; the
+            // letters 6 high, centred in it both ways, in a finer line, so that they stay open
+            // at the smallest size)
+            if let Some(p) = rrect(-1.5, 4.5, 23.0, 11.0, 2.6) {
+                pb.push_path(&p);
+            }
+            let mut w = PathBuilder::new();
+            // G: most of a circle, open at the upper right, and its bar in towards the middle
+            arc(&mut w, 5.0, 10.0, 3.0, (-40.0f32).to_radians(), (-340.0f32).to_radians());
+            w.line_to(7.82, 10.0);
+            w.line_to(6.0, 10.0);
+            // I
+            w.move_to(11.1, 7.0);
+            w.line_to(11.1, 13.0);
+            // F
+            w.move_to(14.2, 13.0);
+            w.line_to(14.2, 7.0);
+            w.line_to(18.0, 7.0);
+            w.move_to(14.2, 10.0);
+            w.line_to(17.3, 10.0);
+            if let Some(p) = w.finish() {
+                let stroke = Stroke { width: 1.3, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+                pm.stroke_path(&p, &paint(rgb, 255), &stroke, t, None);
+            }
         }
         Icon::Stop => {
             if let Some(p) = rrect(5.5, 5.5, 9.0, 9.0, 1.75) {
@@ -1739,33 +1926,107 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
     }
 }
 
-/// A hexagonal colour wheel: six hues around, lighter towards a white middle.
-pub fn draw_color_wheel(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32) {
-    // (clockwise from the top-right corner, as on a colour picker)
-    let hues = [0x2f6bff, 0xe23bd0, 0xff3b30, 0xffd60a, 0x34c759, 0x32d6e6];
-    let corner = |i: usize, rad: f32| {
-        let a = (-60.0 + 60.0 * i as f32).to_radians();
-        (cx + rad * a.cos(), cy + rad * a.sin())
+/// A colour from its hue (degrees), saturation and lightness (0 to 1 each).
+pub fn hsl(h: f32, s: f32, l: f32) -> u32 {
+    let h = h.rem_euclid(360.0);
+    let (s, l) = (s.clamp(0.0, 1.0), l.clamp(0.0, 1.0));
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
     };
-    let light = |c: u32, t: f32| {
-        let mix = |v: u32| (v as f32 + (255.0 - v as f32) * t) as u32;
-        (mix((c >> 16) & 0xff) << 16) | (mix((c >> 8) & 0xff) << 8) | mix(c & 0xff)
+    let q = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (q(r) << 16) | (q(g) << 8) | q(b)
+}
+
+/// The hue (degrees), saturation and lightness of a colour.
+pub fn to_hsl(rgb: u32) -> (f32, f32, f32) {
+    let (r, g, b) = (((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0);
+    let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (hi + lo) / 2.0;
+    let d = hi - lo;
+    if d < 1e-4 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-4);
+    let h = if hi == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if hi == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
     };
-    // Two rings of wedges, each a touch oversized so no seam shows between neighbours.
-    for (rad, t) in [(r, 0.0), (r * 0.62, 0.45)] {
-        for i in 0..6 {
-            let (a, b) = (corner(i, rad * 1.02), corner((i + 1) % 6, rad * 1.02));
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx, cy);
-            pb.line_to(a.0, a.1);
-            pb.line_to(b.0, b.1);
-            pb.close();
-            if let Some(p) = pb.finish() {
-                pm.fill_path(&p, &paint(light(hues[i], t), 255), FillRule::Winding, Transform::identity(), None);
+    (h * 60.0, s.min(1.0), l)
+}
+
+/// The hue a point lies at on a ring of hues round (cx, cy): red at the top, then clockwise
+/// through yellow, green, blue and back. The drawing (`hue_ring`) and the picking share it.
+pub fn hue_at(dx: f32, dy: f32) -> f32 {
+    (dy.atan2(dx).to_degrees() + 90.0).rem_euclid(360.0)
+}
+
+/// A ring of every hue between the radii `r0` and `r1` (a full disc with `r0` 0), smooth at
+/// its edges; `white` of the middle of a disc is mixed towards white (a colour wheel in
+/// small). tiny-skia has no gradient that goes round, so each pixel is worked out here.
+pub fn hue_ring(pm: &mut PixmapMut, cx: f32, cy: f32, r0: f32, r1: f32, white: f32) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let (x0, x1) = (((cx - r1).floor() as i32 - 1).max(0), ((cx + r1).ceil() as i32 + 1).min(w));
+    let (y0, y1) = (((cy - r1).floor() as i32 - 1).max(0), ((cy + r1).ceil() as i32 + 1).min(h));
+    let data = pm.data_mut();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let d = (dx * dx + dy * dy).sqrt();
+            let mut cover = (r1 - d + 0.5).clamp(0.0, 1.0);
+            if r0 > 0.0 {
+                cover *= (d - r0 + 0.5).clamp(0.0, 1.0);
+            }
+            if cover <= 0.0 {
+                continue;
+            }
+            let k = white * (1.0 - d / r1.max(0.01)).clamp(0.0, 1.0);
+            let c = hsl(hue_at(dx, dy), 0.92, 0.54 + 0.46 * k);
+            let i = ((y * w + x) * 4) as usize;
+            // (the buffer is BGRA)
+            for (j, v) in [c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, 255].into_iter().enumerate() {
+                let old = data[i + j] as f32;
+                data[i + j] = (old + (v as f32 - old) * cover).round() as u8;
             }
         }
     }
-    fill_circle(pm, cx, cy, r * 0.26, 0xffffff, 235);
+}
+
+/// The dot of "More colours": every hue round a small disc, paler towards its middle, with
+/// the same thin rim as the colour dots beside it.
+pub fn draw_spectrum_dot(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32) {
+    hue_ring(pm, cx, cy, 0.0, r, 0.75);
+    stroke_circle(pm, cx, cy, r, 1.0, layer(), la(70));
+}
+
+/// The dot of "More colours" while a colour of the palette's own is in use (none of the row's
+/// five): that colour in its middle, inside a rim of every hue `rim` thick. The button then
+/// says what is being drawn with; a plain rainbow said only that it was none of the five.
+pub fn draw_spectrum_dot_of(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, rgb: u32, rim: f32) {
+    hue_ring(pm, cx, cy, 0.0, r, 0.0);
+    fill_circle(pm, cx, cy, (r - rim).max(0.5), rgb, 255);
+    stroke_circle(pm, cx, cy, r, 1.0, layer(), la(70));
+}
+
+/// The mark of the colour in use, the same wherever a colour is chosen (the toolbar's row, the
+/// ring's swatches, the palette's dots and tones): a blue outline 2 units thick, 1 unit clear
+/// of the dot, so that the dot's own colour and the outline never run together. `r` is the
+/// dot's radius as it is drawn; the glowing tile of what is pointed at lies outside all of it.
+/// On that tile (`lit`), itself blue, the outline takes the tile's lighter edge colour.
+pub fn chosen_ring(pm: &mut PixmapMut, cx: f32, cy: f32, r: f32, sc: f32, lit: bool) {
+    let (gap, wd) = ((1.0 * sc).max(1.0), (2.0 * sc).max(1.0));
+    // (the dot's hairline rim reaches half a pixel beyond `r`)
+    stroke_circle(pm, cx, cy, r + 0.5 + gap + wd / 2.0, wd, if lit { lit_colors(false).1 } else { ACCENT }, 255);
 }
 
 /// The Skyshot mark (see icon.rs) in a square of `s` at (x, y).

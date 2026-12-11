@@ -1,32 +1,57 @@
-scene,event,kind,wide_frame,tall_frame
-hook,print-screen,key,15,15
-hook,drag-start,press,30,30
-hook,drag-copy,shutter,60,45
-private,select-survey,press,165,135
-private,mark-survey,stroke,195,150
-private,hide-details,brush,270,210
-print,open-print,key,465,345
-print,portrait,switch,525,375
-print,monochrome,switch,585,405
-print,print-sheet,confirm,645,450
-pdf,pdf-saved,confirm,735,525
-pdf,pdf-drag,press,765,540
-pdf,pdf-drop,tap,810,570
-trim,film-saved,confirm,855,615
-trim,open-trim,open,885,630
-trim,trim-start,press,915,645
-trim,trim-end,press,960,675
-trim,play-trim,click,990,705
-trim,save-trim,confirm,1050,735
-history,tray-open,open,1110,780
-history,history-open,open,1140,795
-history,entry-pin,click,1170,810
-scroll,scroll-start,click,1200,840
-scroll,seam-one,stitch,1230,855
-scroll,seam-two,stitch,1245,870
-scroll,page-saved,confirm,1275,885
-devices,pin-picture,click,1320,915
-devices,pin-menu,open,1365,945
-devices,select-mac,click,1425,990
-devices,pin-arrives,pair,1470,1020
-end,feather,resolve,1605,1095
+cut,take,event,source_frame,edit_frame,bar,beat,offset_ms,accent,logged_input
+wide,one,Start selection,0,72,1,3,0.000,press,down 460 290
+wide,one,Open one ring,72,144,2,1,0.000,open,up 1340 820
+wide,one,Choose Arrow,252,324,3,2,0.000,click,click 1340 682
+wide,one,Start arrow,288,360,3,3,0.000,stroke,down 688 590
+wide,one,Finish arrow / ring returns,360,432,4,1,0.000,confirm,up 938 784
+wide,one,Copy marked chart,504,576,5,1,0.000,copy,click 1188 752
+wide,two,Start selection,0,648,5,3,0.000,press,down 460 290
+wide,two,Open two rings,72,720,6,1,0.000,open,up 1340 820
+wide,two,Choose Mark up,144,792,6,3,0.000,tap,click 1486 985
+wide,two,Choose Arrow,288,936,7,3,0.000,click,click 1659 806
+wide,two,Start arrow,324,972,7,4,0.000,stroke,down 688 590
+wide,two,Finish arrow / ring returns,360,1008,8,1,0.000,confirm,up 938 784
+wide,two,Copy marked chart,504,1152,9,1,0.000,copy,click 1176 759
+wide,bar,Start selection,0,1224,9,3,0.000,press,down 460 290
+wide,bar,Open toolbar,72,1296,10,1,0.000,open,up 1340 820
+wide,bar,Choose Arrow variant,252,1476,11,2,0.000,click,click 558 977
+wide,bar,Open colours,360,1584,12,1,0.000,open,click 1000 978
+wide,bar,Activate eyedropper,432,1656,12,3,0.000,switch,click 912 1332
+wide,bar,Sample chart pixel,504,1728,13,1,0.000,confirm,click 939 791
+wide,bar,Reopen colours,612,1836,13,4,0.000,open,click 1000 978
+wide,bar,Open Custom,684,1908,14,2,0.000,open,click 1127 1332
+wide,bar,Grab hue,756,1980,14,4,0.000,press,down 1000 1069
+wide,bar,Set hue,828,2052,15,2,0.000,switch,up 1101 1163
+wide,bar,Choose custom tone,936,2160,16,1,0.000,confirm,click 1000 1177
+wide,bar,Draw in custom ink,1008,2232,16,3,0.000,stroke,down 680 570
+wide,bar,Finish coloured arrow,1080,2304,17,1,0.000,confirm,up 940 784
+wide,size60,Open menu at 60%,36,2736,20,1,0.000,open,up 1340 820
+wide,size140,Open menu at 140%,36,2880,21,1,0.000,open,up 1340 820
+wide,desktop-wide,Click Skyshot on the desktop,72,3096,22,3,0.000,click,up 879 610
+wide,folder-wide,Click Skyshot on the folder background,72,3204,23,2,0.000,click,up 879 642
+tall,one,Start selection,0,72,1,3,0.000,press,down 460 290
+tall,one,Open one ring,72,144,2,1,0.000,open,up 1340 820
+tall,one,Choose Arrow,252,324,3,2,0.000,click,click 1340 682
+tall,one,Start arrow,288,360,3,3,0.000,stroke,down 688 590
+tall,one,Finish arrow / ring returns,360,432,4,1,0.000,confirm,up 938 784
+tall,two,Open two rings,72,576,5,1,0.000,open,up 1340 820
+tall,two,Choose Mark up,144,648,5,3,0.000,tap,click 1486 985
+tall,two,Choose Arrow,288,792,6,3,0.000,click,click 1659 806
+tall,two,Start arrow,324,828,6,4,0.000,stroke,down 688 590
+tall,two,Finish arrow / ring returns,360,864,7,1,0.000,confirm,up 938 784
+tall,two,Copy marked chart,504,1008,8,1,0.000,copy,click 1176 759
+tall,bar,Start selection,0,1080,8,3,0.000,press,down 460 290
+tall,bar,Open toolbar,72,1152,9,1,0.000,open,up 1340 820
+tall,bar,Choose Arrow variant,252,1332,10,2,0.000,click,click 558 977
+tall,bar,Open colours,360,1440,11,1,0.000,open,click 1000 978
+tall,bar,Activate eyedropper,432,1512,11,3,0.000,switch,click 912 1332
+tall,bar,Sample chart pixel,504,1584,12,1,0.000,confirm,click 939 791
+tall,bar,Reopen colours,612,1692,12,4,0.000,open,click 1000 978
+tall,bar,Open Custom,684,1764,13,2,0.000,open,click 1127 1332
+tall,bar,Grab hue,756,1836,13,4,0.000,press,down 1000 1069
+tall,bar,Set hue,828,1908,14,2,0.000,switch,up 1101 1163
+tall,bar,Choose custom tone,936,2016,15,1,0.000,confirm,click 1000 1177
+tall,size60,Open menu at 60%,36,2304,17,1,0.000,open,up 1340 820
+tall,size140,Open menu at 140%,36,2448,18,1,0.000,open,up 1340 820
+tall,desktop-tall,Click Skyshot on the desktop,36,2520,18,3,0.000,click,up 482 1109
+tall,folder-tall,Click Skyshot on the folder background,36,2592,19,1,0.000,click,up 482 1141

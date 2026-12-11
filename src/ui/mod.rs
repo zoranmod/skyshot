@@ -9,6 +9,7 @@ pub mod overlay;
 pub mod panel;
 pub mod pick;
 pub mod pin;
+pub mod preview;
 pub mod print;
 pub mod private;
 pub mod recpill;

@@ -4,14 +4,13 @@ import {execFileSync} from 'node:child_process';
 import {readFileSync, mkdirSync, writeFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {dirname,join} from 'node:path';
-import {cuts, eventFrames, FPS} from '../timeline.mjs';
+import {cuts, cueCsv, FPS} from '../timeline.mjs';
 const root=fileURLToPath(new URL('../',import.meta.url)),out=join(root,'out');
 const ff=process.env.PROMO_FFMPEG||'ffmpeg';
 const probe=process.env.PROMO_FFPROBE||(process.env.PROMO_FFMPEG?join(dirname(ff),'ffprobe.exe'):'ffprobe');
 function run(tool,args){return execFileSync(tool,args,{encoding:'utf8',windowsHide:true});}
 function videoHash(file){return run(ff,['-v','error','-i',file,'-map','0:v:0','-c:v','copy','-f','hash','-hash','sha256','-']).trim();}
-const wide=eventFrames(cuts.wide),tall=eventFrames(cuts.tall);
-writeFileSync(join(root,'CUES.csv'),['scene,event,kind,wide_frame,tall_frame',...wide.map((e,i)=>[e.scene,e.id,e.kind,e.frame,tall[i].frame].join(','))].join('\n')+'\n');
+writeFileSync(join(root,'CUES.csv'),cueCsv(),'utf8');
 mkdirSync(join(root,'posters'),{recursive:true});
 for(const [format,cut] of Object.entries(cuts)){
   const name='skyshot-'+(format==='wide'?'16x9':'9x16');
@@ -25,8 +24,8 @@ for(const [format,cut] of Object.entries(cuts)){
   assert.ok(bytes.length<15e6);assert.ok(bytes.indexOf(Buffer.from('moov'))>=0 && bytes.indexOf(Buffer.from('moov'))<bytes.indexOf(Buffer.from('mdat')));
   run(ff,['-v','error','-xerror','-i',mixed,'-map','0','-f','null','-']);
   assert.equal(videoHash(mixed),videoHash(silent));
-  const cue=format==='wide'?'monochrome':'drag-copy';
-  const frame=eventFrames(cut).find(e=>e.id===cue).frame+15;
+  const take=cut.scenes.find(s=>s.chapter==='two');
+  const frame=take.start+281-take.first;
   const file=join(root,'posters','video-'+format+'.webp');
   run(ff,['-v','error','-y','-i',silent,'-vf','select=eq(n\\,'+frame+')','-frames:v','1','-c:v','libwebp','-quality','92',file]);
   console.log(name+'.mp4',bytes.length,'bytes • decoded • stereo AAC • picture matches silent master • poster frame',frame);

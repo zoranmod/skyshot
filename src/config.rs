@@ -100,6 +100,43 @@ pub struct Config {
     /// The edge a freeform area is given when it is copied, saved or pinned
     /// (`output::EDGES`): 0 none, 1 a white line, 2 the line and a soft shadow.
     pub cut_edge: u8,
+    /// What shows after an area is chosen (Settings > Capture): 0 the toolbar, 1 the round menu
+    /// with one ring (the drawing tools in an inner band), 2 the round menu with two rings
+    /// (Mark up opens the drawing tools).
+    pub capture_menu: u8,
+    /// The look of the round menu and the toolbar: 0 glass, 1 halo (hairline outlines that
+    /// light up).
+    pub menu_look: u8,
+    /// How the far side of the round menu (and the toolbar) goes see-through: 0 not at all,
+    /// 1 spotlight (it follows the pointer smoothly), 2 near only (the command pointed at and
+    /// its neighbours stay solid), 3 lens (as spotlight, and far commands shrink a little).
+    pub menu_focus: u8,
+    /// How solid the far side stays, in per cent (30 to 95).
+    pub menu_far: u8,
+    /// How big the toolbar and the round menu are, in per cent of their own size (50 to 150):
+    /// their buttons, rows, the colour panel and the rings, together.
+    pub menu_size: u16,
+    /// Names curved along the ring (under the toolbar's icons), and the shortcut in the middle.
+    pub menu_labels: bool,
+    pub menu_keys: bool,
+    /// The most used command is under the pointer when the menu opens (places never change).
+    pub menu_fav: bool,
+    /// The most used commands sit nearest the pointer (the order changes, at most once a day).
+    pub menu_order: bool,
+    /// How often each command of the menu was used (by name), and the order worked out from it
+    /// with the day it was worked out (days since 1970).
+    pub menu_uses: std::collections::BTreeMap<String, u32>,
+    pub menu_ranked: Vec<String>,
+    pub menu_ranked_day: u64,
+    /// "Skyshot" (capture an area) in the right-click menu of the desktop and of folders (Windows;
+    /// not the Store copy). The name is from when only the desktop had it.
+    pub desktop_menu: bool,
+    /// The custom colours used lately (picked from the screen or made on the hue ring), the
+    /// newest first, each once: the palette's "Recent" row.
+    pub recent_colors: Vec<u32>,
+    /// The round menu was hidden by a click in its middle once, and the hint that a right-click
+    /// brings it back was shown: it is shown that once and never again.
+    pub ring_hint_seen: bool,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -260,6 +297,21 @@ impl Default for Config {
             history_text: true,
             history_pictures: true,
             cut_edge: 0,
+            capture_menu: 0,
+            menu_look: 0,
+            menu_focus: 1,
+            menu_far: 70,
+            menu_size: 100,
+            menu_labels: false,
+            menu_keys: false,
+            menu_fav: false,
+            menu_order: false,
+            menu_uses: std::collections::BTreeMap::new(),
+            menu_ranked: Vec::new(),
+            menu_ranked_day: 0,
+            desktop_menu: false,
+            recent_colors: Vec::new(),
+            ring_hint_seen: false,
         }
     }
 }
@@ -326,13 +378,47 @@ pub fn fresh() -> bool {
 }
 
 fn load() -> Config {
+    // (the unit tests run side by side, each on a thread with its own settings, but they write
+    // one file: a test that began while another had, say, a round menu chosen would start with
+    // it. Each starts from the usual settings.)
+    #[cfg(test)]
+    if true {
+        return Config::default();
+    }
     if !path().exists() {
         FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    std::fs::read_to_string(path())
-        .ok()
-        .map(|s| read(&s))
-        .unwrap_or_default()
+    match std::fs::read_to_string(path()) {
+        // (a file that is there but is not settings is kept aside, not written over)
+        Ok(s) if serde_json::from_str::<Config>(&s).is_err() && !s.trim().is_empty() => {
+            set_aside(&path());
+            Config::default()
+        }
+        Ok(s) => read(&s),
+        Err(_) => Config::default(),
+    }
+}
+
+/// The settings files that could not be read at this start and were kept aside (their names).
+static SET_ASIDE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A file of Skyshot's own that is there but cannot be read (cut short, edited by hand, half
+/// synced) is kept beside itself as "<name>.bad", an older one replaced, and the user is told
+/// once Skyshot is up (`take_set_aside`). Without this, the next save wrote over it with the
+/// usual values: every shortcut, folder, pinned entry or the computer's place in its group
+/// was gone without a word.
+pub fn set_aside(file: &std::path::Path) {
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
+    let bad = file.with_file_name(format!("{name}.bad"));
+    let _ = std::fs::remove_file(&bad);
+    if std::fs::rename(file, &bad).is_ok() {
+        SET_ASIDE.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+    }
+}
+
+/// The files kept aside since the last call (see `set_aside`), to tell the user about.
+pub fn take_set_aside() -> Vec<String> {
+    std::mem::take(&mut *SET_ASIDE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The settings a file's text holds; text that is not settings gives the usual ones.
@@ -345,6 +431,17 @@ fn read(text: &str) -> Config {
         c.free_hotkey = DEFAULT_FREE_HOTKEY;
     }
     c
+}
+
+/// How many custom colours the palette remembers.
+pub const RECENT_COLORS: usize = 6;
+
+/// `c` was used: it comes first in `list`, once, and the oldest beyond `RECENT_COLORS` go.
+pub fn recent_color(list: &mut Vec<u32>, c: u32) {
+    let c = c & 0xffffff;
+    list.retain(|x| *x & 0xffffff != c);
+    list.insert(0, c);
+    list.truncate(RECENT_COLORS);
 }
 
 pub fn get() -> Config {
@@ -440,6 +537,25 @@ mod tests {
         assert_eq!(c.vars, [0; 7]);
         assert_eq!(c.bar_side, 0);
         assert!(serde_json::to_string(&c).unwrap().contains("\"vars\""));
+    }
+
+    #[test]
+    fn a_recent_colour_comes_first_once_and_the_seventh_goes() {
+        let mut v = Vec::new();
+        for c in [0x111111, 0x222222, 0x333333, 0x222222] {
+            recent_color(&mut v, c);
+        }
+        assert_eq!(v, [0x222222, 0x333333, 0x111111], "used again, a colour moves to the front and is not there twice");
+        for c in 1..=7u32 {
+            recent_color(&mut v, 0xab0000 + c);
+        }
+        assert_eq!(v.len(), RECENT_COLORS);
+        assert_eq!(v[0], 0xab0007);
+        assert!(!v.contains(&0xab0001), "the oldest was not let go");
+        // (old settings have no such list, and the list is written)
+        let c: Config = serde_json::from_str("{\"toasts\":false}").expect("old settings");
+        assert!(c.recent_colors.is_empty());
+        assert!(serde_json::to_string(&Config::default()).unwrap().contains("\"recent_colors\""));
     }
 
     #[test]

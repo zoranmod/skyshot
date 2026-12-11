@@ -67,9 +67,16 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, secs: u64, paused: bool,
                 fill_circle(&mut pm, u(20.0), u(PH / 2.0), 5.0 * s, RED, if blink { 255 } else { 90 });
             }
             let (cx, cy) = (u(PW - 54.0), u(PH / 2.0));
-            fill_circle(&mut pm, cx, cy, 14.0 * s, layer(), la(if hover == Some(Button::Pause) { 60 } else { 32 }));
-            draw_icon(&mut pm, if paused { Icon::Play } else { Icon::Pause }, cx, cy, 17.0 * s, ink());
+            // (pointed at: the round glowing tile of the rest of Skyshot, red on Stop)
+            fill_circle(&mut pm, cx, cy, 14.0 * s, layer(), la(32));
+            if hover == Some(Button::Pause) {
+                hover_tile(&mut pm, cx - 14.0 * s, cy - 14.0 * s, 28.0 * s, 28.0 * s, 14.0 * s, 1.0, false, true, s);
+            }
+            draw_icon(&mut pm, if paused { Icon::Play } else { Icon::Pause }, cx, cy, 17.0 * s, if hover == Some(Button::Pause) { lit_ink(false) } else { ink() });
             let (cx, cy) = (u(PW - 20.0), u(PH / 2.0));
+            if hover == Some(Button::Stop) {
+                hover_tile(&mut pm, cx - 14.0 * s, cy - 14.0 * s, 28.0 * s, 28.0 * s, 14.0 * s, 1.0, true, true, s);
+            }
             fill_circle(&mut pm, cx, cy, 14.0 * s, RED, if hover == Some(Button::Stop) { 255 } else { 215 });
             draw_icon(&mut pm, Icon::Stop, cx, cy, 17.0 * s, 0xffffff);
         }

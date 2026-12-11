@@ -103,6 +103,8 @@ pub enum Timer {
     OverlayFrame,
     /// The history window's frames (turning solid, the sign of a paste).
     HistoryFrame,
+    /// The Devices window's frames while the tile under the pointer glides.
+    DevicesFrame,
     /// The thumbnail's fade.
     Thumb,
     /// The trim window: a picture read, a film written.
@@ -185,6 +187,11 @@ define_class!(
         #[unsafe(method(historyFrame:))]
         fn history_frame(&self, _t: Option<&AnyObject>) {
             history::frame();
+        }
+
+        #[unsafe(method(devicesFrame:))]
+        fn devices_frame(&self, _t: Option<&AnyObject>) {
+            devices::frame();
         }
 
         #[unsafe(method(overlayFrame:))]
@@ -505,6 +512,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::WelcomeFrame => sel!(welcomeFrame:),
         Timer::OverlayFrame => sel!(overlayFrame:),
         Timer::HistoryFrame => sel!(historyFrame:),
+        Timer::DevicesFrame => sel!(devicesFrame:),
         Timer::Thumb => sel!(thumbTick:),
         Timer::Trim => sel!(trimTick:),
         Timer::Print => sel!(printTick:),
@@ -516,6 +524,11 @@ pub fn start_timer(which: Timer, secs: f64) {
         let _: () = msg_send![&*rl, addTimer: &*timer, forMode: objc2_foundation::NSRunLoopCommonModes];
         TIMERS.with(|m| m.borrow_mut().insert(which, timer));
     }
+}
+
+/// For the tests: whether that timer runs.
+pub fn timer_on(which: Timer) -> bool {
+    TIMERS.with(|m| m.borrow().contains_key(&which))
 }
 
 pub fn stop_timer(which: Timer) {
@@ -1053,6 +1066,11 @@ pub fn start_in_place() {
         start_sharing();
     }
     clip::start();
+    // (a settings file that could not be read was kept aside: the user is told)
+    for name in crate::config::take_set_aside() {
+        log(&format!("settings: {name} could not be read, kept as {name}.bad"));
+        crate::notify("Settings could not be read", &format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));
+    }
     tests(&args);
 }
 
@@ -1140,6 +1158,68 @@ fn tests(args: &[String]) {
                 });
             });
         }
+        // `SKYSHOT_RING_TEST=1` (with the round menu and a kept area in the settings): the
+        // overlay opens with the ring and the mouse left still; the log says whether the ring
+        // finished opening by itself, then what Esc and Esc again did.
+        if test_env("SKYSHOT_RING_TEST").is_some() {
+            later(1.0, || {
+                log(&format!("ring test: before: open {} rec {} scroll {} allowed {} screen {}", overlay::is_open(), rec::active(), scroll::active(), capture::allowed(), overlay::grab_screen().map(|(s, _)| format!("{}x{}", s.w, s.h)).unwrap_or("none".into())));
+                overlay::open(false);
+                log(&format!("ring test: opened (open, moving, frames) {:?}", overlay::test_ring(false)));
+            });
+            later(2.0, || log(&format!("ring test: still mouse (open, moving, frames) {:?}", overlay::test_ring(false))));
+            later(2.5, || log(&format!("ring test: Esc (open, moving, frames) {:?}; overlay open {}", overlay::test_ring(true), overlay::is_open())));
+            later(3.5, || log(&format!("ring test: Esc again (open, moving, frames) {:?}; overlay open {}", overlay::test_ring(true), overlay::is_open())));
+            later(4.5, || {
+                overlay::test_close();
+                quit();
+            });
+        }
+        // `SKYSHOT_RCLICK_TEST=1` (with no kept area): the overlay opens and is right-clicked
+        // before an area is chosen (it closes, as Esc); then it opens again and the eyedropper
+        // is taken out (its pointer is made and asked for); the log says each.
+        if test_env("SKYSHOT_RCLICK_TEST").is_some() {
+            later(1.0, || {
+                overlay::open(false);
+                log(&format!("rclick test: opened {}", overlay::is_open()));
+            });
+            later(2.0, || {
+                let sel = overlay::test_rclick();
+                log(&format!("rclick test: area chosen before {sel}; open after the right-click {}", overlay::is_open()));
+            });
+            later(3.0, || overlay::open(false));
+            later(3.8, || log(&format!("rclick test: eyedropper (made, asked for) {:?}", overlay::test_dropper())));
+            later(5.5, || {
+                overlay::test_close();
+                log(&format!("rclick test: closed {}", !overlay::is_open()));
+                quit();
+            });
+        }
+        // `SKYSHOT_SETTINGS_KEYS_TEST=1`: Settings on Capture, then by keyboard: Tab, Space
+        // (the guide lines over and back), Tab, Shift+Tab, Shift+Tab (round to the last),
+        // Ctrl+Tab (the next tab, nothing reached), Return with nothing reached; the log says
+        // each step.
+        if test_env("SKYSHOT_SETTINGS_KEYS_TEST").is_some() {
+            later(1.0, || {
+                settings::open(Some(1));
+                let say = |what: &str, r: (Option<crate::ui::settings::Item>, usize)| log(&format!("settings keys: {what}: reached {:?}, tab {}", r.0, r.1));
+                say("Tab", settings::test_key(48, false, false));
+                let g = config::get().guides;
+                let r = settings::test_key(49, false, false);
+                log(&format!("settings keys: Space: guide lines {g} -> {}", config::get().guides));
+                let _ = settings::test_key(36, false, false);
+                log(&format!("settings keys: Return: guide lines back to {}", config::get().guides));
+                let _ = r;
+                say("Tab", settings::test_key(48, false, false));
+                say("Shift+Tab", settings::test_key(48, true, false));
+                say("Shift+Tab", settings::test_key(48, true, false));
+                say("Ctrl+Tab", settings::test_key(48, false, true));
+                let c = config::get();
+                say("Return with nothing reached", settings::test_key(36, false, false));
+                log(&format!("settings keys: nothing changed by it {}", config::get().guides == c.guides && config::get().capture_menu == c.capture_menu));
+            });
+            later(2.5, quit);
+        }
         if let Some(dir) = test_env("SKYSHOT_LIVE_TEST") {
             live_test(std::path::PathBuf::from(dir));
         }
@@ -1177,6 +1257,72 @@ fn tests(args: &[String]) {
             later(13.0, move || {
                 welcome::test_click(WItem::Close);
                 log(&format!("welcome test: closed: {}", !welcome::is_open()));
+            });
+        }
+        // `SKYSHOT_WELCOME_MENU_TEST=1` (with `--welcome 3`, the menu step): Tab and the arrows
+        // along the menu's tiles, a click on a look, Space on the favourite switch, then Tab to
+        // Next and Return; the log says the keyboard's place, the frames and the settings saved.
+        if test_env("SKYSHOT_WELCOME_MENU_TEST").is_some() {
+            use crate::ui::welcome::Item as WItem;
+            fn say(what: &str) {
+                let c = crate::config::get();
+                log(&format!(
+                    "welcome menu test: {what}: focus/frames {:?} step {:?} menu {} look {} focus {} fav {}",
+                    welcome::test_focus(),
+                    welcome::test_state().map(|s| s.0),
+                    c.capture_menu,
+                    c.menu_look,
+                    c.menu_focus,
+                    c.menu_fav
+                ));
+            }
+            later(2.0, || say("opened"));
+            later(2.3, || {
+                welcome::test_key(48, false);
+                say("Tab");
+            });
+            later(2.6, || {
+                welcome::test_key(124, false);
+                say("Right");
+            });
+            later(2.62, || say("a moment after Right"));
+            later(3.0, || {
+                welcome::test_key(124, false);
+                say("Right again");
+            });
+            later(3.4, || {
+                welcome::test_click(WItem::Look(1));
+                welcome::test_click(WItem::See(2));
+                say("Look 1 and See-through 2 clicked");
+            });
+            later(3.8, || {
+                // (Tab on to the favourite switch, then Space)
+                for _ in 0..12 {
+                    if welcome::test_focus().and_then(|f| f.0) == Some(WItem::Fav) {
+                        break;
+                    }
+                    welcome::test_key(48, false);
+                }
+                welcome::test_key(49, false);
+                say("Space on the favourite switch");
+            });
+            later(4.2, || {
+                welcome::test_key(48, true);
+                say("Shift+Tab");
+            });
+            later(4.6, || {
+                for _ in 0..12 {
+                    if welcome::test_focus().and_then(|f| f.0) == Some(WItem::Next) {
+                        break;
+                    }
+                    welcome::test_key(48, false);
+                }
+                welcome::test_key(36, false);
+            });
+            later(5.2, || say("Return on Next"));
+            later(5.6, || {
+                welcome::test_click(WItem::Close);
+                log(&format!("welcome menu test: closed: {}", !welcome::is_open()));
             });
         }
         // `SKYSHOT_OCR_TEST=1` (with `SKYSHOT_OCR_OUT=file`): the overlay opens, the middle of
@@ -1672,7 +1818,7 @@ fn tests(args: &[String]) {
             later(1.0, || {
                 settings::open(Some(0));
                 log(&format!("settings glide: General {:?}", settings::test_height()));
-                settings::test_click(crate::ui::settings::Item::Tab(4));
+                settings::test_click(crate::ui::settings::Item::Tab(crate::ui::settings::TABS.len() - 1));
                 for (i, t) in [0.03, 0.08, 0.15, 0.3, 0.6].into_iter().enumerate() {
                     later(t, move || log(&format!("settings glide: About after {t} s ({i}) {:?}", settings::test_height())));
                 }

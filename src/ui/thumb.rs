@@ -231,9 +231,9 @@ pub fn says(v: &View) -> &str {
 
 pub fn says_of(v: &View, kind: Kind) -> &str {
     match v.hover {
-        Some(Item::Picture) if kind == Kind::Film && DRAGS => "Click to trim, or drag",
+        // (short enough to stand whole beside four buttons; the drag needs no word: the card
+        // comes with the pointer)
         Some(Item::Picture) if kind == Kind::Film => "Click to trim",
-        Some(Item::Picture) if DRAGS => "Click to pin, or drag",
         Some(Item::Picture) => "Click to pin",
         Some(Item::Copy) => "Copy",
         Some(Item::Save) => "Save",
@@ -277,7 +277,7 @@ pub fn draw_of(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, b
         fill_rrect(&mut pm, u(0.0) + 1.0, u(PIC_H).round(), W * s - 2.0, 1.0, 0.0, layer(), la(20));
         if v.hover.is_none() {
             // (a tick for what was done; what could not be done has no tick)
-            let (icon, rgb) = if failed(&v.label) { (Icon::Info, 0xf2c078) } else { (Icon::Check, 0x7fd9a4) };
+            let (icon, rgb) = if failed(&v.label) { (Icon::Warn, warn()) } else { (Icon::Check, pick(0x7fd9a4, 0x1f7a4d, 0x7fd9a4)) };
             draw_icon(&mut pm, icon, u(18.0), u(PIC_H + BAR_H / 2.0), 14.0 * s, rgb);
         }
         for (item, [x, y, w, h]) in items_of(kind) {
@@ -291,19 +291,31 @@ pub fn draw_of(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, b
                 Item::Picture => continue,
             };
             let hot = v.hover == Some(item);
+            // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
             if hot {
-                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(34));
+                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, item == Item::Close, true, s);
             }
-            draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + h / 2.0), 15.0 * s, if hot { ink() } else { soft() });
+            draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + h / 2.0), 15.0 * s, if hot { lit_ink(item == Item::Close) } else { soft() });
         }
     }
     let words = says_of(v, kind);
     // (cut to the room left of the buttons)
     let room = items_of(kind).iter().filter(|(i, _)| *i != Item::Picture).map(|(_, r)| r[0]).fold(W, f32::min) - if v.hover.is_none() { 30.0 } else { 14.0 } - 6.0;
-    let words = &crate::ui::panel::fit_end(words, room, Font::Body, s);
     let th = text::measure("Ag", Font::Body, s).1 as f32 / s;
     let x = if v.hover.is_none() { 30.0 } else { 14.0 };
-    text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + (PIC_H + (BAR_H - th) / 2.0) * s).round() as i32, words, Font::Body, soft(), 255, s);
+    // What went wrong is said in full: if it has no room beside the buttons it stands on a
+    // line of its own above them, over the foot of the picture (it ended in "…").
+    if v.hover.is_none() && failed(words) && text::measure(words, Font::Body, s).0 as f32 / s > room {
+        let band = 26.0;
+        if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
+            fill_rect(&mut pm, u(INSET), u(PIC_H - INSET - band).round(), (W - 2.0 * INSET) * s, band * s, solid_rgb(), 235);
+        }
+        let words = &crate::ui::panel::fit_end(words, W - 2.0 * INSET - 16.0, Font::Body, s);
+        text::draw(buf, lw, lh, (o + (INSET + 8.0) * s).round() as i32, (o + (PIC_H - INSET - band + (band - th) / 2.0) * s).round() as i32, words, Font::Body, warn(), 255, s);
+        return;
+    }
+    let words = &crate::ui::panel::fit_end(words, room, Font::Body, s);
+    text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + (PIC_H + (BAR_H - th) / 2.0) * s).round() as i32, words, Font::Body, if failed(words) { warn() } else { soft() }, 255, s);
 }
 
 #[cfg(test)]
@@ -364,7 +376,7 @@ mod tests {
         let mut v = View { label: "Copied".into(), hover: None };
         assert_eq!(says(&v), "Copied");
         v.hover = Some(Item::Picture);
-        assert_eq!(says(&v), if DRAGS { "Click to pin, or drag" } else { "Click to pin" });
+        assert_eq!(says(&v), "Click to pin");
         v.hover = Some(Item::Save);
         assert_eq!(says(&v), "Save");
         v.hover = Some(Item::Copy);
@@ -435,7 +447,7 @@ mod tests {
     #[test]
     fn a_recordings_card_says_trim_and_a_long_label_is_cut_before_the_buttons() {
         let mut v = View { label: "Recording saved".into(), hover: Some(Item::Picture) };
-        assert_eq!(says_of(&v, Kind::Film), if DRAGS { "Click to trim, or drag" } else { "Click to trim" });
+        assert_eq!(says_of(&v, Kind::Film), "Click to trim");
         assert!(says_of(&v, Kind::Pdf).starts_with("Click to pin"));
         v.hover = Some(Item::Trim);
         assert_eq!(says_of(&v, Kind::Film), "Trim");
@@ -456,6 +468,39 @@ mod tests {
                 assert_eq!(buf[3], 0);
             }
         }
+    }
+
+    /// Every hint of the card stands whole beside its buttons, and what went wrong is written
+    /// in full on a line of its own over the foot of the picture (both ended in "…").
+    #[test]
+    fn nothing_on_the_card_is_cut_off() {
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let wide = |t: &str| text::measure(t, Font::Body, s).0 as f32 / s;
+            for kind in [Kind::Shot, Kind::Pdf, Kind::Film] {
+                let room = items_of(kind).iter().filter(|(i, _)| *i != Item::Picture).map(|(_, r)| r[0]).fold(W, f32::min) - 14.0 - 6.0;
+                for (item, _) in items_of(kind) {
+                    let v = View { label: String::new(), hover: Some(item) };
+                    assert!(wide(says_of(&v, kind)) <= room, "{:?} {:?} at {s}: {}", kind, item, says_of(&v, kind));
+                }
+            }
+            // the failures: whole in the band above the buttons
+            for label in ["Could not copy", "Could not save"] {
+                assert!(wide(label) <= W - 2.0 * INSET - 16.0, "{label} at {s}");
+            }
+        }
+        // the band is drawn: the foot of the picture is covered there for a failure only
+        let img = Image { w: 300, h: 200, px: [40u8, 90, 200, 255].repeat(300 * 200) };
+        let pic = small(&img, 1.0).unwrap();
+        let (lw, lh) = ((W + 2.0 * M).round() as i32, (H + 2.0 * M).round() as i32);
+        let at = |x: f32, y: f32| (((M + y) as i32 * lw + (M + x) as i32) * 4) as usize;
+        let mut done = vec![0u8; (lw * lh * 4) as usize];
+        draw_of(&mut done, lw, lh, 1.0, &View { label: "Saved".into(), hover: None }, Kind::Shot, None, &pic);
+        let mut failed_ = vec![0u8; (lw * lh * 4) as usize];
+        draw_of(&mut failed_, lw, lh, 1.0, &View { label: "Could not save".into(), hover: None }, Kind::Shot, None, &pic);
+        let spot = at(W - INSET - 6.0, PIC_H - INSET - 6.0);
+        assert_ne!(done[spot..spot + 3], failed_[spot..spot + 3], "the band lies over the picture's foot");
+        let above = at(W / 2.0, PIC_H / 2.0);
+        assert_eq!(done[above..above + 3], failed_[above..above + 3], "and nowhere else");
     }
 
     #[test]

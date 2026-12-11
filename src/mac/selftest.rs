@@ -140,7 +140,12 @@ pub fn run(flag: &str, path: &str) -> bool {
 
 /// The overlay with a selection, marks and the toolbar (as the Windows `--selftest`).
 fn overlay(path: &str, sc: f32) {
-    let (w, h) = ((1400.0 * sc / 2.0) as i32 * 2, (900.0 * sc / 2.0) as i32 * 2);
+    // (`SKYSHOT_SELFTEST_SCREEN="w h"`: a screen of that size in points, 1400 by 900 if not)
+    let (pw, ph) = std::env::var("SKYSHOT_SELFTEST_SCREEN").ok().and_then(|v| {
+        let n: Vec<f32> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        (n.len() == 2).then(|| (n[0], n[1]))
+    }).unwrap_or((1400.0, 900.0));
+    let (w, h) = ((pw * sc / 2.0) as i32 * 2, (ph * sc / 2.0) as i32 * 2);
     let shot = Shot { x: 0, y: 0, w, h, px: desktop(w, h, sc) };
     let screen = R { l: 0, t: 0, r: w, b: h };
     let mut ov = Overlay::new(shot, sc, false, None, Vec::new(), vec![screen], 0xff3b30, 5.0);
@@ -165,6 +170,176 @@ fn overlay(path: &str, sc: f32) {
     if std::env::var_os("SKYSHOT_SELFTEST_MENU").is_some() {
         ov.open_menu(s.l + u(470.0), s.t + u(150.0));
         ov.mouse = (s.l + u(520.0), s.t + u(150.0) + ov.px(55.0));
+    }
+    // (`SKYSHOT_SELFTEST_RING="1; move dx dy; click dx dy; rclick dx dy; key esc|left|right|enter"`,
+    // and the commands below:
+    // the round menu with one or two rings, opened in the middle of the area, then the mouse and
+    // keys, in points from that middle; drawn still, everything at its end)
+    if let Ok(spec) = std::env::var("SKYSHOT_SELFTEST_RING") {
+        ov.animate = false;
+        let (cx, cy) = ((s.l + s.r) / 2, (s.t + s.b) / 2);
+        for part in spec.split(';') {
+            let w: Vec<&str> = part.split_whitespace().collect();
+            let n = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+            let (x, y) = (cx + u(n(1)), cy + u(n(2)));
+            use crate::ui::overlay::{radial::Kind, Key};
+            match w.first().copied() {
+                Some("1") | Some("2") => {
+                    ov.ring_kind = Some(if w[0] == "1" { Kind::One } else { Kind::Two });
+                    ov.mouse = (cx, cy);
+                    ov.open_ring(cx, cy);
+                }
+                Some("move") => ov.mouse_move(x, y),
+                Some("click") => {
+                    ov.mouse_move(x, y);
+                    ov.lbutton_down(x, y);
+                    let _ = ov.lbutton_up(x, y);
+                }
+                Some("rclick") => {
+                    ov.rbutton_up(x, y);
+                }
+                // (`drag dx1 dy1 dx2 dy2`: pressed at the one point, let go at the other)
+                Some("drag") => {
+                    let (x2, y2) = (cx + u(n(3)), cy + u(n(4)));
+                    ov.mouse_move(x, y);
+                    ov.lbutton_down(x, y);
+                    ov.mouse_move((x + x2) / 2, (y + y2) / 2);
+                    ov.mouse_move(x2, y2);
+                    let _ = ov.lbutton_up(x2, y2);
+                }
+                // (`tool i v`: the tool `i` of `Tool::ALL` taken, with its variant `v`; `row k`
+                // and `swatch k`: the mouse on the row's button `k` or the palette's colour `k`;
+                // `palette`: the palette opened; `menu`: the text menu opened at the middle)
+                Some("tool") => {
+                    let t = crate::ui::overlay::Tool::ALL[(n(1) as usize).min(6)];
+                    ov.vars[t.idx()] = (n(2) as u8).min(t.count() - 1);
+                    ov.tool = t;
+                    ov.selected = None;
+                    // (the toolbar's tile and row as they are once open)
+                    ov.refresh();
+                }
+                Some("row") => {
+                    if let Some(r) = ov.row_layout().and_then(|row| row.items.get(n(1) as usize).map(|i| i.1)) {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
+                // (`bar k`: the mouse on the toolbar's tool button `k`, `bclick k`: clicked)
+                Some("bar") | Some("bclick") => {
+                    let b = ov.layout().and_then(|bar| bar.items.iter().filter(|(b, _)| matches!(b, crate::ui::overlay::Btn::Tool(_))).nth(n(1) as usize).map(|i| i.1));
+                    if let Some(r) = b {
+                        let (bx, by) = ((r.l + r.r) / 2, (r.t + r.b) / 2);
+                        ov.mouse_move(bx, by);
+                        if w[0] == "bclick" {
+                            ov.lbutton_down(bx, by);
+                            let _ = ov.lbutton_up(bx, by);
+                        }
+                    }
+                }
+                // (`rtool k d` / `ract i d`: the ring's tool `k` or command `i` clicked, `d` units
+                // out from its middle; `rhover k d`: only the mouse there)
+                Some("rtool") | Some("ract") | Some("rhover") => {
+                    let at = ov.ring.as_ref().map(|r| {
+                        let ang = if w[0] == "ract" { r.act_angle(n(1) as usize) } else { r.tool_angle(n(1) as usize) }.to_radians();
+                        ((r.cx as f32 + ang.cos() * n(2) * ov.scale).round() as i32, (r.cy as f32 + ang.sin() * n(2) * ov.scale).round() as i32)
+                    });
+                    if let Some((px, py)) = at {
+                        ov.mouse_move(px, py);
+                        if w[0] != "rhover" {
+                            ov.lbutton_down(px, py);
+                            let _ = ov.lbutton_up(px, py);
+                        }
+                    }
+                }
+                // (`bitem i`: the mouse on the toolbar's button `i`, whatever it is)
+                Some("bitem") => {
+                    if let Some(r) = ov.layout().and_then(|bar| bar.items.get(n(1) as usize).map(|i| i.1)) {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
+                // (`palette`: "More colours" open; `custom hue saturation`: with its ring of hues;
+                // `recent rrggbb ...`: the colours under "Recent"; `colour rrggbb`: the colour in
+                // use; `part pick|custom|hue|sat|tone k`: the mouse on that part of the palette;
+                // `dropper dx dy`: the eyedropper out, there)
+                // (`more`: the toolbar's "More" list open)
+                Some("more") => {
+                    let b = ov.layout().and_then(|bar| bar.items.iter().find(|(x, _)| *x == crate::ui::overlay::Btn::More).map(|i| i.1));
+                    if let Some(r) = b {
+                        let (bx, by) = ((r.l + r.r) / 2, (r.t + r.b) / 2);
+                        ov.mouse_move(bx, by);
+                        ov.lbutton_down(bx, by);
+                        let _ = ov.lbutton_up(bx, by);
+                    }
+                }
+                Some("palette") | Some("custom") => {
+                    ov.selftest_palette();
+                    if w[0] == "custom" {
+                        ov.palette_custom(true);
+                        if w.len() > 1 {
+                            (ov.pal_hue, ov.pal_sat) = (n(1), if w.len() > 2 { n(2) } else { 0.9 });
+                        }
+                        ov.selftest_palette();
+                    }
+                }
+                Some("recent") => ov.recent = w[1..].iter().filter_map(|v| u32::from_str_radix(v, 16).ok()).collect(),
+                Some("colour") => ov.color = w.get(1).and_then(|v| u32::from_str_radix(v, 16).ok()).unwrap_or(ov.color),
+                Some("part") => {
+                    if let Some(p) = ov.palette_parts() {
+                        let r = match w.get(1).copied() {
+                            Some("pick") => Some(p.pick),
+                            Some("custom") => Some(p.custom),
+                            Some("sat") => p.wheel.as_ref().map(|wh| wh.sat),
+                            Some("tone") => p.wheel.as_ref().and_then(|wh| wh.tones.get(n(2) as usize).map(|t| t.1)),
+                            Some("hue") => p.wheel.as_ref().map(|wh| {
+                                let (x, y) = (wh.cx, wh.cy - ((wh.r0 + wh.r1) / 2.0) as i32);
+                                crate::ui::overlay::R { l: x, t: y, r: x + 1, b: y + 1 }
+                            }),
+                            _ => None,
+                        };
+                        if let Some(r) = r {
+                            ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                        }
+                    }
+                }
+                Some("dropper") => {
+                    ov.palette = false;
+                    ov.dropper = true;
+                    ov.mouse_move(x, y);
+                }
+                Some("swatch") => {
+                    if let Some(r) = ov.palette_layout().and_then(|(_, sw)| sw.get(n(1) as usize).map(|i| i.1)) {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
+                Some("menu") => {
+                    ov.open_menu(cx, cy);
+                    ov.mouse_move(cx + u(40.0), cy + ov.px(55.0));
+                }
+                Some("key") => {
+                    let k = match w.get(1).copied() {
+                        Some("esc") => Key::Esc,
+                        Some("left") => Key::Left,
+                        Some("right") => Key::Right,
+                        Some("up") => Key::Up,
+                        Some("down") => Key::Down,
+                        _ => Key::Enter,
+                    };
+                    let _ = ov.key_down(k, false, false);
+                }
+                _ => {}
+            }
+            // (each step at its end: a ring opening or turning is drawn as it ends up)
+            for _ in 0..200 {
+                if !ov.animating() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                ov.tick();
+            }
+        }
+        if let Some(f) = super::test_env("SKYSHOT_SELFTEST_RING_LOG") {
+            let r = ov.ring.as_ref();
+            let _ = std::fs::write(f, format!("ring {} opts {} tool {:?} peek {:?} more {} palette {} marks {} extent {:?}\n", r.is_some(), r.map(|r| r.opts.is_some()).unwrap_or(false), ov.tool, ov.row_peek, ov.layout().map(|b| b.items.iter().any(|(x, _)| *x == crate::ui::overlay::Btn::More)).unwrap_or(false), ov.palette, ov.marks.len(), ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
+        }
     }
     let mut frame = vec![0u8; (w * h * 4) as usize];
     ov.compose(&mut frame, ov.bounds());
@@ -372,11 +547,27 @@ fn devices(path: &str, s: f32) {
     save(path, ww, wh, base);
 }
 
-/// The Settings window over the made-up desktop (`SKYSHOT_SETTINGS_TAB`: the tab, 0 to 4).
+/// The Settings window over the made-up desktop (`SKYSHOT_SETTINGS_TAB`: the tab, from 0, as `TABS`).
 fn settings(path: &str, s: f32) {
     use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0, height: 0.0 };
+    // (`SKYSHOT_SETTINGS_HOVER`: the pointer on `tab N`, `close`, `guides`, `devices` or `link N`)
+    let hv = std::env::var("SKYSHOT_SETTINGS_HOVER").unwrap_or_default();
+    let hn = hv.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0usize);
+    let hover = match hv.split_whitespace().next() {
+        Some("tab") => Some(crate::ui::settings::Item::Tab(hn)),
+        Some("close") => Some(crate::ui::settings::Item::Close),
+        Some("guides") => Some(crate::ui::settings::Item::Guides),
+        Some("devices") => Some(crate::ui::settings::Item::OpenDevices),
+        Some("link") => Some(crate::ui::settings::Item::Link(hn)),
+        _ => None,
+    };
+    let view = View { tab: tab.min(TABS.len() - 1), hover, hover_a: 1.0, knobs: switches().map(|on| if on { 1.0 } else { 0.0 }), slide: 0.0, height: 0.0, focus: None };
+    // (`SKYSHOT_SETTINGS_FOCUS=n`: Tab pressed n times, as from the keyboard)
+    let mut view = view;
+    for _ in 0..std::env::var("SKYSHOT_SETTINGS_FOCUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize) {
+        view.focus = crate::ui::settings::focus_step(&view, s, false);
+    }
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
@@ -410,6 +601,15 @@ fn welcome(path: &str, s: f32) {
         }
     }
     view.warn = std::env::var_os("SKYSHOT_WELCOME_WARN").is_some();
+    // (`SKYSHOT_WELCOME_HOVER`: the pointer on `next`, `back`, `close` or `try`)
+    view.hover = match std::env::var("SKYSHOT_WELCOME_HOVER").as_deref() {
+        Ok("next") => Some(crate::ui::welcome::Item::Next),
+        Ok("back") => Some(crate::ui::welcome::Item::Back),
+        Ok("close") => Some(crate::ui::welcome::Item::Close),
+        Ok("try") => Some(crate::ui::welcome::Item::Try),
+        _ => view.hover,
+    };
+    view.hover_a = 1.0;
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);

@@ -147,12 +147,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push((if v.update { sys("Replaces the copy in Program Files", "Replaces the copy in Applications") } else { sys("Goes into Program Files", "Goes into Applications") }, P + 52.0, CARD_Y + 7.0, Font::Body, soft()));
                 labels.push((place, P + 52.0, CARD_Y + 26.0, Font::Small, muted()));
                 line(&mut pm, CARD_Y + 48.0);
-                draw_icon(&mut pm, Icon::Area, u(P + 26.0), u(CARD_Y + 72.0), 18.0 * s, muted());
+                draw_icon(&mut pm, Icon::Tiles, u(P + 26.0), u(CARD_Y + 72.0), 18.0 * s, muted());
                 labels.push((sys("Added to the Start menu", "Lives in the menu bar"), P + 52.0, CARD_Y + 55.0, Font::Body, soft()));
-                labels.push((sys("Lives in the tray; Print Screen captures", "Click the feather, or press Option+Shift+4"), P + 52.0, CARD_Y + 74.0, Font::Small, muted()));
+                labels.push((sys("Lives in the tray; PrtSc captures", "Click the feather, or press Option+Shift+4"), P + 52.0, CARD_Y + 74.0, Font::Small, muted()));
                 line(&mut pm, CARD_Y + 96.0);
                 if v.hover == Some(Item::Toggle) {
-                    fill_rrect(&mut pm, u(P + 4.0), u(CARD_Y + 100.0), (W - 2.0 * P - 8.0) * s, 32.0 * s, 7.0 * s, layer(), la(14));
+                    hover_tile(&mut pm, u(P + 4.0), u(CARD_Y + 100.0), (W - 2.0 * P - 8.0) * s, 32.0 * s, 7.0 * s, 1.0, false, false, s);
                 }
                 labels.push((sys("Start with Windows", "Start at login"), P + 12.0, CARD_Y + 96.0 + (40.0 - th(Font::Body)) / 2.0, Font::Body, soft()));
                 let (sw, sh) = (36.0, 20.0);
@@ -192,12 +192,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 draw_icon(&mut pm, Icon::Check, u(mid), u(CARD_Y + 38.0), 20.0 * s, 0xffffff);
                 let t = if v.update { "Skyshot is updated" } else { "Skyshot is installed" };
                 labels.push((t, mid - tw(t, Font::Strong) / 2.0, CARD_Y + 68.0, Font::Strong, ink()));
-                let t = sys("Look for the feather in the tray, or press Print Screen", "Look for the feather in the menu bar");
+                let t = sys("Look for the feather in the tray, or press PrtSc", "Look for the feather in the menu bar");
                 labels.push((t, mid - tw(t, Font::Small) / 2.0, CARD_Y + 94.0, Font::Small, muted()));
             }
             (Mode::Install, Page::Failed) => {
-                fill_circle(&mut pm, u(mid), u(CARD_Y + 38.0), 19.0 * s, RED, 255);
-                draw_icon(&mut pm, Icon::Close, u(mid), u(CARD_Y + 38.0), 18.0 * s, 0xffffff);
+                // (what went wrong: the one colour and icon of every failure)
+                draw_icon(&mut pm, Icon::Warn, u(mid), u(CARD_Y + 38.0), 38.0 * s, warn());
                 let t = "Skyshot could not be installed";
                 labels.push((t, mid - tw(t, Font::Strong) / 2.0, CARD_Y + 68.0, Font::Strong, ink()));
                 let t = if BUSY.load(std::sync::atomic::Ordering::SeqCst) { "A recording is still being written. Stop it, then try again." } else { sys("Program Files could not be written to", "Applications could not be written to") };
@@ -215,17 +215,24 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             match item {
                 Item::Primary => {
                     let t = primary_label(v);
-                    let rgb = if v.mode == Mode::Remove && v.page == Page::Ask { RED } else { ACCENT };
+                    // (white words on it: the darker red, as the darker blue)
+                    let rgb = if v.mode == Mode::Remove && v.page == Page::Ask { RED_FILL } else { ACCENT_FILL };
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, rgb == RED_FILL, true, s);
+                    }
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, rgb, 255);
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, 36);
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, FILL_LIT);
                     }
                     labels.push((t, x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }
                 Item::Secondary => {
                     let t = if v.page == Page::Failed { "Close" } else { "Cancel" };
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
+                    }
                     labels.push((t, x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::Toggle => {}

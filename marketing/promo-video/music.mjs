@@ -1,5 +1,5 @@
 // The music and sounds of the promo video, made entirely in code (no samples, nothing to
-// license). 120 BPM, A minor to C major (Am, F, C, G). Calm pads over the opening; the beat
+// license). 100 BPM, A minor to C major (Am, F, C, G). Calm pads over the opening; the beat
 // comes in at the first cut, an arpeggio at the second; a sound lands exactly on each cue of
 // the picture; the end resolves on C. Seeded, so every run gives the same file.
 //
@@ -17,14 +17,14 @@ import { fileURLToPath } from 'node:url';
 import { BEAT, FPS, cuts, eventFrames } from './timeline.mjs';
 
 export const RATE = 44100;
-const SPB = (BEAT / FPS) * RATE; // samples per beat (22050)
+const SPB = (BEAT / FPS) * RATE; // fractional samples per beat; round absolute positions
 const TAU = Math.PI * 2;
 const midi = (n) => 440 * 2 ** ((n - 69) / 12);
 
 // Each cut with its cues as [kind, frame], from the picture's own timeline.
 export const CUTS = Object.fromEntries(['wide', 'tall'].map((f) => [f, {
   frames: cuts[f].frames,
-  starts: cuts[f].starts,
+  starts: cuts[f].scenes.filter((s,i,scenes) => i === 0 || s.chapter !== scenes[i-1].chapter).map(s => s.start),
   cues: eventFrames(cuts[f]).map((e) => [e.kind, e.frame]),
 }]));
 
@@ -131,7 +131,7 @@ export function composeScore(cut) {
       }
     }
     for (const off of b >= liftFrom && b < calmFrom ? [0, 0.5] : [0.5]) {
-      const s0 = at(b + off), vol = off === 0 ? 0.07 : 0.14;
+      const s0 = at(b + off), vol = off === 0 ? 0.05 : 0.105;
       for (let i = 0; i < 0.05 * RATE; i++) {
         const x = rand() * 2 - 1;
         const v = (x - hatF.low(x, 7500)) * Math.exp(-(i / RATE) * 70) * vol;
@@ -203,13 +203,13 @@ export function composeScore(cut) {
     }
   }
 
-  // a breath of air into each new scene
+  // a short breath at chapter changes
   const airF = new SVF();
   for (const b of beats.slice(1)) {
-    const len = Math.round(0.7 * RATE), start = at(b) - len;
+    const len = Math.round(0.4 * RATE), start = at(b) - len;
     for (let i = 0; i < len; i++) {
       const q = i / len;
-      const v = airF.band(rand() * 2 - 1, 400 + 3200 * q * q, 1.3) * q * q * 0.1;
+      const v = airF.band(rand() * 2 - 1, 400 + 3200 * q * q, 1.3) * q * q * 0.065;
       both(start + i, v * (1 - q * 0.5), v * (0.5 + q * 0.5), 0.5);
     }
   }
@@ -316,7 +316,18 @@ export function composeScore(cut) {
         break;
     }
   };
-  for (const [kind, frame] of cut.cues) fx(kind, Math.round((frame / FPS) * RATE));
+  for (const [kind, frame] of cut.cues) {
+    const onset = Math.round(frame * RATE / FPS);
+    fx(kind, onset);
+    const downbeat = frame % (4 * BEAT) === 0;
+    const length = Math.round(RATE * (downbeat ? 0.12 : 0.018));
+    for (let i = 0; i < length; i++) {
+      const t = i / RATE;
+      const tick = 0.095 * Math.cos(TAU * 1840 * t) * Math.exp(-t * 250);
+      const low = downbeat ? 0.19 * Math.sin(TAU * 63 * t) * Math.exp(-t * 32) : 0;
+      both(onset + i, tick + low, tick + low, 0.12);
+    }
+  }
 
   // reverb, then a gentle fade in and out
   const revL = new Reverb(0), revR = new Reverb(23);
