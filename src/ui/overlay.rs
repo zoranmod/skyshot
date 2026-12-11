@@ -882,6 +882,8 @@ pub struct Overlay {
     /// theme and the scale), as the ring keeps its own: worked out anew for every move of the
     /// pointer it was most of a frame at the larger sizes.
     bar_under: std::cell::RefCell<Option<(u64, Option<tiny_skia::Pixmap>)>>,
+    /// The toolbar's scale as last worked out (`ui`), by a key of what it depends on.
+    ui_kept: std::cell::Cell<Option<(u64, f32)>>,
 }
 
 impl Drop for Overlay {
@@ -1157,6 +1159,7 @@ impl Overlay {
             row_peek: None,
             peek_blocked: None,
             bar_under: std::cell::RefCell::new(None),
+            ui_kept: std::cell::Cell::new(None),
         }
     }
 
@@ -1689,6 +1692,11 @@ impl Overlay {
             self.refresh();
             return Action::None;
         }
+        // (a text being typed becomes a mark first: the ring or the menu that opens now may copy,
+        // save or undo, and the text must be part of what they act on. Opened by a press, they
+        // had it done by `down`; opened by the right button, the text was left out of the copy,
+        // or an edited text ended up twice after Undo)
+        self.commit_text();
         if matches!(self.drag, Drag::None) && self.sel.is_none() && self.shape.is_none() && self.menu.is_none() {
             return Action::Close;
         }
@@ -1907,6 +1915,23 @@ impl Overlay {
         self.menu.is_none() && !self.palette && !self.dropper && (self.sel.is_none() || matches!(self.drag, Drag::New { .. } | Drag::Lasso)) && crate::config::get().guides
     }
 
+    /// A key of the marks as drawn now: their kinds and boxes, the one fading out, the text being
+    /// typed. The blurred pictures kept behind the toolbar and the ring are worked out again when
+    /// it changes: keyed by the number of marks only, they showed a mark still at its old place
+    /// while it was dragged under them.
+    pub(crate) fn marks_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        let q = |b: (f32, f32, f32, f32)| ((b.0 * 4.0) as i64, (b.1 * 4.0) as i64, (b.2 * 4.0) as i64, (b.3 * 4.0) as i64);
+        for m in self.marks.iter().chain(self.dying.as_ref().map(|d| &d.0)) {
+            std::mem::discriminant(m).hash(&mut hs);
+            q(m.bbox()).hash(&mut hs);
+        }
+        self.typing.as_ref().map(|(x, y, s)| (*x, *y, s.len())).hash(&mut hs);
+        (self.marks.len(), self.history.len(), self.selected).hash(&mut hs);
+        hs.finish()
+    }
+
     pub fn bounds(&self) -> R {
         R { l: 0, t: 0, r: self.shot.w, b: self.shot.h }
     }
@@ -1919,7 +1944,46 @@ impl Overlay {
     /// the size chosen for them in Settings > Menu. (The selection, its handles and labels, the
     /// menus with words and the tooltips keep the screen's own.)
     pub fn ui(&self) -> f32 {
+        let want = self.want_ui();
+        // (cheap to ask again: kept by what it depends on, worked out anew when that changes)
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            (want.to_bits(), self.scale.to_bits(), self.sel.map(|s| (s.l, s.t, s.r, s.b)), self.words.is_some()).hash(&mut hs);
+            self.sel.map(|s| self.monitor_of(s)).map(|m| (m.l, m.t, m.r, m.b)).hash(&mut hs);
+            hs.finish()
+        };
+        if let Some((k, v)) = self.ui_kept.get() {
+            if k == key {
+                return v;
+            }
+        }
+        // The size chosen, unless the toolbar would not fit the selection's screen even with
+        // its less used commands under "More" (a small screen at a large size: 1280 by 720 at
+        // 200 % with the menu at 140 %): then just as small as fits, 8 units free at each end,
+        // lying or upright. It used to run off the screen there, Close and "More" with it.
+        let v = match self.sel {
+            Some(sel) => {
+                let m = self.monitor_of(sel);
+                let room = (m.w().max(m.h()) as f32 - 16.0 * self.scale).max(1.0);
+                let units = Self::bar_units(&self.groups());
+                if units * want > room { (room / units).max(0.5 * self.scale).min(want) } else { want }
+            }
+            None => want,
+        };
+        self.ui_kept.set(Some((key, v)));
+        v
+    }
+
+    /// The size chosen for the toolbar and the rings, before it is fitted to the screen.
+    fn want_ui(&self) -> f32 {
         self.scale * self.look.size
+    }
+
+    /// How long a toolbar of these groups is, in units (`bar_long` in pixels).
+    fn bar_units(groups: &[Vec<Btn>]) -> f32 {
+        let n: usize = groups.iter().map(|g| g.len()).sum();
+        5.0 + 13.0 + n as f32 * 32.0 + (groups.len().max(1) - 1) as f32 * 9.0 + 5.0
     }
 
     /// `v` units of the toolbar and the rings in pixels (see `ui`).
@@ -3614,8 +3678,9 @@ impl Overlay {
         }
         let Some(sel) = self.sel else { return false };
         let m = self.monitor_of(sel);
-        let need = self.bar_long(&self.groups_all()) + 2 * self.px(8.0);
-        need > m.w() && need > m.h()
+        // (at the size chosen, before any fitting: `ui` fits to the outcome of this)
+        let need = Self::bar_units(&self.groups_all()) * self.want_ui() + 16.0 * self.scale;
+        need > m.w() as f32 && need > m.h() as f32
     }
 
     /// Every group of the toolbar, as it is where there is room for all of it.
@@ -3894,10 +3959,17 @@ impl Overlay {
         }
         self.scale = scale;
         self.bar_from = None;
-        // (an open ring is laid out again for this scaling, kept on its screen)
-        if let Some((x, y)) = self.ring.as_ref().filter(|r| r.closing_is_none()).map(|r| (r.cx, r.cy)) {
+        // (an open ring is laid out again for this scaling, kept on its screen; with a tool's
+        // options open it opens with them again, the colours over them still open: they were
+        // lost, the colours left open with nothing drawn)
+        if let Some((x, y, opts)) = self.ring.as_ref().filter(|r| r.closing_is_none()).map(|r| (r.cx, r.cy, r.opts.is_some())) {
             self.ring = None;
-            self.open_ring(x, y);
+            if opts {
+                self.reopen_ring(x, y);
+            } else {
+                self.palette = false;
+                self.open_ring(x, y);
+            }
         }
         // (the selected mark's size is said anew in this scaling's steps: the next step of the
         // wheel starts from the mark as it is, and a step up makes it larger)
@@ -4481,7 +4553,7 @@ impl Overlay {
                 let key = {
                     use std::hash::{Hash, Hasher};
                     let mut hs = std::collections::hash_map::DefaultHasher::new();
-                    (shown.l, shown.t, shown.r, shown.b, self.marks.len(), self.history.len(), self.selected).hash(&mut hs);
+                    (shown.l, shown.t, shown.r, shown.b, self.marks_key()).hash(&mut hs);
                     (self.sel.map(|s| (s.l, s.t, s.r, s.b)), theme(), (sc * 100.0) as i32, self.privates.len(), born.is_none()).hash(&mut hs);
                     hs.finish()
                 };

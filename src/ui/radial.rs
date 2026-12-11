@@ -724,7 +724,7 @@ fn act_words(b: Btn, hidden_private: bool) -> (&'static str, &'static str) {
         Btn::Print => ("Print", "Printer"),
         MARKUP => ("Mark up", "7 tools"),
         Btn::Undo => ("Undo", "Last change"),
-        Btn::Ocr => ("Copy text", "Read by OCR"),
+        Btn::Ocr => ("Copy text", "Read text"),
         Btn::Private if hidden_private => ("Show details", "Hidden now"),
         Btn::Private => ("Hide private", "Details"),
         Btn::Scroll => ("Whole page", "Scrolling"),
@@ -1909,7 +1909,7 @@ impl Overlay {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut hs = std::collections::hash_map::DefaultHasher::new();
-            (box_.l, box_.t, box_.r, box_.b, self.marks.len(), self.history.len(), self.selected, self.sel.map(|s| (s.l, s.t, s.r, s.b)), theme(), (sc * 100.0) as i32, self.privates.len()).hash(&mut hs);
+            (box_.l, box_.t, box_.r, box_.b, self.marks_key(), self.sel.map(|s| (s.l, s.t, s.r, s.b)), theme(), (sc * 100.0) as i32, self.privates.len()).hash(&mut hs);
             hs.finish()
         };
         let bd = {

@@ -624,11 +624,30 @@ impl Overlay {
     /// the ring and the slider, left and right turn the hue and the saturation; finer with
     /// Shift), Enter takes what they reached, Esc closes. None: the key is not the palette's.
     pub(super) fn palette_key(&mut self, k: Key, shift: bool) -> Option<Action> {
+        // The eyedropper: the arrows move the point it samples (a pixel at a time, ten with
+        // Shift), Enter takes the colour there as a click would, Esc puts it away. (Enter used
+        // to copy the whole capture, and the arrows moved the selection under the loupe.)
         if self.dropper {
-            if k != Key::Esc {
-                return None;
-            }
-            self.dropper = false;
+            let step = if shift { 10 } else { 1 };
+            let (x, y) = self.mouse;
+            let to = match k {
+                Key::Esc => {
+                    self.dropper = false;
+                    self.refresh();
+                    return Some(Action::None);
+                }
+                Key::Enter => {
+                    self.dropper_down(x, y);
+                    self.refresh();
+                    return Some(Action::None);
+                }
+                Key::Left => (x - step, y),
+                Key::Right => (x + step, y),
+                Key::Up => (x, y - step),
+                Key::Down => (x, y + step),
+                _ => return None,
+            };
+            self.mouse = (to.0.clamp(0, self.shot.w - 1), to.1.clamp(0, self.shot.h - 1));
             self.refresh();
             return Some(Action::None);
         }

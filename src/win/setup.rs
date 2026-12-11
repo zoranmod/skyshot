@@ -356,7 +356,15 @@ fn install_silent_rest(had: bool, autostart: bool) -> i32 {
         crate::remove_run_entry();
     }
     if had {
-        let _ = std::process::Command::new(&dst).spawn();
+        if running_as_admin() {
+            // (run as administrator, as from winget in an administrator's terminal: started
+            // by Explorer, at the user's own level. Started from here it ran as administrator,
+            // and then the right-click entry, which runs at the user's level, could not reach
+            // it, and all it opened had administrator's rights)
+            let _ = std::process::Command::new("explorer.exe").arg(&dst).spawn();
+        } else {
+            let _ = std::process::Command::new(&dst).spawn();
+        }
     }
     0
 }

@@ -275,6 +275,30 @@ pub fn is_slider(i: Item) -> bool {
 
 /// The button went down on the slider `i` at `x`: it shows the value there.
 pub fn slide_start(i: Item, v: &View, s: f32, x: f32) {
+    // The history's slider, pressed beside its knob: one step towards the press, and no more
+    // while the button is held. Its knob is taken and dragged as any. (A press anywhere on the
+    // track used to set that number at once, and letting go removed every entry over it: one
+    // stray click could empty most of the history.)
+    if i == Item::HistoryMax {
+        let mut still = v.clone();
+        still.slide = 0.0;
+        if let Some((_, track)) = items(&still, s).into_iter().find(|(it, _)| *it == Item::HistoryMax) {
+            let n = history_max_shown();
+            let knob = track[0] + SLIDER_PAD + history_max_along(n) * (track[2] - 2.0 * SLIDER_PAD);
+            if (x - knob).abs() > 12.0 {
+                let dir = if x > knob { 1.0 } else { -1.0 };
+                let mut at = knob;
+                let mut next = n;
+                while next == n && (track[0]..=track[0] + track[2]).contains(&at) {
+                    at += dir * 0.5;
+                    next = history_max_at(track, at);
+                }
+                SLIDING.store(next, std::sync::atomic::Ordering::SeqCst);
+                HELD.store(0, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+        }
+    }
     HELD.store(if i == Item::MenuSize { 2 } else { 1 }, std::sync::atomic::Ordering::SeqCst);
     slide(v, s, x);
 }
@@ -838,7 +862,17 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::HistoryMax => {
                     line(&mut pm, y);
                     let n = history_max_shown();
-                    labels.push(("Entries kept".into(), cx + dx + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    // (a number under what the history holds says, before it is let go, how
+                    // many older entries it will remove)
+                    let sliding = SLIDING.load(std::sync::atomic::Ordering::SeqCst) != 0;
+                    let goes = if sliding && n < crate::history::max_items() {
+                        let (texts, pictures) = crate::history::counts();
+                        (texts + pictures).saturating_sub(n)
+                    } else {
+                        0
+                    };
+                    let (label, rgb) = if goes > 0 { (format!("Removes {goes} older"), RED) } else { ("Entries kept".to_string(), soft()) };
+                    labels.push((label, cx + dx + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, rgb));
                     // The number, then the track with its filled part and the knob.
                     let num = n.to_string();
                     labels.push((num.clone(), x - 10.0 - tw(&num, Font::Body), y + (h - th(Font::Body)) / 2.0, Font::Body, ink()));
@@ -989,6 +1023,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A press on the history's track beside its knob moves it one step towards the press, not
+    /// to the press: one stray click no longer removes most of the history.
+    #[test]
+    fn a_press_beside_the_knob_moves_it_one_step() {
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let track = items(&v, 1.0).into_iter().find(|(i, _)| *i == Item::HistoryMax).expect("the slider").1;
+        let n = history_max_shown();
+        let low = n.saturating_sub(1).max(1);
+        slide_start(Item::HistoryMax, &v, 1.0, track[0] + 2.0);
+        let shown = history_max_shown();
+        SLIDING.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(shown < n && shown >= low.min(n - 1).saturating_sub(10), "{n} went to {shown}");
+        // and further on the far left is not reached at once
+        assert!(shown > 1, "{n} went to {shown}");
+    }
 
     const TRACK: [f32; 4] = [400.0, 300.0, 190.0, 42.0];
 

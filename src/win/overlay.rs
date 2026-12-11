@@ -35,7 +35,7 @@ struct Host {
 }
 
 /// The message that asks for the next frame while something glides (`Pacer`).
-const WM_FRAME: u32 = WM_APP + 0x611D;
+const WM_FRAME: u32 = WM_APP + 0x11D;
 
 /// Asks for a frame each time the screen is put together, as long as it lives: as many frames
 /// a second as the screen shows (60, 120, 144...). A timer ran at 15 ms at best, which is 64
@@ -639,7 +639,14 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
     let t0 = std::time::Instant::now();
     // (from the menu, the pointer is not drawn into the picture: while waiting it was the
     // selection cross of the window that listened, not the pointer the user had)
-    let Some(shot) = capture::capture(cfg.capture_cursor && !video && !menu) else { return };
+    let Some(shot) = capture::capture(cfg.capture_cursor && !video && !menu) else {
+        // (said, as the Mac says it: the shortcut used to do nothing at all. Not in a test,
+        // where a made-up screen that cannot be read only means no picture)
+        if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_none() {
+            crate::notify("Skyshot", "The screen could not be captured.");
+        }
+        return;
+    };
     let t_capture = t0.elapsed();
     unsafe {
         let hinst = GetModuleHandleW(null_mut());

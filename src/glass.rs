@@ -128,7 +128,19 @@ fn shadow(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32) {
                 }
             }
             k.insert(0, (key, pix));
+            // (a few, and at most 24 MB: a window whose height glides asks for a new size every
+            // frame, and eight pictures of a large window held 58 MB for the whole run)
             k.truncate(8);
+            // (the one just drawn always stays, however large)
+            let (mut bytes, mut first) = (0usize, true);
+            k.retain(|(_, p)| {
+                let keep = first || bytes + p.data().len() <= 24 << 20;
+                first = false;
+                if keep {
+                    bytes += p.data().len();
+                }
+                keep
+            });
         }
         if let Some((_, pix)) = k.first() {
             pm.draw_pixmap(ox as i32, oy as i32, pix.as_ref(), &PixmapPaint::default(), Transform::identity(), None);

@@ -5257,3 +5257,95 @@ fn open_frame_time() {
         }
     }
 }
+
+/// With the round menu, a text being typed is part of what the ring then copies: a right-click
+/// brings the ring back, and the text becomes a mark first (it was left out of the copy).
+#[test]
+fn a_text_typed_is_in_the_copy_made_from_the_ring() {
+    let mut o = ring_ov(radial::Kind::Two);
+    o.close_ring();
+    o.tool = Tool::Text;
+    click(&mut o, 400, 300);
+    type_text(&mut o, "Hi");
+    assert!(o.typing.is_some());
+    o.rbutton_up(600, 400);
+    assert!(o.typing.is_none(), "the text is a mark now");
+    assert!(o.marks.iter().any(|m| matches!(m, Mark::Text { text, .. } if text == "Hi")));
+    let n = o.marks.len();
+    // and Undo from the ring takes it away once, not twice over an edit
+    o.undo();
+    assert_eq!(o.marks.len(), n - 1);
+}
+
+/// With the eyedropper out, the arrows move the point it samples and Enter takes the colour
+/// there, as a click would (Enter copied the whole capture, the arrows moved the selection).
+#[test]
+fn the_eyedropper_works_by_keyboard() {
+    let mut o = ov();
+    let sel = o.sel;
+    o.dropper = true;
+    o.mouse_move(400, 300);
+    o.key_down(Key::Right, false, false);
+    o.key_down(Key::Down, false, true);
+    assert_eq!(o.mouse, (401, 310));
+    assert_eq!(o.sel, sel, "the selection stays where it was");
+    let want = o.color_at(401, 310).unwrap();
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::None, "Enter does not copy");
+    assert!(!o.dropper);
+    assert_eq!(o.color, want);
+    assert_eq!(o.sel, sel);
+}
+
+/// The blurred picture kept behind the toolbar's glass follows a mark moved under it: the same
+/// frame drawn with the kept picture thrown away is the same (it showed the mark at its old
+/// place while it was dragged).
+#[test]
+fn the_toolbar_glass_follows_a_mark_moved_under_it() {
+    let mut o = ov();
+    // (the whole screen chosen: the toolbar lies over the picture, and marks under it show)
+    let all = o.bounds();
+    select(&mut o, all);
+    o.refresh();
+    let bar = o.layout().unwrap().rect;
+    let (w, h) = (o.shot.w, o.shot.h);
+    o.marks.push(Mark::Rect { l: (bar.l - 40) as f32, t: (bar.t - 10) as f32, r: (bar.l + 120) as f32, b: (bar.b + 10) as f32, color: COLORS[0], width: 30.0 });
+    let mut f = vec![0u8; (w * h * 4) as usize];
+    o.compose(&mut f, o.bounds());
+    o.compose(&mut f, o.bounds());
+    // (moved as a drag moves it: no new step of history, the same number of marks)
+    if let Mark::Rect { l, r, .. } = &mut o.marks[0] {
+        *l += 300.0;
+        *r += 300.0;
+    }
+    o.compose(&mut f, o.bounds());
+    *o.bar_under.borrow_mut() = None;
+    let mut fresh = vec![0u8; (w * h * 4) as usize];
+    o.compose(&mut fresh, o.bounds());
+    let row = (w * 4) as usize;
+    let mut differ = 0;
+    for y in bar.t.max(0)..bar.b.min(h) {
+        let a = y as usize * row + bar.l.max(0) as usize * 4;
+        let e = y as usize * row + bar.r.min(w) as usize * 4;
+        differ += f[a..e].iter().zip(&fresh[a..e]).filter(|(p, q)| p != q).count();
+    }
+    assert_eq!(differ, 0, "the toolbar's glass shows the mark where it was");
+}
+
+/// On a small screen at a large menu size the toolbar is made as small as fits, its less used
+/// commands under "More": every button on the screen (Close and "More" ran off it).
+#[test]
+fn on_a_small_screen_at_a_large_size_the_toolbar_still_fits() {
+    let (w, h) = (1280, 720);
+    let screen = R { l: 0, t: 0, r: w, b: h };
+    for size in [1.0f32, 1.4, 1.5] {
+        let shot = Shot { x: 0, y: 0, w, h, px: vec![40; (w * h * 4) as usize] };
+        let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![screen], COLORS[0], 5.0);
+        o.look.size = size;
+        for sel in [R { l: 200, t: 100, r: 900, b: 400 }, R { l: 0, t: 0, r: w, b: h }, R { l: 900, t: 500, r: 1270, b: 700 }] {
+            select(&mut o, sel);
+            let bar = o.layout().expect("the toolbar");
+            assert!(bar.items.iter().all(|(_, r)| r.l >= 0 && r.r <= w && r.t >= 0 && r.b <= h), "at {size}, {sel:?}: a button off the screen, {:?}", bar.rect);
+            assert!(bar.items.iter().any(|(b, _)| *b == Btn::Close) && bar.items.iter().any(|(b, _)| *b == Btn::More));
+        }
+    }
+}
