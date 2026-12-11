@@ -11,14 +11,20 @@ pub const H: f32 = 52.0;
 pub const FADE_IN: u128 = 140;
 pub const FADE_OUT: u128 = 240;
 
-/// The end of the text that fits in `max` pixels, with an ellipsis in front (for paths).
+/// The text cut to fit in `max` pixels. A path keeps its end, with an ellipsis in front (the
+/// file's name matters most); a sentence keeps its start, with an ellipsis after it.
 pub fn fit(t: &str, max: i32, s: f32) -> String {
     if text::measure(t, Font::Small, s).0 <= max {
         return t.to_string();
     }
     let chars: Vec<char> = t.chars().collect();
-    for start in 1..chars.len() {
-        let cut: String = std::iter::once('…').chain(chars[start..].iter().copied()).collect();
+    let path = t.contains('\\') || t.starts_with('/') || t.starts_with('~');
+    for keep in (1..chars.len()).rev() {
+        let cut: String = if path {
+            std::iter::once('…').chain(chars[chars.len() - keep..].iter().copied()).collect()
+        } else {
+            chars[..keep].iter().collect::<String>().trim_end().to_string() + "…"
+        };
         if text::measure(&cut, Font::Small, s).0 <= max {
             return cut;
         }
@@ -132,6 +138,36 @@ pub fn render_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, title: &str, detail
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_keeps_its_end_and_a_sentence_its_start() {
+        for s in [1.0f32, 1.5, 2.0] {
+            let max = (380.0 * s) as i32;
+            let long_path = format!("C:\\Users\\{}\\Videos\\Recording 1.mp4", "folder".repeat(20));
+            let p = fit(&long_path, max, s);
+            assert!(p.starts_with('…') && p.ends_with("Recording 1.mp4"), "{p}");
+            let mac_path = format!("/Users/{}/Movies/Recording 1.mov", "folder".repeat(20));
+            let m = fit(&mac_path, max, s);
+            assert!(m.starts_with('…') && m.ends_with("Recording 1.mov"), "{m}");
+            let sentence = "The first words of this sentence say what happened, ".repeat(4);
+            let c = fit(&sentence, max, s);
+            assert!(c.starts_with("The first words") && c.ends_with('…'), "{c}");
+            assert!(text::measure(&c, Font::Small, s).0 <= max);
+        }
+    }
+
+    #[test]
+    fn every_reason_a_pin_is_refused_fits_the_note_whole() {
+        use crate::history::Refused;
+        for why in [Refused::Gone, Refused::Full, Refused::NotWritten] {
+            let m = why.message();
+            for s in [1.0f32, 1.5, 2.0] {
+                // (with room to spare, for the Mac's wider font)
+                assert!(text::measure(&m, Font::Small, s).0 as f32 <= 380.0 * s * 0.85, "{m} at {s}");
+                assert_eq!(fit(&m, (380.0 * s) as i32, s), m);
+            }
+        }
+    }
 
     #[test]
     fn a_note_with_a_button_is_wider_and_the_button_lies_in_it() {

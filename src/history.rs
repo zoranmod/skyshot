@@ -431,7 +431,7 @@ impl Refused {
         match self {
             Refused::Gone => "That entry is no longer in the history.".into(),
             Refused::Full => format!("No more than {MAX_PINNED} entries can be pinned. Unpin one first."),
-            Refused::NotWritten => "The picture could not be saved to the disk, so it was not pinned. Check that the disk has room.".into(),
+            Refused::NotWritten => "Not pinned: the picture could not be saved to disk.".into(),
         }
     }
 }
