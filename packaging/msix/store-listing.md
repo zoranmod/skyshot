@@ -83,6 +83,15 @@ screenshot, screen recorder, snipping tool, screen capture, annotate, gif record
 - Copyright: © 2026 Adaptiva
 - System requirements: Windows 10 version 1809 or later, x64
 
+## Trailer (added 11 Dec 2026, goes up with the 2.4.0 submission)
+
+Partner Center > Store listing > Trailers: the wide promo film and its thumbnail.
+- Video: `marketing/promo-video/out/skyshot-16x9.mp4` (1920 x 1080, 60 fps, H.264 with AAC
+  music, 60 s, 13.6 MB). A copy is in `dist/store-trailer/skyshot-trailer.mp4`.
+- Thumbnail: `dist/store-trailer/skyshot-trailer-thumbnail.png` (1920 x 1080 PNG, the film's
+  poster `marketing/promo-video/posters/video-wide.webp`).
+- Title: Skyshot 2.4
+
 ## Screenshots (PNG, 1920 x 1080, all of made-up content)
 
 The ten cards use the same fictional Merrow Sound survey.
