@@ -11,6 +11,7 @@ by hand.
 
 | Feature | Where the code is | Windows | Mac |
 |---|---|---|---|
+| Mac shortcuts written as Apple writes them, the symbols in Apple's order (⇧⌘P, not ⌘Shift+P), wherever the shared code names a key | src/ui/mod.rs `keys`, `mac_keys` | (unchanged) | yes |
 | Icons with a direction (arrow, two-way arrow, line) lie along the round menu's curve, pointing the way a clock's hands go (right at the top, up on the left), turned by where they stand now, wherever use has moved them; the others stay upright; the toolbar is unchanged | src/draw.rs `draw_icon_turned`, src/ui/radial.rs `icon_turn` | yes | yes (shared) |
 | The ring leaves nothing behind: options folding away count in the part painted again, and an arc of tools all but folded is no longer kept and put back as an empty tile above the compact ring | src/ui/radial.rs `reach`; tests `the_ring_on_the_screen_leaves_nothing_behind`, `..._even_in_a_hurry` (a model of the window painting in parts) | yes | yes (shared) |
 | Corner note keeps what matters: a path keeps its end, a sentence its start; a pin refused for an unwritten picture says so in one short line | src/ui/note.rs `fit`, src/history.rs `Refused::message` | yes | yes (shared) |

@@ -37,11 +37,44 @@ pub fn store_copy() -> bool {
 }
 
 /// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac (and
-/// "Alt+drag", "⌥drag").
+/// "Alt+drag", "⌥drag"; "Ctrl+Shift+P", "⇧⌘P").
 pub fn keys(s: &str) -> String {
     if cfg!(target_os = "macos") {
-        s.replace("Ctrl+", "⌘").replace("Alt+", "⌥")
+        mac_keys(s)
     } else {
         s.to_string()
+    }
+}
+
+/// A shortcut written the Mac's way: its symbols in Apple's order (Option, Shift, Command)
+/// and the key straight after them, with no plus signs ("Ctrl+Shift+P" was "⌘Shift+P").
+pub fn mac_keys(s: &str) -> String {
+    let parts: Vec<&str> = s.split('+').collect();
+    let (mods, key) = parts.split_at(parts.len().saturating_sub(1));
+    if mods.iter().any(|m| !matches!(*m, "Ctrl" | "Alt" | "Shift")) {
+        return s.to_string();
+    }
+    let has = |m: &str| mods.contains(&m);
+    let mut out = String::new();
+    for (name, sym) in [("Alt", "⌥"), ("Shift", "⇧"), ("Ctrl", "⌘")] {
+        if has(name) {
+            out.push_str(sym);
+        }
+    }
+    out + key.first().copied().unwrap_or("")
+}
+
+#[cfg(test)]
+mod key_tests {
+    #[test]
+    fn mac_shortcuts_use_apples_symbols_in_apples_order() {
+        use super::mac_keys;
+        assert_eq!(mac_keys("Ctrl+C"), "⌘C");
+        assert_eq!(mac_keys("Ctrl+Shift+P"), "⇧⌘P");
+        assert_eq!(mac_keys("Alt+drag"), "⌥drag");
+        assert_eq!(mac_keys("Ctrl+drag"), "⌘drag");
+        assert_eq!(mac_keys("Ctrl+Alt+Shift+F"), "⌥⇧⌘F");
+        assert_eq!(mac_keys("Esc"), "Esc");
+        assert_eq!(mac_keys("Win+Alt+V"), "Win+Alt+V");
     }
 }

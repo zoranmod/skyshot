@@ -5569,7 +5569,7 @@ impl Screen {
             o.tick();
             self.message(o);
             self.paint(o);
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            std::thread::sleep(std::time::Duration::from_millis(std::env::var("SKYSHOT_TEST_FRAME_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)));
         }
         o.tick();
         self.message(o);
@@ -5582,7 +5582,7 @@ impl Screen {
             o.tick();
             self.message(o);
             self.paint(o);
-            std::thread::sleep(std::time::Duration::from_millis(8));
+            std::thread::sleep(std::time::Duration::from_millis(std::env::var("SKYSHOT_TEST_FRAME_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)));
         }
     }
     fn glide(&mut self, o: &mut Overlay, to: (i32, i32)) {
@@ -5637,6 +5637,19 @@ fn ring_route_on_screen(kind: radial::Kind, scale: f32, size: f32, quick: bool) 
             return Ok(());
         }
         let spoiled = s.spoiled || crate::draw::theme() != s.theme;
+        // (`SKYSHOT_TEST_LEFTOVERS=folder`: the screen and a whole paint of every failing check
+        // are written there, to see what was left; `SKYSHOT_TEST_FRAME_MS` sets the time between
+        // frames, to play a slow machine)
+        if let Ok(dir) = std::env::var("SKYSHOT_TEST_LEFTOVERS") {
+            let k = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+            for (img, nm) in [(s.shown.clone(), "shown"), (frame(o), "whole")] {
+                let full = crate::output::Shot { x: 0, y: 0, w: SW, h: SH, px: img };
+                if let Some(d) = crate::output::encode_png(&crate::output::crop(&full, 0, 0, SW, SH, &[]).unwrap()) {
+                    let _ = std::fs::write(format!("{dir}/{k}-{nm}-{spoiled}.png"), d);
+                }
+            }
+            let _ = std::fs::write(format!("{dir}/{k}-why.txt"), format!("{name} {bx:?} {n}"));
+        }
         Err((spoiled, format!("{kind:?} at {scale} and {size}: after {name}, {n} pixels on the screen differ from a whole paint, in {bx:?} (in the frame itself: {:?}; ring at {:?}, extent {:?})", leftovers(o, &s.frame), o.ring.as_ref().map(|r| (r.cx, r.cy)), o.ring_extent())))
     };
     for (name, p) in route {
