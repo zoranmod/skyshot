@@ -1273,6 +1273,9 @@ pub enum Icon {
     Lasso,
     /// An eyedropper: takes a colour from the picture.
     Dropper,
+    /// The word GIF in a frame, drawn in lines as the other icons (it was text, which sat low in
+    /// its frame and drew heavier than its neighbours). Wider than the grid, as a word must be.
+    Gif,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1809,6 +1812,32 @@ pub fn draw_icon(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rg
             pb.line_to(14.0, 9.5);
             pb.move_to(4.5, 16.0);
             pb.line_to(15.5, 16.0);
+        }
+        Icon::Gif => {
+            // (a frame 23 units wide, its middle on the grid's, in the icons' own line; the
+            // letters 6 high, centred in it both ways, in a finer line, so that they stay open
+            // at the smallest size)
+            if let Some(p) = rrect(-1.5, 4.5, 23.0, 11.0, 2.6) {
+                pb.push_path(&p);
+            }
+            let mut w = PathBuilder::new();
+            // G: most of a circle, open at the upper right, and its bar in towards the middle
+            arc(&mut w, 5.0, 10.0, 3.0, (-40.0f32).to_radians(), (-340.0f32).to_radians());
+            w.line_to(7.82, 10.0);
+            w.line_to(6.0, 10.0);
+            // I
+            w.move_to(11.1, 7.0);
+            w.line_to(11.1, 13.0);
+            // F
+            w.move_to(14.2, 13.0);
+            w.line_to(14.2, 7.0);
+            w.line_to(18.0, 7.0);
+            w.move_to(14.2, 10.0);
+            w.line_to(17.3, 10.0);
+            if let Some(p) = w.finish() {
+                let stroke = Stroke { width: 1.3, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+                pm.stroke_path(&p, &paint(rgb, 255), &stroke, t, None);
+            }
         }
         Icon::Stop => {
             if let Some(p) = rrect(5.5, 5.5, 9.0, 9.0, 1.75) {

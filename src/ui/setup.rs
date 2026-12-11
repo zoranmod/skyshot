@@ -152,7 +152,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push((sys("Lives in the tray; Print Screen captures", "Click the feather, or press Option+Shift+4"), P + 52.0, CARD_Y + 74.0, Font::Small, muted()));
                 line(&mut pm, CARD_Y + 96.0);
                 if v.hover == Some(Item::Toggle) {
-                    fill_rrect(&mut pm, u(P + 4.0), u(CARD_Y + 100.0), (W - 2.0 * P - 8.0) * s, 32.0 * s, 7.0 * s, layer(), la(14));
+                    hover_tile(&mut pm, u(P + 4.0), u(CARD_Y + 100.0), (W - 2.0 * P - 8.0) * s, 32.0 * s, 7.0 * s, 1.0, false, false, s);
                 }
                 labels.push((sys("Start with Windows", "Start at login"), P + 12.0, CARD_Y + 96.0 + (40.0 - th(Font::Body)) / 2.0, Font::Body, soft()));
                 let (sw, sh) = (36.0, 20.0);
@@ -216,6 +216,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::Primary => {
                     let t = primary_label(v);
                     let rgb = if v.mode == Mode::Remove && v.page == Page::Ask { RED } else { ACCENT_FILL };
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, rgb == RED, true, s);
+                    }
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, rgb, 255);
                     if hot {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, FILL_LIT);
@@ -224,8 +227,11 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Secondary => {
                     let t = if v.page == Page::Failed { "Close" } else { "Cancel" };
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
+                    }
                     labels.push((t, x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::Toggle => {}

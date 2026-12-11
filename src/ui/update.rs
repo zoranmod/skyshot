@@ -316,6 +316,9 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
             match item {
                 Item::Primary => {
                     let t = if v.page == Page::Failed { "Try again" } else { "Update" };
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
+                    }
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT_FILL, 255);
                     if hot {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 0xffffff, FILL_LIT);
@@ -324,8 +327,11 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
                 }
                 Item::Secondary => {
                     let t = if v.page == Page::Failed { "Close" } else { "Skip this version" };
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
+                    }
                     labels.push((t, x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
             }

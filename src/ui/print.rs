@@ -553,13 +553,16 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             match item {
                 Item::Close => {
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(34));
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, true, true, s);
                     }
-                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), 14.0 * s, if hot { ink() } else { soft() });
+                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), 14.0 * s, if hot { lit_ink(true) } else { soft() });
                 }
                 Item::Printer => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot { 30 } else { 16 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(16));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
+                    }
                     draw_icon(&mut pm, Icon::Print, u(x + 16.0), u(y + h / 2.0), 15.0 * s, soft());
                     // (a small arrow down at its right end: it opens a list)
                     let (ax, ay) = (u(x + w - 16.0), u(y + h / 2.0));
@@ -582,7 +585,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::Settings => {
                     let t = "Printer settings…";
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), (tw(t, Font::Small) + 8.0) * s, h * s, 6.0 * s, layer(), la(24));
+                        hover_tile(&mut pm, u(x), u(y), (tw(t, Font::Small) + 8.0) * s, h * s, 6.0 * s, 1.0, false, false, s);
                     }
                     labels.push((t.to_string(), x + 4.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ACCENT } else { faint() }));
                 }
@@ -598,14 +601,17 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         _ => ("Black and white", !v.in_color()),
                     };
                     if hot && !lit {
-                        fill_rrect(&mut pm, u(x + 3.0), u(y + 3.0), (w - 6.0) * s, (h - 6.0) * s, 6.0 * s, layer(), la(22));
+                        hover_tile(&mut pm, u(x + 3.0), u(y + 3.0), (w - 6.0) * s, (h - 6.0) * s, 6.0 * s, 1.0, false, true, s);
                     }
                     let rgb = if lit { 0xffffff } else if on { soft() } else { faint() };
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, rgb));
                 }
                 Item::Fewer | Item::More => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot { 34 } else { 16 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(16));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
+                    }
                     let rgb = if on { ink() } else { faint() };
                     let (cx, cy) = (u(x + w / 2.0).round(), u(y + h / 2.0).round());
                     fill_rect(&mut pm, cx - 5.0 * s, cy - 0.75 * s, 10.0 * s, 1.5 * s, rgb, 255);
@@ -615,6 +621,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Print => {
                     let t = if v.state == State::Failed { "Try again" } else { "Print" };
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
+                    }
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT_FILL, if on { 255 } else { 96 });
                     if hot {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, FILL_LIT);
@@ -622,8 +631,11 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }
                 Item::Cancel => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
+                    }
                     labels.push(("Cancel".to_string(), x + (w - tw("Cancel", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { faint() }));
                 }
             }

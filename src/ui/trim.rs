@@ -348,13 +348,16 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             match item {
                 Item::Close => {
                     if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, layer(), la(34));
+                        hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 1.0, true, true, s);
                     }
-                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + bh / 2.0), 14.0 * s, if hot { ink() } else { soft() });
+                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + bh / 2.0), 14.0 * s, if hot { lit_ink(true) } else { soft() });
                 }
                 Item::Save => {
                     let can = v.state != State::Saving;
                     let t = if v.state == State::Failed { "Try again" } else { "Save trimmed" };
+                    if hot && can {
+                        hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 1.0, false, true, s);
+                    }
                     fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, ACCENT_FILL, if can { 255 } else { 110 });
                     if hot && can {
                         fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 0xffffff, FILL_LIT);
@@ -362,15 +365,21 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (bh - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }
                 Item::Play => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, 1.0, layer(), la(20));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, 1.0, false, true, s);
+                    }
                     let icon = if v.playing.is_some() { Icon::Pause } else { Icon::Play };
                     draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + bh / 2.0), 14.0 * s, ink());
                 }
                 Item::Cancel => {
                     let t = "Cancel";
-                    fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, layer(), la(if hot { 36 } else { 18 }));
+                    fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 1.0, layer(), la(20));
+                    if hot {
+                        hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 1.0, false, true, s);
+                    }
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (bh - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 _ => {}

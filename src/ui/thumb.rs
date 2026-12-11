@@ -291,10 +291,11 @@ pub fn draw_of(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, b
                 Item::Picture => continue,
             };
             let hot = v.hover == Some(item);
+            // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
             if hot {
-                fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(34));
+                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, item == Item::Close, true, s);
             }
-            draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + h / 2.0), 15.0 * s, if hot { ink() } else { soft() });
+            draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + h / 2.0), 15.0 * s, if hot { lit_ink(item == Item::Close) } else { soft() });
         }
     }
     let words = says_of(v, kind);

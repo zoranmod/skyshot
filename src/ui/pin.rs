@@ -340,8 +340,12 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
         // (in the chosen theme, as the toolbar and the card in the corner: a dark plate with
         // light icons, a light one with dark icons, or black on OLED)
         let plate = [0x10131a, 0xf4f5f7, 0x000000][crate::draw::theme() as usize % 3];
-        fill_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, plate, if hot { 240 } else { 205 });
-        stroke_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, layer(), la(if hot { 70 } else { 40 }));
+        fill_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, plate, 205);
+        stroke_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, layer(), la(40));
+        // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
+        if hot {
+            hover_tile(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, it == Item::Close, true, s);
+        }
         let icon = match it {
             Item::Copy => Icon::Copy,
             Item::Save => Icon::Save,
@@ -349,7 +353,7 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
             Item::Send => Icon::Monitor,
             Item::Print => Icon::Print,
         };
-        draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { ink() } else { soft() });
+        draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { lit_ink(it == Item::Close) } else { soft() });
     }
 }
 

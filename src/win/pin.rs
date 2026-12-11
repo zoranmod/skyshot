@@ -674,7 +674,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Renders a picture as it looks pinned, with the pointer on its copy button (for checking the
-/// look); `SKYSHOT_SELFTEST_ZOOM` shows it larger or smaller.
+/// look; `SKYSHOT_PIN_HOVER=close`: on its close button); `SKYSHOT_SELFTEST_ZOOM` shows it
+/// larger or smaller.
 pub fn selftest(picture: &str, out: &str) {
     let Some(img) = std::fs::read(picture).ok().and_then(|d| output::decode_png(&d)) else { return };
     let Some(pm) = pin::prepare(&img) else { return };
@@ -684,7 +685,7 @@ pub fn selftest(picture: &str, out: &str) {
     let m = (M * s).round() as i32;
     let (lw, lh) = (pw + 2 * m, ph + 2 * m);
     let Some(mut layer) = Layer::new(lw, lh) else { return };
-    pin::draw(layer.bytes(), lw, lh, s, pw, ph, &View { pm: &pm, zoom, over: true, hover: Some(Item::Copy), send: std::env::var("SKYSHOT_PIN_SEND").is_ok() });
+    pin::draw(layer.bytes(), lw, lh, s, pw, ph, &View { pm: &pm, zoom, over: true, hover: Some(if std::env::var("SKYSHOT_PIN_HOVER").map(|v| v == "close").unwrap_or(false) { Item::Close } else { Item::Copy }), send: std::env::var("SKYSHOT_PIN_SEND").is_ok() });
     let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
     crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
 }

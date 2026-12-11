@@ -335,7 +335,7 @@ fn mi_icon(m: Mi) -> Icon {
         Mi::Pin => Icon::Pin,
         Mi::Scroll => Icon::Scroll,
         Mi::Record => Icon::Video,
-        Mi::Gif => Icon::Play,
+        Mi::Gif => Icon::Gif,
         Mi::Full => Icon::Monitor,
         Mi::Clear => Icon::Trash,
         Mi::Cancel => Icon::Close,
@@ -4124,17 +4124,8 @@ impl Overlay {
             Btn::Record => draw_icon(pm, Icon::Video, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
             Btn::Gif if !whole => fill_circle(pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
             Btn::Slider if !whole => fill_circle(pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
-            Btn::Gif => {
-                // The word itself in a small frame, in the recording colour.
-                let (gw, gh) = text::measure("GIF", Font::Small, sc);
-                let (fw, fh) = (gw as f32 + 8.0 * sc, gh as f32 + 2.0 * sc);
-                let c = if lit { lit_ink(true) } else { VIDEO };
-                stroke_rrect(pm, (cx - fw / 2.0).round(), (cy - fh / 2.0).round(), fw.round(), fh.round(), 4.0 * sc, (1.4 * sc).max(1.0), c, 255);
-                // (written here, at the toolbar's own size: the words gathered for later are
-                // written at the screen's, and a smaller toolbar left the word outside its frame)
-                let (pw_, ph_) = (pm.width() as i32, pm.height() as i32);
-                text::draw(pm.data_mut(), pw_, ph_, (cx - gw as f32 / 2.0).round() as i32, (cy - gh as f32 / 2.0).round() as i32, "GIF", Font::Small, c, 255, sc);
-            }
+            // (the word in its frame, in lines as the other icons, in the recording colour)
+            Btn::Gif => draw_icon(pm, Icon::Gif, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
             Btn::Palette => {
                 // A dot of every hue, the size of the colour dots beside it. With a colour in
                 // use that is none of theirs: that colour in its middle, and the outline of
