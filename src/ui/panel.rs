@@ -75,7 +75,7 @@ const ARRIVE: f32 = 0.4;
 /// `animating` says so. Without the call nothing on the panel moves.
 pub fn opened() {
     use crate::ui::anim::Glide;
-    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0), opened: std::time::Instant::now() }));
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0), opened: crate::ui::anim::now() }));
 }
 
 /// The panel was closed.
@@ -85,7 +85,7 @@ pub fn closed() {
 
 /// True while something on the panel is moving: its window draws it again for every frame.
 pub fn animating() -> bool {
-    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy() || m.opened.elapsed().as_secs_f32() < ARRIVE).unwrap_or(false))
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy() || crate::ui::anim::since(m.opened).as_secs_f32() < ARRIVE).unwrap_or(false))
 }
 
 pub fn capturing() -> Option<usize> {
@@ -489,7 +489,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     }
                     None => mo.on.go(0.0, 0.12, true),
                 }
-                let t = mo.opened.elapsed().as_secs_f32();
+                let t = crate::ui::anim::since(mo.opened).as_secs_f32();
                 (Some((mo.y.val(), mo.h.val(), mo.on.val())), (t < ARRIVE).then_some(t))
             }
             _ => (row.map(|r| (r[1], r[3], 1.0)), None),

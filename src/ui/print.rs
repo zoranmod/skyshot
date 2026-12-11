@@ -204,7 +204,7 @@ impl View {
             hover: None,
             state: State::Ready,
             animate: false,
-            opened: std::time::Instant::now(),
+            opened: crate::ui::anim::now(),
             sheet: [Glide::at(0.0); 2],
             shot: [Glide::at(0.0); 4],
             pills: [Glide::at(0.0); 3],
@@ -322,7 +322,7 @@ impl View {
         if !self.animate {
             return 1.0;
         }
-        anim::ease_out(anim::progress(self.opened.elapsed().as_secs_f32(), 0.18))
+        anim::ease_out(anim::progress(crate::ui::anim::since(self.opened).as_secs_f32(), 0.18))
     }
 
     /// Whether anything is still on its way (the window asks for frames meanwhile).

@@ -50,7 +50,7 @@ const ARRIVE: f32 = 0.45;
 /// `animating` says so. Without the call nothing in the list moves.
 pub fn opened() {
     use crate::ui::anim::Glide;
-    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), on: Glide::at(0.0), opened: std::time::Instant::now() }));
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), on: Glide::at(0.0), opened: crate::ui::anim::now() }));
 }
 
 /// The window was closed.
@@ -60,7 +60,7 @@ pub fn closed() {
 
 /// True while something in the list is moving: its window draws it again for every frame.
 pub fn animating() -> bool {
-    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.on.busy() || m.opened.elapsed().as_secs_f32() < ARRIVE).unwrap_or(false))
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.on.busy() || crate::ui::anim::since(m.opened).as_secs_f32() < ARRIVE).unwrap_or(false))
 }
 
 /// A picture entry's thumbnail, ready to draw (read once, then kept).
@@ -372,7 +372,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                     None => mo.on.go(0.0, 0.12, true),
                 }
-                let t = mo.opened.elapsed().as_secs_f32();
+                let t = crate::ui::anim::since(mo.opened).as_secs_f32();
                 (Some((mo.y.val(), mo.on.val())), (t < ARRIVE).then_some(t))
             }
             _ => (target.map(|y| (y, 1.0)), None),

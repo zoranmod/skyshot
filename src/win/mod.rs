@@ -741,6 +741,11 @@ pub fn run() {
             overlay::selftest(&args[2]);
             return;
         }
+        // (`--selftest-film folder`: a film of the overlay, frame by frame, see `overlay::film`)
+        if args.len() == 3 && args[1] == "--selftest-film" {
+            overlay::film(&args[2]);
+            return;
+        }
         // Installing and removing (see setup.rs). The elevated halves end with an exit code.
         if args.len() == 3 && args[1] == "--install-elevated" {
             std::process::exit(setup::install_elevated(args[2].parse().unwrap_or(0)));

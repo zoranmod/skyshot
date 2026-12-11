@@ -917,7 +917,7 @@ pub fn cross_pixmap(scale: f32) -> Option<tiny_skia::Pixmap> {
 }
 
 /// The mouse pointer the overlay asks for.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cursor {
     Arrow,
     Hand,
@@ -2063,7 +2063,7 @@ impl Overlay {
         let (w, h) = self.menu_size();
         let (x, y) = place.unwrap_or(if bar.vertical { (bar.rect.r + gap, (br.t + br.b) / 2 - h / 2) } else { ((br.l + br.r) / 2 - w / 2, bar.rect.b + gap) });
         self.menu = Some((x.min(m.r - w - e).max(m.l + e), y.min(m.b - h - e).max(m.t + e)));
-        self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(std::time::Instant::now);
+        self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(crate::ui::anim::now);
         self.menu_hl_on = Glide::at(0.0);
         self.menu_focus = None;
         self.palette = false;
@@ -2167,7 +2167,7 @@ impl Overlay {
         let m = self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 });
         let e = self.px(6.0);
         self.menu = Some((x.min(m.r - w - e).max(m.l + e), y.min(m.b - h - e).max(m.t + e)));
-        self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(std::time::Instant::now);
+        self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(crate::ui::anim::now);
         self.menu_hl_on = Glide::at(0.0);
     }
 
@@ -2430,12 +2430,12 @@ impl Overlay {
                 }
                 Some(t) => match self.bar_dwell {
                     Some((dt, at)) if dt == t => {
-                        if at.elapsed().as_secs_f32() >= 0.25 {
+                        if crate::ui::anim::since(at).as_secs_f32() >= 0.25 {
                             self.row_peek = Some(t);
                             self.bar_dwell = None;
                         }
                     }
-                    _ => self.bar_dwell = Some((t, std::time::Instant::now())),
+                    _ => self.bar_dwell = Some((t, crate::ui::anim::now())),
                 },
                 None => {
                     self.bar_dwell = None;
@@ -2463,7 +2463,7 @@ impl Overlay {
                     if let Some(bar) = self.layout_target() {
                         let r = bar.rect;
                         let along = if bar.vertical { (self.mouse.1 - r.t).clamp(0, r.h()) } else { (self.mouse.0 - r.l).clamp(0, r.w()) };
-                        self.bar_born = Some((std::time::Instant::now(), along as f32));
+                        self.bar_born = Some((crate::ui::anim::now(), along as f32));
                     }
                 }
             }
@@ -2547,13 +2547,13 @@ impl Overlay {
 
     /// The mark at `idx` was just drawn: it settles into its form.
     fn settle(&mut self, idx: usize) {
-        self.born = (self.animate && !crate::ui::anim::reduced()).then(|| (idx, std::time::Instant::now()));
+        self.born = (self.animate && !crate::ui::anim::reduced()).then(|| (idx, crate::ui::anim::now()));
     }
 
     /// A mark was removed: it fades away.
     fn fade_out(&mut self, m: Mark) {
         self.born = None;
-        self.dying = (self.animate && !crate::ui::anim::reduced()).then(|| (m, std::time::Instant::now()));
+        self.dying = (self.animate && !crate::ui::anim::reduced()).then(|| (m, crate::ui::anim::now()));
     }
 
     /// A mark was selected: the colour and the size in use become its own, so that the
@@ -3182,7 +3182,7 @@ impl Overlay {
                 if was != (self.bar_side, self.bar_pos.is_some()) && self.animate && !crate::ui::anim::reduced() {
                     // (a turn takes longer than a glide)
                     let turns = self.layout_target().map(|b| b.vertical) != shown.as_ref().map(|b| b.vertical);
-                    self.bar_from = shown.map(|b| (b, std::time::Instant::now(), if turns { BAR_TURN } else { BAR_GLIDE }));
+                    self.bar_from = shown.map(|b| (b, crate::ui::anim::now(), if turns { BAR_TURN } else { BAR_GLIDE }));
                 }
             }
             Drag::Slider => {
@@ -3456,7 +3456,7 @@ impl Overlay {
     pub fn layout(&self) -> Option<Bar> {
         let to = self.layout_target()?;
         let Some((from, since, time)) = &self.bar_from else { return Some(to) };
-        let t = since.elapsed().as_secs_f32() / time;
+        let t = crate::ui::anim::since(since).as_secs_f32() / time;
         if t >= 1.0 || from.items.len() != to.items.len() {
             return Some(to);
         }
@@ -3523,8 +3523,8 @@ impl Overlay {
     /// True while something is moving (the toolbar gliding, its row opening, a mark settling
     /// or fading, the menu opening): the window then calls `tick` for every frame.
     pub fn animating(&self) -> bool {
-        let within = |since: Option<std::time::Instant>, time: f32| since.map(|s| s.elapsed().as_secs_f32() < time).unwrap_or(false);
-        self.bar_from.as_ref().map(|(_, since, time)| since.elapsed().as_secs_f32() < *time).unwrap_or(false)
+        let within = |since: Option<std::time::Instant>, time: f32| since.map(|s| crate::ui::anim::since(s).as_secs_f32() < time).unwrap_or(false);
+        self.bar_from.as_ref().map(|(_, since, time)| crate::ui::anim::since(since).as_secs_f32() < *time).unwrap_or(false)
             || [&self.row_open, &self.row_len, &self.pill, &self.pill_on, &self.menu_hl, &self.menu_hl_on].iter().any(|g| g.busy())
             || within(self.born.map(|b| b.1), POP)
             || within(self.dying.as_ref().map(|d| d.1), FADE)
@@ -3542,13 +3542,13 @@ impl Overlay {
 
     /// One frame of whatever is moving.
     pub fn tick(&mut self) {
-        if self.bar_from.is_some() && !self.bar_from.as_ref().map(|(_, since, time)| since.elapsed().as_secs_f32() < *time).unwrap_or(false) {
+        if self.bar_from.is_some() && !self.bar_from.as_ref().map(|(_, since, time)| crate::ui::anim::since(since).as_secs_f32() < *time).unwrap_or(false) {
             self.bar_from = None;
         }
-        if self.born.map(|b| b.1.elapsed().as_secs_f32() >= POP).unwrap_or(false) {
+        if self.born.map(|b| crate::ui::anim::since(b.1).as_secs_f32() >= POP).unwrap_or(false) {
             self.born = None;
         }
-        if self.dying.as_ref().map(|d| d.1.elapsed().as_secs_f32() >= FADE).unwrap_or(false) {
+        if self.dying.as_ref().map(|d| crate::ui::anim::since(d.1).as_secs_f32() >= FADE).unwrap_or(false) {
             self.dying = None;
         }
         self.ring_tick();
@@ -4233,7 +4233,7 @@ impl Overlay {
                 _ => None,
             };
             // The mark that was just drawn settles into its form.
-            let born = self.born.map(|(i, since)| (i, (since.elapsed().as_secs_f32() / POP).min(1.0)));
+            let born = self.born.map(|(i, since)| (i, (crate::ui::anim::since(since).as_secs_f32() / POP).min(1.0)));
             // The spotlights dim the rest of the selection, under everything else drawn on it.
             if let Some(s) = self.sel {
                 let area = (s.l as f32, s.t as f32, s.r as f32, s.b as f32);
@@ -4258,7 +4258,7 @@ impl Overlay {
             }
             // The mark that was just removed fades away.
             if let Some((m, since)) = &self.dying {
-                let t = since.elapsed().as_secs_f32() / FADE;
+                let t = crate::ui::anim::since(since).as_secs_f32() / FADE;
                 if t < 1.0 {
                     ghost(&mut pm, around(m, 40.0 * sc), 1.0 - ease(t), |pm| draw_mark_in(pm, m, 0.0, 0.0, 1.0, within));
                 }
@@ -4469,7 +4469,7 @@ impl Overlay {
                 let r = bar.rect;
                 // It grows out from the point nearest the pointer: the glass first, the buttons
                 // popping in after it, the nearest first.
-                let born = self.bar_born.map(|(s, o)| (s.elapsed().as_secs_f32(), o)).filter(|(t, _)| *t < 0.45 && bar.grow.is_empty());
+                let born = self.bar_born.map(|(s, o)| (crate::ui::anim::since(s).as_secs_f32(), o)).filter(|(t, _)| *t < 0.45 && bar.grow.is_empty());
                 let long = if bar.vertical { r.h() } else { r.w() } as f32;
                 let thick = if bar.vertical { r.w() } else { r.h() } as f32;
                 let (gl, gr) = match born {
@@ -4720,7 +4720,7 @@ impl Overlay {
             if let Some((r, items)) = self.menu_layout() {
                 // It fades in, its rows arriving one after the other, and a highlight follows
                 // the mouse down them.
-                let since = self.menu_since.map(|s| s.elapsed().as_secs_f32());
+                let since = self.menu_since.map(|s| crate::ui::anim::since(s).as_secs_f32());
                 let ease = crate::ui::anim::ease_out;
                 let shown = since.map(|t| ease(t / MENU_IN)).unwrap_or(1.0);
                 let m = self.px(26.0);

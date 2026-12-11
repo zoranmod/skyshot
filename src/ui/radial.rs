@@ -574,12 +574,12 @@ impl Ring {
 
     /// How far a tool's options have unfolded, 0 to 1 (None: none are open).
     fn opt_q(&self) -> Option<f32> {
-        self.opts.as_ref().map(|o| o.since.map(|s| (s.elapsed().as_secs_f32() / SUB).clamp(0.0, 1.0)).unwrap_or(1.0))
+        self.opts.as_ref().map(|o| o.since.map(|s| (crate::ui::anim::since(s).as_secs_f32() / SUB).clamp(0.0, 1.0)).unwrap_or(1.0))
     }
 
     /// The options that fold away, and how far open they still are.
     fn gone_q(&self) -> Option<(&Opts, f32)> {
-        self.gone.as_ref().map(|(o, at, q)| (o, q * (1.0 - at.elapsed().as_secs_f32() / FOLD).clamp(0.0, 1.0)))
+        self.gone.as_ref().map(|(o, at, q)| (o, q * (1.0 - crate::ui::anim::since(at).as_secs_f32() / FOLD).clamp(0.0, 1.0)))
     }
 
     /// The arc of options `o` as it is drawn when `q` of it has unfolded: from and to (degrees)
@@ -630,7 +630,7 @@ impl Ring {
         let q = self.opt_q();
         let o = self.opts.take()?;
         self.gone = match (anim, q) {
-            (true, Some(q)) if q > 0.0 => Some((o.clone(), Instant::now(), q)),
+            (true, Some(q)) if q > 0.0 => Some((o.clone(), crate::ui::anim::now(), q)),
             _ => None,
         };
         Some(o)
@@ -651,7 +651,7 @@ impl Ring {
 
     /// How far the opening has come, in seconds (all of it when it is not animated).
     fn opened(&self) -> f32 {
-        self.since.map(|s| s.elapsed().as_secs_f32()).unwrap_or(OPEN + 1.0)
+        self.since.map(|s| crate::ui::anim::since(s).as_secs_f32()).unwrap_or(OPEN + 1.0)
     }
 
     /// How it comes in: how long that takes (s) and how far its icons travel meanwhile
@@ -672,11 +672,11 @@ impl Ring {
         self.opened() < self.entrance().0 + 0.05
             || self.closing.is_some()
             || [&self.sub, &self.wedge, &self.wedge_on, &self.twedge, &self.twedge_on, &self.focus].iter().any(|g| g.busy())
-            || self.opts.as_ref().and_then(|o| o.since).map(|s| s.elapsed().as_secs_f32() < SUB + 0.05).unwrap_or(false)
+            || self.opts.as_ref().and_then(|o| o.since).map(|s| crate::ui::anim::since(s).as_secs_f32() < SUB + 0.05).unwrap_or(false)
             || self.dwell.is_some()
             || self.gone.is_some()
             || [&self.rim, &self.rim_on, &self.push].iter().any(|g| g.busy())
-            || self.said.borrow().1.map(|s| s.elapsed().as_secs_f32() < 0.2).unwrap_or(false)
+            || self.said.borrow().1.map(|s| crate::ui::anim::since(s).as_secs_f32() < 0.2).unwrap_or(false)
     }
 
     /// Whether the point (units from the centre, angle in degrees) lies on the ring.
@@ -845,13 +845,13 @@ impl Ring {
     /// a tool opens them with the hand still.)
     fn step_out(&mut self, anim: bool) {
         // (options that have folded away are forgotten)
-        if self.gone.as_ref().map(|(_, at, _)| !anim || at.elapsed().as_secs_f32() >= FOLD).unwrap_or(false) {
+        if self.gone.as_ref().map(|(_, at, _)| !anim || crate::ui::anim::since(at).as_secs_f32() >= FOLD).unwrap_or(false) {
             self.gone = None;
         }
         let out = self.kind == Kind::One && self.opts.is_some();
         // (stepping back waits a moment for the options to fold out of the way; `ring_tick`
         // asks again every frame)
-        if !out && self.gone.as_ref().map(|(_, at, _)| at.elapsed().as_secs_f32() < BACK_WAIT).unwrap_or(false) {
+        if !out && self.gone.as_ref().map(|(_, at, _)| crate::ui::anim::since(at).as_secs_f32() < BACK_WAIT).unwrap_or(false) {
             return;
         }
         self.push.go(if out { 1.0 } else { 0.0 }, PUSH, anim);
@@ -937,7 +937,7 @@ impl Overlay {
             hover: None,
             opts: None,
             // (with less motion it still dissolves in, for 130 ms)
-            since: self.animate.then(Instant::now),
+            since: self.animate.then(crate::ui::anim::now),
             closing: None,
             sub: Glide::at(0.0),
             wedge: Glide::at(0.0),
@@ -1016,7 +1016,7 @@ impl Overlay {
         self.menu = None;
         self.ring = Some(ring);
         self.ring_back = false;
-        self.ring_pick(Instant::now());
+        self.ring_pick(crate::ui::anim::now());
     }
 
     /// Opens the ring at (x, y) with the tool in use (or the selected mark) already lit and its
@@ -1053,7 +1053,7 @@ impl Overlay {
         if let Some(r) = self.ring.as_mut() {
             if anim {
                 if r.closing.is_none() {
-                    r.closing = Some(Instant::now());
+                    r.closing = Some(crate::ui::anim::now());
                 }
             } else {
                 self.ring = None;
@@ -1068,7 +1068,7 @@ impl Overlay {
         if let Some(r) = self.ring.as_mut() {
             r.fav = r.acts.iter().position(|a| *a == b).map(Slot::Act);
         }
-        self.ring_pick(Instant::now());
+        self.ring_pick(crate::ui::anim::now());
     }
 
     /// Whether the ring is open and taking the mouse (not fading out).
@@ -1151,7 +1151,7 @@ impl Overlay {
         // (one ring: the commands step out first, the options follow into the room; less of a
         // wait when the commands are part of the way out already)
         let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
-        let opts = Opts { tool, style, parent, segs, mid, from, span, since: anim.then(|| Instant::now() + std::time::Duration::from_secs_f32(wait)) };
+        let opts = Opts { tool, style, parent, segs, mid, from, span, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
         if let Some(r) = self.ring.as_mut() {
             // (options of another tool still open fold away meanwhile)
             if r.opts.as_ref().map(|o| o.parent != parent).unwrap_or(false) {
@@ -1289,7 +1289,7 @@ impl Overlay {
                                 // pointer cuts across a neighbour: it waits a moment before the
                                 // neighbour takes over and the arc shuts.
                                 match r.dwell {
-                                    Some((di, at)) if di == 1000 + i && at.elapsed().as_secs_f32() >= 0.13 => {
+                                    Some((di, at)) if di == 1000 + i && crate::ui::anim::since(at).as_secs_f32() >= 0.13 => {
                                         hover = Some(Slot::Act(i));
                                         r.dwell = None;
                                     }
@@ -1401,12 +1401,12 @@ impl Overlay {
         let Some(r) = self.ring.as_ref() else { return };
         let Some((k, at)) = r.dwell else { return };
         if k >= 1000 {
-            if at.elapsed().as_secs_f32() >= 0.13 {
-                self.ring_pick(Instant::now());
+            if crate::ui::anim::since(at).as_secs_f32() >= 0.13 {
+                self.ring_pick(crate::ui::anim::now());
             }
             return;
         }
-        if at.elapsed().as_secs_f32() >= DWELL || !self.animate {
+        if crate::ui::anim::since(at).as_secs_f32() >= DWELL || !self.animate {
             let t = Tool::ALL[k];
             self.open_opts(t, t.style(), Some(k));
         }
@@ -1533,7 +1533,7 @@ impl Overlay {
     /// The button went down on the ring.
     pub fn ring_down(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
-        self.ring_pick(Instant::now());
+        self.ring_pick(crate::ui::anim::now());
         let on_slider = {
             let Some(r) = self.ring.as_mut() else { return };
             r.pressed = true;
@@ -1564,7 +1564,7 @@ impl Overlay {
             }
             self.ring_slide();
         } else {
-            self.ring_pick(Instant::now());
+            self.ring_pick(crate::ui::anim::now());
         }
     }
 
@@ -1582,7 +1582,7 @@ impl Overlay {
             }
             return Action::None;
         }
-        self.ring_pick(Instant::now());
+        self.ring_pick(crate::ui::anim::now());
         self.ring_activate()
     }
 
@@ -1695,7 +1695,7 @@ impl Overlay {
                 r.armed = false;
             }
         }
-        self.ring_pick(Instant::now());
+        self.ring_pick(crate::ui::anim::now());
         if let Some(r) = self.ring.as_mut() {
             r.armed = !kb && !r.away;
         }
@@ -1708,13 +1708,13 @@ impl Overlay {
         // pointer changes, so it is asked again every frame)
         let moving = self.ring.as_ref().map(|r| r.kind == Kind::One && r.closing.is_none() && !r.sliding && (r.push.busy() || r.gone.is_some() || r.opt_q().map(|q| q < 1.0).unwrap_or(false))).unwrap_or(false);
         if moving {
-            self.ring_pick(Instant::now());
+            self.ring_pick(crate::ui::anim::now());
         }
         if let Some(r) = self.ring.as_mut() {
             r.step_out(anim);
         }
         let gone = if crate::ui::anim::reduced() { DISSOLVE } else { CLOSE };
-        if self.ring.as_ref().and_then(|r| r.closing).map(|c| c.elapsed().as_secs_f32() >= gone).unwrap_or(false) {
+        if self.ring.as_ref().and_then(|r| r.closing).map(|c| crate::ui::anim::since(c).as_secs_f32() >= gone).unwrap_or(false) {
             self.ring = None;
             return;
         }
@@ -1880,13 +1880,13 @@ impl Overlay {
         let quick = r.quick && !reduced;
         let p = match (reduced, r.closing) {
             (true, _) => OPEN + 1.0,
-            (false, Some(c)) => (if quick { OPEN } else { r.opened().min(OPEN) } - c.elapsed().as_secs_f32() * 1.8).max(0.0),
+            (false, Some(c)) => (if quick { OPEN } else { r.opened().min(OPEN) } - crate::ui::anim::since(c).as_secs_f32() * 1.8).max(0.0),
             (false, None) if quick => OPEN + 1.0,
             (false, None) => r.opened(),
         };
         // (with less motion: no drawing in or out, a 130 ms dissolve instead)
         let global = match (reduced, r.closing) {
-            (true, Some(c)) => 1.0 - (c.elapsed().as_secs_f32() / DISSOLVE).clamp(0.0, 1.0),
+            (true, Some(c)) => 1.0 - (crate::ui::anim::since(c).as_secs_f32() / DISSOLVE).clamp(0.0, 1.0),
             (true, None) => (r.opened() / DISSOLVE).clamp(0.0, 1.0),
             (false, None) if quick => ease_out(r.opened() / RETURN),
             _ => 1.0,
@@ -2456,9 +2456,9 @@ impl Overlay {
         let swap = {
             let mut said = r.said.borrow_mut();
             if said.0 != name {
-                *said = (name.clone(), (!reduced && self.animate).then(Instant::now));
+                *said = (name.clone(), (!reduced && self.animate).then(crate::ui::anim::now));
             }
-            said.1.map(|s| ease_out(s.elapsed().as_secs_f32() / 0.17)).unwrap_or(1.0)
+            said.1.map(|s| ease_out(crate::ui::anim::since(s).as_secs_f32() / 0.17)).unwrap_or(1.0)
         };
         let lift = ((1.0 - swap) * 4.0 * sc).round() as i32;
         // (kept inside the middle: `hub_fit`)

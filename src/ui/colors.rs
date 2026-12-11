@@ -10,7 +10,6 @@
 
 use super::*;
 use crate::ui::anim::ease_out;
-use std::time::Instant;
 
 /// The palette's colours, two rows of six: white, grey, near-black, red, orange, yellow, then
 /// green, teal, blue, violet, pink, brown. Strong enough to stand on a light page and on a
@@ -418,12 +417,12 @@ impl Overlay {
     /// tile under what is pointed at, which glides from dot to dot.
     pub(super) fn pal_sync(&mut self, anim: bool) {
         if self.palette && !self.palette_was {
-            self.palette_since = anim.then(Instant::now);
+            self.palette_since = anim.then(crate::ui::anim::now);
             self.pal_gone = None;
         }
         if !self.palette && self.palette_was {
             // (it fades away as it stood; opened again it starts with the dots)
-            self.pal_gone = self.pal_last.take().filter(|_| anim).map(|p| (Instant::now(), p));
+            self.pal_gone = self.pal_last.take().filter(|_| anim).map(|p| (crate::ui::anim::now(), p));
             self.pal_custom = false;
             self.pal_focus = None;
             self.pal_drag = None;
@@ -431,7 +430,7 @@ impl Overlay {
             self.pal_hov_on = Glide::at(0.0);
         }
         self.palette_was = self.palette;
-        if self.pal_gone.as_ref().map(|g| g.0.elapsed().as_secs_f32() >= GONE).unwrap_or(false) {
+        if self.pal_gone.as_ref().map(|g| crate::ui::anim::since(g.0).as_secs_f32() >= GONE).unwrap_or(false) {
             self.pal_gone = None;
         }
         let parts = self.palette_parts();
@@ -460,7 +459,7 @@ impl Overlay {
 
     /// Whether the palette is still moving (it goes, it changes its view, its tile glides).
     pub(super) fn pal_busy(&self) -> bool {
-        self.pal_gone.as_ref().map(|g| g.0.elapsed().as_secs_f32() < GONE).unwrap_or(false) || self.pal_view.busy() || (self.palette && (self.pal_hov_x.busy() || self.pal_hov_y.busy() || self.pal_hov_on.busy()))
+        self.pal_gone.as_ref().map(|g| crate::ui::anim::since(g.0).as_secs_f32() < GONE).unwrap_or(false) || self.pal_view.busy() || (self.palette && (self.pal_hov_x.busy() || self.pal_hov_y.busy() || self.pal_hov_on.busy()))
     }
 
     /// What the palette and the loupe cover, for repainting: also the panel that is fading away.
@@ -747,11 +746,11 @@ impl Overlay {
     pub(super) fn draw_palette(&self, pm: &mut PixmapMut) {
         let (p, shown, t) = match (self.palette_parts(), &self.pal_gone) {
             (Some(p), _) => {
-                let t = self.palette_since.map(|s| s.elapsed().as_secs_f32()).unwrap_or(1.0);
+                let t = self.palette_since.map(|s| crate::ui::anim::since(s).as_secs_f32()).unwrap_or(1.0);
                 (p, ease_out(t / 0.16), t)
             }
             (None, Some((since, p))) => {
-                let k = since.elapsed().as_secs_f32() / GONE;
+                let k = crate::ui::anim::since(since).as_secs_f32() / GONE;
                 if k >= 1.0 {
                     return;
                 }

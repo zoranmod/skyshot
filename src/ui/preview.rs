@@ -204,7 +204,7 @@ fn still(which: u8, key: Key, s: f32) -> Option<Pixmap> {
 
 /// The next frame of the picture that moves, and whether it has come to rest.
 fn step(l: &mut Live, s: f32) -> (Option<Pixmap>, bool) {
-    let t = l.since.elapsed().as_secs_f32();
+    let t = crate::ui::anim::since(l.since).as_secs_f32();
     let k = ease_in_out((t - WAIT) / TRAVEL);
     let at = (l.from.0 + ((l.to.0 - l.from.0) as f32 * k).round() as i32, l.from.1 + ((l.to.1 - l.from.1) as f32 * k).round() as i32);
     if at != l.ov.mouse {
@@ -239,7 +239,7 @@ pub fn show(pm: &mut PixmapMut, which: u8, x: i32, y: i32, w: i32, h: i32, r: f3
             st.want = None;
             let (ov, from, to) = build(which, key, true);
             let frame = vec![0u8; ov.shot.px.len()];
-            st.live = Some(Live { which, key, ov, frame, since: Instant::now(), from, to });
+            st.live = Some(Live { which, key, ov, frame, since: crate::ui::anim::now(), from, to });
         }
         let mut moving = None;
         if let Some(l) = st.live.as_mut().filter(|l| l.which == which) {
