@@ -201,11 +201,26 @@ pub fn history_max_shown() -> usize {
 }
 
 /// The number at `x` on the slider (design units, as the rectangles of `items`); `track` is
-/// the rectangle of `Item::HistoryMax`.
+/// the rectangle of `Item::HistoryMax`. The track runs on a curve, 1 to `MOST_ITEMS` (1000):
+/// the first half up to about 30, so that small numbers are as easy to set as large ones; the
+/// number is rounded to a round one (to 5 from 20, to 10 from 50, to 25 from 200, to 50 from 500).
 pub fn history_max_at(track: [f32; 4], x: f32) -> usize {
     let most = crate::history::MOST_ITEMS as f32;
     let t = ((x - track[0] - SLIDER_PAD) / (track[2] - 2.0 * SLIDER_PAD).max(1.0)).clamp(0.0, 1.0);
-    (1.0 + t * (most - 1.0)).round() as usize
+    let v = (t * most.ln()).exp();
+    let step = match v {
+        v if v < 20.0 => 1.0,
+        v if v < 50.0 => 5.0,
+        v if v < 200.0 => 10.0,
+        v if v < 500.0 => 25.0,
+        _ => 50.0,
+    };
+    ((v / step).round() * step).clamp(1.0, most) as usize
+}
+
+/// Where `n` lies along the history's slider, 0 to 1 (the curve of `history_max_at`).
+pub fn history_max_along(n: usize) -> f32 {
+    ((n.max(1) as f32).ln() / (crate::history::MOST_ITEMS as f32).ln()).clamp(0.0, 1.0)
 }
 
 /// The slider is pressed or dragged at `x`: it shows that number (nothing is written yet).
@@ -828,7 +843,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let num = n.to_string();
                     labels.push((num.clone(), x - 10.0 - tw(&num, Font::Body), y + (h - th(Font::Body)) / 2.0, Font::Body, ink()));
                     let (x0, x1, cy) = (x + SLIDER_PAD, x + w - SLIDER_PAD, y + h / 2.0);
-                    let at = x0 + (x1 - x0) * (n as f32 - 1.0) / (crate::history::MOST_ITEMS as f32 - 1.0);
+                    let at = x0 + (x1 - x0) * history_max_along(n);
                     fill_rrect(&mut pm, u(x0), u(cy - 2.0), (x1 - x0) * s, 4.0 * s, 2.0 * s, layer(), la(40));
                     fill_rrect(&mut pm, u(x0), u(cy - 2.0), (at - x0).max(0.0) * s, 4.0 * s, 2.0 * s, ACCENT, 255);
                     fill_circle(&mut pm, u(at), u(cy), (7.0 + 1.5 * hot) * s, 0xffffff, 255);
@@ -978,27 +993,42 @@ mod tests {
     const TRACK: [f32; 4] = [400.0, 300.0, 190.0, 42.0];
 
     #[test]
-    fn the_slider_runs_from_one_to_a_hundred() {
+    fn the_slider_runs_from_one_to_a_thousand() {
         assert_eq!(history_max_at(TRACK, TRACK[0]), 1);
         assert_eq!(history_max_at(TRACK, TRACK[0] - 500.0), 1);
         assert_eq!(history_max_at(TRACK, TRACK[0] + SLIDER_PAD), 1);
-        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] - SLIDER_PAD), 100);
-        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] + 500.0), 100);
+        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] - SLIDER_PAD), 1000);
+        assert_eq!(history_max_at(TRACK, TRACK[0] + TRACK[2] + 500.0), 1000);
+        // (the knob stands where its number is: the usual 50 and 100 can be found again)
+        for n in [1usize, 10, 50, 100, 250, 1000] {
+            let x = TRACK[0] + SLIDER_PAD + history_max_along(n) * (TRACK[2] - 2.0 * SLIDER_PAD);
+            assert_eq!(history_max_at(TRACK, x), n);
+        }
     }
 
     #[test]
-    fn every_number_can_be_reached_and_they_rise_with_the_pointer() {
+    fn the_numbers_rise_with_the_pointer_and_are_round() {
         let mut seen = std::collections::BTreeSet::new();
         let mut last = 0;
         let mut x = TRACK[0];
         while x <= TRACK[0] + TRACK[2] {
             let n = history_max_at(TRACK, x);
-            assert!(n >= last && (1..=100).contains(&n));
+            assert!(n >= last && (1..=1000).contains(&n));
+            let round = match n {
+                n if n < 20 => 1,
+                n if n < 50 => 5,
+                n if n < 200 => 10,
+                n if n < 500 => 25,
+                _ => 50,
+            };
+            assert_eq!(n % round, 0, "{n}");
             last = n;
             seen.insert(n);
             x += 0.25;
         }
-        assert_eq!(seen.len(), 100);
+        // (every number from 1 to 20 can be set, and the round ones above)
+        assert!((1..=20).all(|n| seen.contains(&n)));
+        assert!([25, 50, 100, 200, 500, 1000].iter().all(|n| seen.contains(n)));
     }
 
     /// The switch of the right-click entry says where the entry shows and, on Windows 11,

@@ -16,8 +16,10 @@ use std::sync::{Mutex, OnceLock};
 
 /// How many entries are kept (pinned ones apart: they stay until they are unpinned).
 pub const MAX_ITEMS: usize = 50;
-/// The most the user can set it to (Settings).
-pub const MOST_ITEMS: usize = 100;
+/// The most the user can set it to (Settings). Not without end: a picture in the history is a
+/// file of several megabytes (held in memory while the history is not kept after a restart), and
+/// a history without a limit would fill the disk without a word.
+pub const MOST_ITEMS: usize = 1000;
 
 /// How many entries are kept now: the user's choice, 1 to `MOST_ITEMS` (`MAX_ITEMS` unless
 /// changed).
@@ -1082,15 +1084,15 @@ mod tests {
     fn the_usual_number_kept_is_fifty() {
         let _one = one();
         assert_eq!(MAX_ITEMS, 50);
-        assert_eq!(MOST_ITEMS, 100);
+        assert_eq!(MOST_ITEMS, 1000);
         assert_eq!(crate::config::Config::default().history_max, 50);
         assert!(crate::config::Config::default().history_keep);
     }
 
     #[test]
-    fn the_number_kept_stays_between_one_and_a_hundred() {
+    fn the_number_kept_stays_between_one_and_a_thousand() {
         let _one = one();
-        for (set, want) in [(0, 1), (1, 1), (7, 7), (50, 50), (100, 100), (101, 100), (usize::MAX, 100)] {
+        for (set, want) in [(0, 1), (1, 1), (7, 7), (50, 50), (100, 100), (101, 101), (1000, 1000), (1001, 1000), (usize::MAX, 1000)] {
             set_policy(true, set);
             assert_eq!(max_items(), want);
         }
