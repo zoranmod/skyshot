@@ -323,14 +323,15 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::RowPin(i) if !right => {
             let Some(e) = w.view.entries.get(i).cloned() else { return Act::None };
             let (pic, id) = e.id();
-            let done = match crate::history::set_pin(pic, &id, !e.pinned) {
+            let done = match crate::history::pin(pic, &id, !e.pinned) {
                 // (the other computers of the group hold it pinned, or not, too)
-                Some(now) => {
+                Ok(now) => {
                     crate::sync::pin_changed(&now);
                     true
                 }
-                None => {
-                    crate::notify("Skyshot", &format!("No more than {} entries can be pinned. Unpin one first.", crate::history::MAX_PINNED));
+                // (why it was not pinned: too many pinned, or the picture not written to disk)
+                Err(why) => {
+                    crate::notify("Skyshot", &why.message());
                     false
                 }
             };

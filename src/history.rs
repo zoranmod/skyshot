@@ -426,9 +426,7 @@ pub enum Refused {
 }
 
 impl Refused {
-    /// What to tell the user. (For the history windows' pin buttons, which still say only
-    /// "No more than 30" for any refusal: they are to call `pin` and show this.)
-    #[allow(dead_code)]
+    /// What to tell the user (the history windows' pin buttons).
     pub fn message(self) -> String {
         match self {
             Refused::Gone => "That entry is no longer in the history.".into(),
@@ -438,7 +436,8 @@ impl Refused {
     }
 }
 
-/// As `pin`, without the reason it was refused.
+/// As `pin`, without the reason it was refused (for the tests; the windows show the reason).
+#[cfg(test)]
 pub fn set_pin(pic: bool, id: &str, on: bool) -> Option<Entry> {
     pin(pic, id, on).ok()
 }
