@@ -236,15 +236,15 @@ fn overlay(path: &str, sc: f32) {
                     }
                 }
                 // (`rtool k d` / `ract i d`: the ring's tool `k` or command `i` clicked, `d` units
-                // out from its middle; `rhover k d`: only the mouse there)
-                Some("rtool") | Some("ract") | Some("rhover") => {
+                // out from its middle; `rhover k d` / `rahover i d`: only the mouse there)
+                Some("rtool") | Some("ract") | Some("rhover") | Some("rahover") => {
                     let at = ov.ring.as_ref().map(|r| {
-                        let ang = if w[0] == "ract" { r.act_angle(n(1) as usize) } else { r.tool_angle(n(1) as usize) }.to_radians();
+                        let ang = if w[0] == "ract" || w[0] == "rahover" { r.act_angle(n(1) as usize) } else { r.tool_angle(n(1) as usize) }.to_radians();
                         ((r.cx as f32 + ang.cos() * n(2) * ov.scale).round() as i32, (r.cy as f32 + ang.sin() * n(2) * ov.scale).round() as i32)
                     });
                     if let Some((px, py)) = at {
                         ov.mouse_move(px, py);
-                        if w[0] != "rhover" {
+                        if w[0] != "rhover" && w[0] != "rahover" {
                             ov.lbutton_down(px, py);
                             let _ = ov.lbutton_up(px, py);
                         }
