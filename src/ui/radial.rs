@@ -866,6 +866,13 @@ impl Ring {
         self.push.go(if out { 1.0 } else { 0.0 }, PUSH, anim);
     }
 
+    /// For the tests: forgets the pictures kept of it, so that it is drawn afresh.
+    #[cfg(test)]
+    pub fn forget_kept(&self) {
+        self.kept.iter().for_each(|k| *k.borrow_mut() = None);
+        self.kept_last.iter().for_each(|k| k.set(0));
+    }
+
     pub fn closing_is_none(&self) -> bool {
         self.closing.is_none()
     }
@@ -1985,7 +1992,11 @@ impl Overlay {
             let q = |v: f32| (v * 100.0).round() as i64;
             (key, q(cx), q(cy), q(sw), q(sw_b), look.halo, r.kind == Kind::One, q(g.a0), q(g.a1), q(g.b0), q(g.b1)).hash(&mut hs);
             let bands = hs.finish();
-            q(r.sub.val()).hash(&mut hs);
+            // (whether the arc of tools is drawn at all, and finely how far: rounded to a
+            // hundredth, an arc all but folded away, still drawn as a small empty tile, was
+            // kept and then put back for ever once it was gone)
+            let sv = r.sub.val();
+            (sv > 0.001, (sv * 10_000.0).round() as i64).hash(&mut hs);
             r.markup().map(|m| q(r.act_angle(m))).hash(&mut hs);
             let arc = hs.finish();
             if let Some((o, k)) = r.gone_q() {
