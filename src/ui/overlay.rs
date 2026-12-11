@@ -1754,6 +1754,13 @@ impl Overlay {
         // or an edited text ended up twice after Undo)
         self.commit_text();
         if matches!(self.drag, Drag::None) && self.sel.is_none() && self.shape.is_none() && self.menu.is_none() {
+            // Before any area is chosen, a right click on a window that is lit up copies that
+            // window, with the toolbar and with the ring alike; anywhere else it is the quick way
+            // out, as Esc (owner's choice, 12 Dec 2026).
+            if let Some(win) = self.win_at(x, y) {
+                self.sel = Some(win);
+                return Action::Copy;
+            }
             return Action::Close;
         }
         // With the round menu, right-click opens the ring, with the tool in use and its options

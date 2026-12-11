@@ -2012,16 +2012,30 @@ fn a_click_beside_the_menu_closes_it_and_does_nothing_else() {
 
 #[test]
 fn without_a_selection_a_right_click_closes() {
-    // (the quick way out, as Esc: before any area is chosen)
+    // (the quick way out, as Esc: before any area is chosen, away from every window)
     let mut o = overlay_at(1.0);
     assert_eq!(o.rbutton_up(600, 400), Action::Close);
     assert!(o.menu.is_none());
-    // also over a window that is only lit up (a left click takes that one)
     let win = R { l: 300, t: 200, r: 900, b: 700 };
     let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
-    o.mouse_move(500, 400);
-    assert_eq!(o.rbutton_up(500, 400), Action::Close);
+    o.mouse_move(1000, 750);
+    assert_eq!(o.rbutton_up(1000, 750), Action::Close);
     assert_eq!(o.sel, None);
+}
+
+#[test]
+fn without_a_selection_a_right_click_on_a_lit_window_copies_it() {
+    let win = R { l: 300, t: 200, r: 900, b: 700 };
+    for ring in [false, true] {
+        let mut o = Overlay::new(shot(), 1.0, false, None, vec![win], vec![SCREEN], COLORS[0], 5.0);
+        if ring {
+            o.ring_kind = Some(radial::Kind::One);
+        }
+        o.mouse_move(500, 400);
+        assert_eq!(o.rbutton_up(500, 400), Action::Copy, "ring: {ring}");
+        assert_eq!(o.sel, Some(win));
+        assert!(o.menu.is_none());
+    }
 }
 
 #[test]
