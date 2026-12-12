@@ -166,6 +166,11 @@ pub enum Btn {
     Now,
     /// The command starts after this many seconds of countdown (ui/count.rs).
     Secs(u8),
+    /// The first of Whole page's two choices: the page is scrolled for the user, as a plain
+    /// click on Whole page does.
+    Auto,
+    /// The second: the user scrolls the page, and what passes is joined (ui/hand.rs).
+    ByHand,
     /// Opens the palette with more colours.
     Palette,
     /// On a screen too small for the whole toolbar: opens the list of the commands that have
@@ -244,6 +249,8 @@ impl Btn {
             Btn::Secs(3) => "In 3 seconds",
             Btn::Secs(5) => "In 5 seconds",
             Btn::Secs(_) => "In 10 seconds",
+            Btn::Auto => "Scroll automatically",
+            Btn::ByHand => "Scroll by hand",
             Btn::Palette => "More colours",
             Btn::More => "More commands",
             Btn::Close => "Close (Esc)",
@@ -335,9 +342,41 @@ pub const EXTRAS: bool = true;
 /// the seconds of Record and GIF are not shown at all.
 pub const DELAYS: bool = cfg!(windows);
 
+/// Whether this system can take a whole page while the user scrolls it (ui/hand.rs): it must
+/// keep photographing the area without scrolling it, show the small control in a window that
+/// is left out of what is captured and never takes the keyboard, and see the click, Enter and
+/// Esc that end it. Where it cannot yet, Whole page has no choices and scrolls by itself.
+pub const BY_HAND: bool = cfg!(windows);
+
 /// Delay capture, Record and GIF: the three in red, which no ordering moves.
 pub fn trio(b: Btn) -> bool {
     matches!(b, Btn::Delay | Btn::Record | Btn::Gif)
+}
+
+/// Whether a command opens choices when it is pointed at: the seconds of the three in red,
+/// and how Whole page is scrolled.
+pub fn chipped(b: Btn) -> bool {
+    (DELAYS && trio(b)) || (BY_HAND && b == Btn::Scroll)
+}
+
+/// The choices of such a command, in their order: the first is what a plain click does (but
+/// under Delay capture, which never captures by itself).
+pub fn chips(cmd: Btn) -> Vec<Btn> {
+    if cmd == Btn::Scroll {
+        vec![Btn::Auto, Btn::ByHand]
+    } else {
+        std::iter::once(Btn::Now).chain(count::SECS.iter().map(|s| Btn::Secs(*s))).collect()
+    }
+}
+
+/// Whether `b` is one of those choices.
+pub fn chip(b: Btn) -> bool {
+    matches!(b, Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand)
+}
+
+/// The icon and the word of each way to scroll a whole page, as its chip shows them.
+pub fn scroll_chip(b: Btn) -> (Icon, &'static str) {
+    if b == Btn::ByHand { (Icon::Wheel, "By hand") } else { (Icon::Scroll, "Auto") }
 }
 
 /// Whether this system prints (see ui/print.rs): then Ctrl+P prints and a PDF is saved with
@@ -562,6 +601,9 @@ pub enum Action {
     Record,
     Gif,
     Scroll,
+    /// Whole page, scrolled by the user ("By hand"): the system photographs the area while
+    /// they scroll, until a click or Enter (ui/hand.rs).
+    ScrollHand,
     /// A countdown was asked for (`Overlay::count_ask`); once `gate` lets it through it has
     /// begun, and the system makes the screen live and shows it (ui/count.rs).
     Count,
@@ -1493,7 +1535,7 @@ impl Overlay {
         // (not while the menu is open: asked for there a second time, it goes on)
         // (a seconds chip of the command that warned is that command asked for again)
         let hit = match self.bar_hit(x, y).0 {
-            Some(Btn::Now | Btn::Secs(_)) => self.row_cmd,
+            Some(b) if chip(b) => self.row_cmd,
             hit => hit,
         };
         if self.warned.is_some() && self.menu.is_none() && hit != self.warned && !self.on_ring(x, y) {
@@ -1669,7 +1711,7 @@ impl Overlay {
     /// first asking only says so (on the toolbar's button); the second goes on.
     fn gate(&mut self, a: Action) -> Action {
         let live = match a {
-            Action::Scroll => Some(Btn::Scroll),
+            Action::Scroll | Action::ScrollHand => Some(Btn::Scroll),
             Action::Record => Some(Btn::Record),
             Action::Gif => Some(Btn::Gif),
             // (a recording after a countdown keeps no marks either; a delayed capture does)
@@ -2624,12 +2666,17 @@ impl Overlay {
         let mut seps = Vec::new();
         let mut x = pad;
         if style == 8 {
-            // (now, then the seconds: each a stopwatch and its number)
-            rel.push((Btn::Now, x, self.ux(46.0 * k)));
-            x += self.ux(46.0 * k);
-            for s in count::SECS {
-                rel.push((Btn::Secs(s), x, self.ux(52.0 * k)));
-                x += self.ux(52.0 * k);
+            // (now, then the seconds: each a stopwatch and its number; under Whole page the
+            // two ways to scroll it, each an icon and its word)
+            for b in chips(self.row_cmd.unwrap_or(Btn::Delay)) {
+                let len = self.ux(k * match b {
+                    Btn::Now => 46.0,
+                    Btn::Auto => 58.0,
+                    Btn::ByHand => 76.0,
+                    _ => 52.0,
+                });
+                rel.push((b, x, len));
+                x += len;
             }
             return (rel, seps, x + pad);
         }
@@ -2726,10 +2773,11 @@ impl Overlay {
         // The seconds of Delay capture, Record and GIF open the same way: the pointer rests on
         // the command, and they stay while it is on them or on its way to them (or, opened by a
         // click on Delay capture or its key, until the pointer goes to another button).
-        if DELAYS && !self.ring_mode() && matches!(self.drag, Drag::None) && self.menu.is_none() && self.count.is_none() {
+        // (and the two ways to scroll a whole page, under Whole page)
+        if (DELAYS || BY_HAND) && !self.ring_mode() && matches!(self.drag, Drag::None) && self.menu.is_none() && self.count.is_none() {
             let (x, y) = self.mouse;
             let bar = self.layout();
-            let over = bar.as_ref().and_then(|bar| bar.items.iter().find_map(|(b, r)| (trio(*b) && r.has(x, y)).then_some(*b)));
+            let over = bar.as_ref().and_then(|bar| bar.items.iter().find_map(|(b, r)| (chipped(*b) && r.has(x, y)).then_some(*b)));
             let on_button = bar.as_ref().map(|bar| bar.items.iter().any(|(_, r)| r.has(x, y))).unwrap_or(false);
             let on_bar = bar.as_ref().map(|bar| bar.rect.has(x, y)).unwrap_or(false);
             let owner = self.row_cmd.and_then(|c| bar.as_ref().and_then(|bar| bar.items.iter().find(|(b, _)| *b == c).map(|(_, r)| *r)));
@@ -3753,6 +3801,13 @@ impl Overlay {
                     return Action::Count;
                 }
             }
+            // The two ways to take a whole page: scrolled for the user, or by the user.
+            Btn::Auto | Btn::ByHand => {
+                if self.chips_of() == Some(Btn::Scroll) {
+                    self.count_use(Btn::Scroll);
+                    return if b == Btn::ByHand && BY_HAND { Action::ScrollHand } else { Action::Scroll };
+                }
+            }
             Btn::Palette => self.palette = !self.palette,
             Btn::More => self.open_more(),
             Btn::Close => return Action::Close,
@@ -4521,7 +4576,7 @@ impl Overlay {
         let hot = lit_ink(false);
         let fg = if lit { hot } else if in_use || chosen { tool_ink() } else { ink() };
         // (with "Graduated sizes" what stands in the row is a step smaller than the toolbar)
-        let g = if matches!(b, Btn::Var(_) | Btn::Color(_) | Btn::Palette | Btn::Slider | Btn::Now | Btn::Secs(_)) && !self.ring_mode() { g * self.row_scale() } else { g };
+        let g = if (matches!(b, Btn::Var(_) | Btn::Color(_) | Btn::Palette | Btn::Slider) || chip(b)) && !self.ring_mode() { g * self.row_scale() } else { g };
         // (20 units: every line of an icon falls on whole pixels at 100 %)
         let isz = 20.0 * sc * g;
         match b {
@@ -4541,12 +4596,13 @@ impl Overlay {
             Btn::Pin => draw_icon(pm, Icon::Pin, cx, cy, isz, fg),
             Btn::Record => draw_icon(pm, Icon::Video, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
             Btn::Delay => draw_icon(pm, Icon::Stopwatch, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
-            Btn::Now | Btn::Secs(_) => {
+            Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand => {
                 // A chip: the command's own icon and "now" (a camera under Delay capture), or
-                // the stopwatch and the seconds.
+                // the stopwatch and the seconds, in red as the three are. Under Whole page:
+                // each way's icon and its word, in the toolbar's own ink.
                 let (icon, word, size) = match b {
                     Btn::Secs(n) => (Icon::Stopwatch, format!("{n} s"), 13.0),
-                    _ => (
+                    Btn::Now => (
                         match self.row_cmd {
                             Some(Btn::Record) => Icon::Video,
                             Some(Btn::Gif) => Icon::Gif,
@@ -4555,12 +4611,14 @@ impl Overlay {
                         "now".to_string(),
                         15.0,
                     ),
+                    _ => (scroll_chip(b).0, scroll_chip(b).1.to_string(), 15.0),
                 };
+                let red = matches!(b, Btn::Now | Btn::Secs(_));
                 let ts = sc * g;
                 let (tw, th) = text::measure(&word, Font::Small, ts);
                 let (iw, gap) = (size * sc * g, 4.0 * sc * g);
                 let x0 = cx - (iw + gap + tw as f32) / 2.0;
-                draw_icon(pm, icon, x0 + iw / 2.0, cy, iw, if lit { lit_ink(true) } else { VIDEO });
+                draw_icon(pm, icon, x0 + iw / 2.0, cy, iw, if !red { fg } else if lit { lit_ink(true) } else { VIDEO });
                 if g > 0.6 {
                     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
                     text::draw(pm.data_mut(), pw, ph, (x0 + iw + gap).round() as i32, (cy - th as f32 / 2.0).round() as i32, &word, Font::Small, if lit { hot } else { ink() }, 255, ts);
@@ -5073,7 +5131,8 @@ impl Overlay {
                             let size = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(_, r)| if row.vertical { r.h() } else { r.w() } as f32).unwrap_or(self.cell() as f32);
                             let across = self.cell() as f32;
                             let (x, y, tw_, th_) = if row.vertical { (rr.l as f32 + 5.0 * sc + 1.0, at - size / 2.0 + 1.0, across - 2.0, size - 2.0) } else { (at - size / 2.0 + 1.0, rr.t as f32 + 5.0 * sc + 1.0, size - 2.0, across - 2.0) };
-                            hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, self.row_style == 8, true, sc);
+                            // (red under the seconds of the three in red; not under Whole page's two ways)
+                            hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, matches!(row.items.first(), Some((Btn::Now, _))), true, sc);
                         }
                         let n = row.items.len().max(1) as f32;
                         let (mx, my) = self.mouse;

@@ -912,8 +912,8 @@ pub fn hub_says() -> Vec<(String, String)> {
         v.push(own(act_words(b, false)));
         v.push((act_words(b, false).0.to_string(), HUB_FAV.to_string()));
     }
-    for b in [Btn::Delay, Btn::Record, Btn::Gif] {
-        for chip in [Btn::Now, Btn::Secs(3), Btn::Secs(5), Btn::Secs(10)] {
+    for b in [Btn::Delay, Btn::Record, Btn::Gif, Btn::Scroll] {
+        for chip in chips(b) {
             v.push(secs_words(b, chip));
         }
     }
@@ -944,6 +944,8 @@ const COLOR_NAMES: [&str; 5] = ["Red", "Yellow", "Green", "Blue", "Black"];
 fn secs_words(cmd: Btn, chip: Btn) -> (String, String) {
     let sub = match chip {
         Btn::Secs(n) => format!("in {n} s"),
+        Btn::Auto => "automatic".to_string(),
+        Btn::ByHand => "you scroll".to_string(),
         _ => "now".to_string(),
     };
     (act_words(cmd, false).0.to_string(), sub)
@@ -1308,7 +1310,7 @@ impl Overlay {
     /// arc outside the commands, as its tools open, from the command clockwise. `sticky`: a
     /// click on Delay capture or its key opened them, and they stay.
     pub(super) fn ring_secs(&mut self, cmd: Btn, sticky: bool) {
-        if !DELAYS || !trio(cmd) {
+        if !chipped(cmd) {
             return;
         }
         let anim = self.animate && !crate::ui::anim::reduced();
@@ -1319,7 +1321,8 @@ impl Overlay {
             o.sticky |= sticky;
         } else {
             let (c0, c1) = r.radii_of(true);
-            let st = (36.0f32 / ((c0 + c1) / 2.0)).to_degrees();
+            // (the two ways to scroll a whole page are words, not numbers: wider chips)
+            let st = (if cmd == Btn::Scroll { 50.0f32 } else { 36.0 } / ((c0 + c1) / 2.0)).to_degrees();
             let (own, sec) = (r.act_angle(i), 360.0 / r.acts.len().max(1) as f32);
             let mut base = own;
             if r.kind == Kind::One && r.armed && !r.kb && r.dist > DEAD_OUT {
@@ -1328,7 +1331,7 @@ impl Overlay {
                     base = own + d;
                 }
             }
-            let chips = [Btn::Now, Btn::Secs(count::SECS[0]), Btn::Secs(count::SECS[1]), Btn::Secs(count::SECS[2])];
+            let chips = chips(cmd);
             let segs = chips.iter().enumerate().map(|(k, b)| (*b, base + (k as f32 - 0.5) * st, base + (k as f32 + 0.5) * st)).collect();
             let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
             let n = chips.len() as f32;
@@ -1500,7 +1503,7 @@ impl Overlay {
             r.rested = None;
         }
         match r.hover {
-            Some(Slot::Act(i)) if DELAYS && trio(r.acts[i]) && !r.kb && r.dist > DEAD_OUT && r.rested != Some(2000 + i) && r.opts.as_ref().map(|o| o.cmd != Some(r.acts[i])).unwrap_or(true) => {
+            Some(Slot::Act(i)) if chipped(r.acts[i]) && !r.kb && r.dist > DEAD_OUT && r.rested != Some(2000 + i) && r.opts.as_ref().map(|o| o.cmd != Some(r.acts[i])).unwrap_or(true) => {
                 if !matches!(r.dwell, Some((dk, _)) if dk == 2000 + i) {
                     r.dwell = Some((2000 + i, now));
                 }
@@ -1721,9 +1724,9 @@ impl Overlay {
                 if let Some(cmd) = o.cmd {
                     // A seconds chip: now, or after a countdown. (A recording keeps no marks:
                     // with marks placed the first click only says so, and the ring stays.)
-                    let warn = matches!(cmd, Btn::Record | Btn::Gif) && !self.marks.is_empty() && self.warned != Some(cmd);
+                    let warn = matches!(cmd, Btn::Scroll | Btn::Record | Btn::Gif) && !self.marks.is_empty() && self.warned != Some(cmd);
                     let a = self.click(b);
-                    if !warn && matches!(a, Action::Record | Action::Gif) {
+                    if !warn && matches!(a, Action::Record | Action::Gif | Action::Scroll | Action::ScrollHand) {
                         self.close_ring();
                     }
                     return a;
@@ -2452,7 +2455,8 @@ impl Overlay {
         // (the seconds of a red command are red as it is, and it stays lit while they are
         // picked from)
         let secs_of = r.opts.as_ref().filter(|o| o.cmd.is_some() && matches!(r.hover, Some(Slot::Opt(_)))).map(|o| o.owner);
-        let danger = matches!(r.hover, Some(Slot::Act(i)) if red(r.acts[i])) || secs_of.is_some();
+        // (but the two ways to scroll a whole page are not: Whole page is none of the three)
+        let danger = matches!(r.hover, Some(Slot::Act(i)) if red(r.acts[i])) || secs_of.map(|i| red(r.acts[i])).unwrap_or(false);
         if look.halo {
             // every command's outline, drawing itself as the sweep passes
             for i in 0..n {
@@ -2495,7 +2499,7 @@ impl Overlay {
             if let Some((b, a0, a1)) = o.segs.get(j) {
                 if *b != Btn::Slider && *q > 0.6 {
                     let (c0, c1) = r.radii_of(o.cmd.is_some());
-                    tile_lit(pm, c0, c1, *a0, *a1, 1.0, o.cmd.is_some(), !look.halo);
+                    tile_lit(pm, c0, c1, *a0, *a1, 1.0, o.cmd.map(red).unwrap_or(false), !look.halo);
                 }
             }
         }
@@ -2619,12 +2623,14 @@ impl Overlay {
                 let (x, y) = place((a0 + a1) / 2.0, rm, l, false);
                 let s = (0.4 + 0.6 * pop(l)) * os;
                 match b {
-                    Btn::Now | Btn::Secs(_) => {
+                    Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand => {
                         // A chip: the command's own icon over "now" (a camera under Delay
-                        // capture), or the stopwatch over its seconds.
+                        // capture), or the stopwatch over its seconds, in red as the three
+                        // are. Under Whole page: each way's icon over its word, in the
+                        // ring's own ink.
                         let (icon, word, size) = match b {
                             Btn::Secs(n) => (Icon::Stopwatch, format!("{n} s"), 13.0),
-                            _ => (
+                            Btn::Now => (
                                 match o.cmd {
                                     Some(Btn::Record) => Icon::Video,
                                     Some(Btn::Gif) => Icon::Gif,
@@ -2633,13 +2639,15 @@ impl Overlay {
                                 "now".to_string(),
                                 15.0,
                             ),
+                            _ => (scroll_chip(*b).0, scroll_chip(*b).1.to_string(), 15.0),
                         };
+                        let red = matches!(b, Btn::Now | Btn::Secs(_));
                         let al = (l * 3.2).min(1.0);
                         let ts = sc * os;
                         let (tw, th) = text::measure(&word, Font::Small, ts);
                         let isz = size * sc * s * if lit { 1.12 } else { 1.0 };
                         let top = y - (size * sc * os + 1.0 * sc + th as f32) / 2.0;
-                        icon_alpha(pm, icon, x, top + size * sc * os / 2.0, isz, if lit { lit_ink(true) } else { VIDEO }, al, -90.0);
+                        icon_alpha(pm, icon, x, top + size * sc * os / 2.0, isz, if lit { lit_ink(red) } else if red { VIDEO } else { ink() }, al, -90.0);
                         if al > 0.3 {
                             text::draw(pm.data_mut(), w, h, (x - tw as f32 / 2.0).round() as i32, (top + size * sc * os + 1.0 * sc).round() as i32, &word, Font::Small, if lit { hot } else { ink() }, (al * 255.0) as u8, ts);
                         }

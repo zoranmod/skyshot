@@ -3,6 +3,7 @@
 
 pub mod anim;
 pub mod devices;
+pub mod hand;
 pub mod history;
 pub mod note;
 pub mod overlay;

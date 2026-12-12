@@ -1234,7 +1234,7 @@ fn perform(hwnd: HWND, act: Action) {
             }
             return;
         }
-        Action::Record | Action::Gif | Action::Scroll => {
+        Action::Record | Action::Gif | Action::Scroll | Action::ScrollHand => {
             let from = HANDOFF.with(|h| h.take());
             let rect = OV.with(|o| {
                 o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
@@ -1245,6 +1245,8 @@ fn perform(hwnd: HWND, act: Action) {
             close(hwnd);
             if act == Action::Scroll {
                 crate::scroll::start(l, t, r, b);
+            } else if act == Action::ScrollHand {
+                crate::scroll::start_hand(l, t, r, b);
             } else {
                 crate::rec::start_from(l, t, r, b, act == Action::Gif, from);
             }

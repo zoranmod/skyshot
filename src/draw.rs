@@ -1349,6 +1349,8 @@ pub enum Icon {
     Camera,
     /// A ring cut into commands, with its middle: the menu (the Menu tab of Settings).
     Ring,
+    /// A mouse with its wheel: a whole page scrolled by hand.
+    Wheel,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1888,6 +1890,18 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             pb.line_to(10.0, 5.5);
             pb.move_to(10.0, 11.0);
             pb.line_to(12.2, 8.6);
+        }
+        Icon::Wheel => {
+            // the body, round at both ends, and the wheel in its upper half
+            pb.move_to(5.5, 8.0);
+            pb.cubic_to(5.5, 5.0, 7.5, 3.0, 10.0, 3.0);
+            pb.cubic_to(12.5, 3.0, 14.5, 5.0, 14.5, 8.0);
+            pb.line_to(14.5, 12.0);
+            pb.cubic_to(14.5, 15.0, 12.5, 17.0, 10.0, 17.0);
+            pb.cubic_to(7.5, 17.0, 5.5, 15.0, 5.5, 12.0);
+            pb.close();
+            pb.move_to(10.0, 6.0);
+            pb.line_to(10.0, 9.0);
         }
         Icon::Camera => {
             pb.move_to(3.5, 7.2);

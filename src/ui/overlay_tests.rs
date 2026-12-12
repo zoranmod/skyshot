@@ -6365,3 +6365,132 @@ fn countdown_frame_time() {
     times.sort_by(|a, b| a.total_cmp(b));
     eprintln!("into the recording control at 200 %: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
 }
+
+/// Pointing at Whole page opens its two ways, as the three in red open their seconds: "Auto"
+/// first (under the pointer on the ring with tools), then "By hand". A plain click on Whole
+/// page and Ctrl+L scroll by themselves, as they always did; only the chip "By hand" asks for
+/// the page scrolled by the user. Where the system cannot do that yet, there are no chips.
+#[test]
+fn whole_page_opens_auto_and_by_hand_and_a_plain_click_scrolls_by_itself() {
+    assert!(!trio(Btn::Scroll), "Whole page is none of the three in red");
+    assert_eq!(chipped(Btn::Scroll), BY_HAND);
+    // a plain click and the key: everywhere, on every system
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = ring_ov(kind);
+        let p = act_at(&o, Btn::Scroll);
+        glide_to(&mut o, p);
+        assert_eq!(click(&mut o, p.0, p.1), Action::Scroll, "{kind:?}");
+        assert_eq!(ring_ov(kind).key_down(Key::Letter(b'L'), true, false), Action::Scroll);
+    }
+    assert_eq!(press(&mut ov(), Btn::Scroll), Action::Scroll);
+    assert_eq!(ctrl(&mut ov(), b'L'), Action::Scroll);
+    if !BY_HAND {
+        // (pointed at, it opens nothing)
+        let mut o = ov();
+        let p = spot(&o, Btn::Scroll);
+        o.mouse_move(p.0, p.1);
+        o.mouse_move(p.0 + 1, p.1);
+        assert!(o.row_cmd.is_none());
+        return;
+    }
+    let both = [Btn::Auto, Btn::ByHand];
+    assert_eq!(chips(Btn::Scroll), both);
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let (c0, c1) = match kind {
+            radial::Kind::One => (97.0, 137.0),
+            radial::Kind::Two => (138.0, 182.0),
+        };
+        for (k, want) in [(0, Action::Scroll), (1, Action::ScrollHand)] {
+            // resting on Whole page opens the two
+            let mut o = ring_ov(kind);
+            let r = o.ring.as_ref().unwrap();
+            let own = r.act_angle(r.acts.iter().position(|b| *b == Btn::Scroll).unwrap());
+            let p = polar(&o, own + 5.0, 110.0);
+            glide_to(&mut o, p);
+            o.tick();
+            let opts = o.ring.as_ref().unwrap().opts.clone().expect("the two ways are open");
+            assert_eq!(opts.cmd, Some(Btn::Scroll));
+            assert_eq!(opts.segs.iter().map(|s| s.0).collect::<Vec<_>>(), both);
+            let at = |k: usize| (opts.segs[k].1 + opts.segs[k].2) / 2.0;
+            match kind {
+                radial::Kind::One => assert!((at(0) - (own + 5.0)).abs() < 1.5, "Auto lies under the pointer"),
+                radial::Kind::Two => assert!((at(0) - own).abs() < 0.01, "Auto lies at the command"),
+            }
+            assert!(opts.segs[1].1 >= opts.segs[0].2 - 0.01, "then By hand, clockwise");
+            assert_eq!(o.chips_of(), Some(Btn::Scroll));
+            // each chip asks for its own way, and the menu goes
+            let q = polar(&o, at(k), (c0 + c1) / 2.0);
+            glide_to(&mut o, q);
+            o.tick();
+            o.mouse_move(q.0, q.1);
+            assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(k)), "{kind:?}");
+            // (the hub names it; it is not in red, as the seconds of the three are)
+            let reds = |f: &[u8]| f.chunks_exact(4).filter(|p| p[2] > 200 && p[1] < 110 && p[0] < 110).count();
+            let lit = reds(&frame(&o));
+            assert_eq!(click(&mut o, q.0, q.1), want, "{kind:?} chip {k}");
+            assert!(!o.ring_live());
+            let mut plain = ring_ov(kind);
+            let p = act_at(&plain, Btn::Copy);
+            glide_to(&mut plain, p);
+            assert!(lit <= reds(&frame(&plain)) + 40, "{kind:?}: a chip of Whole page lit up red ({lit})");
+        }
+        // with marks placed, the first asking only says that they are not kept
+        let mut o = ring_ov(kind);
+        o.marks.push(Mark::Rect { l: 300.0, t: 300.0, r: 400.0, b: 380.0, color: COLORS[0], width: 4.0 });
+        let r = o.ring.as_ref().unwrap();
+        let own = r.act_angle(r.acts.iter().position(|b| *b == Btn::Scroll).unwrap());
+        let p = polar(&o, own, 110.0);
+        glide_to(&mut o, p);
+        o.tick();
+        let opts = o.ring.as_ref().unwrap().opts.clone().unwrap();
+        let q = polar(&o, (opts.segs[1].1 + opts.segs[1].2) / 2.0, (c0 + c1) / 2.0);
+        glide_to(&mut o, q);
+        o.tick();
+        assert_eq!(click(&mut o, q.0, q.1), Action::None);
+        assert!(o.warned == Some(Btn::Scroll) && o.ring_live());
+        assert_eq!(click(&mut o, q.0, q.1), Action::ScrollHand);
+    }
+    // The toolbar: the two are the row below, "Auto" under Whole page.
+    for (chip, want) in [(Btn::Auto, Action::Scroll), (Btn::ByHand, Action::ScrollHand)] {
+        let mut o = ov();
+        let p = spot(&o, Btn::Scroll);
+        o.mouse_move(p.0, p.1);
+        o.mouse_move(p.0 + 1, p.1);
+        assert_eq!(o.row_cmd, Some(Btn::Scroll));
+        let row = o.row_layout().expect("the row of the two ways");
+        assert_eq!(row.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), both);
+        let auto = row.items[0].1;
+        assert!(((auto.l + auto.r) / 2 - p.0).abs() <= 2, "Auto stands under Whole page");
+        // (each word fits its chip beside its icon)
+        for (b, r) in &row.items {
+            let tw = crate::text::measure(scroll_chip(*b).1, crate::text::Font::Small, o.scale).0;
+            assert!(15 + 4 + tw + 8 <= r.w(), "{b:?}: {tw} in {}", r.w());
+            assert!(!o.tip(*b).is_empty());
+        }
+        let q = spot(&o, chip);
+        o.mouse_move((p.0 + q.0) / 2, (p.1 + q.1) / 2);
+        assert_eq!(click(&mut o, q.0, q.1), want);
+    }
+    // (with "Graduated sizes" the chips are a step smaller, as the seconds are)
+    let mut o = ov();
+    o.look.grad = true;
+    let p = spot(&o, Btn::Scroll);
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    let small = o.row_layout().unwrap().items[1].1.w();
+    let mut o = ov();
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    assert!(small < o.row_layout().unwrap().items[1].1.w());
+    // With marks placed the first asking only says so, on the toolbar too.
+    let mut o = ov();
+    o.marks.push(Mark::Rect { l: 300.0, t: 300.0, r: 400.0, b: 380.0, color: COLORS[0], width: 4.0 });
+    let p = spot(&o, Btn::Scroll);
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    let q = spot(&o, Btn::ByHand);
+    o.mouse_move((p.0 + q.0) / 2, (p.1 + q.1) / 2);
+    assert_eq!(click(&mut o, q.0, q.1), Action::None);
+    assert!(o.warned == Some(Btn::Scroll));
+    assert_eq!(click(&mut o, q.0, q.1), Action::ScrollHand);
+}
