@@ -158,6 +158,14 @@ pub enum Btn {
     Pin,
     Record,
     Gif,
+    /// Delay capture: it opens its seconds and never captures by itself. With Record and GIF
+    /// it is one of the three in red, which always stand side by side in this order.
+    Delay,
+    /// The first of a red command's choices: it starts now (under Delay capture, the same area
+    /// is taken again at once).
+    Now,
+    /// The command starts after this many seconds of countdown (ui/count.rs).
+    Secs(u8),
     /// Opens the palette with more colours.
     Palette,
     /// On a screen too small for the whole toolbar: opens the list of the commands that have
@@ -183,6 +191,7 @@ pub mod names {
     pub const SCROLL: &str = "Whole page";
     pub const RECORD: &str = "Record video";
     pub const GIF: &str = "Record GIF";
+    pub const DELAY: &str = "Delay capture";
     pub const FULL: &str = "Full screen";
     pub const SHAPES: &str = "Shapes";
     pub const STEP: &str = "Step";
@@ -208,6 +217,7 @@ impl Btn {
             Btn::Scroll => names::SCROLL,
             Btn::Record => names::RECORD,
             Btn::Gif => names::GIF,
+            Btn::Delay => names::DELAY,
             _ => "",
         }
     }
@@ -229,6 +239,11 @@ impl Btn {
             Btn::Pin => "Pin: stays above the windows (Ctrl+F)",
             Btn::Record => "Record video (Ctrl+R)",
             Btn::Gif => "Record GIF (Ctrl+G)",
+            Btn::Delay => "Delay capture: choose the seconds (Ctrl+D)",
+            Btn::Now => "Now",
+            Btn::Secs(3) => "In 3 seconds",
+            Btn::Secs(5) => "In 5 seconds",
+            Btn::Secs(_) => "In 10 seconds",
             Btn::Palette => "More colours",
             Btn::More => "More commands",
             Btn::Close => "Close (Esc)",
@@ -314,6 +329,17 @@ pub enum Mi {
 /// src/win/ocr.rs and pin.rs, src/mac/ocr.rs and pin.rs).
 pub const EXTRAS: bool = true;
 
+/// Whether this system can count down to a capture or a recording (ui/count.rs): it must make
+/// the screen live under the overlay, show the countdown in a window of its own that is left
+/// out of what is captured, and take the area again. Where it cannot yet, Delay capture and
+/// the seconds of Record and GIF are not shown at all.
+pub const DELAYS: bool = cfg!(windows);
+
+/// Delay capture, Record and GIF: the three in red, which no ordering moves.
+pub fn trio(b: Btn) -> bool {
+    matches!(b, Btn::Delay | Btn::Record | Btn::Gif)
+}
+
 /// Whether this system prints (see ui/print.rs): then Ctrl+P prints and a PDF is saved with
 /// Shift held too.
 const PRINTS: bool = crate::ui::print::PRINTS;
@@ -333,7 +359,11 @@ pub fn capture_keys() -> Vec<(&'static str, &'static str)> {
     if crate::ui::private::FINDS {
         v.push(("Hide private", "Ctrl+H"));
     }
-    v.extend([(names::OCR, "Ctrl+T"), (names::PIN, "Ctrl+F"), (names::SCROLL, "Ctrl+L"), (names::RECORD, "Ctrl+R"), (names::GIF, "Ctrl+G"), (names::FULL, "Ctrl+A"), (names::UNDO, "Ctrl+Z"), ("Copy at once", "Ctrl+drag"), ("Freeform area", "Alt+drag")]);
+    v.extend([(names::OCR, "Ctrl+T"), (names::PIN, "Ctrl+F"), (names::SCROLL, "Ctrl+L")]);
+    if DELAYS {
+        v.push((names::DELAY, "Ctrl+D"));
+    }
+    v.extend([(names::RECORD, "Ctrl+R"), (names::GIF, "Ctrl+G"), (names::FULL, "Ctrl+A"), (names::UNDO, "Ctrl+Z"), ("Copy at once", "Ctrl+drag"), ("Freeform area", "Alt+drag")]);
     v
 }
 
@@ -532,6 +562,12 @@ pub enum Action {
     Record,
     Gif,
     Scroll,
+    /// A countdown was asked for (`Overlay::count_ask`); once `gate` lets it through it has
+    /// begun, and the system makes the screen live and shows it (ui/count.rs).
+    Count,
+    /// "Now" under Delay capture: the system takes the screen again at once and gives the new
+    /// picture to `Overlay::retake`; the area and the marks stay.
+    Retake,
 }
 
 /// The next overlay is opened to copy text ("Copy text" in the panel, or its shortcut): the
@@ -932,6 +968,16 @@ pub struct Overlay {
     pub ring_hint: Option<(i32, i32)>,
     /// The toolbar's scale as last worked out (`ui`), by a key of what it depends on.
     ui_kept: std::cell::Cell<Option<(u64, f32, bool)>>,
+    /// The red command of the toolbar whose seconds show in the row (now, 3 s, 5 s, 10 s),
+    /// after the pointer rested on it; the one it rests on, and since when; and whether a
+    /// click on Delay capture (or its key) opened them, so that they stay.
+    pub row_cmd: Option<Btn>,
+    cmd_dwell: Option<(Btn, std::time::Instant)>,
+    cmd_sticky: bool,
+    /// The countdown asked for by a seconds chip (the command and the seconds), until `gate`
+    /// has let it through; and the countdown while it runs (ui/count.rs).
+    pub count_ask: Option<(Btn, u8)>,
+    pub count: Option<count::Count>,
 }
 
 impl Drop for Overlay {
@@ -1209,6 +1255,11 @@ impl Overlay {
             bar_under: std::cell::RefCell::new(None),
             ring_hint: None,
             ui_kept: std::cell::Cell::new(None),
+            row_cmd: None,
+            cmd_dwell: None,
+            cmd_sticky: false,
+            count_ask: None,
+            count: None,
         }
     }
 
@@ -1408,8 +1459,9 @@ impl Overlay {
     }
 
     pub fn lbutton_down(&mut self, x: i32, y: i32) {
-        // (an area is being dragged with the middle button: this button is not heard)
-        if self.quick.is_some() {
+        // (an area is being dragged with the middle button: this button is not heard; nor is
+        // any while a countdown runs)
+        if self.quick.is_some() || self.count.is_some() {
             return;
         }
         // (the hint that a right-click brings the ring back has been read)
@@ -1432,7 +1484,12 @@ impl Overlay {
         // tray icon that opened the overlay again.
         // (a click anywhere else takes the warning about the marks back)
         // (not while the menu is open: asked for there a second time, it goes on)
-        if self.warned.is_some() && self.menu.is_none() && self.bar_hit(x, y).0 != self.warned && !self.on_ring(x, y) {
+        // (a seconds chip of the command that warned is that command asked for again)
+        let hit = match self.bar_hit(x, y).0 {
+            Some(Btn::Now | Btn::Secs(_)) => self.row_cmd,
+            hit => hit,
+        };
+        if self.warned.is_some() && self.menu.is_none() && hit != self.warned && !self.on_ring(x, y) {
             self.warned = None;
         }
         // The round menu: a press on it is its own. Anywhere else (but on the palette it opened)
@@ -1608,17 +1665,24 @@ impl Overlay {
             Action::Scroll => Some(Btn::Scroll),
             Action::Record => Some(Btn::Record),
             Action::Gif => Some(Btn::Gif),
+            // (a recording after a countdown keeps no marks either; a delayed capture does)
+            Action::Count => self.count_ask.map(|c| c.0).filter(|b| matches!(b, Btn::Record | Btn::Gif)),
             _ => None,
         };
         match live {
             Some(b) if !self.marks.is_empty() && self.warned != Some(b) => {
                 self.warned = Some(b);
+                self.count_ask = None;
                 self.refresh();
                 Action::None
             }
             _ => {
                 if a != Action::None {
                     self.warned = None;
+                }
+                // (let through: the countdown begins here)
+                if a == Action::Count && !self.count_begin() {
+                    return Action::None;
                 }
                 a
             }
@@ -1627,6 +1691,10 @@ impl Overlay {
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
+        // (while it counts, the screen is the other programs')
+        if self.count.is_some() {
+            return;
+        }
         // (the mouse takes over from the keys once it reaches a row of the open menu)
         if self.menu_focus.is_some() && self.menu_layout().map(|(_, items)| items.iter().any(|(_, r)| r.has(x, y))).unwrap_or(false) {
             self.menu_focus = None;
@@ -1661,6 +1729,9 @@ impl Overlay {
     }
 
     pub fn lbutton_up(&mut self, x: i32, y: i32) -> Action {
+        if self.count.is_some() {
+            return Action::None;
+        }
         match self.quick {
             // (begun with the middle button: this one ends nothing)
             Some((_, true)) => return Action::None,
@@ -1738,6 +1809,9 @@ impl Overlay {
     /// any area is the quick way out, as Esc is (also over a window that is only lit up; a left
     /// click takes that one).
     pub fn rbutton_up(&mut self, x: i32, y: i32) -> Action {
+        if self.count.is_some() {
+            return Action::None;
+        }
         self.mouse = (x, y);
         if self.ring_hint.take().is_some() {
             self.inval = Some(self.bounds());
@@ -1791,12 +1865,20 @@ impl Overlay {
 
     /// The mouse wheel: one step up or down changes the size.
     pub fn wheel(&mut self, up: bool) {
+        if self.count.is_some() {
+            return;
+        }
         self.set_size(self.width + if up { 1.0 } else { -1.0 });
         self.refresh();
     }
 
     /// A key went down. `cmd` is Ctrl (Cmd on a Mac), `shift` is Shift.
     pub fn key_down(&mut self, k: Key, cmd: bool, shift: bool) -> Action {
+        // (while it counts no key is the overlay's: not Esc either, the screen and the
+        // keyboard belong to the other program; a click on the countdown cancels)
+        if self.count.is_some() {
+            return Action::None;
+        }
         if self.ring_hint.take().is_some() {
             self.inval = Some(self.bounds());
         }
@@ -1930,6 +2012,11 @@ impl Overlay {
             Action::Ocr
         } else if letter(b'F') && EXTRAS {
             Action::Pin
+        } else if letter(b'D') && DELAYS && self.sel.is_some() && !self.video && !self.text && self.words.is_none() {
+            // (it never captures by itself: its seconds open and stay)
+            self.delay_open();
+            self.refresh();
+            Action::None
         } else if letter(b'R') {
             Action::Record
         } else if letter(b'L') {
@@ -2194,7 +2281,7 @@ impl Overlay {
         if !self.compact() {
             return Vec::new();
         }
-        self.groups_all().get(2).map(|g| g.iter().copied().filter(|b| !matches!(b, Btn::Copy | Btn::Save)).collect()).unwrap_or_default()
+        self.groups_all().get(2).map(|g| g.iter().copied().filter(|b| !matches!(b, Btn::Copy | Btn::Save | Btn::Delay)).collect()).unwrap_or_default()
     }
 
     /// Opens the list under "More": a glass list as the right-click menu is, with the same
@@ -2502,6 +2589,9 @@ impl Overlay {
     fn row_want(&self) -> Option<(Tool, u8)> {
         if self.words.is_some() || self.sel.is_none() {
             None
+        } else if self.row_cmd.is_some() && !self.ring_mode() {
+            // (the seconds of a red command: style 8)
+            Some((Tool::None, 8))
         } else if let Some(t) = self.row_peek.filter(|_| !self.ring_mode()) {
             // (a tool the pointer rested on shows its row before it is in use)
             Some((t, t.style()))
@@ -2518,10 +2608,21 @@ impl Overlay {
     /// The row's parts along it (each button's offset and length, the separators) and how
     /// long it is in all.
     fn row_parts(&self, tool: Tool, style: u8) -> (Vec<(Btn, i32, i32)>, Vec<i32>, i32) {
-        let (bs, cw, pad, sep) = (self.cell(), self.cell_of(24.0), self.ux(5.0), self.ux(9.0));
+        let k = self.row_scale();
+        let (bs, cw, pad, sep) = (self.cell_of(32.0 * k), self.cell_of(24.0 * k), self.ux(5.0), self.ux(9.0));
         let mut rel = Vec::new();
         let mut seps = Vec::new();
         let mut x = pad;
+        if style == 8 {
+            // (now, then the seconds: each a stopwatch and its number)
+            rel.push((Btn::Now, x, self.ux(46.0 * k)));
+            x += self.ux(46.0 * k);
+            for s in count::SECS {
+                rel.push((Btn::Secs(s), x, self.ux(52.0 * k)));
+                x += self.ux(52.0 * k);
+            }
+            return (rel, seps, x + pad);
+        }
         if tool.count() > 1 {
             for v in 0..tool.count() {
                 rel.push((Btn::Var(v), x, bs));
@@ -2545,8 +2646,8 @@ impl Overlay {
                 seps.push(x + sep / 2);
                 x += sep;
             }
-            rel.push((Btn::Slider, x, self.ux(116.0)));
-            x += self.ux(116.0);
+            rel.push((Btn::Slider, x, self.ux(116.0 * k)));
+            x += self.ux(116.0 * k);
         }
         (rel, seps, x + pad)
     }
@@ -2612,6 +2713,46 @@ impl Overlay {
                 }
             }
         }
+        // The seconds of Delay capture, Record and GIF open the same way: the pointer rests on
+        // the command, and they stay while it is on them or on its way to them (or, opened by a
+        // click on Delay capture or its key, until the pointer goes to another button).
+        if DELAYS && !self.ring_mode() && matches!(self.drag, Drag::None) && self.menu.is_none() && self.count.is_none() {
+            let (x, y) = self.mouse;
+            let bar = self.layout();
+            let over = bar.as_ref().and_then(|bar| bar.items.iter().find_map(|(b, r)| (trio(*b) && r.has(x, y)).then_some(*b)));
+            let on_button = bar.as_ref().map(|bar| bar.items.iter().any(|(_, r)| r.has(x, y))).unwrap_or(false);
+            let on_bar = bar.as_ref().map(|bar| bar.rect.has(x, y)).unwrap_or(false);
+            let owner = self.row_cmd.and_then(|c| bar.as_ref().and_then(|bar| bar.items.iter().find(|(b, _)| *b == c).map(|(_, r)| *r)));
+            let m = self.px(8.0);
+            let wide = |r: R| R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m };
+            let over_row = self.row_cmd.is_some() && self.row_layout().map(|r| !on_button && (on_bar || wide(r.rect).has(x, y) || owner.map(|t| between(wide(t), wide(r.rect), x, y)).unwrap_or(false))).unwrap_or(false);
+            let was = self.row_cmd;
+            match over {
+                Some(b) if self.row_cmd == Some(b) => self.cmd_dwell = None,
+                Some(b) if !anim => {
+                    (self.row_cmd, self.cmd_sticky, self.cmd_dwell) = (Some(b), false, None);
+                }
+                Some(b) => match self.cmd_dwell {
+                    Some((db, at)) if db == b => {
+                        if crate::ui::anim::since(at).as_secs_f32() >= 0.25 {
+                            (self.row_cmd, self.cmd_sticky, self.cmd_dwell) = (Some(b), false, None);
+                        }
+                    }
+                    _ => self.cmd_dwell = Some((b, crate::ui::anim::now())),
+                },
+                None => {
+                    self.cmd_dwell = None;
+                    if self.row_cmd.is_some() && !over_row && (on_button || !self.cmd_sticky) {
+                        self.row_cmd = None;
+                        self.cmd_sticky = false;
+                    }
+                }
+            }
+            // (another command's seconds, or a tool's row in their place: it opens anew)
+            if was != self.row_cmd {
+                self.row_open = Glide::at(0.0);
+            }
+        }
         // The toolbar comes into being: it grows out from the point nearest the pointer; with
         // "Favourite under the pointer" it is moved along itself so the favourite is there.
         let shown = self.layout_target();
@@ -2652,7 +2793,7 @@ impl Overlay {
                 }
                 self.hov_at.go(at, 0.14, anim);
                 self.hov_on.go(1.0, 0.1, anim);
-                self.hov_red = matches!(b, Btn::Record | Btn::Gif | Btn::Close);
+                self.hov_red = matches!(b, Btn::Record | Btn::Gif | Btn::Delay | Btn::Close);
             }
             None => self.hov_on.go(0.0, 0.12, anim),
         }
@@ -2798,8 +2939,12 @@ impl Overlay {
             return None;
         }
         let sel = self.sel?;
-        let (bs, pad, gap) = (self.cell(), self.ux(5.0), self.ux(6.0));
+        let (bs, pad, gap) = (self.cell_of(32.0 * self.row_scale()), self.ux(5.0), self.ux(6.0));
         let (rel, seps_rel, full) = self.row_parts(self.row_shown, self.row_style);
+        // (the seconds: "now" stands under the command they belong to, not under the toolbar's
+        // middle)
+        let owner = if self.row_style == 8 { self.row_cmd.and_then(|c| bar.items.iter().find(|(b, _)| *b == c).map(|(_, r)| *r)) } else { None };
+        let first = rel.first().map(|(_, at, len)| at + len / 2).unwrap_or(0);
         let long = (self.row_len.val().round() as i32).max(2 * pad);
         let thick = bs + 2 * pad;
         let off = (long - full) / 2;
@@ -2816,7 +2961,7 @@ impl Overlay {
             }
             let x0 = if dir > 0 { b.r + gap } else { b.l - gap - thick } - dir * slide;
             // (centred on the toolbar, as it is under a lying one)
-            let y0 = ((b.t + b.b) / 2 - long / 2).min(m.b - long - e).max(m.t + e);
+            let y0 = owner.map(|o| (o.t + o.b) / 2 - off - first).unwrap_or((b.t + b.b) / 2 - long / 2).min(m.b - long - e).max(m.t + e);
             (
                 R { l: x0, t: y0, r: x0 + thick, b: y0 + long },
                 rel.into_iter().map(|(bb, at, len)| (bb, R { l: x0 + pad, t: y0 + off + at, r: x0 + pad + bs, b: y0 + off + at + len })).collect(),
@@ -2830,7 +2975,7 @@ impl Overlay {
                 dir = 1;
             }
             let y0 = if dir > 0 { b.b + gap } else { b.t - gap - thick } - dir * slide;
-            let x0 = ((b.l + b.r) / 2 - long / 2).min(m.r - long - e).max(m.l + e);
+            let x0 = owner.map(|o| (o.l + o.r) / 2 - off - first).unwrap_or((b.l + b.r) / 2 - long / 2).min(m.r - long - e).max(m.l + e);
             (
                 R { l: x0, t: y0, r: x0 + long, b: y0 + thick },
                 rel.into_iter().map(|(bb, at, len)| (bb, R { l: x0 + off + at, t: y0 + pad, r: x0 + off + at + len, b: y0 + pad + bs })).collect(),
@@ -3573,11 +3718,70 @@ impl Overlay {
             Btn::Pin => return Action::Pin,
             Btn::Record => return Action::Record,
             Btn::Gif => return Action::Gif,
+            // The stopwatch never captures: it opens its seconds and keeps them open.
+            Btn::Delay => self.delay_open(),
+            Btn::Now => {
+                return match self.chips_of() {
+                    Some(Btn::Delay) => Action::Retake,
+                    Some(Btn::Record) => {
+                        self.count_use(Btn::Record);
+                        Action::Record
+                    }
+                    Some(Btn::Gif) => {
+                        self.count_use(Btn::Gif);
+                        Action::Gif
+                    }
+                    _ => Action::None,
+                }
+            }
+            Btn::Secs(n) => {
+                if let Some(src) = self.chips_of() {
+                    self.count_ask = Some((src, n));
+                    return Action::Count;
+                }
+            }
             Btn::Palette => self.palette = !self.palette,
             Btn::More => self.open_more(),
             Btn::Close => return Action::Close,
         }
         Action::None
+    }
+
+    /// The red command whose seconds are open, on the ring or in the toolbar's row.
+    pub fn chips_of(&self) -> Option<Btn> {
+        match self.ring.as_ref().filter(|r| r.closing_is_none()) {
+            Some(r) => r.opts.as_ref().and_then(|o| o.cmd),
+            None => self.row_cmd,
+        }
+    }
+
+    /// Opens the seconds of Delay capture and keeps them open (a click on it, or its key):
+    /// on the ring, opened first if it is away, or in the toolbar's row.
+    pub fn delay_open(&mut self) {
+        if !DELAYS || self.sel.is_none() || self.count.is_some() {
+            return;
+        }
+        if self.ring_mode() {
+            if !self.ring_live() {
+                let (x, y) = self.mouse;
+                let s = self.sel.unwrap_or(R { l: x, t: y, r: x, b: y });
+                let at = if s.has(x, y) { (x, y) } else { ((s.l + s.r) / 2, (s.t + s.b) / 2) };
+                self.open_ring(at.0, at.1);
+            }
+            self.ring_secs(Btn::Delay, true);
+        } else {
+            self.row_peek = None;
+            if self.row_cmd != Some(Btn::Delay) {
+                self.row_open = Glide::at(0.0);
+            }
+            (self.row_cmd, self.cmd_sticky, self.cmd_dwell) = (Some(Btn::Delay), true, None);
+        }
+    }
+
+    /// How large the row beside the toolbar is drawn against the toolbar itself: with
+    /// "Graduated sizes" a step smaller.
+    pub fn row_scale(&self) -> f32 {
+        if self.look.grad { 0.82 } else { 1.0 }
     }
 
     /// Where a drag that began at (ax, ay) has reached: the mouse, kept inside the selection;
@@ -3703,6 +3907,8 @@ impl Overlay {
             || within(self.palette_since, 0.2)
             || self.pal_busy()
             || self.bar_dwell.is_some()
+            || self.cmd_dwell.is_some()
+            || self.count.is_some()
     }
 
     /// One frame of whatever is moving.
@@ -3756,7 +3962,9 @@ impl Overlay {
         let mut g = self.groups_all();
         if self.compact() {
             if let Some(out) = g.get_mut(2) {
-                out.retain(|b| matches!(b, Btn::Copy | Btn::Save));
+                // (Delay capture stays too: its seconds open under its button, and the list
+                // under "More" has no place for them)
+                out.retain(|b| matches!(b, Btn::Copy | Btn::Save | Btn::Delay));
                 out.push(Btn::More);
             }
         }
@@ -3791,12 +3999,15 @@ impl Overlay {
             return vec![vec![Btn::Copy], vec![Btn::Close]];
         }
         let mut out = if EXTRAS {
-            vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif]
+            vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif]
         } else {
-            vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Scroll, Btn::Record, Btn::Gif]
+            vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif]
         };
         if !PRINTS {
             out.retain(|b| *b != Btn::Print);
+        }
+        if !DELAYS {
+            out.retain(|b| *b != Btn::Delay);
         }
         // ("Most used first": the most used of them at the front)
         let out = radial::by_use(out, self.look.order);
@@ -4291,6 +4502,8 @@ impl Overlay {
         }
         let hot = lit_ink(false);
         let fg = if lit { hot } else if in_use || chosen { tool_ink() } else { ink() };
+        // (with "Graduated sizes" what stands in the row is a step smaller than the toolbar)
+        let g = if matches!(b, Btn::Var(_) | Btn::Color(_) | Btn::Palette | Btn::Slider | Btn::Now | Btn::Secs(_)) && !self.ring_mode() { g * self.row_scale() } else { g };
         // (20 units: every line of an icon falls on whole pixels at 100 %)
         let isz = 20.0 * sc * g;
         match b {
@@ -4309,6 +4522,32 @@ impl Overlay {
             Btn::Ocr => draw_icon(pm, Icon::Ocr, cx, cy, isz, fg),
             Btn::Pin => draw_icon(pm, Icon::Pin, cx, cy, isz, fg),
             Btn::Record => draw_icon(pm, Icon::Video, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
+            Btn::Delay => draw_icon(pm, Icon::Stopwatch, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
+            Btn::Now | Btn::Secs(_) => {
+                // A chip: the command's own icon and "now" (a camera under Delay capture), or
+                // the stopwatch and the seconds.
+                let (icon, word, size) = match b {
+                    Btn::Secs(n) => (Icon::Stopwatch, format!("{n} s"), 13.0),
+                    _ => (
+                        match self.row_cmd {
+                            Some(Btn::Record) => Icon::Video,
+                            Some(Btn::Gif) => Icon::Gif,
+                            _ => Icon::Camera,
+                        },
+                        "now".to_string(),
+                        15.0,
+                    ),
+                };
+                let ts = sc * g;
+                let (tw, th) = text::measure(&word, Font::Small, ts);
+                let (iw, gap) = (size * sc * g, 4.0 * sc * g);
+                let x0 = cx - (iw + gap + tw as f32) / 2.0;
+                draw_icon(pm, icon, x0 + iw / 2.0, cy, iw, if lit { lit_ink(true) } else { VIDEO });
+                if g > 0.6 {
+                    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+                    text::draw(pm.data_mut(), pw, ph, (x0 + iw + gap).round() as i32, (cy - th as f32 / 2.0).round() as i32, &word, Font::Small, if lit { hot } else { ink() }, 255, ts);
+                }
+            }
             Btn::Gif if !whole => fill_circle(pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
             Btn::Slider if !whole => fill_circle(pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
             // (the word in its frame, in lines as the other icons, in the recording colour)
@@ -4641,7 +4880,8 @@ impl Overlay {
                 text::draw(pm.data_mut(), w as i32, h as i32, lr.l + self.px(27.0), (lr.t + lr.b - th) / 2, &txt, Font::Small, ink(), 255, sc);
             }
 
-            if let Some(bar) = self.layout() {
+            // (while a countdown runs, the menu is in the countdown's own picture, not here)
+            if let Some(bar) = self.layout().filter(|_| self.count.is_none()) {
                 // (the toolbar, its row and their hover tiles are drawn at the size chosen for them)
                 let sc = self.ui();
                 let r = bar.rect;
@@ -4815,7 +5055,7 @@ impl Overlay {
                             let size = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(_, r)| if row.vertical { r.h() } else { r.w() } as f32).unwrap_or(self.cell() as f32);
                             let across = self.cell() as f32;
                             let (x, y, tw_, th_) = if row.vertical { (rr.l as f32 + 5.0 * sc + 1.0, at - size / 2.0 + 1.0, across - 2.0, size - 2.0) } else { (at - size / 2.0 + 1.0, rr.t as f32 + 5.0 * sc + 1.0, size - 2.0, across - 2.0) };
-                            hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, false, true, sc);
+                            hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, self.row_style == 8, true, sc);
                         }
                         let n = row.items.len().max(1) as f32;
                         let (mx, my) = self.mouse;
@@ -4884,7 +5124,9 @@ impl Overlay {
                     }
                 }
             }
-            self.draw_ring(&mut pm, &mut labels);
+            if self.count.is_none() {
+                self.draw_ring(&mut pm, &mut labels);
+            }
             if let Some(r) = self.ring_hint_rect() {
                 let (tx, ty) = self.pill(&mut pm, radial::RING_BACK, r.l, r.t);
                 labels.push((radial::RING_BACK.to_string(), tx, ty, Font::Small, ink()));
@@ -4986,6 +5228,8 @@ impl Overlay {
 pub mod radial;
 #[path = "colors.rs"]
 pub mod colors;
+#[path = "count.rs"]
+pub mod count;
 
 #[cfg(test)]
 #[path = "overlay_tests.rs"]

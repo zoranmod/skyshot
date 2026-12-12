@@ -820,7 +820,7 @@ fn the_toolbar_has_seven_tools_undo_the_actions_and_close() {
     let bar = ov().layout().unwrap();
     let tools: Vec<Tool> = bar.items.iter().filter_map(|(b, _)| if let Btn::Tool(t) = b { Some(*t) } else { None }).collect();
     assert_eq!(tools, Tool::ALL.to_vec());
-    assert_eq!(bar.items.len(), 7 + 1 + crate::ui::private::FINDS as usize + 8 + crate::ui::print::PRINTS as usize + 1);
+    assert_eq!(bar.items.len(), 7 + 1 + crate::ui::private::FINDS as usize + 8 + DELAYS as usize + crate::ui::print::PRINTS as usize + 1);
     assert_eq!(bar.seps.len(), 3);
     assert!(bar.items.last().unwrap().0 == Btn::Close);
 }
@@ -2081,7 +2081,7 @@ fn words() -> Vec<crate::ui::words::Word> {
 fn no_words_leave_the_overlay_as_it_is() {
     let mut o = ov();
     assert!(!o.set_words(Vec::new()));
-    assert!(o.words.is_none() && o.layout().unwrap().items.len() == 17 + crate::ui::print::PRINTS as usize + crate::ui::private::FINDS as usize);
+    assert!(o.words.is_none() && o.layout().unwrap().items.len() == 17 + DELAYS as usize + crate::ui::print::PRINTS as usize + crate::ui::private::FINDS as usize);
 }
 
 #[test]
@@ -4176,7 +4176,7 @@ fn most_used_first_puts_the_used_commands_at_the_front_and_close_last() {
         c.menu_ranked.clear();
         c.menu_ranked_day = 0;
     });
-    let v = radial::by_use(vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Close, Btn::Pdf], true);
+    let v = radial::by_use(vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Close], true);
     assert_eq!(v, vec![Btn::Pin, Btn::Save, Btn::Copy, Btn::Pdf, Btn::Close]);
     // off: as it is
     assert_eq!(radial::by_use(vec![Btn::Copy, Btn::Close, Btn::Pin], false), vec![Btn::Copy, Btn::Close, Btn::Pin]);
@@ -4223,7 +4223,7 @@ fn every_look_of_the_ring_and_the_toolbar_is_drawn_without_trouble() {
                     let mut o = overlay_at(1.5);
                     o.animate = true;
                     o.ring_kind = kind;
-                    o.look = radial::Look { halo, focus, far: 0.5, labels, keys: labels, fav: false, order: false, size: 1.0 };
+                    o.look = radial::Look { halo, focus, far: 0.5, labels, keys: labels, fav: false, order: false, size: 1.0, grad: false };
                     select(&mut o, SEL);
                     o.mouse_move(SEL.r + 40, SEL.b + 30);
                     o.mouse_move(SEL.l + 100, SEL.b + 30);
@@ -4537,7 +4537,7 @@ fn resting_on_a_tool_opens_its_row_and_a_variant_from_it_puts_it_in_use() {
     assert_eq!(o.tool, Tool::None, "nothing is in use yet");
     // down into the row and the triangle
     let q = spot(&o, Btn::Var(3));
-    o.mouse_move(p.0, q.1);
+    o.mouse_move((p.0 + q.0) / 2, (p.1 + q.1) / 2);
     click(&mut o, q.0, q.1);
     assert_eq!((o.tool, o.vars[Tool::Shape.idx()]), (Tool::Shape, 3));
     assert_eq!(o.row_peek, None);
@@ -5737,4 +5737,631 @@ fn icons_with_a_direction_follow_the_ring_and_the_others_stand_upright() {
     for icon in [Icon::Copy, Icon::Save, Icon::Pen, Icon::Text, Icon::Undo] {
         assert_eq!(radial::icon_turn(icon, 0.0), 0.0);
     }
+}
+
+// ---------------------------------------------------------------- delay capture and the countdown
+
+/// Delay capture, Record and GIF stand side by side in that order, between Whole page and
+/// Close, in the toolbar and in both rings; and "Most used first" never moves them or Close:
+/// the others arrange themselves in the places around them.
+#[test]
+fn the_three_in_red_keep_their_places_whatever_is_used_most() {
+    let rank: Vec<String> = ["gif", "video", "page", "pin", "copy"].iter().map(|s| s.to_string()).collect();
+    let list = vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, radial::MARKUP, Btn::Undo, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close];
+    let v = radial::by_rank(list.clone(), &rank);
+    assert_eq!(v, vec![Btn::Scroll, Btn::Pin, Btn::Copy, Btn::Save, Btn::Pdf, radial::MARKUP, Btn::Undo, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close]);
+    for (i, b) in list.iter().enumerate() {
+        if trio(*b) || *b == Btn::Close {
+            assert_eq!(v[i], *b, "{b:?} keeps its place");
+        }
+    }
+    // (wherever they stand in a list, not only at its end)
+    assert_eq!(radial::by_rank(vec![Btn::Delay, Btn::Copy, Btn::Record, Btn::Pin, Btn::Gif, Btn::Close, Btn::Save], &rank), vec![Btn::Delay, Btn::Pin, Btn::Record, Btn::Copy, Btn::Gif, Btn::Close, Btn::Save]);
+    if !DELAYS {
+        return;
+    }
+    let side_by_side = |acts: &[Btn]| {
+        let i = acts.iter().position(|b| *b == Btn::Delay).expect("Delay capture is there");
+        assert_eq!(acts[i..i + 3], [Btn::Delay, Btn::Record, Btn::Gif]);
+        i
+    };
+    for order in [false, true] {
+        config::update(|c| {
+            c.menu_uses.clear();
+            for (n, k) in [("gif", 9), ("video", 7), ("save", 5)] {
+                c.menu_uses.insert(n.into(), k);
+            }
+            c.menu_ranked.clear();
+            c.menu_ranked_day = 0;
+        });
+        for kind in [radial::Kind::One, radial::Kind::Two] {
+            let mut o = overlay_at(1.0);
+            o.ring_kind = Some(kind);
+            o.look.order = order;
+            select(&mut o, SEL);
+            let acts = o.ring.as_ref().unwrap().acts.clone();
+            let i = side_by_side(&acts);
+            assert_eq!((i + 3, acts[i + 3]), (acts.len() - 1, Btn::Close), "then Close, the last");
+            if !order {
+                assert_eq!(acts[i - 1], Btn::Scroll, "after Whole page");
+            }
+        }
+        let mut o = overlay_at(1.0);
+        o.look.order = order;
+        select(&mut o, SEL);
+        let items: Vec<Btn> = o.layout().unwrap().items.iter().map(|(b, _)| *b).collect();
+        let i = side_by_side(&items);
+        assert_eq!(items[i + 3], Btn::Close);
+        if order {
+            let at = |b: Btn| items.iter().position(|x| *x == b).unwrap();
+            assert!(at(Btn::Save) < at(Btn::Copy), "the others by use: Save before Copy");
+        }
+    }
+    config::update(|c| {
+        c.menu_uses.clear();
+        c.menu_ranked.clear();
+        c.menu_ranked_day = 0;
+    });
+}
+
+/// Pointing at one of the three in red opens its seconds: "now" first, then 3, 5 and 10 s. On
+/// the ring with tools "now" lies at the pointer's own angle. Record and GIF still start at once
+/// by a plain click; Delay capture never captures by itself.
+#[test]
+fn the_seconds_open_with_now_first_and_delay_capture_never_captures_by_itself() {
+    if !DELAYS {
+        return;
+    }
+    let chips = [Btn::Now, Btn::Secs(3), Btn::Secs(5), Btn::Secs(10)];
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        // a plain click on Record starts at once, as it always did
+        let mut o = ring_ov(kind);
+        let p = act_at(&o, Btn::Record);
+        glide_to(&mut o, p);
+        assert_eq!(click(&mut o, p.0, p.1), Action::Record, "{kind:?}");
+        // resting on it opens its seconds
+        let mut o = ring_ov(kind);
+        let r = o.ring.as_ref().unwrap();
+        let own = r.act_angle(r.acts.iter().position(|b| *b == Btn::Record).unwrap());
+        // (a little off the command's middle, to see where "now" goes)
+        let p = polar(&o, own + 5.0, 110.0);
+        glide_to(&mut o, p);
+        o.tick();
+        let opts = o.ring.as_ref().unwrap().opts.clone().expect("the seconds are open");
+        assert_eq!(opts.cmd, Some(Btn::Record));
+        assert_eq!(opts.segs.iter().map(|s| s.0).collect::<Vec<_>>(), chips);
+        let now_at = (opts.segs[0].1 + opts.segs[0].2) / 2.0;
+        match kind {
+            radial::Kind::One => assert!((now_at - (own + 5.0)).abs() < 1.5, "now lies under the pointer: {now_at} against {}", own + 5.0),
+            radial::Kind::Two => assert!((now_at - own).abs() < 0.01, "now lies at the command"),
+        }
+        assert!(opts.segs.windows(2).all(|w| w[1].1 >= w[0].2 - 0.01), "clockwise, one after the other");
+        assert_eq!(o.chips_of(), Some(Btn::Record));
+        // "now" starts it at once
+        let (c0, c1) = match kind {
+            radial::Kind::One => (97.0, 137.0),
+            radial::Kind::Two => (138.0, 182.0),
+        };
+        let q = polar(&o, now_at, (c0 + c1) / 2.0);
+        glide_to(&mut o, q);
+        o.tick();
+        o.mouse_move(q.0, q.1);
+        assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(0)), "{kind:?}");
+        assert_eq!(click(&mut o, q.0, q.1), Action::Record);
+        // Delay capture: a click only opens its seconds and keeps them
+        let mut o = ring_ov(kind);
+        let p = act_at(&o, Btn::Delay);
+        glide_to(&mut o, p);
+        assert_eq!(click(&mut o, p.0, p.1), Action::None, "it never captures by itself");
+        assert!(o.count.is_none() && o.ring_live());
+        let opts = o.ring.as_ref().unwrap().opts.clone().expect("its seconds are open");
+        assert!(opts.cmd == Some(Btn::Delay) && opts.sticky);
+        // ... "now" under it takes the area again, and a number of seconds counts down
+        let at = |k: usize| (opts.segs[k].1 + opts.segs[k].2) / 2.0;
+        let q = polar(&o, at(0), (c0 + c1) / 2.0);
+        glide_to(&mut o, q);
+        o.tick();
+        assert_eq!(click(&mut o, q.0, q.1), Action::Retake);
+        assert!(o.ring_live(), "the menu stays for the new picture");
+        let q = polar(&o, at(2), (c0 + c1) / 2.0);
+        glide_to(&mut o, q);
+        assert_eq!(click(&mut o, q.0, q.1), Action::Count);
+        let c = o.count.as_ref().expect("it counts");
+        assert_eq!((c.src, c.secs), (Btn::Delay, 5));
+        // Ctrl+D does what the click does
+        let mut o = ring_ov(kind);
+        assert_eq!(o.key_down(Key::Letter(b'D'), true, false), Action::None);
+        assert!(o.count.is_none() && o.ring.as_ref().unwrap().opts.as_ref().map(|x| x.cmd == Some(Btn::Delay) && x.sticky).unwrap_or(false));
+    }
+    // The toolbar: the seconds are the row below, "now" under the command.
+    let mut o = ov();
+    let p = spot(&o, Btn::Gif);
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    assert_eq!(o.row_cmd, Some(Btn::Gif));
+    let row = o.row_layout().expect("the row of seconds");
+    assert_eq!(row.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), chips);
+    let now = row.items[0].1;
+    assert!(((now.l + now.r) / 2 - p.0).abs() <= 2, "now stands under GIF");
+    let q = spot(&o, Btn::Now);
+    o.mouse_move((p.0 + q.0) / 2, (p.1 + q.1) / 2);
+    assert_eq!(click(&mut o, q.0, q.1), Action::Gif);
+    // (a plain click on the button itself starts at once)
+    let mut o = ov();
+    assert_eq!(press(&mut o, Btn::Record), Action::Record);
+    // Delay capture: its button and its key only open the row; a chip counts down
+    for key in [false, true] {
+        let mut o = ov();
+        let a = if key { o.key_down(Key::Letter(b'D'), true, false) } else { press(&mut o, Btn::Delay) };
+        assert_eq!(a, Action::None);
+        o.refresh();
+        assert!(o.count.is_none() && o.row_cmd == Some(Btn::Delay));
+        let q = spot(&o, Btn::Secs(10));
+        // (opened by a click or the key, it stays while the pointer is on its way)
+        o.mouse_move(q.0, q.1 + 60);
+        o.mouse_move(q.0, q.1);
+        assert_eq!(o.row_cmd, Some(Btn::Delay));
+        assert_eq!(click(&mut o, q.0, q.1), Action::Count);
+        assert_eq!(o.count.as_ref().map(|c| (c.src, c.secs)), Some((Btn::Delay, 10)));
+        assert!(o.row_cmd.is_none());
+    }
+    // A delayed recording keeps no marks: the first asking only says so.
+    let mut o = ov();
+    o.marks.push(Mark::Rect { l: 300.0, t: 300.0, r: 400.0, b: 380.0, color: COLORS[0], width: 4.0 });
+    let p = spot(&o, Btn::Record);
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    let q = spot(&o, Btn::Secs(3));
+    o.mouse_move((p.0 + q.0) / 2, (p.1 + q.1) / 2);
+    assert_eq!(click(&mut o, q.0, q.1), Action::None);
+    assert!(o.count.is_none() && o.warned == Some(Btn::Record));
+    assert_eq!(click(&mut o, q.0, q.1), Action::Count);
+    assert!(o.count.is_some());
+}
+
+/// A picture of the screen that differs from `shot()` in every pixel.
+fn other_shot() -> Shot {
+    let mut s = shot();
+    s.px.iter_mut().for_each(|v| *v = 255 - *v);
+    s
+}
+
+/// At zero the same area is taken again, and the marks drawn before are on the new picture.
+#[test]
+fn the_picture_taken_again_keeps_the_area_and_the_marks() {
+    for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+        let mut o = overlay_at(1.0);
+        o.ring_kind = kind;
+        select(&mut o, SEL);
+        o.marks.push(Mark::Rect { l: 300.0, t: 300.0, r: 500.0, b: 420.0, color: COLORS[1], width: 6.0 });
+        o.marks.push(Mark::Arrow(Arrow::new(600.0, 300.0, 800.0, 500.0, COLORS[0], 5.0)));
+        let (marks, before, bare) = (o.marks.clone(), o.picture(true).unwrap(), o.picture(false).unwrap());
+        assert!(o.count_start(Btn::Delay, 3));
+        assert_eq!(o.count_tick(), count::Step::Run);
+        assert!(o.count_live());
+        // (while it counts, nothing is the overlay's: no key, not Esc either, and no click)
+        assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+        assert_eq!(click(&mut o, 700, 400), Action::None);
+        assert!(o.count.is_some() && o.sel == Some(SEL));
+        o.count_age(3001.0);
+        assert_eq!(o.count_tick(), count::Step::Shoot);
+        assert!(o.count_shot(other_shot()));
+        assert!(o.sel == Some(SEL) && o.marks == marks, "{kind:?}");
+        let after = o.picture(true).unwrap();
+        assert_eq!((after.w, after.h), (before.w, before.h));
+        // the new screen, with the same marks on it: a pixel of the page is the new page's,
+        // a pixel of a mark is the mark's as before
+        let at = |img: &output::Image, x: i32, y: i32| {
+            let i = (((y - SEL.t) as u32 * img.w + (x - SEL.l) as u32) * 4) as usize;
+            [img.px[i], img.px[i + 1], img.px[i + 2]]
+        };
+        assert_eq!(at(&after, 250, 200), at(&before, 250, 200).map(|v| 255 - v), "the page is the new one");
+        assert_ne!(at(&before, 300, 360), at(&bare, 300, 360), "(a pixel of the rectangle's line)");
+        assert_eq!(at(&after, 300, 360), at(&before, 300, 360), "the mark is still on it");
+        assert_eq!(at(&o.picture(false).unwrap(), 300, 360), at(&bare, 300, 360).map(|v| 255 - v), "over the new page");
+        // the menu grows back over it, and is the menu again
+        assert_eq!(o.count_tick(), count::Step::Run);
+        assert!(!o.count_live() && o.count_hot().is_none());
+        o.count_age(900.0);
+        assert_eq!(o.count_tick(), count::Step::Done);
+        assert!(o.count.is_none());
+        match kind {
+            Some(_) => assert!(o.ring_live(), "the ring is back"),
+            None => assert!(o.layout().is_some(), "the toolbar is back"),
+        }
+    }
+    // a picture of another size (a screen came or went) is refused
+    let mut o = ov();
+    assert!(o.count_start(Btn::Delay, 3));
+    assert!(!o.count_shot(Shot { x: 0, y: 0, w: 10, h: 10, px: vec![0; 400] }));
+}
+
+/// A click on the countdown cancels: the menu is back over the old picture. A click anywhere
+/// else is not the overlay's.
+#[test]
+fn a_click_on_the_countdown_cancels_and_the_old_picture_stays() {
+    for kind in [None, Some(radial::Kind::One)] {
+        let mut o = overlay_at(1.0);
+        o.ring_kind = kind;
+        o.animate = true;
+        select(&mut o, SEL);
+        o.marks.push(Mark::Rect { l: 300.0, t: 300.0, r: 500.0, b: 420.0, color: COLORS[1], width: 6.0 });
+        let (old, marks) = (o.shot.px.clone(), o.marks.clone());
+        assert!(o.count_start(Btn::Delay, 5));
+        o.count_age(1500.0);
+        let hot = o.count_hot().expect("the shape takes a click");
+        assert!(hot.w() < 120 && hot.h() < 120, "only the small shape: {hot:?}");
+        assert!(!o.count_click(hot.l - 40, hot.t - 40) && o.count_live(), "a click beside it is not Skyshot's");
+        o.count_point((hot.l + hot.r) / 2, (hot.t + hot.b) / 2);
+        assert!(o.count_click((hot.l + hot.r) / 2, (hot.t + hot.b) / 2));
+        assert!(!o.count_live() && o.count_hot().is_none());
+        assert_eq!(o.count.as_ref().map(|c| c.phase), Some(count::Phase::Cancel));
+        // (its veil comes back from where it was: the frozen picture shows again)
+        assert!(o.count_veil() < 0.2);
+        o.count_age(250.0);
+        assert!(o.count_veil() > 0.99);
+        o.count_age(700.0);
+        assert_eq!(o.count_tick(), count::Step::Done);
+        assert!(o.count.is_none() && o.shot.px == old && o.marks == marks && o.sel == Some(SEL), "{kind:?}");
+        match kind {
+            Some(_) => assert!(o.ring_live()),
+            None => assert!(o.layout().is_some()),
+        }
+        assert_eq!(o.count_tick(), count::Step::Idle);
+    }
+}
+
+/// How many pixels of a see-through picture show at all, and how many are mostly red.
+fn shown_and_red(buf: &[u8]) -> (usize, usize) {
+    let (mut shown, mut red) = (0, 0);
+    for p in buf.chunks_exact(4) {
+        if p[3] > 0 {
+            shown += 1;
+            // (BGRA, premultiplied)
+            if p[2] as i32 > 2 * p[1] as i32 + 20 && p[2] as i32 > 2 * p[0] as i32 + 20 {
+                red += 1;
+            }
+        }
+    }
+    (shown, red)
+}
+
+fn pane_of(o: &Overlay) -> (R, Vec<u8>) {
+    let r = o.count_pane().expect("the countdown's picture");
+    let mut buf = vec![7u8; (r.w() * r.h() * 4) as usize];
+    o.count_paint(&mut buf);
+    (r, buf)
+}
+
+/// Every look, over every menu: the menu shrinks into a small shape in place, the shape counts
+/// with red on it, it is gone before the shot (a recording's stays, for the recording control
+/// to flow out of), and the menu grows back.
+#[test]
+fn every_countdown_look_draws_its_frames() {
+    for style in [count::Style::Bang, count::Style::Follow, count::Style::Edge] {
+        for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+            for src in [Btn::Delay, Btn::Record] {
+                let what = format!("{style:?} over {kind:?} for {src:?}");
+                let mut o = overlay_at(1.0);
+                o.ring_kind = kind;
+                o.animate = true;
+                select(&mut o, SEL);
+                assert!(o.count_start(src, 3), "{what}");
+                o.count.as_mut().unwrap().style = style;
+                // the first frame: the whole menu, as large as it was
+                let (big, buf) = pane_of(&o);
+                let (shown0, _) = shown_and_red(&buf);
+                assert!(shown0 > 3000, "{what}: the menu is in the first frame ({shown0} pixels)");
+                assert!(o.count_veil() > 0.9);
+                // on its way into its shape
+                o.count_age(200.0);
+                let (_, buf) = pane_of(&o);
+                assert!(shown_and_red(&buf).0 > 500, "{what}");
+                // counting: a small picture, with red on it, the screen live
+                o.count_age(1500.0);
+                let (small, buf) = pane_of(&o);
+                let (shown, red) = shown_and_red(&buf);
+                assert!(small.w() < big.w() && small.h() <= big.h(), "{what}: {small:?} against {big:?}");
+                assert!(small.w() <= 140 && small.h() <= 130, "{what}: the shape is small ({small:?})");
+                assert!(shown > 200, "{what}: the shape shows ({shown})");
+                assert!(o.count_veil() < 0.01 && o.count_live(), "{what}: the frozen picture is gone");
+                if style != count::Style::Edge {
+                    assert!(red > 10, "{what}: a red line drains round it ({red})");
+                    // (it stays where the menu was)
+                    let home = match kind {
+                        Some(_) => o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap(),
+                        None => o.layout_target().map(|b| ((b.rect.l + b.rect.r) / 2, (b.rect.t + b.rect.b) / 2)).unwrap(),
+                    };
+                    assert!(((small.l + small.r) / 2 - home.0).abs() <= 1 && ((small.t + small.b) / 2 - home.1).abs() <= 1, "{what}");
+                }
+                // the area's edges: its outline, or the red line that drains
+                let strips = o.count_strips().unwrap();
+                let mut edge_red = 0;
+                for (i, r) in strips.iter().enumerate() {
+                    let mut sb = vec![7u8; (r.w() * r.h() * 4) as usize];
+                    o.count_paint_strip(i, &mut sb);
+                    let (shown, red) = shown_and_red(&sb);
+                    assert!(shown > 0, "{what}: strip {i} shows the edge");
+                    edge_red += red;
+                }
+                assert_eq!(edge_red > 0, style == count::Style::Edge, "{what}");
+                // the pointer on it: the hot shape, 6 units round
+                let hot = o.count_hot().unwrap();
+                assert!(hot.l >= small.l && hot.r <= small.r && hot.t >= small.t && hot.b <= small.b, "{what}");
+                // just before zero
+                o.count_age(2900.0);
+                let (_, buf) = pane_of(&o);
+                let (shown, _) = shown_and_red(&buf);
+                if src == Btn::Delay {
+                    assert_eq!(shown, 0, "{what}: gone before the shot");
+                    assert!(o.count_hot().is_none());
+                    assert!(o.count.as_ref().unwrap().vals_at(3000.0 - 160.0).vis == 0.0);
+                } else {
+                    assert!(shown > 200, "{what}: it stays for the recording control");
+                    let h = o.count_handoff().unwrap();
+                    assert!(h.w >= 28.0 && h.w <= 66.0 && h.h >= 20.0 && h.h <= 48.0, "{what}: {h:?}");
+                }
+                o.count_age(3001.0);
+                match src {
+                    Btn::Delay => assert_eq!(o.count_tick(), count::Step::Shoot),
+                    _ => {
+                        assert_eq!(o.count_tick(), count::Step::Start(Action::Record));
+                        continue;
+                    }
+                }
+                // back over the new picture: the menu grows again
+                assert!(o.count_shot(other_shot()));
+                o.count_age(300.0);
+                let (back, buf) = pane_of(&o);
+                assert!(back.w() == big.w() && shown_and_red(&buf).0 > 1000, "{what}: the menu grows back");
+                assert!(o.count_veil() > 0.99);
+            }
+        }
+    }
+    // With less motion asked for, Big bang is Follows the menu.
+    assert_eq!(count::style_of(0, true), count::Style::Follow);
+    assert_eq!((count::style_of(0, false), count::style_of(1, false), count::style_of(2, true)), (count::Style::Bang, count::Style::Follow, count::Style::Edge));
+    assert_eq!(config::Config::default().countdown, 0, "Big bang is the default");
+}
+
+/// Big bang strains harder with every second, and never past its frame.
+#[test]
+fn big_bang_kicks_harder_each_second_and_stays_inside_its_frame() {
+    for bar in [false, true] {
+        let peak = |from: f32| (0..200).map(|k| count::bang_vals(from + k as f32, 5000.0, true, bar, 42.0).bump).fold(0.0f32, f32::max);
+        let kicks: Vec<f32> = [1000.0, 2000.0, 3000.0, 4000.0].iter().map(|t| peak(*t)).collect();
+        assert!(kicks.windows(2).all(|w| w[1] > w[0]), "{kicks:?}");
+        for t in (0..5000).step_by(7) {
+            let b = count::bang_vals(t as f32, 5000.0, true, bar, 42.0);
+            assert!(b.off.iter().all(|o| *o <= b.max + 0.001), "at {t}: {:?} past {}", b.off, b.max);
+        }
+        // (the frame is no larger than the ring's own middle, or the toolbar's own height)
+        let (w, h, _) = count::target(count::Style::Bang, bar);
+        let b = count::bang_vals(0.0, 5000.0, true, bar, 42.0);
+        if bar {
+            assert!(h + 2.0 * (b.max + 1.5) <= 46.0);
+        } else {
+            assert!(w / 2.0 + b.max + 1.5 <= 44.0);
+        }
+    }
+}
+
+/// Graduated sizes, in all three menus: on the ring with tools the tools' band is the thinnest,
+/// a band that opens the second, the commands' the widest (and wider still stepped out); on
+/// the compact ring each arc further out is thinner; under the toolbar the row is a step smaller.
+#[test]
+fn graduated_sizes_make_each_deeper_level_a_step_smaller() {
+    let ring = |kind, grad: bool| {
+        let mut o = overlay_at(1.0);
+        o.ring_kind = Some(kind);
+        o.look.grad = grad;
+        select(&mut o, SEL);
+        o
+    };
+    // ring with tools: at rest, and with a tool's options open
+    let o = ring(radial::Kind::One, true);
+    let (_, hub, b0, b1, a0, a1, ..) = o.ring.as_ref().unwrap().count_geo();
+    assert_eq!((hub, b0, b1, a0, a1), (42.0, 47.0, 83.0, 88.0, 136.0));
+    let plain = ring(radial::Kind::One, false);
+    let (_, _, p0, p1, q0, q1, ..) = plain.ring.as_ref().unwrap().count_geo();
+    assert_eq!((p0, p1, q0, q1), (47.0, 91.0, 96.0, 140.0), "off: as it always was");
+    let mut o = ring(radial::Kind::One, true);
+    let p = polar(&o, -90.0, 65.0);
+    glide_to(&mut o, p);
+    o.tick();
+    let r = o.ring.as_ref().unwrap();
+    assert!(r.opts.is_some(), "the arrow's options are open");
+    let (_, _, b0, b1, a0, a1, ..) = r.count_geo();
+    let (_, open, _) = r.radii_now();
+    let opt = open.expect("the options are drawn") - (b1 + 6.0);
+    assert!(b1 - b0 < opt && opt < a1 - a0, "tools {} < options {opt} < commands {}", b1 - b0, a1 - a0);
+    assert_eq!((b1 - b0, opt, a1 - a0), (36.0, 42.0, 52.0));
+    assert!(a0 >= b1 + 6.0 + opt + 5.0, "the commands stand outside the options");
+    // (its seconds take the same band)
+    if DELAYS {
+        let mut o = ring(radial::Kind::One, true);
+        let p = act_at(&o, Btn::Gif);
+        glide_to(&mut o, p);
+        o.tick();
+        let r = o.ring.as_ref().unwrap();
+        assert!(r.opts.as_ref().map(|x| x.cmd == Some(Btn::Gif)).unwrap_or(false));
+        assert_eq!(r.radii_now().1, Some(83.0 + 6.0 + 42.0));
+    }
+    // compact ring: commands 48, tools 40, options 34
+    let mut o = ring(radial::Kind::Two, true);
+    let (_, _, _, _, a0, a1, ..) = o.ring.as_ref().unwrap().count_geo();
+    assert_eq!(a1 - a0, 48.0);
+    let p = act_at(&o, radial::MARKUP);
+    glide_to(&mut o, p);
+    let r = o.ring.as_ref().unwrap();
+    let m = r.acts.iter().position(|b| *b == radial::MARKUP).unwrap();
+    let t = polar(&o, r.act_angle(m), 162.0);
+    glide_to(&mut o, t);
+    o.tick();
+    let r = o.ring.as_ref().unwrap();
+    assert!(r.opts.is_some(), "a tool's options are open");
+    assert_eq!(r.radii_now().1, Some(142.0 + 40.0 + 6.0 + 34.0), "tools 40 thick from 142, then options 34");
+    // the toolbar: its row is a step smaller, and off it is as it was
+    let row_of = |grad: bool| {
+        let mut o = overlay_at(1.0);
+        o.look.grad = grad;
+        select(&mut o, SEL);
+        press(&mut o, Btn::Tool(Tool::Arrow));
+        o.refresh();
+        (o.layout().unwrap().rect, o.row_layout().unwrap())
+    };
+    let ((bar, row), (bar0, row0)) = (row_of(true), row_of(false));
+    assert_eq!(bar, bar0, "the toolbar itself stays");
+    assert_eq!(row0.rect.h(), bar0.h());
+    assert!(row.rect.h() < bar.h() && row.rect.w() < row0.rect.w(), "{:?} against {:?}", row.rect, row0.rect);
+    assert_eq!(row.items.len(), row0.items.len());
+    assert!(row.items.iter().all(|(_, r)| r.l >= row.rect.l && r.r <= row.rect.r));
+    assert!(!config::Config::default().menu_grad, "off unless chosen");
+    // the icons with a direction still lie along the ring, in every band
+    assert_eq!(radial::icon_turn(Icon::Arrow, -90.0), 45.0);
+}
+
+/// The way from a countdown into a recording: the control opens out of the countdown's shape,
+/// its last red becomes the dot, and the frame draws itself round the area from the countdown.
+#[test]
+fn a_countdown_flows_into_the_recording_control_and_the_frame_draws_itself() {
+    use crate::ui::recpill::{self, PH, PM, PW};
+    for s in [1.0f32, 2.0] {
+        let (lw, lh) = (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
+        let from = count::Handoff { x: 500, y: 500, w: 36.0, h: 36.0, r: 18.0, scale: s, red: (0.0, -18.0), red_r: 1.5, reduced: false };
+        let frame = |k: f32, from: &count::Handoff| {
+            let mut buf = vec![9u8; (lw * lh * 4) as usize];
+            count::pill_morph(&mut buf, lw, lh, s, k, from);
+            buf
+        };
+        let wide = |buf: &[u8]| {
+            // (how wide the plate is along the picture's middle row)
+            let y = lh / 2;
+            (0..lw).filter(|x| buf[((y * lw + x) * 4 + 3) as usize] > 200).count() as f32 / s
+        };
+        let mut end = vec![0u8; (lw * lh * 4) as usize];
+        recpill::render(&mut end, lw, lh, s, 0, false, true, false, None);
+        let (first, mid, last) = (frame(0.0, &from), frame(0.5, &from), frame(1.0, &from));
+        assert!((wide(&first) - 36.0).abs() <= 2.0, "at {s}: it starts as the countdown's shape ({})", wide(&first));
+        assert!(wide(&mid) > 60.0 && wide(&mid) < PW - 20.0, "at {s}: half way it is between the two ({})", wide(&mid));
+        assert!(last == end, "at {s}: it ends as the recording control at 00:00");
+        assert!(shown_and_red(&first).1 > 0 && shown_and_red(&mid).1 > 0, "the red is there all the way");
+        // (it only grows: no frame is narrower than the one before)
+        let widths: Vec<f32> = (0..=20).map(|k| wide(&frame(k as f32 / 20.0, &from))).collect();
+        assert!(widths.windows(2).all(|w| w[1] >= w[0] - 1.0), "{widths:?}");
+        // less motion: a plain fade where it stands
+        let calm = count::Handoff { reduced: true, ..from };
+        let half = frame(0.5, &calm);
+        assert!(frame(1.0, &calm).iter().zip(&end).all(|(a, b)| (*a as i32 - *b as i32).abs() <= 1));
+        assert!(half.iter().zip(&end).all(|(a, b)| *a <= *b), "at {s}: half of the control, nothing else");
+        // leaving: it shrinks and fades
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let a0 = count::pill_leave(&mut buf, lw, lh, s, 0.0, false);
+        let w0 = wide(&buf);
+        let a1 = count::pill_leave(&mut buf, lw, lh, s, 0.6, false);
+        assert!(a0 == 255 && a1 < 120 && wide(&buf) < w0 && count::pill_leave(&mut buf, lw, lh, s, 1.0, false) == 0);
+    }
+    // The frame: all of it is the frame as it always was; part of it runs clockwise from the
+    // point nearest the countdown.
+    let (w, h, s) = (300, 200, 1.0f32);
+    let g = (4.0 * s).ceil() as i32;
+    let (lw, lh) = (w + 2 * g, h + 2 * g);
+    let mut whole = vec![0u8; (lw * lh * 4) as usize];
+    recpill::render_frame(&mut whole, lw, lh, g, w, h, s);
+    let run = |from: f32, len: f32| {
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        {
+            let mut pm = tiny_skia::PixmapMut::from_bytes(&mut buf, lw as u32, lh as u32).unwrap();
+            count::box_run(&mut pm, g as f32, g as f32, w as f32, h as f32, (2.0 * s).round().max(2.0), RED, 255, from, len);
+        }
+        buf
+    };
+    assert!(run(0.3, 1.0) == whole, "drawn all the way round, it is the frame");
+    assert!(run(0.0, 1.0) == whole);
+    let lit = |buf: &[u8]| buf.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let mut before = 0;
+    for k in 1..=10 {
+        let part = run(0.3, k as f32 / 10.0);
+        assert!(part.iter().zip(&whole).all(|(a, b)| *a == 0 || a == b), "a part of the frame is of the frame");
+        assert!(lit(&part) > before, "it grows");
+        before = lit(&part);
+    }
+    // (from the countdown's place: below the area's middle, the bottom edge's middle)
+    let u = count::box_near(100.0, 100.0, 300.0, 200.0, 250.0, 400.0);
+    assert!((u - (300.0 + 200.0 + 150.0) / 1000.0).abs() < 0.001, "{u}");
+    assert!((count::box_near(100.0, 100.0, 300.0, 200.0, 100.0, 100.0)).abs() < 0.001);
+}
+
+/// How long the countdown's frames take at 200 % on a 4K screen: the menu shrinking into its
+/// shape, the shape counting (Big bang redraws every frame), and the area's edges. For 120
+/// frames a second each must be under 8.3 ms.
+/// (`cargo test --release countdown_frame_time -- --ignored --nocapture`)
+#[test]
+#[ignore]
+fn countdown_frame_time() {
+    let (w, h) = (3840, 2160);
+    for style in [count::Style::Bang, count::Style::Follow, count::Style::Edge] {
+        for kind in [Some(radial::Kind::One), Some(radial::Kind::Two), None] {
+            for size in [1.0f32, 1.5] {
+                let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+                let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+                o.look.size = size;
+                o.ring_kind = kind;
+                o.animate = true;
+                select(&mut o, R { l: 600, t: 400, r: 3200, b: 1700 });
+                assert!(o.count_start(Btn::Delay, 3));
+                o.count.as_mut().unwrap().style = style;
+                let time = |o: &mut Overlay, from: f32, to: f32| {
+                    let mut times = Vec::new();
+                    let mut buf: Vec<u8> = Vec::new();
+                    for k in 0..40 {
+                        o.count_age(from + (to - from) * k as f32 / 40.0);
+                        // (the window keeps its picture's memory from frame to frame)
+                        let r = o.count_pane().unwrap();
+                        buf.resize((r.w() * r.h() * 4) as usize, 0);
+                        if k == 0 {
+                            o.count_paint(&mut buf);
+                        }
+                        let t0 = std::time::Instant::now();
+                        let r = o.count_pane().unwrap();
+                        o.count_paint(&mut buf[..(r.w() * r.h() * 4) as usize]);
+                        for (i, r) in o.count_strips().unwrap().into_iter().enumerate() {
+                            let n = (r.w() * r.h() * 4) as usize;
+                            if buf.len() < n {
+                                buf.resize(n, 0);
+                            }
+                            o.count_paint_strip(i, &mut buf[..n]);
+                        }
+                        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    times.sort_by(|a, b| a.total_cmp(b));
+                    (times[times.len() / 2], times[times.len() - 1])
+                };
+                let (m1, w1) = time(&mut o, 0.0, 760.0);
+                let (m2, w2) = time(&mut o, 800.0, 2600.0);
+                eprintln!("{style:?} over {kind:?} at {size}: shrinking median {m1:.1} ms, worst {w1:.1} ms; counting median {m2:.1} ms, worst {w2:.1} ms");
+            }
+        }
+    }
+    // The control flowing out of the countdown, and the frame drawing itself round a 4K area.
+    use crate::ui::recpill::{PH, PM, PW};
+    let s = 2.0f32;
+    let (lw, lh) = (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
+    let from = count::Handoff { x: 0, y: 0, w: 48.0, h: 48.0, r: 24.0, scale: s, red: (0.0, 0.0), red_r: 8.0, reduced: false };
+    let mut buf = vec![0u8; (lw * lh * 4) as usize];
+    let mut strip = vec![0u8; (3840 * 8 * 4) as usize];
+    let mut times = Vec::new();
+    for k in 0..=40 {
+        let t0 = std::time::Instant::now();
+        count::pill_morph(&mut buf, lw, lh, s, k as f32 / 40.0, &from);
+        for (sw, sh) in [(3840, 8), (3840, 8), (8, 2160), (8, 2160)] {
+            let b = &mut strip[..(sw * sh * 4) as usize];
+            b.fill(0);
+            let mut pm = tiny_skia::PixmapMut::from_bytes(b, sw as u32, sh as u32).unwrap();
+            count::box_run(&mut pm, 8.0, 8.0, 3824.0, 2144.0, 4.0, RED, 255, 0.3, k as f32 / 40.0);
+        }
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    eprintln!("into the recording control at 200 %: median {:.1} ms, worst {:.1} ms", times[times.len() / 2], times[times.len() - 1]);
 }

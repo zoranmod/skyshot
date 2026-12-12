@@ -1308,6 +1308,10 @@ pub enum Icon {
     /// The word GIF in a frame, drawn in lines as the other icons (it was text, which sat low in
     /// its frame and drew heavier than its neighbours). Wider than the grid, as a word must be.
     Gif,
+    /// A stopwatch: a dial with one hand, a stem and its crown. Delay capture, and the seconds.
+    Stopwatch,
+    /// A camera: takes the picture now (the first of Delay capture's choices).
+    Camera,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1838,6 +1842,31 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             pb.move_to(4.5, 10.5);
             pb.line_to(8.0, 14.0);
             pb.line_to(15.5, 6.0);
+        }
+        Icon::Stopwatch => {
+            pb.push_circle(10.0, 11.0, 5.5);
+            pb.move_to(8.25, 3.0);
+            pb.line_to(11.75, 3.0);
+            pb.move_to(10.0, 3.0);
+            pb.line_to(10.0, 5.5);
+            pb.move_to(10.0, 11.0);
+            pb.line_to(12.2, 8.6);
+        }
+        Icon::Camera => {
+            pb.move_to(3.5, 7.2);
+            pb.quad_to(3.5, 5.5, 5.2, 5.5);
+            pb.line_to(6.6, 5.5);
+            pb.line_to(7.7, 3.8);
+            pb.line_to(12.3, 3.8);
+            pb.line_to(13.4, 5.5);
+            pb.line_to(14.8, 5.5);
+            pb.quad_to(16.5, 5.5, 16.5, 7.2);
+            pb.line_to(16.5, 13.8);
+            pb.quad_to(16.5, 15.5, 14.8, 15.5);
+            pb.line_to(5.2, 15.5);
+            pb.quad_to(3.5, 15.5, 3.5, 13.8);
+            pb.close();
+            pb.push_circle(10.0, 10.5, 2.75);
         }
         Icon::Info => {
             pb.push_circle(10.0, 10.0, 7.5);

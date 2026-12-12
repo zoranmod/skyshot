@@ -2,6 +2,7 @@
 //! the area and a small stop control while it runs. Both are hidden from the recording itself.
 
 use crate::glass::Layer;
+use crate::ui::overlay::count::{self, Handoff};
 use crate::ui::recpill::{self, button_at, Button, PH, PM, PW};
 use crate::{output, wide};
 use std::cell::RefCell;
@@ -40,6 +41,41 @@ struct Rec {
     /// Held from the start of the recording until its file is written: an installer that is
     /// about to replace the program sees it and waits (see `recording_somewhere`).
     busy: HANDLE,
+    /// Started at the end of a countdown: the control flows out of the countdown's shape, from
+    /// its place to its own, while the red frame draws itself round the area.
+    intro: Option<Intro>,
+}
+
+/// The way from a countdown into a recording: since when, the countdown's shape, the thin
+/// windows the frame draws itself in, the area, and how far round its edge the frame begins
+/// (the point nearest the countdown).
+struct Intro {
+    t0: Instant,
+    from: Handoff,
+    strips: [super::count::Pane; 4],
+    area: (i32, i32, i32, i32),
+    start: f32,
+}
+
+/// How long the control takes to flow out of the countdown, and the frame to draw itself (s);
+/// with less motion both only fade in, in `INTRO_FADE`.
+const INTRO: f32 = 0.42;
+const INTRO_FRAME: f32 = 0.25;
+const INTRO_FADE: f32 = 0.16;
+/// How long the control takes to leave once the file is written, as the note comes in (s).
+const LEAVE: f32 = 0.16;
+/// The timers of the control's window: the clock, the frames of the way in, of the way out.
+const T_CLOCK: usize = 1;
+const T_INTRO: usize = 2;
+const T_LEAVE: usize = 3;
+
+/// The control on its way out: its window and picture, where it stands, its scale, since when.
+struct Leaving {
+    pill: HWND,
+    layer: Layer,
+    pos: (i32, i32),
+    scale: f32,
+    t0: Instant,
 }
 
 /// The name of the mark a recording copy of Skyshot holds, in this user's session.
@@ -68,6 +104,7 @@ pub fn recording_somewhere() -> bool {
 
 thread_local! {
     static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
+    static LEAVING: RefCell<Option<Leaving>> = const { RefCell::new(None) };
 }
 
 pub fn active() -> bool {
@@ -75,7 +112,12 @@ pub fn active() -> bool {
 }
 
 /// Starts recording the rectangle (screen coordinates), as an MP4 or as an animated GIF.
-pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
+///
+/// At the end of a countdown (`from`: its shape as it stood at zero) the recording starts at
+/// once all the same, and what shows of it arrives from the countdown: the control flows out
+/// of the shape and travels to its place, and the frame draws itself round the area. Neither
+/// is in the recording.
+pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handoff>) {
     if active() {
         return;
     }
@@ -84,6 +126,8 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
         crate::notify("Skyshot is being updated", "Record again once the new version has started.");
         return;
     }
+    // (the control of the recording before, if it is still on its way out, goes now)
+    leave_now();
     let (w, h) = ((r - l) & !1, (b - t) & !1);
     if w < 32 || h < 32 {
         crate::notify("Skyshot", "That area is too small to record.");
@@ -129,7 +173,10 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
                 recpill::render_frame(layer.bytes(), lw, lh, g, w, h, s);
                 layer.present(frame, l - g, t - g, 255);
             }
-            ShowWindow(frame, SW_SHOWNOACTIVATE);
+            // (after a countdown it is shown once it has drawn itself: `Rec::intro_frame`)
+            if from.is_none() {
+                ShowWindow(frame, SW_SHOWNOACTIVATE);
+            }
         }
 
         // The stop control: under the area, or above it, or inside it at the bottom.
@@ -204,12 +251,24 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
             paused,
             paused_since: None,
             paused_total: std::time::Duration::ZERO,
+            intro: from.map(|from| {
+                use super::count::Pane;
+                Intro { t0: Instant::now(), from, strips: [Pane::new(true), Pane::new(true), Pane::new(true), Pane::new(true)], area: (l, t, w, h), start: count::box_near(l as f32, t as f32, w as f32, h as f32, from.x as f32, from.y as f32) }
+            }),
         };
-        rec.render();
+        let arriving = rec.intro.is_some();
+        if arriving {
+            rec.intro_frame();
+        } else {
+            rec.render();
+        }
         REC.with(|c| *c.borrow_mut() = Some(rec));
         if !pill.is_null() {
             ShowWindow(pill, SW_SHOWNOACTIVATE);
-            SetTimer(pill, 1, 250, None);
+            SetTimer(pill, T_CLOCK, 250, None);
+            if arriving {
+                SetTimer(pill, T_INTRO, 7, None);
+            }
         }
     }
 }
@@ -282,11 +341,31 @@ fn finish(ok: bool, quiet: bool) {
             CloseHandle(rec.busy);
         }
         if !rec.pill.is_null() {
-            KillTimer(rec.pill, 1);
-            DestroyWindow(rec.pill);
+            KillTimer(rec.pill, T_CLOCK);
+            KillTimer(rec.pill, T_INTRO);
+            if quiet {
+                DestroyWindow(rec.pill);
+            }
         }
         if !rec.frame.is_null() {
             DestroyWindow(rec.frame);
+        }
+    }
+    rec.intro = None;
+    // The control leaves as the note that follows comes in: it shrinks a little into its own
+    // middle and fades (with less motion it only fades).
+    if !quiet && !rec.pill.is_null() {
+        let (pill, pos, scale) = (rec.pill, rec.pos, rec.scale);
+        if let Some(layer) = Layer::new(rec.layer.w, rec.layer.h) {
+            leave_now();
+            LEAVING.with(|l| *l.borrow_mut() = Some(Leaving { pill, layer, pos, scale, t0: Instant::now() }));
+            unsafe {
+                SetTimer(pill, T_LEAVE, 7, None);
+            }
+        } else {
+            unsafe {
+                DestroyWindow(pill);
+            }
         }
     }
     if quiet {
@@ -311,9 +390,55 @@ fn finish(ok: bool, quiet: bool) {
     }
 }
 
+/// A control still on its way out goes at once (another recording begins, or ends).
+fn leave_now() {
+    if let Some(l) = LEAVING.with(|l| l.borrow_mut().take()) {
+        unsafe {
+            KillTimer(l.pill, T_LEAVE);
+            DestroyWindow(l.pill);
+        }
+    }
+}
+
+/// One frame of the control's way out; true once it is gone.
+fn leave_frame() -> bool {
+    let done = LEAVING.with(|l| {
+        let mut g = l.borrow_mut();
+        let Some(lv) = g.as_mut() else { return true };
+        let k = lv.t0.elapsed().as_secs_f32() / LEAVE;
+        if k >= 1.0 {
+            return true;
+        }
+        let (lw, lh) = (lv.layer.w, lv.layer.h);
+        let reduced = crate::ui::anim::reduced();
+        if reduced {
+            // (less motion: the control as it stood, only fading)
+            recpill::render(lv.layer.bytes(), lw, lh, lv.scale, 0, false, false, true, None);
+        }
+        let alpha = if reduced { ((1.0 - k) * 255.0) as u8 } else { count::pill_leave(lv.layer.bytes(), lw, lh, lv.scale, k, false) };
+        lv.layer.present(lv.pill, lv.pos.0, lv.pos.1, alpha);
+        false
+    });
+    if done {
+        leave_now();
+    }
+    done
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE
+        WM_TIMER if wp == T_LEAVE => {
+            leave_frame();
+            return 0;
+        }
+        WM_TIMER if wp == T_INTRO => {
+            let done = REC.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|r| r.intro_frame())).unwrap_or(true));
+            if done {
+                KillTimer(hwnd, T_INTRO);
+            }
+            return 0;
+        }
         WM_LBUTTONUP => {
             // Which of the two round buttons was clicked, in design units from the control's
             // left edge.
@@ -377,7 +502,57 @@ pub fn toggle_pause() {
 }
 
 impl Rec {
+    /// One frame of the way from the countdown into the recording; true once it is over and
+    /// the control and the frame stand as they always do.
+    fn intro_frame(&mut self) -> bool {
+        let Some(intro) = self.intro.as_mut() else { return true };
+        let t = intro.t0.elapsed().as_secs_f32();
+        let reduced = intro.from.reduced;
+        let s = self.scale;
+        let (lw, lh) = (self.layer.w, self.layer.h);
+        let k = t / if reduced { INTRO_FADE } else { INTRO };
+        if k >= 1.0 || self.stopping {
+            self.intro = None;
+            unsafe {
+                if !self.frame.is_null() {
+                    ShowWindow(self.frame, SW_SHOWNOACTIVATE);
+                }
+            }
+            self.render();
+            return true;
+        }
+        // The control: out of the countdown's shape, from its place to the control's own.
+        count::pill_morph(self.layer.bytes(), lw, lh, s, k, &intro.from);
+        let e = if reduced { 1.0 } else { crate::ui::anim::ease_in_out(k) };
+        let (fx, fy) = (intro.from.x - lw / 2, intro.from.y - lh / 2);
+        let (x, y) = (fx + ((self.pos.0 - fx) as f32 * e).round() as i32, fy + ((self.pos.1 - fy) as f32 * e).round() as i32);
+        if !self.pill.is_null() {
+            self.layer.present(self.pill, x, y, 255);
+        }
+        // The frame: it draws itself round the area from the point nearest the countdown
+        // (with less motion it fades in whole).
+        let (l, tp, w, h) = intro.area;
+        let g = (4.0 * s).ceil() as i32;
+        let bw = (2.0 * s).round().max(2.0);
+        let (run, alpha) = if reduced { (1.0, (k * 255.0) as u8) } else { (crate::ui::anim::ease_out((t / INTRO_FRAME).min(1.0)), 255) };
+        let rects = [(l - g, tp - g, w + 2 * g, g), (l - g, tp + h, w + 2 * g, g), (l - g, tp, g, h), (l + w, tp, g, h)];
+        let start = intro.start;
+        for (pane, (x, y, pw, ph)) in intro.strips.iter_mut().zip(rects) {
+            pane.show(x, y, pw, ph, alpha, |buf| {
+                buf.fill(0);
+                if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(buf, pw as u32, ph as u32) {
+                    count::box_run(&mut pm, (l - x) as f32, (tp - y) as f32, w as f32, h as f32, bw, crate::draw::RED, 255, start, run);
+                }
+            });
+        }
+        false
+    }
+
     fn render(&mut self) {
+        // (still arriving from a countdown: that draws it)
+        if self.intro.is_some() && !self.stopping {
+            return;
+        }
         let (lw, lh) = (self.layer.w, self.layer.h);
         // The clock counts recorded time only.
         let paused = self.paused_since.is_some();

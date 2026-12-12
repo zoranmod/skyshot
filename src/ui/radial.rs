@@ -52,11 +52,14 @@ pub struct Look {
     pub order: bool,
     /// How big the toolbar and the rings are, 0.5 to 1.5 of their own size (Settings > Appearance).
     pub size: f32,
+    /// Graduated sizes: the commands are largest, the tools and what opens are each a step
+    /// smaller (Settings > Appearance).
+    pub grad: bool,
 }
 
 pub fn look() -> Look {
     let c = crate::config::get();
-    Look { halo: c.menu_look == 1, focus: c.menu_focus.min(3), far: c.menu_far.clamp(30, 95) as f32 / 100.0, labels: c.menu_labels, keys: c.menu_keys, fav: c.menu_fav, order: c.menu_order, size: size_of(c.menu_size) }
+    Look { halo: c.menu_look == 1, focus: c.menu_focus.min(3), far: c.menu_far.clamp(30, 95) as f32 / 100.0, labels: c.menu_labels, keys: c.menu_keys, fav: c.menu_fav, order: c.menu_order, size: size_of(c.menu_size), grad: c.menu_grad }
 }
 
 /// The size of the toolbar and the rings for a setting in per cent (kept within 50 to 150).
@@ -66,7 +69,7 @@ pub fn size_of(per_cent: u16) -> f32 {
 
 impl Default for Look {
     fn default() -> Look {
-        Look { halo: false, focus: 1, far: 0.7, labels: false, keys: false, fav: false, order: false, size: 1.0 }
+        Look { halo: false, focus: 1, far: 0.7, labels: false, keys: false, fav: false, order: false, size: 1.0, grad: false }
     }
 }
 
@@ -142,15 +145,24 @@ pub fn ranked() -> Vec<String> {
 
 /// The commands in the order the toolbar and the ring use: as they are, or the most used first
 /// (Close always last).
-pub fn by_use(mut v: Vec<Btn>, on: bool) -> Vec<Btn> {
+pub fn by_use(v: Vec<Btn>, on: bool) -> Vec<Btn> {
     if !on {
         return v;
     }
-    let rank = ranked();
+    by_rank(v, &ranked())
+}
+
+/// The commands with the most used first, by `rank` (names, most used first). Delay capture,
+/// Record and GIF, the three in red, and Close keep their places whatever was used: the
+/// others arrange themselves in the places around them.
+pub fn by_rank(v: Vec<Btn>, rank: &[String]) -> Vec<Btn> {
     let at = |b: &Btn| use_name(*b).and_then(|n| rank.iter().position(|x| x == n)).unwrap_or(usize::MAX);
+    let fixed = |b: &Btn| trio(*b) || *b == Btn::Close;
+    let mut free: Vec<Btn> = v.iter().copied().filter(|b| !fixed(b)).collect();
     // (a stable sort: what was never used keeps its own order, after the rest)
-    v.sort_by_key(|b| (*b == Btn::Close, at(b)));
-    v
+    free.sort_by_key(|b| at(b));
+    let mut free = free.into_iter();
+    v.into_iter().map(|b| if fixed(&b) { b } else { free.next().unwrap_or(b) }).collect()
 }
 
 /// The rings' radii, in units: the hub, the band of commands (a), the band or arc of tools (b);
@@ -162,12 +174,25 @@ struct Geo {
     b0: f32,
     b1: f32,
     tstep: f32,
+    /// How thick the ring of options is.
+    ow: f32,
+    /// How large the icons are drawn against their own size: the commands, the tools, a tool's
+    /// options, the seconds.
+    sa: f32,
+    sb: f32,
+    so: f32,
+    sd: f32,
 }
 
-fn geo(k: Kind) -> Geo {
-    match k {
-        Kind::Two => Geo { hub: 46.0, a0: 88.0, a1: 132.0, b0: 138.0, b1: 182.0, tstep: 17.0 },
-        Kind::One => Geo { hub: 42.0, b0: 47.0, b1: 91.0, a0: 96.0, a1: 140.0, tstep: 360.0 / 7.0 },
+/// With `grad` ("Graduated sizes") the bands differ. Ring with tools: the tools' band is the
+/// thinnest, a band that opens takes the second width, and the commands' is the widest (and
+/// widens again when it steps out). Compact ring: each arc further out is a step smaller.
+fn geo(k: Kind, grad: bool) -> Geo {
+    match (k, grad) {
+        (Kind::Two, false) => Geo { hub: 46.0, a0: 88.0, a1: 132.0, b0: 138.0, b1: 182.0, tstep: 17.0, ow: OPT_W, sa: 1.0, sb: 1.0, so: 1.0, sd: 1.0 },
+        (Kind::Two, true) => Geo { hub: 46.0, a0: 88.0, a1: 136.0, b0: 142.0, b1: 182.0, tstep: 17.0, ow: 34.0, sa: 1.12, sb: 0.9, so: 0.8, sd: 0.9 },
+        (Kind::One, false) => Geo { hub: 42.0, b0: 47.0, b1: 91.0, a0: 96.0, a1: 140.0, tstep: 360.0 / 7.0, ow: OPT_W, sa: 1.0, sb: 1.0, so: 1.0, sd: 1.0 },
+        (Kind::One, true) => Geo { hub: 42.0, b0: 47.0, b1: 83.0, a0: 88.0, a1: 136.0, tstep: 360.0 / 7.0, ow: 42.0, sa: 1.1, sb: 0.86, so: 1.0, sd: 1.0 },
     }
 }
 
@@ -311,6 +336,12 @@ pub struct Opts {
     pub style: u8,
     /// The tool it belongs to, as its place among `Tool::ALL` (None: the selected mark's).
     pub parent: Option<usize>,
+    /// The seconds of a red command (now, 3 s, 5 s, 10 s) instead of a tool's options: the
+    /// command, where it is among the ring's commands, and whether a click on Delay capture
+    /// (or its key) opened them, so that they stay while the pointer is in the middle.
+    pub cmd: Option<Btn>,
+    pub owner: usize,
+    pub sticky: bool,
     pub segs: Vec<(Btn, f32, f32)>,
     /// Its middle (degrees) and the angle it unfolds from.
     pub mid: f32,
@@ -422,7 +453,7 @@ fn arc_pts(cx: f32, cy: f32, r: f32, a0: f32, a1: f32) -> Vec<(f32, f32)> {
 /// A part of a ring between the radii r0 and r1 and the angles a0 and a1 (degrees); a whole
 /// ring when it goes all the way round. (The inner edge runs back the other way, so it is a
 /// hole for the usual fill.)
-fn band_path(cx: f32, cy: f32, r0: f32, r1: f32, a0: f32, a1: f32) -> Option<tiny_skia::Path> {
+pub(super) fn band_path(cx: f32, cy: f32, r0: f32, r1: f32, a0: f32, a1: f32) -> Option<tiny_skia::Path> {
     let mut pb = tiny_skia::PathBuilder::new();
     if a1 - a0 >= 359.9 {
         pb.push_circle(cx, cy, r1);
@@ -524,13 +555,64 @@ impl Ring {
     /// The radii now: with one ring, while a tool's options are open, the band of commands
     /// stands further out and the options lie between it and the tools.
     fn g(&self) -> Geo {
-        let mut g = geo(self.kind);
+        let grad = self.look.grad;
+        let mut g = geo(self.kind, grad);
         if self.kind == Kind::One {
-            let k = self.push.val() * (OPT_W + OPT_GAP);
+            let p = self.push.val();
+            let k = p * Self::step(&g, grad);
             g.a0 += k;
             g.a1 += k;
+            if grad {
+                // (stepped out, the commands' band is wider still, and its icons larger)
+                g.a1 += 4.0 * p;
+                g.sa += 0.12 * p;
+            }
         }
         g
+    }
+
+    /// How far the commands step out for a band that opens inside them (ring with tools).
+    fn step(g: &Geo, grad: bool) -> f32 {
+        g.ow + OPT_GAP + if grad { 1.0 } else { 0.0 }
+    }
+
+    /// For the countdown, which draws the ring as it shrinks: whether it has the tools inside,
+    /// the hub, the tools' band, the commands' band as it stands now and as it rests, and how
+    /// large the commands' and the tools' icons are.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn count_geo(&self) -> (bool, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+        let (g, rest) = (self.g(), geo(self.kind, self.look.grad));
+        let one = self.kind == Kind::One;
+        (one, g.hub, if one { g.b0 } else { 0.0 }, if one { g.b1 } else { 0.0 }, g.a0, g.a1, rest.a0, rest.a1, rest.sa, rest.sb)
+    }
+
+    /// For the countdown: the ring as it rests, with nothing open and nothing lit, which is
+    /// how it stands when it is back.
+    pub(super) fn count_rest(&mut self) {
+        self.opts = None;
+        self.gone = None;
+        self.dwell = None;
+        self.rested = None;
+        self.hover = None;
+        self.kb = false;
+        self.pressed = false;
+        self.sliding = false;
+        self.push = Glide::at(0.0);
+        self.sub = Glide::at(0.0);
+        for g in [&mut self.wedge_on, &mut self.twedge_on, &mut self.focus, &mut self.rim_on] {
+            *g = Glide::at(0.0);
+        }
+        self.since = None;
+        self.quick = false;
+        self.forget_glass();
+    }
+
+    /// The picture under the ring changed (the screen was taken again): the blurred picture
+    /// kept for its glass, and the glass kept as drawn, are of the old one.
+    pub(super) fn forget_glass(&self) {
+        *self.under.borrow_mut() = None;
+        self.kept.iter().for_each(|k| *k.borrow_mut() = None);
+        self.kept_last.iter().for_each(|k| k.set(0));
     }
 
     /// The middle of the band of commands, in units from the centre.
@@ -569,11 +651,20 @@ impl Ring {
 
     /// The radii of the ring of options (units).
     fn opt_radii(&self) -> (f32, f32) {
+        self.radii_of(self.opts.as_ref().map(|o| o.cmd.is_some()).unwrap_or(false))
+    }
+
+    /// The radii of a ring of options: a tool's, or (`secs`) the seconds of a red command.
+    fn radii_of(&self, secs: bool) -> (f32, f32) {
         // (two rings: outside the arc of tools; one ring: right outside the band of tools, where
-        // the commands have made room)
-        let g = geo(self.kind);
+        // the commands have made room. The seconds lie the same way on the ring with tools; on
+        // the compact ring they lie where its arc of tools opens, right outside the commands)
+        let g = geo(self.kind, self.look.grad);
+        if secs && self.kind == Kind::Two {
+            return (g.b0, g.b1);
+        }
         let c0 = g.b1 + OPT_GAP;
-        (c0, c0 + OPT_W)
+        (c0, c0 + g.ow)
     }
 
     /// How far a tool's options have unfolded, 0 to 1 (None: none are open).
@@ -591,14 +682,14 @@ impl Ring {
     /// have stepped out, so the two never lie over each other; None while there is no room yet.
     /// (What is drawn and what the pointer means both come from here.)
     fn opt_arc(&self, o: &Opts, q: f32) -> Option<(f32, f32, f32)> {
-        let (c0, c1) = self.opt_radii();
+        let (c0, c1) = self.radii_of(o.cmd.is_some());
         let k = pop(q).min(1.04);
         let a0 = o.from - 7.0 + (o.mid - o.span / 2.0 - (o.from - 7.0)) * k;
         let a1 = o.from + 7.0 + (o.mid + o.span / 2.0 - (o.from + 7.0)) * k;
         let mut r1 = c1 - 12.0 * (1.0 - ease_out(q / 0.67));
         if self.kind == Kind::One {
             // (the same gap to the commands as the tools keep when nothing is open)
-            let g = geo(Kind::One);
+            let g = geo(Kind::One, self.look.grad);
             r1 = r1.min(self.g().a0 - (g.a0 - g.b1));
             if r1 < c0 + 6.0 {
                 return None;
@@ -715,7 +806,7 @@ pub const HUB_ROOM: f32 = 75.0;
 
 /// The room the hub of a ring has for its words, in units.
 pub fn hub_room(k: Kind) -> f32 {
-    2.0 * geo(k).hub - 9.0
+    2.0 * geo(k, false).hub - 9.0
 }
 
 /// A short name and a line under it, for the hub. Both are written to fit `HUB_ROOM` whole:
@@ -736,6 +827,7 @@ fn act_words(b: Btn, hidden_private: bool) -> (&'static str, &'static str) {
         Btn::Scroll => (names::SCROLL, "Scrolling"),
         Btn::Record => (names::RECORD, "Of an area"),
         Btn::Gif => (names::GIF, "Of an area"),
+        Btn::Delay => (names::DELAY, "Seconds"),
         Btn::Close => (names::CLOSE, "Esc"),
         _ => ("", ""),
     }
@@ -816,9 +908,14 @@ pub fn hub_fit(name: &str, helper: &str, room: i32, sc: f32) -> (String, Font, S
 pub fn hub_says() -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = Vec::new();
     let own = |p: (&str, &str)| (p.0.to_string(), p.1.to_string());
-    for b in [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Record, Btn::Gif, Btn::Close] {
+    for b in [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close] {
         v.push(own(act_words(b, false)));
         v.push((act_words(b, false).0.to_string(), HUB_FAV.to_string()));
+    }
+    for b in [Btn::Delay, Btn::Record, Btn::Gif] {
+        for chip in [Btn::Now, Btn::Secs(3), Btn::Secs(5), Btn::Secs(10)] {
+            v.push(secs_words(b, chip));
+        }
     }
     v.push(own(act_words(Btn::Private, true)));
     v.push(("Undo".into(), HUB_NO_UNDO.into()));
@@ -843,9 +940,18 @@ pub fn hub_says() -> Vec<(String, String)> {
 
 const COLOR_NAMES: [&str; 5] = ["Red", "Yellow", "Green", "Blue", "Black"];
 
+/// What the hub says of a seconds chip of the red command `cmd`.
+fn secs_words(cmd: Btn, chip: Btn) -> (String, String) {
+    let sub = match chip {
+        Btn::Secs(n) => format!("in {n} s"),
+        _ => "now".to_string(),
+    };
+    (act_words(cmd, false).0.to_string(), sub)
+}
+
 /// Whether `b` is one of the commands in red.
 fn red(b: Btn) -> bool {
-    matches!(b, Btn::Record | Btn::Gif | Btn::Close)
+    matches!(b, Btn::Record | Btn::Gif | Btn::Delay | Btn::Close)
 }
 
 impl Ring {
@@ -911,8 +1017,10 @@ impl Overlay {
         if kind == Kind::Two {
             v.push(MARKUP);
         }
-        v.extend([Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Record, Btn::Gif, Btn::Close]);
+        // (the three in red stand side by side, between Whole page and Close, in every ring)
+        v.extend([Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close]);
         v.retain(|b| match b {
+            Btn::Delay => DELAYS,
             Btn::Print => PRINTS,
             Btn::Private => crate::ui::private::FINDS,
             Btn::Ocr | Btn::Pin => EXTRAS,
@@ -940,7 +1048,7 @@ impl Overlay {
         }
         let look = self.look;
         let acts = by_use(self.ring_acts(kind), look.order);
-        let g = geo(kind);
+        let g = geo(kind, look.grad);
         let sc = self.ui();
         let m = self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 });
         // How far it reaches each way: the band of commands, and with two rings the arc of tools
@@ -991,18 +1099,29 @@ impl Overlay {
             ring.fav = rank.iter().find_map(|n| ring.acts.iter().position(|b| *b != MARKUP && use_name(*b) == Some(n.as_str()))).map(Slot::Act);
         }
         // (one ring: with room for its commands to step out for a tool's options)
-        let edge = (g.a1 + 12.0 + if kind == Kind::One { OPT_W + OPT_GAP } else { 0.0 }) * sc;
+        let edge = (g.a1 + 12.0 + if kind == Kind::One { Ring::step(&g, look.grad) + if look.grad { 4.0 } else { 0.0 } } else { 0.0 }) * sc;
         let (mut el, mut et, mut er, mut eb) = (edge, edge, edge, edge);
         if kind == Kind::Two {
             // (the arc of tools, and outside it the options a tool opens, which reach further
             // and a little to either side: kept on the screen too, where there is room, or on a
             // small screen they and the palette above them ran off its edge)
             let (from, span) = (ring.tool_angle(0) - g.tstep / 2.0, ring.tool_span());
-            let out = g.b1 + OPT_GAP + OPT_W + 10.0;
+            let out = g.b1 + OPT_GAP + g.ow + 10.0;
             for i in 0..=24 {
                 let a = (from - 30.0 + (span + 60.0) * i as f32 / 24.0).to_radians();
                 let (ex, ey) = (a.cos() * out * sc, a.sin() * out * sc);
                 (er, el, eb, et) = (er.max(ex), el.max(-ex), eb.max(ey), et.max(-ey));
+            }
+            // (and the seconds of the three in red, which open where the arc of tools does,
+            // clockwise from their command)
+            if let Some(first) = ring.acts.iter().position(|b| trio(*b)).filter(|_| DELAYS) {
+                let (from, st) = (ring.act_angle(first), (36.0f32 / ((g.b0 + g.b1) / 2.0)).to_degrees());
+                let to = from + 2.0 * 360.0 / ring.acts.len().max(1) as f32 + 3.5 * st;
+                for i in 0..=12 {
+                    let a = (from - st + (to - from + 2.0 * st) * i as f32 / 12.0).to_radians();
+                    let (ex, ey) = (a.cos() * (g.b1 + 10.0) * sc, a.sin() * (g.b1 + 10.0) * sc);
+                    (er, el, eb, et) = (er.max(ex), el.max(-ex), eb.max(ey), et.max(-ey));
+                }
             }
         }
         let clampf = |v: f32, lo: f32, hi: f32| if hi < lo { lo } else { v.clamp(lo, hi) };
@@ -1107,9 +1226,11 @@ impl Overlay {
         let anim = self.animate && !crate::ui::anim::reduced();
         let sc = self.ui();
         let Some(r) = self.ring.as_ref() else { return };
-        let (c0, c1) = r.opt_radii();
+        let (c0, c1) = r.radii_of(false);
         let rm = (c0 + c1) / 2.0;
-        let deg = |px: f32| (px / rm).to_degrees();
+        // (compact ring with graduated sizes: its options are the smallest step)
+        let small = if r.look.grad && r.kind == Kind::Two { 26.0 / 30.0 } else { 1.0 };
+        let deg = |px: f32| (px * small / rm).to_degrees();
         let mut parts: Vec<(Option<Btn>, f32)> = Vec::new();
         if tool != Tool::None && tool.count() > 1 {
             for v in 0..tool.count() {
@@ -1168,7 +1289,7 @@ impl Overlay {
         // (one ring: the commands step out first, the options follow into the room; less of a
         // wait when the commands are part of the way out already)
         let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
-        let opts = Opts { tool, style, parent, segs, mid, from, span, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
+        let opts = Opts { tool, style, parent, cmd: None, owner: 0, sticky: false, segs, mid, from, span, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
         if let Some(r) = self.ring.as_mut() {
             // (options of another tool still open fold away meanwhile)
             if r.opts.as_ref().map(|o| o.parent != parent).unwrap_or(false) {
@@ -1178,6 +1299,53 @@ impl Overlay {
             r.dwell = None;
             r.step_out(anim);
         }
+    }
+
+    /// Opens the seconds of the red command `cmd` (now, 3 s, 5 s, 10 s): on the ring with tools
+    /// as a band inside, where a tool's options open, the commands stepping out, with "now" at
+    /// the pointer's own angle so that it lands under the pointer; on the compact ring as an
+    /// arc outside the commands, as its tools open, from the command clockwise. `sticky`: a
+    /// click on Delay capture or its key opened them, and they stay.
+    pub(super) fn ring_secs(&mut self, cmd: Btn, sticky: bool) {
+        if !DELAYS || !trio(cmd) {
+            return;
+        }
+        let anim = self.animate && !crate::ui::anim::reduced();
+        let mouse = self.mouse;
+        let Some(r) = self.ring.as_mut().filter(|r| r.closing.is_none()) else { return };
+        let Some(i) = r.acts.iter().position(|b| *b == cmd) else { return };
+        if let Some(o) = r.opts.as_mut().filter(|o| o.cmd == Some(cmd)) {
+            o.sticky |= sticky;
+        } else {
+            let (c0, c1) = r.radii_of(true);
+            let st = (36.0f32 / ((c0 + c1) / 2.0)).to_degrees();
+            let (own, sec) = (r.act_angle(i), 360.0 / r.acts.len().max(1) as f32);
+            let mut base = own;
+            if r.kind == Kind::One && r.armed && !r.kb && r.dist > DEAD_OUT {
+                let d = turn(own, r.ang);
+                if d.abs() <= sec / 2.0 {
+                    base = own + d;
+                }
+            }
+            let chips = [Btn::Now, Btn::Secs(count::SECS[0]), Btn::Secs(count::SECS[1]), Btn::Secs(count::SECS[2])];
+            let segs = chips.iter().enumerate().map(|(k, b)| (*b, base + (k as f32 - 0.5) * st, base + (k as f32 + 0.5) * st)).collect();
+            let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
+            let n = chips.len() as f32;
+            let opts = Opts { tool: Tool::None, style: 0, parent: None, cmd: Some(cmd), owner: i, sticky, segs, mid: base + (n - 1.0) / 2.0 * st, from: base, span: n * st + 1.0, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
+            if r.opts.is_some() {
+                r.shut_opts(anim);
+            }
+            r.opts = Some(opts);
+            r.step_out(anim);
+        }
+        r.dwell = None;
+        if sticky && r.hover != Some(Slot::Act(i)) && !matches!(r.hover, Some(Slot::Opt(_))) {
+            // (asked for by its key: the keyboard leads until the pointer moves on)
+            r.hover = Some(Slot::Act(i));
+            r.kb = true;
+            r.origin = mouse;
+        }
+        self.palette = false;
     }
 
     /// Works out what the pointer means on the ring, and moves what glides after it.
@@ -1325,11 +1493,17 @@ impl Overlay {
             }
             r.hover = hover;
         }
-        // A tool the pointer rests on opens its options after a moment.
-        if r.rested.is_some() && r.hover != r.rested.map(Slot::Tool) {
+        // A tool the pointer rests on opens its options after a moment; one of the three in red
+        // its seconds (kept as 2000 and its place).
+        if r.rested.is_some() && r.hover != r.rested.map(|k| if k >= 2000 { Slot::Act(k - 2000) } else { Slot::Tool(k) }) {
             r.rested = None;
         }
         match r.hover {
+            Some(Slot::Act(i)) if DELAYS && trio(r.acts[i]) && !r.kb && r.dist > DEAD_OUT && r.rested != Some(2000 + i) && r.opts.as_ref().map(|o| o.cmd != Some(r.acts[i])).unwrap_or(true) => {
+                if !matches!(r.dwell, Some((dk, _)) if dk == 2000 + i) {
+                    r.dwell = Some((2000 + i, now));
+                }
+            }
             Some(Slot::Tool(k)) if r.rested != Some(k) && want_tool(Tool::ALL[k]) && r.opts.as_ref().map(|o| o.parent != Some(k)).unwrap_or(true) => {
                 if !matches!(r.dwell, Some((dk, _)) if dk == k) {
                     r.dwell = Some((k, now));
@@ -1345,8 +1519,13 @@ impl Overlay {
         // Moving off a tool's options (to another tool or a command) shuts them.
         let keep_opts = match (r.hover, r.opts.as_ref()) {
             (_, None) => true,
-            (Some(Slot::Opt(_)), _) | (None, _) => true,
+            (Some(Slot::Opt(_)), _) => true,
+            // (the seconds go when the pointer leaves for the middle, unless a click or the
+            // key opened them)
+            (None, Some(o)) => o.cmd.is_none() || o.sticky,
             (Some(Slot::Tool(k)), Some(o)) => o.parent == Some(k),
+            // (the seconds stay only while their own command is pointed at)
+            (Some(Slot::Act(i)), Some(o)) if o.cmd.is_some() => i == o.owner,
             // (one ring: the commands stand outside the options and stay usable; the options
             // stay open while they are used)
             (Some(Slot::Act(_)), Some(_)) => r.kind == Kind::One,
@@ -1372,6 +1551,13 @@ impl Overlay {
                 } else {
                     r.wedge.go(cur + turn(cur, target), 0.14, anim);
                 }
+                r.wedge_on.go(1.0, 0.1, anim);
+            }
+            // (a red command stays lit while its seconds are picked from)
+            Some(Slot::Opt(_)) if r.opts.as_ref().map(|o| o.cmd.is_some()).unwrap_or(false) => {
+                let target = r.opts.as_ref().map(|o| r.act_angle(o.owner)).unwrap_or(r.wedge.val());
+                let cur = r.wedge.val();
+                r.wedge.go(cur + turn(cur, target), 0.14, anim);
                 r.wedge_on.go(1.0, 0.1, anim);
             }
             Some(Slot::Tool(_)) | Some(Slot::Opt(_)) if r.kind == Kind::Two => {
@@ -1417,6 +1603,15 @@ impl Overlay {
     fn ring_dwell(&mut self) {
         let Some(r) = self.ring.as_ref() else { return };
         let Some((k, at)) = r.dwell else { return };
+        if k >= 2000 {
+            // (one of the three in red: its seconds)
+            if crate::ui::anim::since(at).as_secs_f32() >= DWELL || !self.animate {
+                if let Some(b) = r.acts.get(k - 2000).copied() {
+                    self.ring_secs(b, false);
+                }
+            }
+            return;
+        }
         if k >= 1000 {
             if crate::ui::anim::since(at).as_secs_f32() >= 0.13 {
                 self.ring_pick(crate::ui::anim::now());
@@ -1453,6 +1648,14 @@ impl Overlay {
             None => {
                 match opts {
                     Some(o) if o.tool != Tool::None => self.ring_use_tool(o.tool),
+                    // (seconds kept open by a click: a click on nothing lets them go)
+                    Some(o) if o.cmd.is_some() => {
+                        let anim = self.animate && !crate::ui::anim::reduced();
+                        if let Some(r) = self.ring.as_mut() {
+                            r.shut_opts(anim);
+                            r.step_out(anim);
+                        }
+                    }
                     _ => {
                         // (hidden by the middle for the first time ever: say once how it
                         // comes back)
@@ -1484,6 +1687,11 @@ impl Overlay {
                         self.undo();
                         Action::None
                     }
+                    // (the stopwatch never captures: its seconds open and stay)
+                    Btn::Delay => {
+                        self.ring_secs(Btn::Delay, true);
+                        Action::None
+                    }
                     _ => {
                         // (scrolling and recording keep no marks: with marks placed the first
                         // click only says so, in the middle, and the ring stays)
@@ -1509,6 +1717,16 @@ impl Overlay {
             Some(Slot::Opt(j)) => {
                 let Some(o) = opts else { return Action::None };
                 let Some((b, _, _)) = o.segs.get(j).copied() else { return Action::None };
+                if let Some(cmd) = o.cmd {
+                    // A seconds chip: now, or after a countdown. (A recording keeps no marks:
+                    // with marks placed the first click only says so, and the ring stays.)
+                    let warn = matches!(cmd, Btn::Record | Btn::Gif) && !self.marks.is_empty() && self.warned != Some(cmd);
+                    let a = self.click(b);
+                    if !warn && matches!(a, Action::Record | Action::Gif) {
+                        self.close_ring();
+                    }
+                    return a;
+                }
                 match b {
                     Btn::Var(v) => {
                         if o.tool != Tool::None && v < o.tool.count() {
@@ -1632,13 +1850,15 @@ impl Overlay {
                 if self.palette {
                     self.palette = false;
                 } else if let Some(o) = r.shut_opts(self.animate && !crate::ui::anim::reduced()) {
-                    // (back to the tool the options belonged to, so the keys go on from it)
+                    // (back to the tool the options belonged to, so the keys go on from it; from
+                    // the seconds, to their command)
+                    let back = if o.cmd.is_some() { Some(Slot::Act(o.owner)) } else { o.parent.map(Slot::Tool) };
                     if matches!(r.hover, Some(Slot::Opt(_))) || r.hover.is_none() {
-                        r.hover = o.parent.map(Slot::Tool);
+                        r.hover = back;
                     }
                     // (the pointer may still lie on that tool: they are not to open again by
                     // themselves a moment later)
-                    r.rested = o.parent;
+                    r.rested = if o.cmd.is_some() { Some(2000 + o.owner) } else { o.parent };
                 } else if r.kind == Kind::Two && matches!(r.hover, Some(Slot::Tool(_))) {
                     r.hover = mk.map(Slot::Act);
                 } else {
@@ -1688,10 +1908,11 @@ impl Overlay {
                     }
                     (false, Some(Slot::Opt(_))) => {
                         let p = r.opts.as_ref().and_then(|o| o.parent);
+                        let owner = r.opts.as_ref().filter(|o| o.cmd.is_some()).map(|o| o.owner);
                         r.shut_opts(self.animate && !crate::ui::anim::reduced());
                         self.palette = false;
-                        r.hover = p.map(Slot::Tool);
-                        r.rested = p;
+                        r.hover = owner.map(Slot::Act).or(p.map(Slot::Tool));
+                        r.rested = owner.map(|i| 2000 + i).or(p);
                     }
                     (false, Some(Slot::Tool(t))) => r.hover = Some(Slot::Act(if r.kind == Kind::Two { mk.unwrap_or(0) } else { acts_at(r, r.tool_angle(t)) })),
                     _ => {}
@@ -1874,6 +2095,12 @@ impl Overlay {
             }
             Some(Slot::Opt(j)) => {
                 let Some(o) = &r.opts else { return (String::new(), String::new()) };
+                if let Some(cmd) = o.cmd {
+                    if self.warned == Some(cmd) {
+                        return (HUB_WARN.0.into(), HUB_WARN.1.into());
+                    }
+                    return o.segs.get(j).map(|s| secs_words(cmd, s.0)).unwrap_or_default();
+                }
                 match o.segs.get(j) {
                     Some(seg) => opt_words(o.tool, o.style, seg.0, self.width),
                     None => (String::new(), String::new()),
@@ -2186,8 +2413,8 @@ impl Overlay {
             }
         }
         if have < 3 && !opt_sets.is_empty() {
-            for (_, _, (a0, a1, r1), _) in &opt_sets {
-                let (c0, _) = r.opt_radii();
+            for (o, _, (a0, a1, r1), _) in &opt_sets {
+                let (c0, _) = r.radii_of(o.cmd.is_some());
                 arc_glass(pm, c0, *r1, *a0, *a1, 1.0);
             }
             // (only once nothing in them moves any more: none folding away, the open ones all
@@ -2221,7 +2448,10 @@ impl Overlay {
             stroke(pm, &path, edge, (0.65 * 255.0 * on) as u8, 1.0);
         };
         let vis = (p / 0.16).clamp(0.0, 1.0);
-        let danger = matches!(r.hover, Some(Slot::Act(i)) if red(r.acts[i]));
+        // (the seconds of a red command are red as it is, and it stays lit while they are
+        // picked from)
+        let secs_of = r.opts.as_ref().filter(|o| o.cmd.is_some() && matches!(r.hover, Some(Slot::Opt(_)))).map(|o| o.owner);
+        let danger = matches!(r.hover, Some(Slot::Act(i)) if red(r.acts[i])) || secs_of.is_some();
         if look.halo {
             // every command's outline, drawing itself as the sweep passes
             for i in 0..n {
@@ -2263,8 +2493,8 @@ impl Overlay {
         if let (Some((o, q, _, true)), Some(Slot::Opt(j))) = (opt_sets.last(), r.hover) {
             if let Some((b, a0, a1)) = o.segs.get(j) {
                 if *b != Btn::Slider && *q > 0.6 {
-                    let (c0, c1) = r.opt_radii();
-                    tile_lit(pm, c0, c1, *a0, *a1, 1.0, false, !look.halo);
+                    let (c0, c1) = r.radii_of(o.cmd.is_some());
+                    tile_lit(pm, c0, c1, *a0, *a1, 1.0, o.cmd.is_some(), !look.halo);
                 }
             }
         }
@@ -2328,9 +2558,9 @@ impl Overlay {
             if l < 0.05 {
                 continue;
             }
-            let lit = r.hover == Some(Slot::Act(i)) || (*b == MARKUP && r.kind == Kind::Two && matches!(r.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))));
+            let lit = r.hover == Some(Slot::Act(i)) || secs_of == Some(i) || (*b == MARKUP && r.kind == Kind::Two && secs_of.is_none() && matches!(r.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))));
             let (x, y) = place(a, icon_r(g.a0, g.a1), l, lit);
-            let s = (0.35 + 0.65 * pop(l)) * if lit { 1.2 } else { 1.0 } * lens(a);
+            let s = (0.35 + 0.65 * pop(l)) * if lit { 1.2 } else { 1.0 } * lens(a) * g.sa;
             let alpha = (l * 3.2).min(1.0) * quiet(a, lit);
             glyphs.push(Glyph::Act(*b, x, y, s, alpha, lit));
             if look.labels {
@@ -2355,7 +2585,7 @@ impl Overlay {
                 }
                 let lit = r.hover == Some(Slot::Tool(k)) || r.opts.as_ref().map(|o| o.parent == Some(k)).unwrap_or(false);
                 let (x, y) = place(a, icon_r(g.b0, g.b1), l, lit);
-                let s = (0.4 + 0.6 * pop(l)) * if lit { 1.18 } else { 1.0 } * lens(a);
+                let s = (0.4 + 0.6 * pop(l)) * if lit { 1.18 } else { 1.0 } * lens(a) * g.sb;
                 // (the tool in use: the blue tile of what is in use, as on the toolbar)
                 if *t == self.tool && !lit && l > 0.5 {
                     if let Some(path) = tile_path(cx, cy, (g.b0 + 3.0) * sc, (g.b1 - 3.0) * sc, a - g.tstep / 2.0, a + g.tstep / 2.0, 3.0 * sc, 8.0 * sc) {
@@ -2374,8 +2604,11 @@ impl Overlay {
         }
         // The options: the variants, the colours as dots, the size as an arc with a knob.
         for (o, q, (_, _, r1), live) in &opt_sets {
-            let (c0, c1) = r.opt_radii();
+            let (c0, c1) = r.radii_of(o.cmd.is_some());
             let rm = (c0 + c1) / 2.0;
+            // (with graduated sizes: a tool's options on the compact ring are the smallest
+            // step, its seconds a step under the commands)
+            let os = if o.cmd.is_some() { g.sd } else { g.so };
             for (j, (b, a0, a1)) in o.segs.iter().enumerate() {
                 let l = r.opt_part(j, *q, *r1);
                 if l < 0.05 {
@@ -2383,8 +2616,33 @@ impl Overlay {
                 }
                 let lit = *live && r.hover == Some(Slot::Opt(j));
                 let (x, y) = place((a0 + a1) / 2.0, rm, l, false);
-                let s = 0.4 + 0.6 * pop(l);
+                let s = (0.4 + 0.6 * pop(l)) * os;
                 match b {
+                    Btn::Now | Btn::Secs(_) => {
+                        // A chip: the command's own icon over "now" (a camera under Delay
+                        // capture), or the stopwatch over its seconds.
+                        let (icon, word, size) = match b {
+                            Btn::Secs(n) => (Icon::Stopwatch, format!("{n} s"), 13.0),
+                            _ => (
+                                match o.cmd {
+                                    Some(Btn::Record) => Icon::Video,
+                                    Some(Btn::Gif) => Icon::Gif,
+                                    _ => Icon::Camera,
+                                },
+                                "now".to_string(),
+                                15.0,
+                            ),
+                        };
+                        let al = (l * 3.2).min(1.0);
+                        let ts = sc * os;
+                        let (tw, th) = text::measure(&word, Font::Small, ts);
+                        let isz = size * sc * s * if lit { 1.12 } else { 1.0 };
+                        let top = y - (size * sc * os + 1.0 * sc + th as f32) / 2.0;
+                        icon_alpha(pm, icon, x, top + size * sc * os / 2.0, isz, if lit { lit_ink(true) } else { VIDEO }, al, -90.0);
+                        if al > 0.3 {
+                            text::draw(pm.data_mut(), w, h, (x - tw as f32 / 2.0).round() as i32, (top + size * sc * os + 1.0 * sc).round() as i32, &word, Font::Small, if lit { hot } else { ink() }, (al * 255.0) as u8, ts);
+                        }
+                    }
                     Btn::Var(v) => {
                         let cur = self.vars[o.tool.idx()] == *v;
                         // (the variant in use: the blue tile of what is in use, as on the toolbar)
@@ -2578,13 +2836,14 @@ impl Overlay {
             Btn::Undo => Some(Icon::Undo),
             Btn::Private => Some(if self.private_hidden() { Icon::Eye } else { Icon::Private }),
             Btn::Record => Some(Icon::Video),
+            Btn::Delay => Some(Icon::Stopwatch),
             _ => None,
         };
         let fg = match b {
             Btn::Close if lit => lit_ink(true),
             Btn::Close => muted(),
-            Btn::Record | Btn::Gif if lit => lit_ink(true),
-            Btn::Record => VIDEO,
+            Btn::Record | Btn::Gif | Btn::Delay if lit => lit_ink(true),
+            Btn::Record | Btn::Delay => VIDEO,
             // (what cannot be used: the ink at `GLYPH_OFF`, lit or not, near or far)
             Btn::Undo if !self.can_undo() => ink(),
             _ if lit => hot,
@@ -2618,6 +2877,7 @@ pub fn shortcut(b: Btn) -> Option<&'static str> {
         Btn::Ocr => "Ctrl+T",
         Btn::Pin => "Ctrl+F",
         Btn::Scroll => "Ctrl+L",
+        Btn::Delay if DELAYS => "Ctrl+D",
         Btn::Record => "Ctrl+R",
         Btn::Gif => "Ctrl+G",
         Btn::Undo => "Ctrl+Z",
@@ -2796,7 +3056,7 @@ fn tool_name(t: Tool) -> &'static str {
 /// Every name the ring can wear, for the test that they are all different.
 #[cfg(test)]
 pub fn ring_names() -> Vec<&'static str> {
-    let acts = [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Record, Btn::Gif, Btn::Close];
+    let acts = [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close];
     acts.into_iter().filter_map(short_name).chain(Tool::ALL.into_iter().map(tool_name)).collect()
 }
 
@@ -2813,6 +3073,7 @@ fn short_name(b: Btn) -> Option<&'static str> {
         Btn::Ocr => "OCR",
         Btn::Private => "Hide",
         Btn::Scroll => "Page",
+        Btn::Delay => "Delay",
         Btn::Record => "Video",
         Btn::Gif => "GIF",
         Btn::Close => "Close",

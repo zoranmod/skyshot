@@ -419,6 +419,8 @@ fn close() -> Option<Host> {
 fn perform(act: Action) {
     match act {
         Action::None => {}
+        // (never asked for on a Mac until its window can count down: ui::overlay::DELAYS)
+        Action::Count | Action::Retake => {}
         // (never asked for on a Mac until its text reading is wired to it: ui::private::FINDS)
         Action::Private => {
             // The text is read from the screen as it was (as for copying text), on the same

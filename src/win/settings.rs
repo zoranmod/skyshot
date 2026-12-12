@@ -266,7 +266,7 @@ fn perform(act: Act) {
                     crate::desktop_menu(config::get().desktop_menu);
                 }
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
-                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) => crate::ui::settings::pick_menu(item),
+                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad => crate::ui::settings::pick_menu(item),
                 Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),
                 Item::ResetKeys => {
                     flyout::end_capture();

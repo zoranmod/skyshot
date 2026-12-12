@@ -123,6 +123,12 @@ pub struct Config {
     pub menu_fav: bool,
     /// The most used commands sit nearest the pointer (the order changes, at most once a day).
     pub menu_order: bool,
+    /// Graduated sizes (Settings > Appearance): the commands are largest, and the tools and what
+    /// opens from them are each a step smaller, in the rings and in the toolbar's row.
+    pub menu_grad: bool,
+    /// How a delayed capture or recording counts down (Settings > Capture): 0 big bang, 1 it
+    /// follows the menu, 2 a line round the area's edge.
+    pub countdown: u8,
     /// How often each command of the menu was used (by name), and the order worked out from it
     /// with the day it was worked out (days since 1970).
     pub menu_uses: std::collections::BTreeMap<String, u32>,
@@ -306,6 +312,8 @@ impl Default for Config {
             menu_keys: false,
             menu_fav: false,
             menu_order: false,
+            menu_grad: false,
+            countdown: 0,
             menu_uses: std::collections::BTreeMap::new(),
             menu_ranked: Vec::new(),
             menu_ranked_day: 0,

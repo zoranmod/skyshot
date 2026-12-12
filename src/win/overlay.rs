@@ -32,6 +32,196 @@ struct Host {
     pacer: Option<Pacer>,
     /// The first half of a character Windows sends in two (WM_CHAR, UTF-16), waiting for the second.
     half: u32,
+    /// The windows of a countdown while it runs (ui/count.rs).
+    count: Option<CountWin>,
+}
+
+/// A countdown's windows: the one with its shape, which alone takes a click, and the four
+/// thin ones along the area's edges; and whether the overlay's own window is hidden meanwhile.
+struct CountWin {
+    main: super::count::Pane,
+    strips: [super::count::Pane; 4],
+    hidden: bool,
+}
+
+thread_local! {
+    /// The clock of a test render's countdown (`spec_step`), in microseconds.
+    static SPEC_US: Cell<u64> = const { Cell::new(0) };
+    /// The countdown's shape as it stood at zero, for the recording that starts from it.
+    static HANDOFF: Cell<Option<crate::ui::overlay::count::Handoff>> = const { Cell::new(None) };
+}
+
+/// Brings the overlay's window back to the front with the keyboard, also when another program
+/// was used meanwhile (the screen was live under a countdown).
+unsafe fn take_foreground(hwnd: HWND) {
+    let fg = GetForegroundWindow();
+    let me = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+    let other = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, null_mut()) };
+    let attach = other != 0 && other != me;
+    if attach {
+        windows_sys::Win32::System::Threading::AttachThreadInput(other, me, 1);
+    }
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    if attach {
+        windows_sys::Win32::System::Threading::AttachThreadInput(other, me, 0);
+    }
+}
+
+/// Whether the overlay's window is see-through as a whole (it fades while a countdown takes
+/// the frozen picture away) and lets the mouse through.
+unsafe fn veil_style(hwnd: HWND, layered: bool, through: bool) {
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let mut to = ex & !(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    if layered {
+        to |= WS_EX_LAYERED;
+    }
+    if through {
+        to |= WS_EX_TRANSPARENT;
+    }
+    if to != ex {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, to as i32);
+        if layered && ex & WS_EX_LAYERED == 0 {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+    }
+}
+
+/// A click on the countdown's window, at a point of the screen: it cancels, and the overlay
+/// is back over the old picture.
+pub fn count_clicked(x: i32, y: i32) {
+    OV.with(|o| {
+        if let Ok(mut g) = o.try_borrow_mut() {
+            if let Some(h) = g.as_mut() {
+                let (ox, oy) = (h.ov.shot.x, h.ov.shot.y);
+                if h.ov.count_click(x - ox, y - oy) {
+                    h.count_restore();
+                }
+            }
+        }
+    });
+}
+
+impl Host {
+    /// A countdown has begun: its windows are made, and the overlay's own window starts to
+    /// fade away and lets the mouse through.
+    fn count_open(&mut self) {
+        if self.ov.count.is_none() || self.count.is_some() {
+            return;
+        }
+        use super::count::Pane;
+        self.count = Some(CountWin { main: Pane::new(true), strips: [Pane::new(true), Pane::new(true), Pane::new(true), Pane::new(true)], hidden: false });
+        unsafe {
+            ReleaseCapture();
+            veil_style(self.hwnd, true, true);
+            InvalidateRect(self.hwnd, null_mut(), 0);
+        }
+        self.count_show();
+    }
+
+    /// The overlay's window is back, with the keyboard: over the new picture, or the old one
+    /// after a cancel.
+    fn count_restore(&mut self) {
+        unsafe {
+            veil_style(self.hwnd, true, false);
+            SetLayeredWindowAttributes(self.hwnd, 0, (self.ov.count_veil().clamp(0.0, 1.0) * 255.0) as u8, LWA_ALPHA);
+            ShowWindow(self.hwnd, SW_SHOWNA);
+            InvalidateRect(self.hwnd, null_mut(), 0);
+            take_foreground(self.hwnd);
+        }
+        if let Some(c) = self.count.as_mut() {
+            c.hidden = false;
+            c.main.pass(true);
+        }
+    }
+
+    /// The countdown is over: its windows go, and the overlay's is as it always is.
+    fn count_close(&mut self) {
+        if self.count.take().is_some() {
+            unsafe {
+                veil_style(self.hwnd, false, false);
+                ShowWindow(self.hwnd, SW_SHOWNA);
+                InvalidateRect(self.hwnd, null_mut(), 0);
+            }
+        }
+    }
+
+    /// Shows this frame of the countdown: how far the overlay's window has faded, the shape
+    /// (which takes a click only while the pointer is on it) and the area's edges.
+    fn count_show(&mut self) {
+        let Host { ov, count, hwnd, .. } = self;
+        let Some(c) = count.as_mut() else { return };
+        let (veil, live) = (ov.count_veil(), ov.count_live());
+        let (ox, oy) = (ov.shot.x, ov.shot.y);
+        unsafe {
+            SetLayeredWindowAttributes(*hwnd, 0, (veil.clamp(0.0, 1.0) * 255.0) as u8, LWA_ALPHA);
+            // (gone: hidden, so that the program under it has the keyboard again)
+            if live && veil <= 0.004 && !c.hidden {
+                c.hidden = true;
+                ShowWindow(*hwnd, SW_HIDE);
+            }
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
+            ov.count_point(pt.x - ox, pt.y - oy);
+            let hot = ov.count_hot().map(|r| r.has(pt.x - ox, pt.y - oy)).unwrap_or(false);
+            c.main.pass(!hot);
+        }
+        match ov.count_pane() {
+            Some(r) => c.main.show(ox + r.l, oy + r.t, r.w(), r.h(), 255, |buf| ov.count_paint(buf)),
+            None => c.main.hide(),
+        }
+        match ov.count_strips() {
+            Some(strips) => {
+                for (i, r) in strips.into_iter().enumerate() {
+                    c.strips[i].show(ox + r.l, oy + r.t, r.w(), r.h(), 255, |buf| ov.count_paint_strip(i, buf));
+                }
+            }
+            None => c.strips.iter_mut().for_each(|s| s.hide()),
+        }
+    }
+
+    /// One frame of a countdown. What it returns is done once the overlay is no longer held:
+    /// at zero of a delayed recording, the recording.
+    fn count_frame(&mut self) -> Action {
+        use crate::ui::overlay::count::Step;
+        if self.count.is_none() {
+            return Action::None;
+        }
+        match self.ov.count_tick() {
+            Step::Run => self.count_show(),
+            Step::Idle | Step::Done => self.count_close(),
+            Step::Shoot => {
+                // Zero: nothing of Skyshot is on the screen, and the screen is taken again.
+                if let Some(c) = self.count.as_mut() {
+                    c.main.hide();
+                    c.strips.iter_mut().for_each(|s| s.hide());
+                }
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                    windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                }
+                let shot = capture::capture(config::get().capture_cursor);
+                if !shot.map(|s| self.ov.count_shot(s)).unwrap_or(false) {
+                    self.count = None;
+                    return Action::Close;
+                }
+                {
+                    let (ov, frame) = self.parts();
+                    ov.compose(frame, ov.bounds());
+                    ov.prev_ext = ov.extent();
+                }
+                self.count_restore();
+                self.count_show();
+            }
+            Step::Start(act) => {
+                HANDOFF.with(|h| h.set(self.ov.count_handoff()));
+                self.count = None;
+                return act;
+            }
+        }
+        Action::None
+    }
 }
 
 /// The message that asks for the next frame while something glides (`Pacer`).
@@ -203,6 +393,41 @@ fn spec_step(ov: &mut Overlay, w: &[&str]) {
             2 => Some(crate::ui::overlay::radial::Kind::Two),
             _ => None,
         },
+        // (`grad`: graduated sizes, for the menu that opens next; `tick`: one frame, so that
+        // what opens after the pointer has rested is open; `count delay|video|gif secs ms
+        // style`: a countdown of that command, `ms` into it, in look 0 to 2; `shot ms` and
+        // `cancel ms`: that long after its picture was taken again, or after it was cancelled;
+        // `point x y`: the pointer during a countdown)
+        Some("grad") => ov.look.grad = true,
+        Some("tick") => ov.tick(),
+        Some("count") => {
+            use crate::ui::overlay::{count, Btn};
+            let src = match w.get(1).copied() {
+                Some("video") => Btn::Record,
+                Some("gif") => Btn::Gif,
+                _ => Btn::Delay,
+            };
+            crate::ui::anim::set_film_time(Some(0));
+            ov.animate = true;
+            if ov.count_start(src, n(2) as u8) {
+                if let Some(c) = ov.count.as_mut() {
+                    c.style = [count::Style::Bang, count::Style::Follow, count::Style::Edge][(n(4) as usize).min(2)];
+                }
+            }
+            SPEC_US.with(|t| t.set((n(3) * 1000.0) as u64));
+            crate::ui::anim::set_film_time(Some(SPEC_US.with(|t| t.get())));
+        }
+        Some(k @ ("shot" | "cancel")) => {
+            if k == "shot" {
+                let again = Shot { x: ov.shot.x, y: ov.shot.y, w: ov.shot.w, h: ov.shot.h, px: ov.shot.px.clone() };
+                ov.count_shot(again);
+            } else {
+                ov.count_cancel();
+            }
+            SPEC_US.with(|t| t.set(t.get() + (n(1) * 1000.0) as u64));
+            crate::ui::anim::set_film_time(Some(SPEC_US.with(|t| t.get())));
+        }
+        Some("point") => ov.count_point(n(1) as i32, n(2) as i32),
         Some("move") => ov.mouse_move(n(1) as i32, n(2) as i32),
         Some("click") => {
             ov.mouse_move(n(1) as i32, n(2) as i32);
@@ -382,7 +607,41 @@ pub fn selftest(path: &str) {
                 }
             }
             ov.compose(frame, ov.bounds());
-            let full = Shot { x: 0, y: 0, w: ov.shot.w, h: ov.shot.h, px: frame.to_vec() };
+            let mut full = Shot { x: 0, y: 0, w: ov.shot.w, h: ov.shot.h, px: frame.to_vec() };
+            // (a countdown: the overlay's picture as far as it has faded over the made-up
+            // screen, which stands for the live one, and the countdown's own pictures over it)
+            let mut count_box: Option<R> = None;
+            if ov.count.is_some() {
+                let veil = (ov.count_veil().clamp(0.0, 1.0) * 256.0) as u32;
+                for (d, s) in full.px.iter_mut().zip(&ov.shot.px) {
+                    *d = ((*d as u32 * veil + *s as u32 * (256 - veil)) >> 8) as u8;
+                }
+                let mut lay = |r: R, paint: &dyn Fn(&mut [u8])| {
+                    if r.w() <= 0 || r.h() <= 0 {
+                        return;
+                    }
+                    let mut buf = vec![0u8; (r.w() * r.h() * 4) as usize];
+                    paint(&mut buf);
+                    for y in r.t.max(0)..r.b.min(full.h) {
+                        for x in r.l.max(0)..r.r.min(full.w) {
+                            let (i, j) = (((y * full.w + x) * 4) as usize, (((y - r.t) * r.w() + x - r.l) * 4) as usize);
+                            let k = 255 - buf[j + 3] as u32;
+                            for c in 0..3 {
+                                full.px[i + c] = (buf[j + c] as u32 + (full.px[i + c] as u32 * k + 127) / 255).min(255) as u8;
+                            }
+                        }
+                    }
+                };
+                if let Some(strips) = ov.count_strips() {
+                    for (i, r) in strips.into_iter().enumerate() {
+                        lay(r, &|buf| ov.count_paint_strip(i, buf));
+                    }
+                }
+                if let Some(r) = ov.count_pane() {
+                    lay(r, &|buf| ov.count_paint(buf));
+                    count_box = Some(r);
+                }
+            }
             // (room around the selection for the toolbar: more while it is shown turning)
             let room = if std::env::var_os("SKYSHOT_SELFTEST_TURN").is_some() { 130 } else { 0 };
             let (l, t) = ((s.l - 60 - room).max(0), (s.t - 70 - room).max(0));
@@ -401,7 +660,7 @@ pub fn selftest(path: &str) {
             for e in ov.layout().map(|b| b.rect).into_iter().chain(ov.row_layout().map(|r| r.rect)).chain(ov.palette_layout().map(|p| p.0)).chain(ov.menu_layout().map(|m| m.0)) {
                 (l, t, rr, bb) = (l.min((e.l - 20).max(0)), t.min((e.t - 20).max(0)), rr.max((e.r + 20).min(ov.shot.w)), bb.max((e.b + 70).min(ov.shot.h)));
             }
-            if let Some(e) = ov.ring_extent() {
+            if let Some(e) = ov.ring_extent().into_iter().chain(count_box).reduce(|a, b| R { l: a.l.min(b.l), t: a.t.min(b.t), r: a.r.max(b.r), b: a.b.max(b.b) }) {
                 (l, t, rr, bb) = (l.min(e.l.max(0)), t.min(e.t.max(0)), rr.max(e.r.min(ov.shot.w)), bb.max(e.b.min(ov.shot.h)));
             }
             // (`SKYSHOT_SELFTEST_ORIGIN=file`: where the picture's corner is on the screen, so a
@@ -732,7 +991,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
             p.now = (p.now.0 - ov.shot.x, p.now.1 - ov.shot.y);
             (p.held, ov.carry(p))
         });
-        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0 };
+        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0, count: None };
         super::fade::sample_motion();
         host.ov.animate = true;
         {
@@ -905,7 +1164,42 @@ fn perform(hwnd: HWND, act: Action) {
             close(hwnd);
             return;
         }
+        Action::Count => {
+            OV.with(|o| {
+                if let Some(h) = o.borrow_mut().as_mut() {
+                    h.count_open();
+                }
+            });
+            return;
+        }
+        Action::Retake => {
+            // "Now" under Delay capture: the overlay's window is not on the screen for the
+            // moment the screen is taken again; the area and the marks stay as they are.
+            unsafe {
+                veil_style(hwnd, true, false);
+                SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+                windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            }
+            let shot = capture::capture(config::get().capture_cursor);
+            OV.with(|o| {
+                if let Some(h) = o.borrow_mut().as_mut() {
+                    if shot.map(|s| h.ov.retake(s)).unwrap_or(false) {
+                        let (ov, frame) = h.parts();
+                        ov.compose(frame, ov.bounds());
+                        ov.prev_ext = ov.extent();
+                    }
+                }
+            });
+            unsafe {
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                veil_style(hwnd, false, false);
+                InvalidateRect(hwnd, null_mut(), 0);
+            }
+            return;
+        }
         Action::Record | Action::Gif | Action::Scroll => {
+            let from = HANDOFF.with(|h| h.take());
             let rect = OV.with(|o| {
                 o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
                     ov.sel.map(|s| (s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y))
@@ -916,7 +1210,7 @@ fn perform(hwnd: HWND, act: Action) {
             if act == Action::Scroll {
                 crate::scroll::start(l, t, r, b);
             } else {
-                crate::rec::start(l, t, r, b, act == Action::Gif);
+                crate::rec::start_from(l, t, r, b, act == Action::Gif, from);
             }
             return;
         }
@@ -1361,7 +1655,7 @@ impl Host {
                         p.pending.store(false, std::sync::atomic::Ordering::Release);
                     }
                     self.ov.tick();
-                    (Some(0), Action::None)
+                    (Some(0), self.count_frame())
                 }
                 _ => (None, Action::None),
             };

@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod clip;
+pub mod count;
 pub mod devices;
 pub mod fade;
 pub mod film;

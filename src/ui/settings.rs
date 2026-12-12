@@ -46,7 +46,15 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the Menu tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 16;
+pub const SWITCHES: usize = 17;
+/// "Graduated sizes", the last of them.
+pub const GRAD_SW: usize = 16;
+/// What that switch says.
+pub const GRAD: (&str, &str) = ("Graduated sizes", "The commands are largest; tools and options a step smaller");
+/// The countdown's row on the Capture tab: its chips' width, and the line under them.
+const COUNT_CHIP: f32 = 104.0;
+const COUNT_ROW: f32 = ROW + 26.0;
+pub const COUNT_HELP: &str = "Shown while a delayed capture or recording waits";
 pub const LINKS: [(&str, &str); 3] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
@@ -94,6 +102,10 @@ pub enum Item {
     Far(u8),
     /// One of `MENU_SWITCHES`.
     MenuSw(u8),
+    /// "Graduated sizes", under the menu's switches on the Appearance tab.
+    Grad,
+    /// How a delayed capture or recording counts down (`count::STYLES`), on the Capture tab.
+    Count(u8),
     /// "Skyshot" (capture an area) in the right-click menu of the desktop and of the background of
     /// folders (Windows, not the Store copy).
     DesktopMenu,
@@ -218,10 +230,18 @@ fn fixed_keys() -> [f32; 2] {
 
 /// The column of the `i`th of `n` keys of an open capture, in a card `cw` wide: how wide it is
 /// and where it begins. Three across; a last row with fewer shares the width among those it
-/// has, which are the longest names ("Copy at once", "Freeform area": they ended in "…").
+/// has, which are the longest names ("Copy at once", "Freeform area": they ended in "…"). A
+/// last row that is full all the same gives its first, a short one (Undo), less than a third,
+/// and the two long ones the rest.
 fn fixed_col(i: usize, n: usize, cw: f32) -> (f32, f32) {
-    let in_row = if i / 3 == (n - 1) / 3 { n - i / 3 * 3 } else { 3 };
-    let col = (cw - 24.0) / in_row as f32;
+    let last = i / 3 == (n - 1) / 3;
+    let in_row = if last { n - i / 3 * 3 } else { 3 };
+    let w = cw - 24.0;
+    if last && in_row == 3 {
+        let (short, long) = (w * 0.24, w * 0.38);
+        return if i % 3 == 0 { (short, 0.0) } else { (long, short + (i % 3 - 1) as f32 * long) };
+    }
+    let col = w / in_row as f32;
     (col, (i % 3) as f32 * col)
 }
 
@@ -437,7 +457,7 @@ pub fn shown_height(v: &View, s: f32) -> f32 {
 pub fn switches() -> [bool; SWITCHES] {
     let t = panel::toggles();
     let c = crate::config::get();
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, c.desktop_menu]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, c.desktop_menu, c.menu_grad]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -457,6 +477,8 @@ pub fn pick_menu(item: Item) {
         Item::Look(i) => c.menu_look = i.min(1),
         Item::Focus(i) => c.menu_focus = i.min(3),
         Item::Far(i) => c.menu_far = FARS[(i as usize).min(FARS.len() - 1)],
+        Item::Count(i) => c.countdown = i.min(2),
+        Item::Grad => c.menu_grad = !c.menu_grad,
         _ => {}
     });
 }
@@ -497,7 +519,16 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             if offers_desktop_menu() {
                 it.push((Item::DesktopMenu, [cx, TOP + 4.0 * ROW, cw, desk]));
             }
-            let y = TOP + 4.0 * ROW + desk + GAP;
+            let mut y = TOP + 4.0 * ROW + desk + GAP;
+            // (where a capture can be delayed: how its countdown looks)
+            if crate::ui::overlay::DELAYS {
+                cards.push([y, COUNT_ROW]);
+                let n = crate::ui::overlay::count::STYLES.len();
+                for i in 0..n {
+                    it.push((Item::Count(i as u8), [cx + cw - 12.0 - (n - i) as f32 * COUNT_CHIP, y + 8.0, COUNT_CHIP, ROW - 16.0]));
+                }
+                y += COUNT_ROW + GAP;
+            }
             cards.push([y, 2.0 * FOLD]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
@@ -526,10 +557,11 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             }
             it.push((Item::MenuSize, [cx + cw - 12.0 - 190.0, MENU_TOP + 4.0 * ROW, 190.0, ROW]));
             let y = MENU_TOP + 5.0 * ROW + GAP;
-            cards.push([y, 4.0 * 44.0]);
+            cards.push([y, 5.0 * 44.0]);
             for i in 0..MENU_SWITCHES.len() {
                 it.push((Item::MenuSw(i as u8), [cx, y + i as f32 * 44.0, cw, 44.0]));
             }
+            it.push((Item::Grad, [cx, y + 4.0 * 44.0, cw, 44.0]));
         }
         3 => {
             let n = panel::shortcut_acts().count() as f32;
@@ -776,6 +808,15 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - n as f32 * chip - 2.0), u(y + 6.0), (n as f32 * chip + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
             }
         }
+        if v.tab == 1 {
+            // (the countdown's row: its label, the track of its chips, and what it is for)
+            if let Some((_, [x, y, w, _])) = its.iter().find(|(i, _)| *i == Item::Count(0)) {
+                let (y, n) = (y - 8.0, crate::ui::overlay::count::STYLES.len() as f32);
+                labels.push(("Countdown".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
+                fill_rrect(&mut pm, u(x + dx - 2.0), u(y + 6.0), (n * w + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
+                labels.push((COUNT_HELP.into(), cx + dx + 12.0, y + ROW - 2.0, Font::Small, muted()));
+            }
+        }
         if v.tab == 3 {
             for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
                 let y = TOP + i as f32 * KEY_ROW;
@@ -956,9 +997,17 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                     switch(&mut pm, x, y, w, h, v.knobs[DESKTOP_SW]);
                 }
-                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) => {
+                Item::Grad => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    labels.push((GRAD.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    labels.push((GRAD.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    switch(&mut pm, x, y, w, h, v.knobs[GRAD_SW]);
+                }
+                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) => {
                     let c = crate::config::get();
                     let (chosen, name) = match item {
+                        Item::Count(i) => (c.countdown.min(2) == *i, crate::ui::overlay::count::STYLES[*i as usize].to_string()),
                         Item::Menu(i) => (c.capture_menu.min(2) == *i, MENUS[*i as usize].to_string()),
                         Item::Look(i) => (c.menu_look.min(1) == *i, LOOKS[*i as usize].to_string()),
                         Item::Focus(i) => (c.menu_focus.min(3) == *i, FOCUSES[*i as usize].to_string()),
@@ -1144,6 +1193,9 @@ mod tests {
         assert_eq!(fixed_col(4, 14, 424.0), (400.0 / 3.0, 400.0 / 3.0));
         assert_eq!(fixed_col(13, 14, 424.0), (200.0, 200.0));
         assert_eq!(fixed_col(12, 13, 424.0), (400.0, 0.0));
+        // (a last row of three: the short one first, the two long ones share the rest)
+        assert_eq!((fixed_col(12, 15, 424.0), fixed_col(13, 15, 424.0), fixed_col(14, 15, 424.0)), ((96.0, 0.0), (152.0, 96.0), (152.0, 248.0)));
+        assert_eq!(fixed_col(4, 15, 424.0), (400.0 / 3.0, 400.0 / 3.0));
     }
 
     /// A press on the history's track beside its knob moves it one step towards the press, not
