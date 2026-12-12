@@ -1,4 +1,4 @@
-//! The round menu (Settings > Capture): once an area is chosen, the commands lie in a ring of
+//! The round menu (Settings > Menu): once an area is chosen, the commands lie in a ring of
 //! glass around the pointer instead of on the toolbar. Moving towards a command lights it, a
 //! click (or letting go of the button) runs it. A drawing tool opens one more ring outward, with
 //! its variants, the colours and the size. Two layouts: one ring, with the drawing tools in an
@@ -35,7 +35,7 @@ pub fn chosen() -> Option<Kind> {
     }
 }
 
-/// How the round menu and the toolbar look and behave (Settings > Capture), read when they open.
+/// How the round menu and the toolbar look and behave (Settings > Appearance and Menu), read when they open.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Look {
     /// Hairline outlines that light up, instead of the gliding tile on plain glass.
@@ -53,7 +53,7 @@ pub struct Look {
     /// How big the toolbar and the rings are, 0.5 to 1.5 of their own size (Settings > Appearance).
     pub size: f32,
     /// Graduated sizes: the commands are largest, the tools and what opens are each a step
-    /// smaller (Settings > Appearance).
+    /// smaller (Settings > Menu).
     pub grad: bool,
 }
 
@@ -1012,7 +1012,7 @@ impl Overlay {
 
     /// The commands of the ring, clockwise from the top: what goes out first, then editing,
     /// text and privacy, capturing more, and Close last.
-    fn ring_acts(&self, kind: Kind) -> Vec<Btn> {
+    pub(super) fn ring_acts(&self, kind: Kind) -> Vec<Btn> {
         let mut v = vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print];
         if kind == Kind::Two {
             v.push(MARKUP);
@@ -1020,6 +1020,7 @@ impl Overlay {
         // (the three in red stand side by side, between Whole page and Close, in every ring)
         v.extend([Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close]);
         v.retain(|b| match b {
+            Btn::Scroll | Btn::Delay | Btn::Record | Btn::Gif if !self.live_ok() => false,
             Btn::Delay => DELAYS,
             Btn::Print => PRINTS,
             Btn::Private => crate::ui::private::FINDS,
@@ -2107,7 +2108,7 @@ impl Overlay {
                 }
             }
             None => {
-                let s = self.sel.map(|s| format!("{} × {}", s.w(), s.h())).unwrap_or_default();
+                let s = self.sel.map(|s| self.out_size().unwrap_or((s.w(), s.h()))).map(|(w, h)| format!("{w} × {h}")).unwrap_or_default();
                 let sub = match &r.opts {
                     Some(o) if o.tool != Tool::None => HUB_DRAW,
                     _ => HUB_CLOSE,

@@ -1,5 +1,7 @@
-//! The Settings window as a picture: tabs at the left (General, Capture, Shortcuts, Devices,
-//! About), the chosen tab's rows at the right. Everything the tray panel used to carry besides
+//! The Settings window as a picture: tabs at the left (General, Capture, Appearance, Menu,
+//! Shortcuts, Devices, About), the chosen tab's rows at the right. Appearance (the presets,
+//! the theme, the look, the size) and Menu (how the menu is built and behaves) have a small
+//! picture beside each choice (ui/setpv.rs), one of which may play at a time (`pv_step`). Everything the tray panel used to carry besides
 //! its actions lives here. The same on every system; the window, the mouse and the keys are
 //! each system's own (src/win/settings.rs). What a click on a row does is what the panel did:
 //! the rows are the panel's own items (`Item::P`).
@@ -9,10 +11,11 @@ use crate::glass;
 use crate::text::{self, Font};
 use crate::ui::anim::mix;
 use crate::ui::panel::{self, fit, fit_end, Item as PItem, THEMES, TOGGLES, UPDATES};
+use crate::ui::setpv::{self, Pv};
 use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
 
 // Design units (multiplied by the display scaling).
-pub const W: f32 = 640.0;
+pub const W: f32 = 700.0;
 /// The tallest the window is (its own window is this tall; a shorter tab leaves the rest
 /// see-through, and the panel glides to each tab's own height: `tab_height`).
 pub const H: f32 = 588.0;
@@ -28,12 +31,30 @@ const ROW: f32 = 42.0;
 const FOLD: f32 = 50.0;
 const GAP: f32 = 12.0;
 
-pub const TABS: [(&str, Icon); 6] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Appearance", Icon::Look), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
-pub const DEVICES_TAB: usize = 4;
-/// The tab of the round menu and the toolbar's look.
-pub const MENU_TAB: usize = 2;
-/// Where the Appearance tab's card of the menu begins: under its card of the theme.
-const MENU_TOP: f32 = TOP + ROW + GAP;
+pub const TABS: [(&str, Icon); 7] = [("General", Icon::Gear), ("Capture", Icon::Area), ("Appearance", Icon::Look), ("Menu", Icon::Ring), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
+/// The tab of how Skyshot looks: the presets, the theme, the menu's look and size.
+pub const LOOK_TAB: usize = 2;
+/// The tab of the menu: which one, what goes see-through, its switches, the countdown.
+pub const MENU_TAB: usize = 3;
+pub const KEYS_TAB: usize = 4;
+pub const DEVICES_TAB: usize = 5;
+pub const ABOUT_TAB: usize = 6;
+/// A row of those two tabs: high enough for its small picture.
+const PROW: f32 = 50.0;
+/// Where such a row's words begin, after its picture.
+const PV_LEFT: f32 = 12.0 + setpv::PW + 10.0;
+/// The card of presets: its head, and the three tiles under it.
+const PRESET_HEAD: f32 = 32.0;
+const PRESET_TILE: f32 = 52.0;
+const PRESET_CARD: f32 = PRESET_HEAD + PRESET_TILE + 10.0;
+pub const PRESET_TITLE: &str = "Presets";
+pub const PRESET_SUB: &str = "One click sets the menu and how it looks";
+/// Whether this system's Settings window works the presets (a click on `Item::Preset` must
+/// reach `pick_menu`). Where it does not yet, the card of presets is not shown.
+pub const PRESETS_HERE: bool = cfg!(windows);
+/// Whether this system's Settings window plays the small pictures (it must draw again for
+/// every frame while `animating()` says so). Where it does not yet, they are stills.
+pub const PREVIEWS_MOVE: bool = cfg!(windows);
 /// The switch for the guide lines (after the panel's six).
 pub const GUIDES: usize = 6;
 /// The two switches of sharing, on the Devices tab while in a group.
@@ -51,15 +72,20 @@ pub const SWITCHES: usize = 17;
 pub const GRAD_SW: usize = 16;
 /// What that switch says.
 pub const GRAD: (&str, &str) = ("Graduated sizes", "The commands are largest; tools and options a step smaller");
-/// The countdown's row on the Capture tab: its chips' width, and the line under them.
-const COUNT_CHIP: f32 = 104.0;
-const COUNT_ROW: f32 = ROW + 26.0;
-pub const COUNT_HELP: &str = "Shown while a delayed capture or recording waits";
-pub const LINKS: [(&str, &str); 3] = [
+/// Under "Countdown", on the Menu tab: when it shows.
+pub const COUNT_HELP: &str = "Before a delayed capture";
+pub const LINKS: [(&str, &str); 4] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
     ("Licence", "https://github.com/zoranmod/skyshot/blob/main/LICENSE"),
+    ("Send feedback", "https://github.com/zoranmod/skyshot/discussions"),
 ];
+/// Which of `LINKS` is "Send feedback": it has a row of its own on the About tab, over the
+/// buttons at the foot, and says under its name where it leads.
+pub const FEEDBACK: usize = 3;
+pub const FEEDBACK_SUB: &str = "Ideas, questions and problems, on GitHub Discussions";
+/// How high that row is.
+const ABOUT_FEED: f32 = 44.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
@@ -102,10 +128,15 @@ pub enum Item {
     Far(u8),
     /// One of `MENU_SWITCHES`.
     MenuSw(u8),
-    /// "Graduated sizes", under the menu's switches on the Appearance tab.
+    /// "Graduated sizes", under the menu's switches on the Menu tab.
     Grad,
-    /// How a delayed capture or recording counts down (`count::STYLES`), on the Capture tab.
+    /// How a delayed capture or recording counts down (`count::STYLES`), on the Menu tab.
     Count(u8),
+    /// One of `config::PRESETS`, on the Appearance tab.
+    Preset(u8),
+    /// The whole row of a small picture, where the row is not itself a switch: pointing at it
+    /// plays the picture. A click on it does nothing.
+    Row(Pv),
     /// "Skyshot" (capture an area) in the right-click menu of the desktop and of the background of
     /// folders (Windows, not the Store copy).
     DesktopMenu,
@@ -156,10 +187,16 @@ pub const MENU_SWITCHES: [(&str, &str); 4] = [
 pub const RING_ONLY: usize = 2;
 /// What such a row says under its name while the toolbar is the menu chosen.
 pub const RING_ONLY_SUB: &str = "Applies to the rings, not the toolbar";
-/// Under "Away from pointer": what its per cent measure.
+/// Under "Away from pointer": what its per cent measure; and what it says while nothing goes
+/// see-through.
 pub const FAR_SUB: &str = "How solid it stays";
+pub const FAR_OFF_SUB: &str = "See-through is off";
 /// Under "Menu": when it shows.
 pub const MENU_SUB: &str = "After you select";
+pub const THEME_SUB: &str = "All of Skyshot";
+pub const LOOK_SUB: &str = "The body of the menu";
+pub const SEE_SUB: &str = "The side you are not using";
+pub const SIZE: (&str, &str) = ("Menu size", "Toolbar and rings");
 
 /// Whether a row of the tab does nothing with the menu chosen now, and is shown dimmed.
 pub fn dimmed_row(item: Item, capture_menu: u8) -> bool {
@@ -171,15 +208,161 @@ pub fn dimmed_row(item: Item, capture_menu: u8) -> bool {
 /// "Mark up". (They were "One ring" and "Two rings", which said how they are built and not
 /// what they are for.)
 pub const MENUS: [&str; 3] = ["Toolbar", "Ring with tools", "Compact ring"];
-/// How wide each of them is (design units), and the chips of the other rows.
-const MENU_KIND_CHIP: f32 = 96.0;
-const MENU_CHIP: f32 = 84.0;
-const FOCUS_CHIP: f32 = 76.0;
-const FAR_CHIP: f32 = 52.0;
 
-/// The rows of chips on the Menu tab: their label, how many chips, how wide each is.
-fn menu_rows() -> [(&'static str, usize, f32); 4] {
-    [("Menu", MENUS.len(), MENU_KIND_CHIP), ("Look", LOOKS.len(), MENU_CHIP), ("See-through", FOCUSES.len(), FOCUS_CHIP), ("Away from pointer", FARS.len(), FAR_CHIP)]
+/// A row of chips: its picture, its label, the line under it, and each chip's name and width
+/// (design units; as wide as its own words need, so that the label keeps its room).
+struct Chips {
+    pv: Pv,
+    label: &'static str,
+    sub: &'static str,
+    chips: Vec<(String, f32)>,
+}
+
+impl Chips {
+    fn item(&self, i: usize) -> Item {
+        match self.pv {
+            Pv::Theme => Item::P(PItem::Theme(i)),
+            Pv::Look => Item::Look(i as u8),
+            Pv::Menu => Item::Menu(i as u8),
+            Pv::See => Item::Focus(i as u8),
+            Pv::Far => Item::Far(i as u8),
+            _ => Item::Count(i as u8),
+        }
+    }
+
+    /// How wide the track of its chips is.
+    fn wide(&self) -> f32 {
+        self.chips.iter().map(|c| c.1).sum()
+    }
+}
+
+fn chips_of(pv: Pv) -> Chips {
+    let named = |names: &[&str], w: &[f32]| names.iter().zip(w).map(|(n, w)| (n.to_string(), *w)).collect::<Vec<_>>();
+    match pv {
+        Pv::Theme => Chips { pv, label: "Theme", sub: THEME_SUB, chips: named(&THEMES, &[60.0; 3]) },
+        Pv::Look => Chips { pv, label: "Look", sub: LOOK_SUB, chips: named(&LOOKS, &[72.0; 2]) },
+        Pv::Menu => Chips { pv, label: "Menu", sub: MENU_SUB, chips: named(&MENUS, &[66.0, 104.0, 96.0]) },
+        Pv::See => Chips { pv, label: "See-through", sub: SEE_SUB, chips: named(&FOCUSES, &[44.0, 72.0, 74.0, 50.0]) },
+        Pv::Far => Chips { pv, label: "Away from pointer", sub: FAR_SUB, chips: FARS.iter().map(|f| (format!("{f} %"), 46.0)).collect() },
+        _ => Chips { pv: Pv::Count, label: "Countdown", sub: COUNT_HELP, chips: named(&crate::ui::overlay::count::STYLES, &[68.0, 112.0, 72.0]) },
+    }
+}
+
+/// The small picture a part of the window belongs to: pointing at the part plays it.
+pub fn pv_of(item: Item) -> Option<Pv> {
+    Some(match item {
+        Item::Row(p) => p,
+        Item::P(PItem::Theme(_)) => Pv::Theme,
+        Item::Look(_) => Pv::Look,
+        Item::MenuSize => Pv::Size,
+        Item::Menu(_) => Pv::Menu,
+        Item::Focus(_) => Pv::See,
+        Item::Far(_) => Pv::Far,
+        Item::MenuSw(0) => Pv::Names,
+        Item::MenuSw(1) => Pv::Keys,
+        Item::MenuSw(2) => Pv::Fav,
+        Item::MenuSw(_) => Pv::Order,
+        Item::Grad => Pv::Grad,
+        Item::Count(_) => Pv::Count,
+        _ => return None,
+    })
+}
+
+/// The small pictures of a tab, from the top.
+pub fn pvs_of(tab: usize) -> &'static [Pv] {
+    match tab {
+        LOOK_TAB => &[Pv::Theme, Pv::Look, Pv::Size],
+        MENU_TAB if crate::ui::overlay::DELAYS => &[Pv::Menu, Pv::See, Pv::Far, Pv::Names, Pv::Keys, Pv::Fav, Pv::Order, Pv::Grad, Pv::Count],
+        MENU_TAB => &[Pv::Menu, Pv::See, Pv::Far, Pv::Names, Pv::Keys, Pv::Fav, Pv::Order, Pv::Grad],
+        _ => &[],
+    }
+}
+
+/// What the small pictures show now: the settings, and the size its slider shows meanwhile.
+pub fn pv_state() -> setpv::State {
+    setpv::State { theme: theme(), size: menu_size_shown(), ..setpv::State::of(&crate::config::get()) }
+}
+
+/// Which small picture plays, and what was seen at the last frame (to know what changed).
+struct Playing {
+    on: Option<(Pv, std::time::Instant)>,
+    row: Option<Pv>,
+    seen: Option<(usize, setpv::State)>,
+}
+
+thread_local! {
+    static PLAYING: std::cell::RefCell<Playing> = const { std::cell::RefCell::new(Playing { on: None, row: None, seen: None }) };
+    /// For a test or a test render: this picture, this far into its play, whatever else.
+    static PV_FORCED: std::cell::Cell<Option<(Pv, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a test render (`SKYSHOT_SETTINGS_PV`): the picture `p` as it is `t` into its play.
+pub fn pv_force(at: Option<(Pv, f32)>) {
+    PV_FORCED.with(|f| f.set(at));
+}
+
+/// One frame of the small pictures: which of them plays now and how far it is (None: all are
+/// stills). One plays at a time, once: when its row comes under the pointer, or when its
+/// value changes (a preset may change several: the first of this tab's plays). A size being
+/// dragged does not play: its still follows the slider. With less motion asked for, or where
+/// the window does not draw the frames, nothing plays.
+fn pv_step(v: &View, st: &setpv::State) -> Option<(Pv, f32)> {
+    if let Some(forced) = PV_FORCED.with(|f| f.get()) {
+        return Some(forced);
+    }
+    pv_step_at(v, st, crate::ui::anim::now(), crate::ui::anim::reduced())
+}
+
+/// `pv_step` at the moment `now`, with less motion asked for or not.
+fn pv_step_at(v: &View, st: &setpv::State, now: std::time::Instant, reduced: bool) -> Option<(Pv, f32)> {
+    let here = pvs_of(v.tab);
+    PLAYING.with(|p| {
+        let mut p = p.borrow_mut();
+        let row = v.hover.and_then(pv_of).filter(|r| here.contains(r));
+        let mut start = None;
+        if row != p.row {
+            p.row = row;
+            start = row;
+        }
+        if let Some((tab, was)) = p.seen {
+            if tab == v.tab {
+                if let Some(changed) = here.iter().copied().find(|k| *k != Pv::Size && was.value(*k) != st.value(*k)) {
+                    start = Some(changed);
+                }
+            }
+        }
+        p.seen = Some((v.tab, *st));
+        if !PREVIEWS_MOVE || reduced {
+            p.on = None;
+            return None;
+        }
+        if let Some(k) = start {
+            p.on = Some((k, now));
+        }
+        let (k, since) = p.on?;
+        let t = now.saturating_duration_since(since).as_secs_f32() / k.secs();
+        if t >= 1.0 || !here.contains(&k) {
+            p.on = None;
+            return None;
+        }
+        Some((k, t))
+    })
+}
+
+/// True while a small picture plays: the window draws again for every frame.
+pub fn animating() -> bool {
+    PLAYING.with(|p| p.borrow().on.is_some())
+}
+
+/// The settings window was closed: nothing plays, and nothing is remembered for the next one.
+pub fn pv_reset() {
+    PLAYING.with(|p| *p.borrow_mut() = Playing { on: None, row: None, seen: None });
+}
+
+/// The preset the settings are now (`config::preset_of`): None is "Custom". The size is the
+/// one set, not the one a slider shows meanwhile.
+pub fn preset_now() -> Option<usize> {
+    crate::config::preset_of(&crate::config::get())
 }
 
 /// The number the slider shows while it is being dragged (0: it is not): the settings are
@@ -415,7 +598,7 @@ pub struct View {
 /// What Tab goes through on the tab shown, in order: every switch, choice, button and link
 /// (not the tabs: Ctrl+Tab and the arrows go through those).
 pub fn focusable(v: &View, s: f32) -> Vec<Item> {
-    items(v, s).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Tab(_) | Item::Close | Item::HistoryMax | Item::MenuSize)).collect()
+    items(v, s).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Tab(_) | Item::Close | Item::HistoryMax | Item::MenuSize | Item::Row(_))).collect()
 }
 
 /// The next part for Tab (Shift+Tab: the one before), round the tab.
@@ -479,6 +662,8 @@ pub fn pick_menu(item: Item) {
         Item::Far(i) => c.menu_far = FARS[(i as usize).min(FARS.len() - 1)],
         Item::Count(i) => c.countdown = i.min(2),
         Item::Grad => c.menu_grad = !c.menu_grad,
+        // (a preset: everything it holds at once; the theme and the rest stay)
+        Item::Preset(i) => crate::config::PRESETS[(i as usize).min(crate::config::PRESETS.len() - 1)].apply(c),
         _ => {}
     });
 }
@@ -486,6 +671,18 @@ pub fn pick_menu(item: Item) {
 /// The content's left edge and width.
 fn content() -> (f32, f32) {
     (SIDE + 16.0, W - SIDE - 16.0 - P)
+}
+
+/// A row of chips at `y`: its chips, from the right edge inward, then the row itself (after
+/// them: a chip wins where it lies).
+fn chip_row(it: &mut Vec<(Item, [f32; 4])>, pv: Pv, cx: f32, cw: f32, y: f32) {
+    let row = chips_of(pv);
+    let mut x = cx + cw - 12.0 - row.wide();
+    for (i, (_, w)) in row.chips.iter().enumerate() {
+        it.push((row.item(i), [x, y + (PROW - 26.0) / 2.0, *w, 26.0]));
+        x += w;
+    }
+    it.push((Item::Row(pv), [cx, y, cw, PROW]));
 }
 
 /// The cards (top, height) and the clickable parts of the chosen tab, in design units.
@@ -519,51 +716,53 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             if offers_desktop_menu() {
                 it.push((Item::DesktopMenu, [cx, TOP + 4.0 * ROW, cw, desk]));
             }
-            let mut y = TOP + 4.0 * ROW + desk + GAP;
-            // (where a capture can be delayed: how its countdown looks)
-            if crate::ui::overlay::DELAYS {
-                cards.push([y, COUNT_ROW]);
-                let n = crate::ui::overlay::count::STYLES.len();
-                for i in 0..n {
-                    it.push((Item::Count(i as u8), [cx + cw - 12.0 - (n - i) as f32 * COUNT_CHIP, y + 8.0, COUNT_CHIP, ROW - 16.0]));
-                }
-                y += COUNT_ROW + GAP;
-            }
+            let y = TOP + 4.0 * ROW + desk + GAP;
             cards.push([y, 2.0 * FOLD]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
                 it.push((Item::P(PItem::Folder(i)), [cx, y + i as f32 * FOLD, cw, FOLD]));
             }
         }
-        MENU_TAB => {
-            // The theme of all of Skyshot; then what shows after an area is chosen, its look,
-            // the far side, its size; then the switches.
-            cards.push([TOP, ROW]);
-            for i in 0..THEMES.len() {
-                it.push((Item::P(PItem::Theme(i)), [cx + cw - 12.0 - (THEMES.len() - i) as f32 * 60.0, TOP + 8.0, 60.0, ROW - 16.0]));
-            }
-            cards.push([MENU_TOP, 5.0 * ROW]);
-            for (k, (_, n, chip)) in menu_rows().into_iter().enumerate() {
-                let y = MENU_TOP + k as f32 * ROW;
+        LOOK_TAB => {
+            // The presets; the theme of all of Skyshot; the menu's look and its size.
+            let mut y = TOP;
+            if PRESETS_HERE {
+                cards.push([y, PRESET_CARD]);
+                let n = crate::config::PRESETS.len();
+                let tile = (cw - 24.0 - 8.0 * (n - 1) as f32) / n as f32;
                 for i in 0..n {
-                    let item = match k {
-                        0 => Item::Menu(i as u8),
-                        1 => Item::Look(i as u8),
-                        2 => Item::Focus(i as u8),
-                        _ => Item::Far(i as u8),
-                    };
-                    it.push((item, [cx + cw - 12.0 - (n - i) as f32 * chip, y + 8.0, chip, ROW - 16.0]));
+                    it.push((Item::Preset(i as u8), [cx + 12.0 + i as f32 * (tile + 8.0), y + PRESET_HEAD, tile, PRESET_TILE]));
                 }
+                y += PRESET_CARD + GAP;
             }
-            it.push((Item::MenuSize, [cx + cw - 12.0 - 190.0, MENU_TOP + 4.0 * ROW, 190.0, ROW]));
-            let y = MENU_TOP + 5.0 * ROW + GAP;
-            cards.push([y, 5.0 * 44.0]);
-            for i in 0..MENU_SWITCHES.len() {
-                it.push((Item::MenuSw(i as u8), [cx, y + i as f32 * 44.0, cw, 44.0]));
-            }
-            it.push((Item::Grad, [cx, y + 4.0 * 44.0, cw, 44.0]));
+            cards.push([y, PROW]);
+            chip_row(&mut it, Pv::Theme, cx, cw, y);
+            y += PROW + GAP;
+            cards.push([y, 2.0 * PROW]);
+            chip_row(&mut it, Pv::Look, cx, cw, y);
+            it.push((Item::MenuSize, [cx + cw - 12.0 - 190.0, y + PROW, 190.0, PROW]));
+            it.push((Item::Row(Pv::Size), [cx, y + PROW, cw, PROW]));
         }
-        3 => {
+        MENU_TAB => {
+            // Which menu, and its far side; its switches; how a countdown looks.
+            cards.push([TOP, 3.0 * PROW]);
+            for (k, pv) in [Pv::Menu, Pv::See, Pv::Far].into_iter().enumerate() {
+                chip_row(&mut it, pv, cx, cw, TOP + k as f32 * PROW);
+            }
+            let mut y = TOP + 3.0 * PROW + GAP;
+            cards.push([y, 5.0 * PROW]);
+            for i in 0..MENU_SWITCHES.len() {
+                it.push((Item::MenuSw(i as u8), [cx, y + i as f32 * PROW, cw, PROW]));
+            }
+            it.push((Item::Grad, [cx, y + 4.0 * PROW, cw, PROW]));
+            y += 5.0 * PROW + GAP;
+            // (where a capture can be delayed: how its countdown looks)
+            if crate::ui::overlay::DELAYS {
+                cards.push([y, PROW]);
+                chip_row(&mut it, Pv::Count, cx, cw, y);
+            }
+        }
+        KEYS_TAB => {
             let n = panel::shortcut_acts().count() as f32;
             cards.push([TOP, n * KEY_ROW]);
             for (i, k) in panel::key_labels().iter().enumerate() {
@@ -576,7 +775,7 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             let [y, h] = fixed_keys();
             cards.push([y, h]);
         }
-        4 => {
+        DEVICES_TAB => {
             let n = crate::sync::view();
             let rows = if n.in_group { (1 + n.peers.len()).min(5) } else { 2 };
             cards.push([TOP, rows as f32 * 38.0 + 8.0]);
@@ -610,14 +809,18 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             // The buttons at the tab's foot, in one row that is as wide as the cards above it:
             // what room is left over is shared out among them, so the last one ends where
             // the cards end.
-            let y = done + ABOUT_DONE + 46.0;
+            // (over them, "Send feedback" in a row of its own)
+            let feed = done + ABOUT_DONE + GAP;
+            cards.push([feed, ABOUT_FEED]);
+            it.push((Item::Link(FEEDBACK), [cx, feed, cw, ABOUT_FEED]));
+            let y = feed + ABOUT_FEED + 22.0;
             let mut row: Vec<(Item, f32)> = Vec::new();
             #[cfg(windows)]
             {
                 let (item, label) = if crate::installed() { (PItem::Uninstall, "Uninstall") } else { (PItem::Install, "Install") };
                 row.push((Item::P(item), chip(label) + 22.0));
             }
-            for (i, (label, _)) in LINKS.iter().enumerate() {
+            for (i, (label, _)) in LINKS.iter().enumerate().filter(|(i, _)| *i != FEEDBACK) {
                 row.push((Item::Link(i), chip(label)));
             }
             if crate::ui::welcome::HERE {
@@ -688,11 +891,83 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
     out
 }
 
+/// A small picture in its box at the left of the row at `y`: lit while its row is pointed at
+/// or it plays, and at the moment of its play that `playing` says.
+fn picture_box(pm: &mut PixmapMut, v: &View, pst: &setpv::State, playing: Option<(Pv, f32)>, p: Pv, y: f32, s: f32) {
+    let (o, cx) = (M * s, content().0);
+    let live = playing.map(|(k, _)| k == p).unwrap_or(false) || v.hover.and_then(pv_of) == Some(p);
+    let t = playing.filter(|(k, _)| *k == p).map(|(_, t)| t).unwrap_or(1.0);
+    let (bx, by) = ((o + (cx + v.slide + 12.0) * s).round(), (o + (y + (PROW - setpv::PH) / 2.0) * s).round());
+    fill_rrect(pm, bx, by, setpv::PW * s, setpv::PH * s, 8.0 * s, layer(), la(18));
+    setpv::draw(pm, p, pst, bx, by, s, t, if live { ink() } else { muted() });
+    stroke_rrect(pm, bx, by, setpv::PW * s, setpv::PH * s, 8.0 * s, 1.0, if live { ACCENT } else { layer() }, if live { 210 } else { la(22) });
+}
+
+/// Everything the picture of the Appearance or the Menu tab is made from, but how far the
+/// small picture that plays has come: while that is all that changes, the window is not
+/// drawn anew for every frame of it (`FRAME`).
+#[derive(Clone, PartialEq)]
+struct FrameKey {
+    view: (usize, Option<Item>, u32, [u32; SWITCHES], u32, u32, Option<Item>),
+    size: (i32, i32, u32),
+    state: setpv::State,
+    behind: u64,
+    plays: Pv,
+}
+
+thread_local! {
+    /// The window as it was last drawn while a small picture played, without that picture:
+    /// what it was drawn for, and the pixels. A frame of the play is a copy of it with the
+    /// one picture drawn in. (The two tabs show nothing but the settings in `setpv::State`,
+    /// the switches and what is pointed at, all of which the key holds.)
+    static FRAME: std::cell::RefCell<Option<(FrameKey, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Draws the window into a premultiplied BGRA buffer of lw x lh pixels (the window and the
 /// room for its shadow). `bd` is the blurred screen behind it.
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
-    buf.fill(0);
+    // The small pictures of the Appearance and Menu tabs: which of them plays now.
+    let pst = pv_state();
+    let playing = pv_step(v, &pst);
     let (cards, its) = build(v, s);
+    // While one plays, only its box changes from frame to frame.
+    let plays = playing.and_then(|(p, _)| its.iter().find(|(i, _)| matches!(i, Item::Row(_) | Item::MenuSw(_) | Item::Grad) && pv_of(*i) == Some(p)).map(|(_, r)| (p, r[1])));
+    let key = plays.map(|(p, _)| FrameKey {
+        view: (v.tab, v.hover, v.hover_a.to_bits(), v.knobs.map(f32::to_bits), v.slide.to_bits(), v.height.to_bits(), v.focus),
+        size: (lw, lh, s.to_bits()),
+        state: pst,
+        behind: bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0),
+        plays: p,
+    });
+    match (&key, plays) {
+        (Some(key), Some((p, y))) => {
+            let kept = FRAME.with(|f| match f.borrow().as_ref() {
+                Some((k, px)) if k == key && px.len() == buf.len() => {
+                    buf.copy_from_slice(px);
+                    true
+                }
+                _ => false,
+            });
+            if !kept {
+                draw_all(buf, lw, lh, s, v, bd, &pst, playing, Some(p), &cards, &its);
+                FRAME.with(|f| *f.borrow_mut() = Some((key.clone(), buf.to_vec())));
+            }
+            if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
+                picture_box(&mut pm, v, &pst, playing, p, y, s);
+            }
+        }
+        _ => {
+            FRAME.with(|f| *f.borrow_mut() = None);
+            draw_all(buf, lw, lh, s, v, bd, &pst, playing, None, &cards, &its);
+        }
+    }
+}
+
+/// The whole window; the small picture `skip` is left out (it is drawn in afterwards).
+#[allow(clippy::too_many_arguments)]
+fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>, pst: &setpv::State, playing: Option<(Pv, f32)>, skip: Option<Pv>, cards: &[[f32; 2]], its: &[(Item, [f32; 4])]) {
+    buf.fill(0);
+    let (cards, its) = (cards.to_vec(), its.to_vec());
     let (cx, cw) = content();
     // Text is laid on afterwards: (text, x, y, font, colour), in design units.
     let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
@@ -781,43 +1056,53 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             hover_tile(pm, u(x), u(y), w * s, h * s, 7.0 * s, hot, false, true, s);
         };
 
-        if v.tab == MENU_TAB {
-            // (the theme row has no item of its own: its label and the track of its segments)
-            let y = TOP;
-            labels.push(("Theme".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
-            fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - THEMES.len() as f32 * 60.0 - 2.0), u(y + 6.0), (THEMES.len() as f32 * 60.0 + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
-            // (the rows of chips: each one's label and the track of its segments)
-            for (k, (label, n, chip)) in menu_rows().into_iter().enumerate() {
-                let y = MENU_TOP + k as f32 * ROW;
-                if k > 0 {
-                    line(&mut pm, y);
-                }
-                // (two of the rows say under their label what it means)
-                let sub = match k {
-                    0 => Some(MENU_SUB),
-                    3 => Some(FAR_SUB),
-                    _ => None,
-                };
-                match sub {
-                    Some(sub) => {
-                        labels.push((label.into(), cx + dx + 12.0, y + 4.0, Font::Body, soft()));
-                        labels.push((sub.into(), cx + dx + 12.0, y + 22.0, Font::Small, muted()));
+        // The small pictures of the Appearance and Menu tabs, each in its box at the left of
+        // its row.
+        let cfg = crate::config::get();
+        let picture = |pm: &mut PixmapMut, p: Pv, y: f32| {
+            if skip != Some(p) {
+                picture_box(pm, v, pst, playing, p, y, s);
+            }
+        };
+        if v.tab == LOOK_TAB || v.tab == MENU_TAB {
+            // (the rows that are not switches: the picture, the label and the line under it,
+            // and the track of the chips)
+            for (item, [_, y, _, _]) in &its {
+                let Item::Row(p) = *item else { continue };
+                let y = *y;
+                line(&mut pm, y);
+                picture(&mut pm, p, y);
+                let (label, sub, off) = match p {
+                    Pv::Size => (SIZE.0, SIZE.1, false),
+                    // (nothing goes see-through: how solid the far side stays shows nowhere)
+                    Pv::Far if cfg.menu_focus == 0 => ("Away from pointer", FAR_OFF_SUB, true),
+                    _ => {
+                        let row = chips_of(p);
+                        (row.label, row.sub, false)
                     }
-                    None => labels.push((label.into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft())),
+                };
+                labels.push((label.into(), cx + dx + PV_LEFT, y + 8.0, Font::Body, if off { dimmed() } else { soft() }));
+                labels.push((sub.into(), cx + dx + PV_LEFT, y + 27.0, Font::Small, if off { dimmed() } else { muted() }));
+                if p != Pv::Size {
+                    let wide = chips_of(p).wide();
+                    fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - wide - 2.0), u(y + (PROW - 26.0) / 2.0 - 2.0), (wide + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
                 }
-                fill_rrect(&mut pm, u(cx + dx + cw - 12.0 - n as f32 * chip - 2.0), u(y + 6.0), (n as f32 * chip + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
             }
         }
-        if v.tab == 1 {
-            // (the countdown's row: its label, the track of its chips, and what it is for)
-            if let Some((_, [x, y, w, _])) = its.iter().find(|(i, _)| *i == Item::Count(0)) {
-                let (y, n) = (y - 8.0, crate::ui::overlay::count::STYLES.len() as f32);
-                labels.push(("Countdown".into(), cx + dx + 12.0, y + (ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
-                fill_rrect(&mut pm, u(x + dx - 2.0), u(y + 6.0), (n * w + 4.0) * s, (ROW - 12.0) * s, 8.0 * s, layer(), la(18));
-                labels.push((COUNT_HELP.into(), cx + dx + 12.0, y + ROW - 2.0, Font::Small, muted()));
+        if v.tab == LOOK_TAB && PRESETS_HERE {
+            // (the head of the presets: what they are, and "Custom" once anything they set
+            // was changed by hand)
+            labels.push((PRESET_TITLE.into(), cx + dx + 12.0, TOP + (PRESET_HEAD - th(Font::Body)) / 2.0 + 1.0, Font::Body, soft()));
+            labels.push((PRESET_SUB.into(), cx + dx + 12.0 + tw(PRESET_TITLE, Font::Body) + 10.0, TOP + (PRESET_HEAD - th(Font::Small)) / 2.0 + 2.0, Font::Small, muted()));
+            if preset_now().is_none() {
+                let (pw_, ph_) = (tw("Custom", Font::Small) + 18.0, 20.0);
+                let (px, py) = (cx + dx + cw - 12.0 - pw_, TOP + (PRESET_HEAD - ph_) / 2.0 + 2.0);
+                fill_rrect(&mut pm, u(px), u(py), pw_ * s, ph_ * s, ph_ / 2.0 * s, ACCENT, 40);
+                stroke_rrect(&mut pm, u(px), u(py), pw_ * s, ph_ * s, ph_ / 2.0 * s, 1.0, ACCENT, 130);
+                labels.push(("Custom".into(), px + 9.0, py + (ph_ - th(Font::Small)) / 2.0, Font::Small, tool_ink()));
             }
         }
-        if v.tab == 3 {
+        if v.tab == KEYS_TAB {
             for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
                 let y = TOP + i as f32 * KEY_ROW;
                 line(&mut pm, y);
@@ -843,7 +1128,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push((k, x + col - 14.0 - kw, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, soft()));
             }
         }
-        if v.tab == 4 {
+        if v.tab == DEVICES_TAB {
             if sync.in_group {
                 let mut rows: Vec<(String, &str, bool)> = vec![(sync.name.clone(), "This computer", true)];
                 rows.extend(sync.peers.iter().map(|p| (p.name.clone(), if p.connected { "Connected" } else { "Not connected" }, p.connected)));
@@ -864,7 +1149,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push(("In a group, what you copy goes to your other computers".into(), cx + dx + 52.0, TOP + 43.0, Font::Small, muted()));
             }
         }
-        if v.tab == 5 {
+        if v.tab == ABOUT_TAB {
             draw_logo(&mut pm, u(cx + dx + 4.0), u(TOP + 4.0), 72.0 * s);
             big.push(("Skyshot".into(), cx + dx + 94.0, TOP + 12.0, 26.0, ink()));
             labels.push((concat!("Version ", env!("CARGO_PKG_VERSION"), " · free and open source (GPL-3.0)").into(), cx + dx + 94.0, TOP + 50.0, Font::Small, muted()));
@@ -928,9 +1213,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     switch(&mut pm, x, y, w, h, v.knobs[*i]);
                 }
                 Item::MenuSize => {
-                    line(&mut pm, y);
                     let n = menu_size_shown();
-                    labels.push(("Size".into(), cx + dx + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     let num = format!("{n} %");
                     labels.push((num.clone(), x - 10.0 - tw(&num, Font::Body), y + (h - th(Font::Body)) / 2.0, Font::Body, ink()));
                     let (x0, x1, cy) = (x + SLIDER_PAD, x + w - SLIDER_PAD, y + h / 2.0);
@@ -1000,10 +1283,30 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::Grad => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push((GRAD.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((GRAD.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    picture(&mut pm, Pv::Grad, y);
+                    labels.push((GRAD.0.into(), x + PV_LEFT, y + 8.0, Font::Body, soft()));
+                    labels.push((GRAD.1.into(), x + PV_LEFT, y + 27.0, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[GRAD_SW]);
                 }
+                Item::Preset(i) => {
+                    // A preset: its menu drawn small, its name, what it is. The one the
+                    // settings are now is ringed in blue.
+                    let pre = crate::config::PRESETS[*i as usize];
+                    let chosen = preset_now() == Some(*i as usize);
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 9.0 * s, ACCENT, 46);
+                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 9.0 * s, 1.5 * s, ACCENT, 255);
+                    } else {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 9.0 * s, layer(), la(18));
+                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 9.0 * s, 1.0, layer(), la(22));
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 9.0 * s, hot, false, true, s);
+                    }
+                    setpv::draw_preset(&mut pm, pre.capture_menu, pre.menu_grad, u(x + 4.0), u(y + (h - setpv::PH) / 2.0), s, if chosen || hot > 0.5 { ink() } else { soft() });
+                    let tx = x + 4.0 + setpv::PRESET_W + 4.0;
+                    labels.push((pre.name.into(), tx, y + 9.0, Font::Body, ink()));
+                    labels.push((fit_end(pre.sub, x + w - 6.0 - tx, Font::Small, s), tx, y + 28.0, Font::Small, muted()));
+                }
+                Item::Row(_) => {}
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) => {
                     let c = crate::config::get();
                     let (chosen, name) = match item {
@@ -1033,8 +1336,11 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     // (with the toolbar chosen, what only the rings have is dimmed and says so;
                     // it can still be set, for the ring chosen later)
                     let off = dimmed_row(*item, crate::config::get().capture_menu);
-                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, if off { dimmed() } else { soft() }));
-                    labels.push((if off { RING_ONLY_SUB } else { sub }.into(), x + 12.0, y + 24.0, Font::Small, if off { dimmed() } else { muted() }));
+                    if let Some(p) = pv_of(*item) {
+                        picture(&mut pm, p, y);
+                    }
+                    labels.push((title.into(), x + PV_LEFT, y + 8.0, Font::Body, if off { dimmed() } else { soft() }));
+                    labels.push((if off { RING_ONLY_SUB } else { sub }.into(), x + PV_LEFT, y + 27.0, Font::Small, if off { dimmed() } else { muted() }));
                     switch(&mut pm, x, y, w, h, v.knobs[MENU_SW + *i as usize] * if off { 0.45 } else { 1.0 });
                 }
                 Item::P(PItem::Theme(i)) => {
@@ -1075,6 +1381,15 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(24));
                     let k = keys[*i].as_str();
                     labels.push((k.into(), x + (w - tw(k, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else { ink() }));
+                }
+                Item::Link(i) if *i == FEEDBACK => {
+                    // (a row as the switches' rows: what it is, where it leads, and the mark
+                    // of a link that opens in the browser)
+                    row_light(&mut pm);
+                    draw_icon(&mut pm, Icon::Callout, u(x + 24.0), u(y + h / 2.0), 16.0 * s, muted());
+                    labels.push((LINKS[FEEDBACK].0.into(), x + 44.0, y + 5.0, Font::Body, soft()));
+                    labels.push((FEEDBACK_SUB.into(), x + 44.0, y + 24.0, Font::Small, muted()));
+                    draw_icon_turned(&mut pm, Icon::Arrow, u(x + w - 24.0), u(y + h / 2.0), 14.0 * s, if hot > 0.5 { ink() } else { muted() }, 0.0);
                 }
                 Item::ResetKeys | Item::Link(_) | Item::Welcome | Item::P(PItem::Install) | Item::P(PItem::Uninstall) => {
                     button(&mut pm, x, y, w, h, hot);
@@ -1141,39 +1456,364 @@ mod tests {
         }
     }
 
-    /// Every word of the Appearance tab has its room: the ring kinds in their chips, the helper
-    /// lines left of the chips and of the switches. And the ring kinds have their new names.
+    fn view(tab: usize) -> View {
+        View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None }
+    }
+
+    /// Every word of the Appearance and Menu tabs has its room: the names in their chips, the
+    /// labels and the lines under them between the picture and the chips or the switch, the
+    /// presets' words in their tiles. And the ring kinds keep their names, Look its own.
     #[test]
-    fn the_appearance_tabs_words_fit() {
+    fn the_words_of_the_appearance_and_menu_tabs_fit() {
         assert_eq!(MENUS, ["Toolbar", "Ring with tools", "Compact ring"]);
-        let (_, cw) = content();
+        assert_eq!(LOOKS, ["Glass", "Halo"]);
+        assert_eq!(chips_of(Pv::Look).label, "Look");
+        let (cx, cw) = content();
         for s in [1.0f32, 1.25, 1.5, 2.0] {
             let wide = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
-            for (k, (label, n, chip)) in menu_rows().into_iter().enumerate() {
-                let names: Vec<String> = match k {
-                    0 => MENUS.iter().map(|m| m.to_string()).collect(),
-                    1 => LOOKS.iter().map(|m| m.to_string()).collect(),
-                    2 => FOCUSES.iter().map(|m| m.to_string()).collect(),
-                    _ => FARS.iter().map(|f| format!("{f} %")).collect(),
-                };
-                for name in names {
-                    assert!(wide(&name, Font::Small) <= chip - 8.0, "{name} in a chip of {chip} at {s}");
+            for pv in [Pv::Theme, Pv::Look, Pv::Menu, Pv::See, Pv::Far, Pv::Count] {
+                let row = chips_of(pv);
+                for (name, chip) in &row.chips {
+                    assert!(wide(name, Font::Small) <= chip - 8.0, "{name} in a chip of {chip} at {s}: {}", wide(name, Font::Small));
                 }
-                // (left of the chips' track, 8 units clear of it)
-                let room = cw - 12.0 - n as f32 * chip - 2.0 - 12.0 - 8.0;
-                let sub = [Some(MENU_SUB), None, None, Some(FAR_SUB)][k];
-                assert!(wide(label, Font::Body) <= room, "{label} at {s}");
-                if let Some(sub) = sub {
-                    assert!(wide(sub, Font::Small) <= room, "{sub} at {s}: {} in {room}", wide(sub, Font::Small));
+                // (between the picture and the chips' track, 8 units clear of it)
+                let room = cw - PV_LEFT - row.wide() - 2.0 - 12.0 - 8.0;
+                for (t, f) in [(row.label, Font::Body), (row.sub, Font::Small)].into_iter().chain((pv == Pv::Far).then_some((FAR_OFF_SUB, Font::Small))) {
+                    assert!(wide(t, f) <= room, "{t} at {s}: {} in {room}", wide(t, f));
                 }
             }
-            for (title, sub) in MENU_SWITCHES.iter().copied().chain([("", RING_ONLY_SUB)]) {
-                let room = cw - 12.0 - (12.0 + 36.0 + 12.0);
+            // (the size: left of its number and its slider)
+            let room = cw - PV_LEFT - 12.0 - 190.0 - 10.0 - wide("150 %", Font::Body) - 8.0;
+            assert!(wide(SIZE.0, Font::Body) <= room && wide(SIZE.1, Font::Small) <= room);
+            for (title, sub) in MENU_SWITCHES.iter().copied().chain([("", RING_ONLY_SUB), GRAD]) {
+                let room = cw - PV_LEFT - (12.0 + 36.0 + 12.0);
                 assert!(wide(title, Font::Body) <= room && wide(sub, Font::Small) <= room, "{title}: {sub} at {s}");
             }
+            // (the presets: each tile's name and words beside its picture; the head's words
+            // left of "Custom")
+            if PRESETS_HERE {
+                let its = build(&view(LOOK_TAB), s).1;
+                for (i, p) in crate::config::PRESETS.iter().enumerate() {
+                    let r = its.iter().find(|(it, _)| *it == Item::Preset(i as u8)).expect("a preset").1;
+                    let room = r[2] - 4.0 - setpv::PRESET_W - 4.0 - 6.0;
+                    assert!(wide(p.name, Font::Body) <= room && wide(p.sub, Font::Small) <= room, "{} at {s}: {} in {room}", p.sub, wide(p.sub, Font::Small));
+                    assert!(r[0] >= cx + 12.0 - 0.5 && r[0] + r[2] <= cx + cw - 12.0 + 0.5);
+                }
+                let head = 12.0 + wide(PRESET_TITLE, Font::Body) + 10.0 + wide(PRESET_SUB, Font::Small);
+                assert!(head <= cw - 12.0 - (wide("Custom", Font::Small) + 18.0) - 8.0, "the head at {s}");
+            }
         }
-        assert!(TABS[MENU_TAB].1 != Icon::Spot, "the tab has an icon of its own, not the Spotlight tool's");
+    }
+
+    /// The tabs: Appearance and Menu are two, each with an icon of its own, and no two tabs
+    /// share one.
+    #[test]
+    fn appearance_and_menu_are_two_tabs_with_icons_of_their_own() {
+        assert_eq!(TABS.map(|t| t.0), ["General", "Capture", "Appearance", "Menu", "Shortcuts", "Devices", "About"]);
+        assert_eq!((TABS[LOOK_TAB].0, TABS[MENU_TAB].0, TABS[KEYS_TAB].0, TABS[DEVICES_TAB].0, TABS[ABOUT_TAB].0), ("Appearance", "Menu", "Shortcuts", "Devices", "About"));
+        assert!(TABS[LOOK_TAB].1 != Icon::Spot && TABS[MENU_TAB].1 != Icon::Spot, "an icon of its own, not the Spotlight tool's");
         assert!(TABS.iter().enumerate().all(|(i, a)| TABS.iter().skip(i + 1).all(|b| a.1 != b.1)));
+    }
+
+    /// What is on which of the two: Appearance has the presets on top, then the theme, Look
+    /// and the size; Menu has the menu's kind, see-through and its far side, the switches,
+    /// graduated sizes and the countdown. Nothing is on both, and nothing was lost.
+    #[test]
+    fn each_of_the_two_tabs_has_its_rows_in_order() {
+        let tops = |tab: usize, of: &dyn Fn(Item) -> bool| build(&view(tab), 1.0).1.iter().filter(|(i, _)| of(*i)).map(|(_, r)| r[1]).fold(f32::MAX, f32::min);
+        let has = |tab: usize, of: &dyn Fn(Item) -> bool| build(&view(tab), 1.0).1.iter().any(|(i, _)| of(*i));
+        // Appearance, top to bottom.
+        let order: [&dyn Fn(Item) -> bool; 4] = [&|i| matches!(i, Item::Preset(_)), &|i| matches!(i, Item::P(PItem::Theme(_))), &|i| matches!(i, Item::Look(_)), &|i| i == Item::MenuSize];
+        let ys: Vec<f32> = order.iter().filter(|of| has(LOOK_TAB, **of)).map(|of| tops(LOOK_TAB, *of)).collect();
+        assert_eq!(ys.len(), if PRESETS_HERE { 4 } else { 3 });
+        assert!(ys.windows(2).all(|w| w[0] < w[1]), "{ys:?}");
+        assert_eq!(build(&view(LOOK_TAB), 1.0).1.iter().filter(|(i, _)| matches!(i, Item::Preset(_))).count(), if PRESETS_HERE { 3 } else { 0 });
+        assert_eq!(build(&view(LOOK_TAB), 1.0).1.iter().filter(|(i, _)| matches!(i, Item::P(PItem::Theme(_)))).count(), 3);
+        // Menu, top to bottom.
+        let order: [&dyn Fn(Item) -> bool; 9] = [
+            &|i| matches!(i, Item::Menu(_)),
+            &|i| matches!(i, Item::Focus(_)),
+            &|i| matches!(i, Item::Far(_)),
+            &|i| i == Item::MenuSw(0),
+            &|i| i == Item::MenuSw(1),
+            &|i| i == Item::MenuSw(2),
+            &|i| i == Item::MenuSw(3),
+            &|i| i == Item::Grad,
+            &|i| matches!(i, Item::Count(_)),
+        ];
+        let ys: Vec<f32> = order.iter().filter(|of| has(MENU_TAB, **of)).map(|of| tops(MENU_TAB, *of)).collect();
+        assert_eq!(ys.len(), if crate::ui::overlay::DELAYS { 9 } else { 8 });
+        assert!(ys.windows(2).all(|w| w[0] < w[1]), "{ys:?}");
+        // (each on its own tab only; the countdown is no longer on Capture)
+        let look_only: &dyn Fn(Item) -> bool = &|i| matches!(i, Item::Preset(_) | Item::P(PItem::Theme(_)) | Item::Look(_) | Item::MenuSize);
+        let menu_only: &dyn Fn(Item) -> bool = &|i| matches!(i, Item::Menu(_) | Item::Focus(_) | Item::Far(_) | Item::MenuSw(_) | Item::Grad | Item::Count(_));
+        for tab in 0..TABS.len() {
+            assert_eq!(has(tab, look_only), tab == LOOK_TAB, "tab {tab}");
+            assert_eq!(has(tab, menu_only), tab == MENU_TAB, "tab {tab}");
+        }
+        // (and nothing scrolls: both are within the window, as every tab)
+        for tab in [LOOK_TAB, MENU_TAB] {
+            assert!(tab_height(&view(tab), 1.0) <= H);
+        }
+    }
+
+    /// Every row of the two tabs has its small picture: its box lies in the row, left of the
+    /// words, and the chips and the switch never reach it. Pointing anywhere in the row is
+    /// pointing at its picture.
+    #[test]
+    fn every_row_has_its_picture_and_the_whole_row_points_at_it() {
+        let (cx, cw) = content();
+        for tab in [LOOK_TAB, MENU_TAB] {
+            let its = build(&view(tab), 1.0).1;
+            let mut seen = Vec::new();
+            for (item, r) in &its {
+                let Some(p) = pv_of(*item) else { continue };
+                assert!(pvs_of(tab).contains(&p), "{p:?} is not of tab {tab}");
+                // (a chip or the slider leaves the picture and the words their room)
+                if !matches!(item, Item::Row(_) | Item::MenuSw(_) | Item::Grad) {
+                    assert!(r[0] >= cx + PV_LEFT + 60.0, "{item:?} reaches the words: {r:?}");
+                }
+                if matches!(item, Item::Row(_) | Item::MenuSw(_) | Item::Grad) {
+                    assert_eq!((r[0], r[2], r[3]), (cx, cw, PROW), "{item:?}");
+                    assert!(PROW >= setpv::PH + 8.0);
+                    seen.push(p);
+                }
+            }
+            assert_eq!(seen.len(), pvs_of(tab).len(), "tab {tab}: {seen:?}");
+            assert!(pvs_of(tab).iter().all(|p| seen.contains(p)));
+            // (a chip wins over its row where it lies; beside it, the row)
+            let at = |x: f32, y: f32| its.iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| *i);
+            for (item, r) in its.iter().filter(|(i, _)| matches!(i, Item::Look(_) | Item::Menu(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::P(PItem::Theme(_)))) {
+                assert_eq!(at(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0), Some(*item));
+                assert_eq!(at(cx + 30.0, r[1] + r[3] / 2.0).and_then(pv_of), pv_of(*item));
+                assert!(matches!(at(cx + 30.0, r[1] + r[3] / 2.0), Some(Item::Row(_))));
+            }
+        }
+        // (the row of a picture is not something Tab stops at)
+        assert!(!focusable(&view(MENU_TAB), 1.0).iter().any(|i| matches!(i, Item::Row(_))));
+        assert_eq!(pvs_of(0).len() + pvs_of(1).len() + pvs_of(ABOUT_TAB).len(), 0);
+    }
+
+    /// One picture plays at a time, once: when its row comes under the pointer, or when its
+    /// value changes; then all are stills again. With less motion asked for, stills only.
+    #[test]
+    fn one_picture_plays_once_when_its_row_is_pointed_at_or_changed() {
+        if !PREVIEWS_MOVE {
+            return;
+        }
+        // (on a clock of its own, which stands still between the steps)
+        let t0 = std::time::Instant::now();
+        let at = std::cell::Cell::new(0u64);
+        let less = std::cell::Cell::new(false);
+        let set_film_time = |us: Option<u64>| at.set(us.unwrap_or(0));
+        let pv_step = |v: &View, st: &setpv::State| pv_step_at(v, st, t0 + std::time::Duration::from_micros(at.get()), less.get());
+        pv_reset();
+        let mut st = setpv::State::of(&crate::config::Config::default());
+        let mut v = view(MENU_TAB);
+        assert_eq!(pv_step(&v, &st), None);
+        assert!(!animating());
+        // Pointed at: it starts, and goes on while the pointer stays.
+        v.hover = Some(Item::Focus(2));
+        assert_eq!(pv_step(&v, &st), Some((Pv::See, 0.0)));
+        assert!(animating());
+        set_film_time(Some(800_000));
+        let (k, t) = pv_step(&v, &st).expect("still playing");
+        assert_eq!(k, Pv::See);
+        assert!((t - 0.8 / Pv::See.secs()).abs() < 0.01);
+        // Another row pointed at: that one plays, and only that one.
+        v.hover = Some(Item::MenuSw(3));
+        assert_eq!(pv_step(&v, &st), Some((Pv::Order, 0.0)));
+        // Over: stills, and it does not start again while the pointer rests there.
+        set_film_time(Some(800_000 + 1_100_000));
+        assert_eq!(pv_step(&v, &st), None);
+        assert!(!animating());
+        set_film_time(Some(5_000_000));
+        assert_eq!(pv_step(&v, &st), None);
+        // A value changed (wherever the pointer is): its picture plays.
+        st.fav = !st.fav;
+        assert_eq!(pv_step(&v, &st), Some((Pv::Fav, 0.0)));
+        set_film_time(Some(5_500_000));
+        assert_eq!(pv_step(&v, &st).map(|p| p.0), Some(Pv::Fav));
+        // A preset changes several at once: one plays, the first of the tab's.
+        (st.menu, st.focus, st.grad, st.count) = (2, 3, !st.grad, 2);
+        assert_eq!(pv_step(&v, &st), Some((Pv::Menu, 0.0)));
+        // The other tab: what played here is not carried there, and a change made before
+        // the tab was shown does not play on it.
+        let look = view(LOOK_TAB);
+        st.look = 1;
+        assert_eq!(pv_step(&look, &st), None);
+        st.look = 0;
+        assert_eq!(pv_step(&look, &st), Some((Pv::Look, 0.0)));
+        // The size being dragged does not play: its still follows the slider.
+        set_film_time(Some(9_000_000));
+        assert_eq!(pv_step(&look, &st), None);
+        st.size = 120;
+        assert_eq!(pv_step(&look, &st), None);
+        // Less motion: nothing plays, pointed at or changed.
+        less.set(true);
+        let mut v = view(MENU_TAB);
+        assert_eq!(pv_step(&v, &st), None);
+        v.hover = Some(Item::Row(Pv::Menu));
+        st.menu = 0;
+        assert_eq!(pv_step(&v, &st), None);
+        assert!(!animating());
+        set_film_time(None);
+        pv_reset();
+    }
+
+    /// While a picture plays the window is not drawn anew for every frame: what is kept and
+    /// has the one picture drawn in is, to the pixel, the window drawn in full.
+    #[test]
+    fn a_frame_of_a_playing_picture_is_the_window_drawn_in_full() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut last = Ok(());
+        for _ in 0..6 {
+            let th = theme();
+            last = (|| {
+                for (tab, p) in [(MENU_TAB, Pv::See), (MENU_TAB, Pv::Fav), (LOOK_TAB, Pv::Look), (LOOK_TAB, Pv::Theme)] {
+                    let v = View { hover: Some(Item::Row(Pv::Menu)), ..view(tab) };
+                    let pst = pv_state();
+                    let (cards, its) = build(&v, s);
+                    let mut kept = vec![0u8; (lw * lh * 4) as usize];
+                    let mut full = kept.clone();
+                    FRAME.with(|f| *f.borrow_mut() = None);
+                    for t in [0.1, 0.5, 0.9] {
+                        pv_force(Some((p, t)));
+                        draw(&mut kept, lw, lh, s, &v, None);
+                        draw_all(&mut full, lw, lh, s, &v, None, &pst, Some((p, t)), None, &cards, &its);
+                        pv_force(None);
+                        if FRAME.with(|f| f.borrow().is_none()) {
+                            return Err("nothing was kept while a picture played");
+                        }
+                        if kept != full {
+                            return Err("a kept frame differs from the window drawn in full");
+                        }
+                    }
+                    // (nothing playing: nothing kept, and the plain picture)
+                    let v = View { hover: None, ..v };
+                    pv_reset();
+                    draw(&mut kept, lw, lh, s, &v, None);
+                    draw_all(&mut full, lw, lh, s, &v, None, &pst, None, None, &cards, &its);
+                    if FRAME.with(|f| f.borrow().is_some()) || kept != full {
+                        return Err("the still frame is not the plain one");
+                    }
+                }
+                Ok(())
+            })();
+            if last.is_ok() && theme() == th {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        pv_reset();
+        last.unwrap();
+    }
+
+    /// The presets' row: the one the settings are is ringed, and "Custom" shows once anything
+    /// was changed by hand. A click sets all of it and never the theme.
+    #[test]
+    fn a_preset_click_sets_the_menu_and_custom_shows_after_a_change_by_hand() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = crate::config::get();
+        // (the usual settings of the tests are no preset's)
+        assert_eq!(preset_now(), None);
+        for (i, p) in crate::config::PRESETS.iter().enumerate() {
+            crate::config::update(|c| c.theme = 2);
+            pick_menu(Item::Preset(i as u8));
+            let c = crate::config::get();
+            assert_eq!(preset_now(), Some(i));
+            assert_eq!((c.capture_menu, c.menu_look, c.menu_focus, c.menu_size, c.menu_grad), (p.capture_menu, p.menu_look, p.menu_focus, p.menu_size, p.menu_grad));
+            assert_eq!(c.theme, 2, "a preset changed the theme");
+            // (changed by hand: Custom; changed back: the preset again)
+            pick_menu(Item::Look(1 - p.menu_look));
+            assert_eq!(preset_now(), None);
+            pick_menu(Item::Look(p.menu_look));
+            assert_eq!(preset_now(), Some(i));
+            toggle_menu_switch(2);
+            assert_eq!(preset_now(), None);
+            toggle_menu_switch(2);
+            // (the names and the shortcut in the middle are no part of a preset)
+            toggle_menu_switch(0);
+            toggle_menu_switch(1);
+            assert_eq!(preset_now(), Some(i));
+            toggle_menu_switch(0);
+            toggle_menu_switch(1);
+        }
+        crate::config::update(|c| *c = before.clone());
+    }
+
+    /// The window's picture: the row pointed at lights its small picture, a playing one
+    /// differs from its still, and the preset chosen is ringed while "Custom" is gone.
+    #[test]
+    fn the_two_tabs_draw_their_pictures_and_the_preset_chosen() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let paint = |v: &View| {
+            let mut buf = vec![0u8; (lw * lh * 4) as usize];
+            draw(&mut buf, lw, lh, s, v, None);
+            buf
+        };
+        let part = |buf: &[u8], r: [f32; 4]| -> Vec<u8> {
+            let px = |d: f32| ((M + d) * s).round() as usize;
+            (px(r[1])..px(r[1] + r[3])).flat_map(|y| buf[(y * lw as usize + px(r[0])) * 4..(y * lw as usize + px(r[0] + r[2])) * 4].to_vec()).collect()
+        };
+        let (cx, cw) = content();
+        // (other tests change the theme for a moment: what is seen is taken again then)
+        let mut last = Ok(());
+        for _ in 0..6 {
+            let th = theme();
+            pv_reset();
+            last = (|| {
+                let v = view(MENU_TAB);
+                let its = build(&v, s).1;
+                let row = its.iter().find(|(i, _)| *i == Item::Row(Pv::See)).unwrap().1;
+                let pic = [cx + 12.0, row[1] + 5.0, setpv::PW, setpv::PH];
+                let still = paint(&v);
+                pv_force(Some((Pv::See, 0.4)));
+                let playing = paint(&v);
+                pv_force(None);
+                if part(&still, pic) == part(&playing, pic) {
+                    return Err("the picture playing is its still");
+                }
+                // (and nothing else in the window moved with it)
+                let other = its.iter().find(|(i, _)| *i == Item::Row(Pv::Menu)).unwrap().1;
+                if part(&still, [cx, other[1], cw, PROW]) != part(&playing, [cx, other[1], cw, PROW]) {
+                    return Err("another row changed while one picture played");
+                }
+                let lit = paint(&View { hover: Some(Item::Row(Pv::See)), ..v.clone() });
+                if part(&still, pic) == part(&lit, pic) {
+                    return Err("the row pointed at does not light its picture");
+                }
+                if !PRESETS_HERE {
+                    return Ok(());
+                }
+                let v = view(LOOK_TAB);
+                let its = build(&v, s).1;
+                let tile = its.iter().find(|(i, _)| *i == Item::Preset(1)).unwrap().1;
+                let head = [cx + cw - 80.0, TOP + 4.0, 76.0, PRESET_HEAD - 6.0];
+                let custom = paint(&v);
+                let before = crate::config::get();
+                pick_menu(Item::Preset(1));
+                let chosen = paint(&v);
+                crate::config::update(|c| *c = before.clone());
+                if part(&custom, tile) == part(&chosen, tile) {
+                    return Err("the preset chosen looks as the others");
+                }
+                if part(&custom, head) == part(&chosen, head) {
+                    return Err("Custom shows with a preset chosen, or never");
+                }
+                Ok(())
+            })();
+            if last.is_ok() && theme() == th {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        pv_reset();
+        last.unwrap();
     }
 
     /// The keys of an open capture are named in full, the long ones of the last row too.
@@ -1271,6 +1911,8 @@ mod tests {
             // the row in the window is that high, and the card under it begins after it
             let v = View { tab: 1, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
             let (cards, its) = build(&v, s);
+            // (the countdown's looks moved to the Menu tab)
+            assert!(!its.iter().any(|(i, _)| matches!(i, Item::Count(_))));
             match its.iter().find(|(i, _)| *i == Item::DesktopMenu) {
                 Some((_, r)) => {
                     assert!(offers_desktop_menu());
@@ -1303,19 +1945,20 @@ mod tests {
 
     #[test]
     fn checking_for_updates_is_on_the_about_tab_and_everything_there_is_inside() {
-        let v = View { tab: 5, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let v = View { tab: ABOUT_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let (cards, its) = build(&v, 1.0);
         let switch = its.iter().find(|(i, _)| *i == Item::P(PItem::Toggle(UPDATES))).expect("the switch").1;
         let now = its.iter().find(|(i, _)| *i == Item::P(PItem::CheckNow)).expect("Check now").1;
         // (the button lies in the switch's row, left of the switch itself)
         assert!(now[1] >= switch[1] && now[1] + now[3] <= switch[1] + switch[3]);
         assert!(now[0] + now[2] <= switch[0] + switch[2] - 12.0 - 36.0);
-        // (three cards, one under the other, and the buttons under the last, in the window)
-        assert_eq!(cards.len(), 3);
+        // (three cards and the row of "Send feedback", one under the other, and the buttons
+        // under the last, in the window)
+        assert_eq!(cards.len(), 4);
         // (the row of buttons at the foot, Show welcome among them, is as wide as the cards:
         // it begins where they begin and ends where they end, with even gaps)
         let (cx, cw) = content();
-        let mut row: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::Link(_) | Item::Welcome | Item::P(PItem::Uninstall) | Item::P(PItem::Install))).map(|(_, r)| *r).collect();
+        let mut row: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::Link(_) | Item::Welcome | Item::P(PItem::Uninstall) | Item::P(PItem::Install)) && *i != Item::Link(FEEDBACK)).map(|(_, r)| *r).collect();
         row.sort_by(|a, b| a[0].total_cmp(&b[0]));
         assert!(its.iter().any(|(i, _)| *i == Item::Welcome) && row.len() >= 4);
         assert!((row[0][0] - cx).abs() < 0.5 && (row.last().unwrap()[0] + row.last().unwrap()[2] - (cx + cw)).abs() < 0.5, "{row:?}");
@@ -1331,9 +1974,37 @@ mod tests {
             }
         }
         // (and it is on no other tab)
-        for tab in 0..4 {
+        for tab in 0..ABOUT_TAB {
             let v = View { tab, ..v.clone() };
             assert!(!items(&v, 1.0).iter().any(|(i, _)| matches!(i, Item::P(PItem::CheckNow) | Item::P(PItem::Toggle(UPDATES)))), "tab {tab}");
+        }
+    }
+
+    /// "Send feedback" has a row of its own on the About tab, as wide as the cards, between
+    /// the last card and the buttons, and leads to the project's discussions.
+    #[test]
+    fn send_feedback_has_its_own_row_and_opens_the_discussions() {
+        assert_eq!(LINKS[FEEDBACK], ("Send feedback", "https://github.com/zoranmod/skyshot/discussions"));
+        let v = View { tab: ABOUT_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let (cx, cw) = content();
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let (cards, its) = build(&v, s);
+            let rows: Vec<[f32; 4]> = its.iter().filter(|(i, _)| *i == Item::Link(FEEDBACK)).map(|(_, r)| *r).collect();
+            assert_eq!(rows.len(), 1);
+            let r = rows[0];
+            assert_eq!((r[0], r[2]), (cx, cw));
+            assert!(cards.iter().any(|c| c[0] == r[1] && c[1] == r[3]), "the row has no card of its own");
+            // (nothing else in its row: under the cards before it, over every button)
+            let [_, _, done] = about_cards();
+            assert!(r[1] >= done + ABOUT_DONE + GAP - 0.5);
+            for (i, o) in its.iter().filter(|(i, _)| matches!(i, Item::Link(_) | Item::Welcome | Item::P(PItem::Install) | Item::P(PItem::Uninstall)) && *i != Item::Link(FEEDBACK)) {
+                assert!(o[1] >= r[1] + r[3] + 8.0, "{i:?} lies on the feedback row");
+            }
+            // (its words fit beside the icon and the mark of a link)
+            let wide = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+            assert!(wide(FEEDBACK_SUB, Font::Small) <= cw - 44.0 - 40.0 && wide(LINKS[FEEDBACK].0, Font::Body) <= cw - 44.0 - 40.0);
+            // (Tab reaches it)
+            assert!(focusable(&v, s).contains(&Item::Link(FEEDBACK)));
         }
     }
 
@@ -1372,7 +2043,7 @@ mod tests {
 
     #[test]
     fn the_shortcuts_tab_lists_every_shortcut_inside_the_window() {
-        let v = View { tab: 3, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let v = View { tab: KEYS_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let its = items(&v, 1.0);
         let keys: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::P(PItem::Key(_)))).map(|(_, r)| *r).collect();
         assert_eq!(keys.len(), crate::config::HOTKEYS);
@@ -1395,7 +2066,10 @@ mod tests {
     fn tab_goes_through_the_menu_tabs_choices_and_switches() {
         let v = View { tab: MENU_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let all = focusable(&v, 1.0);
-        assert!(all.contains(&Item::Menu(2)) && all.contains(&Item::Look(1)) && all.contains(&Item::Focus(3)) && all.contains(&Item::Far(4)) && all.contains(&Item::MenuSw(3)));
+        assert!(all.contains(&Item::Menu(2)) && all.contains(&Item::Focus(3)) && all.contains(&Item::Far(4)) && all.contains(&Item::MenuSw(3)) && all.contains(&Item::Grad));
+        // (and through the Appearance tab's: the presets, the theme, the look)
+        let look = focusable(&View { tab: LOOK_TAB, ..v.clone() }, 1.0);
+        assert!(look.contains(&Item::Look(1)) && look.contains(&Item::P(PItem::Theme(2))) && (!PRESETS_HERE || look.contains(&Item::Preset(0))));
         assert!(!all.iter().any(|i| matches!(i, Item::Tab(_))));
         // round, both ways
         let first = focus_step(&v, 1.0, false).unwrap();

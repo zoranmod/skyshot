@@ -98,8 +98,16 @@ const FOOT_H: f32 = 56.0;
 /// src/win/history.rs, src/mac/history.rs).
 pub const PINS: bool = true;
 
+/// Whether this system opens a picture of the history in the capture overlay to mark it up
+/// again (ui/laid.rs; src/win/overlay.rs `open_picture`). Where it does not yet, the rows have
+/// no "Mark up" and a right click on a picture copies it, as on a text.
+pub const MARK_UP: bool = cfg!(windows);
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
+    /// "Mark up", beside the pin of a picture (by its place in the whole list): opens the
+    /// picture in the capture overlay, to draw on it again.
+    RowEdit(usize),
     /// The pin at the top right: keeps the window open, above everything.
     Pin,
     /// The pin at the right of an entry (by its place in the whole list): keeps the entry.
@@ -200,6 +208,22 @@ impl Did {
 /// How wide the part of a row is that belongs to its pin (the whole height of the row: a
 /// target that is easy to hit).
 pub const PIN_W: f32 = 38.0;
+/// How wide the part of a picture's row is that belongs to "Mark up", left of its pin.
+pub const EDIT_W: f32 = 34.0;
+
+/// Whether the entry's row has "Mark up": a picture, where this system can open it.
+pub fn marks_up(e: &Entry) -> bool {
+    MARK_UP && e.is_image()
+}
+
+/// What the header says under the title.
+fn hint(pictures: bool) -> &'static str {
+    match (PINS, MARK_UP && pictures) {
+        (true, true) => "Click pastes; right click copies, or marks up a picture",
+        (true, false) => "A click pastes it; a right click only copies",
+        _ => "What you copied lately; a click copies it again",
+    }
+}
 
 /// Every clickable part as (item, [x, y, w, h]) in design units.
 pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
@@ -218,6 +242,9 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
         // (the pin first: it lies on its row and must win the hit test)
         if PINS {
             out.push((Item::RowPin(i), [x + w - PIN_W, y, PIN_W, ROW_H]));
+        }
+        if marks_up(&v.entries[i]) {
+            out.push((Item::RowEdit(i), [x + w - if PINS { PIN_W } else { 4.0 } - EDIT_W, y, EDIT_W, ROW_H]));
         }
         out.push((Item::Row(i), [x, y, w, ROW_H]));
     }
@@ -294,7 +321,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
         let o = M * s;
         let u = |x: f32| o + x * s;
-        let what = if PINS { "A click pastes it; a right click only copies" } else { "What you copied lately; a click copies it again" };
+        let what = hint(v.entries.iter().any(|e| e.is_image()));
         labels.push((what.into(), P + 62.0, P + 32.0, Font::Small, muted()));
         // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
         let hot = v.hover == Some(Item::Close);
@@ -359,7 +386,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         // from row to row. And since when the window is open, while its rows still arrive.
         let rows: Vec<(Item, [f32; 4])> = items(v).into_iter().filter(|(it, _)| matches!(it, Item::Row(_))).collect();
         let lit_row = rows.iter().find(|(it, _)| match it {
-            Item::Row(i) => v.hover == Some(*it) || v.hover == Some(Item::RowPin(*i)) || (v.hover.is_none() && v.selected == *i && !v.pinned),
+            Item::Row(i) => v.hover == Some(*it) || v.hover == Some(Item::RowPin(*i)) || v.hover == Some(Item::RowEdit(*i)) || (v.hover.is_none() && v.selected == *i && !v.pinned),
             _ => false,
         });
         let target = lit_row.map(|(_, r)| r[1]);
@@ -392,7 +419,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             if k > 0 {
                 fill_rect(&mut pm, u(P + 12.0), u(y).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(14));
             }
-            let on_row = v.hover == Some(item) || v.hover == Some(Item::RowPin(i));
+            let on_row = v.hover == Some(item) || v.hover == Some(Item::RowPin(i)) || v.hover == Some(Item::RowEdit(i));
             // Just pasted or copied: the row lights up and says so, and both fade.
             let flash = v.flash.filter(|(row, _, _)| *row == i).map(|(_, p, did)| (1.0 - p.clamp(0.0, 1.0), did));
             if let Some((a, _)) = flash {
@@ -400,7 +427,18 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             }
             // The entry's pin, at the far right, on every row: coloured on a pinned entry,
             // faint on the others, clearer under the pointer.
-            let side = if PINS { 26.0 } else { 0.0 };
+            // (a picture keeps room for "Mark up" beside it, so that nothing moves when the
+            // row is pointed at and the pen shows)
+            let pin_side = if PINS { 26.0 } else { 0.0 };
+            let side = pin_side + if marks_up(e) { EDIT_W } else { 0.0 };
+            if marks_up(e) && on_row {
+                let ex = x + w - if PINS { PIN_W } else { 4.0 } - EDIT_W;
+                let hot = v.hover == Some(Item::RowEdit(i));
+                if hot {
+                    hover_tile(&mut pm, u(ex + 3.0), u(y + 6.0), 28.0 * s, (h - 12.0) * s, 6.0 * s, 1.0, false, true, s);
+                }
+                draw_icon(&mut pm, Icon::Pen, u(ex + 17.0), u(y + h / 2.0), 14.0 * s, if hot { lit_ink(false) } else { soft() });
+            }
             if PINS {
                 let hot = v.hover == Some(Item::RowPin(i));
                 if hot {
@@ -413,9 +451,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             // left: the text, up to them.
             let (meta, meta_rgb) = match flash {
                 Some((a, did)) if a > 0.25 => (did.word().to_string(), ACCENT),
-                _ => (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), 150.0 - side, s), muted()),
+                _ => (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), 150.0 - pin_side, s), muted()),
             };
-            let meta = crate::ui::panel::fit_end(&meta, 150.0 - side, Font::Small, s);
+            let meta = crate::ui::panel::fit_end(&meta, 150.0 - pin_side, Font::Small, s);
             let mw = tw(&meta, Font::Small);
             if let Some((a, _)) = flash.filter(|(a, _)| *a > 0.25) {
                 draw_icon(&mut pm, Icon::Check, u(x + w - 10.0 - side - mw - 12.0), u(y + h / 2.0), 13.0 * s * (0.7 + 0.3 * a.min(1.0)), ACCENT);
@@ -541,6 +579,125 @@ mod tests {
             }
             assert_eq!(at(&v, r[0] + r[2] - PIN_W - 2.0, r[1] + r[3] / 2.0), Some(Item::Row(i)));
             assert_eq!(at(&v, r[0] + 5.0, r[1] + r[3] / 2.0), Some(Item::Row(i)));
+        }
+    }
+
+    /// A list of a text, a picture, a text, a picture.
+    fn mixed() -> View {
+        let mut v = view(4);
+        for i in [1, 3] {
+            v.entries[i].text.clear();
+            v.entries[i].image = format!("made-up-{i}");
+            v.entries[i].size = (1920, 1080);
+        }
+        v
+    }
+
+    fn rect_of(v: &View, item: Item) -> Option<[f32; 4]> {
+        items(v).into_iter().find(|(it, _)| *it == item).map(|(_, r)| r)
+    }
+
+    #[test]
+    fn a_picture_has_mark_up_beside_its_pin_and_a_text_has_none() {
+        let v = mixed();
+        for i in 0..4 {
+            let edit = rect_of(&v, Item::RowEdit(i));
+            assert_eq!(edit.is_some(), MARK_UP && v.entries[i].is_image(), "row {i}");
+            let Some(e) = edit else { continue };
+            let (row, pin) = (rect_of(&v, Item::Row(i)).unwrap(), rect_of(&v, Item::RowPin(i)).unwrap());
+            // (beside the pin, touching it, the whole height of the row, wide enough to hit)
+            assert_eq!(e[0] + e[2], pin[0]);
+            assert_eq!((e[1], e[3]), (row[1], row[3]));
+            assert!(e[2] >= 32.0);
+            // (it wins over its row, the pin over neither's part)
+            for dy in [1.0, e[3] / 2.0, e[3] - 1.0] {
+                assert_eq!(at(&v, e[0] + 1.0, e[1] + dy), Some(Item::RowEdit(i)));
+                assert_eq!(at(&v, e[0] + e[2] - 1.0, e[1] + dy), Some(Item::RowEdit(i)));
+            }
+            assert_eq!(at(&v, e[0] - 2.0, e[1] + 5.0), Some(Item::Row(i)));
+            assert_eq!(at(&v, e[0] + e[2] + 1.0, e[1] + 5.0), Some(Item::RowPin(i)));
+        }
+    }
+
+    /// The window drawn at scale `s`, and the pixels of a part of it (design units).
+    fn drawn(v: &View, s: f32, part: [f32; 4]) -> Vec<u8> {
+        let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        draw(&mut buf, lw, lh, s, v, None);
+        let px = |d: f32| ((M + d) * s).round() as usize;
+        let mut out = Vec::new();
+        for y in px(part[1])..px(part[1] + part[3]) {
+            out.extend_from_slice(&buf[(y * lw as usize + px(part[0])) * 4..(y * lw as usize + px(part[0] + part[2])) * 4]);
+        }
+        out
+    }
+
+    #[test]
+    fn mark_up_shows_only_on_the_row_pointed_at_and_lights_under_the_pointer() {
+        if !MARK_UP {
+            return;
+        }
+        let mut v = mixed();
+        // (a pinned window lights no row of its own accord)
+        v.pinned = true;
+        let e = rect_of(&v, Item::RowEdit(1)).unwrap();
+        // (the pen's own place, clear of the row's highlight's edge)
+        let part = [e[0] + 5.0, e[1] + 8.0, e[2] - 10.0, e[3] - 16.0];
+        // (other tests change the theme for a moment while this one draws: what it sees is
+        // taken again then, a few times)
+        let look = |v: &mut View, s: f32| -> Result<(), &'static str> {
+            let away = drawn(v, s, part);
+            v.hover = Some(Item::Row(3));
+            let other = drawn(v, s, part);
+            v.hover = Some(Item::Row(1));
+            let on_row = drawn(v, s, part);
+            v.hover = Some(Item::RowEdit(1));
+            let on_pen = drawn(v, s, part);
+            v.hover = Some(Item::RowPin(1));
+            let on_pin = drawn(v, s, part);
+            // (the row's highlight alone, without the pen: a text row pointed at, same place)
+            let t = rect_of(v, Item::Row(0)).unwrap();
+            v.hover = Some(Item::Row(0));
+            let plain = drawn(v, s, [part[0], t[1] + 8.0, part[2], part[3]]);
+            v.hover = None;
+            if away != other {
+                return Err("another row pointed at changed this one");
+            }
+            if on_row == away {
+                return Err("nothing shows on the row pointed at");
+            }
+            if on_row == plain {
+                return Err("no pen on the picture's row");
+            }
+            if on_pen == on_row {
+                return Err("the pen does not light under the pointer");
+            }
+            if on_pin != on_row {
+                return Err("the pen is lit while the pin is pointed at");
+            }
+            Ok(())
+        };
+        for s in [1.0, 2.0] {
+            let mut last = Ok(());
+            for _ in 0..6 {
+                let before = theme();
+                last = look(&mut v, s);
+                if last.is_ok() && theme() == before {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            last.unwrap();
+        }
+    }
+
+    #[test]
+    fn the_header_says_what_a_right_click_does() {
+        assert_eq!(hint(false), if PINS { "A click pastes it; a right click only copies" } else { "What you copied lately; a click copies it again" });
+        if MARK_UP {
+            assert!(hint(true).contains("marks up"));
+            let wide = text::measure(hint(true), Font::Small, 1.0).0 as f32;
+            assert!(wide <= W - P - 62.0 - P, "the hint is {wide} wide");
         }
     }
 

@@ -604,6 +604,41 @@ impl Mark {
         }
     }
 
+    /// The mark as it lies on a picture (kx, ky) times as large whose corner was at (ox, oy):
+    /// its place, and its thickness, text height and strength by the mean of the two. For a
+    /// picture that was shown smaller than it is (`ui::overlay::Laid`).
+    pub fn scaled(&self, ox: f32, oy: f32, kx: f32, ky: f32) -> Mark {
+        let k = (kx + ky) / 2.0;
+        let (fx, fy) = (|x: f32| (x - ox) * kx, |y: f32| (y - oy) * ky);
+        let mut m = self.clone();
+        match &mut m {
+            Mark::Arrow(a) => {
+                (a.x1, a.y1, a.x2, a.y2) = (fx(a.x1), fy(a.y1), fx(a.x2), fy(a.y2));
+                (a.bx, a.by, a.width) = (a.bx * kx, a.by * ky, a.width * k);
+            }
+            Mark::Blur { l, t, r, b, k: s } | Mark::BlurShape { l, t, r, b, k: s, .. } | Mark::Pixel { l, t, r, b, k: s } => {
+                (*l, *t, *r, *b, *s) = (fx(*l), fy(*t), fx(*r), fy(*b), *s * k);
+            }
+            Mark::Rect { l, t, r, b, width, .. } | Mark::Shape { l, t, r, b, width, .. } => {
+                (*l, *t, *r, *b, *width) = (fx(*l), fy(*t), fx(*r), fy(*b), *width * k);
+            }
+            Mark::Spot { l, t, r, b } => (*l, *t, *r, *b) = (fx(*l), fy(*t), fx(*r), fy(*b)),
+            Mark::Lens { l, t, r, b, sx, sy } => (*l, *t, *r, *b, *sx, *sy) = (fx(*l), fy(*t), fx(*r), fy(*b), fx(*sx), fy(*sy)),
+            Mark::Step { x, y, r, .. } => (*x, *y, *r) = (fx(*x), fy(*y), *r * k),
+            Mark::Text { x, y, px, .. } | Mark::Label { x, y, px, .. } => (*x, *y, *px) = (fx(*x), fy(*y), *px * k),
+            Mark::Callout { x, y, px, dx, dy, .. } => (*x, *y, *px, *dx, *dy) = (fx(*x), fy(*y), *px * k, *dx * kx, *dy * ky),
+            Mark::Pen { pts, width, marker, .. } => {
+                for p in pts.iter_mut() {
+                    *p = (fx(p.0), fy(p.1));
+                }
+                // (its line is not as thick as its size says: see `pen_width`)
+                let (marker, thick) = (*marker, pen_width(*width, *marker) * k);
+                *width = if marker { (thick - 8.0) / 2.2 } else { thick / 0.6 };
+            }
+        }
+        m
+    }
+
     /// Moves handle `i` (as numbered by `handles`) to (x, y): turns, stretches and bends an
     /// arrow, resizes a box from that corner, moves the place a lens shows.
     pub fn set_handle(&mut self, i: usize, x: f32, y: f32) {
@@ -1312,6 +1347,8 @@ pub enum Icon {
     Stopwatch,
     /// A camera: takes the picture now (the first of Delay capture's choices).
     Camera,
+    /// A ring cut into commands, with its middle: the menu (the Menu tab of Settings).
+    Ring,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1893,6 +1930,16 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             for dy in [-3.6f32, 0.0, 3.6] {
                 pb.move_to(10.0, 10.0 + dy);
                 pb.line_to(10.0 + (7.5f32 * 7.5 - dy * dy).sqrt(), 10.0 + dy);
+            }
+        }
+        Icon::Ring => {
+            pb.push_circle(10.0, 10.0, 7.5);
+            pb.push_circle(10.0, 10.0, 3.2);
+            // (three cuts through the band, a third of the way round from each other)
+            for deg in [-90.0f32, 30.0, 150.0] {
+                let (sn, cs) = deg.to_radians().sin_cos();
+                pb.move_to(10.0 + 3.2 * cs, 10.0 + 3.2 * sn);
+                pb.line_to(10.0 + 7.5 * cs, 10.0 + 7.5 * sn);
             }
         }
         Icon::Tiles => {

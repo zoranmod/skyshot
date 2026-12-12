@@ -9,7 +9,7 @@
 //! windows above everything, left out of what is captured. Only the countdown's shape takes a
 //! click (`count_hot`): it cancels. Esc does not, for the keyboard is the other program's.
 //!
-//! Three looks (Settings > Capture): the menu shrinks into its own middle, a small ring or a
+//! Three looks (Settings > Menu): the menu shrinks into its own middle, a small ring or a
 //! capsule with a red line that drains; a dense red core that strains outward a little more
 //! each second and bursts back; or the area's own outline draining, with the seconds on a tab
 //! at a corner.
@@ -20,7 +20,7 @@ use super::*;
 use crate::ui::anim::{ease_in_out as eio, ease_out as eo, mix};
 use std::time::Instant;
 
-/// What Settings > Capture calls the three looks, in the order of `config.countdown`.
+/// What Settings > Menu calls the three looks, in the order of `config.countdown`.
 pub const STYLES: [&str; 3] = ["Big bang", "Follows the menu", "Edge line"];
 /// The seconds a countdown can run, as the chips offer them.
 pub const SECS: [u8; 3] = [3, 5, 10];

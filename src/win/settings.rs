@@ -85,6 +85,8 @@ impl Win {
         moving |= crate::update::checking();
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
+        // (a small picture of the Appearance or Menu tab is playing)
+        moving |= crate::ui::settings::animating();
         if self.cross < 1.0 {
             if let Some(old) = &self.old {
                 anim::blend_from(self.layer.bytes(), old, anim::ease_out(self.cross));
@@ -199,6 +201,7 @@ pub fn close() {
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         LAST_TAB.with(|t| t.set(w.view.tab));
         crate::ui::settings::end_slide();
+        crate::ui::settings::pv_reset();
         if capturing().is_some() {
             flyout::end_capture();
         }
@@ -266,7 +269,7 @@ fn perform(act: Act) {
                     crate::desktop_menu(config::get().desktop_menu);
                 }
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
-                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad => crate::ui::settings::pick_menu(item),
+                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad | Item::Preset(_) => crate::ui::settings::pick_menu(item),
                 Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),
                 Item::ResetKeys => {
                     flyout::end_capture();
@@ -376,7 +379,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
-                SetCursor(LoadCursorW(null_mut(), if w.view.hover.is_some() { IDC_HAND } else { IDC_ARROW }));
+                // (the row of a small picture is pointed at, not clicked)
+                let hand = w.view.hover.map(|h| !matches!(h, Item::Row(_))).unwrap_or(false);
+                SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW }));
                 Some(Act::None)
             }
             WM_LBUTTONUP => Some(match w.item_at(mx, my) {
@@ -469,11 +474,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Renders one tab of the window to a PNG without showing it (`skyshot --selftest-settings
-/// file.png`; `SKYSHOT_SETTINGS_TAB` picks the tab, 0 to 5).
+/// file.png`; `SKYSHOT_SETTINGS_TAB` picks the tab, 0 to 6).
 #[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
+    let mut view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
+    // (`SKYSHOT_SETTINGS_PV=n t`: the tab's nth small picture, `t` of the way through its
+    // play, its row pointed at)
+    if let Some((n, t)) = std::env::var("SKYSHOT_SETTINGS_PV").ok().and_then(|v| v.split_once(' ').and_then(|(n, t)| Some((n.parse::<usize>().ok()?, t.parse::<f32>().ok()?)))) {
+        if let Some(p) = crate::ui::settings::pvs_of(view.tab).get(n).copied() {
+            crate::ui::settings::pv_force(Some((p, t)));
+            view.hover = items(&view, 1.0).into_iter().map(|(i, _)| i).find(|i| crate::ui::settings::pv_of(*i) == Some(p));
+        }
+    }
     unsafe {
         let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
@@ -482,6 +495,17 @@ pub fn selftest(path: &str) {
         let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
         let Some(mut layer) = Layer::new(ww, wh) else { return };
         draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
+        // (`SKYSHOT_BENCH=file`: how long a frame takes to draw while a picture plays, on average)
+        if let Some(f) = crate::test_env("SKYSHOT_BENCH") {
+            let t0 = Instant::now();
+            for k in 0..40 {
+                if let Some(p) = crate::ui::settings::pvs_of(view.tab).first().copied() {
+                    crate::ui::settings::pv_force(Some((p, k as f32 / 40.0)));
+                }
+                draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
+            }
+            let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
+        }
         crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
     }
 }

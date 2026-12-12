@@ -916,7 +916,7 @@ pub struct Overlay {
     /// The ring stepped aside for a move or a resize of the selection: it opens again where the
     /// button is let go.
     ring_back: bool,
-    /// How the round menu and the toolbar look (Settings > Capture), as they were when this
+    /// How the round menu and the toolbar look (Settings > Appearance and Menu), as they were when this
     /// capture opened.
     pub look: radial::Look,
     /// The toolbar came into being: since when, and from where along it (it grows out from the
@@ -977,6 +977,8 @@ pub struct Overlay {
     /// The countdown asked for by a seconds chip (the command and the seconds), until `gate`
     /// has let it through; and the countdown while it runs (ui/count.rs).
     pub count_ask: Option<(Btn, u8)>,
+    /// A picture captured earlier that is marked up again, laid over the screen (laid.rs).
+    pub laid: Option<laid::Laid>,
     pub count: Option<count::Count>,
 }
 
@@ -1260,6 +1262,7 @@ impl Overlay {
             cmd_sticky: false,
             count_ask: None,
             count: None,
+            laid: None,
         }
     }
 
@@ -1303,6 +1306,10 @@ impl Overlay {
     /// `output::on_white` gives the same on white, for what has no see-through pixels.
     pub fn picture(&self, marks: bool) -> Option<crate::output::Image> {
         let s = self.sel?;
+        // (a picture marked up again that was shown smaller: the whole of it, laid.rs)
+        if let Some(img) = self.laid_picture(marks) {
+            return Some(img);
+        }
         let mut img = crate::output::crop(&self.shot, s.l, s.t, s.r, s.b, if marks { &self.marks } else { &[] })?;
         if let Some(pts) = self.outline() {
             let (ox, oy) = (s.l.clamp(0, self.shot.w) as f32, s.t.clamp(0, self.shot.h) as f32);
@@ -2012,6 +2019,9 @@ impl Overlay {
             Action::Ocr
         } else if letter(b'F') && EXTRAS {
             Action::Pin
+        } else if (letter(b'D') || letter(b'R') || letter(b'L') || letter(b'G')) && !self.live_ok() {
+            // (over a picture marked up again, nothing takes the screen again)
+            Action::None
         } else if letter(b'D') && DELAYS && self.sel.is_some() && !self.video && !self.text && self.words.is_none() {
             // (it never captures by itself: its seconds open and stay)
             self.delay_open();
@@ -3071,6 +3081,9 @@ impl Overlay {
         if m == Mi::Edge {
             return self.shaped();
         }
+        if matches!(m, Mi::Scroll | Mi::Record | Mi::Gif) && !self.live_ok() {
+            return false;
+        }
         matches!(m, Mi::Full | Mi::Cancel) || self.sel.is_some()
     }
 
@@ -4009,6 +4022,9 @@ impl Overlay {
         if !DELAYS {
             out.retain(|b| *b != Btn::Delay);
         }
+        if !self.live_ok() {
+            out.retain(|b| !matches!(b, Btn::Scroll | Btn::Delay | Btn::Record | Btn::Gif));
+        }
         // ("Most used first": the most used of them at the front)
         let out = radial::by_use(out, self.look.order);
         // (hiding private details sits with the tools: it lays blurs, as the blur tool does)
@@ -4136,7 +4152,9 @@ impl Overlay {
         } else if self.text {
             format!("Text in {} × {}", s.w(), s.h())
         } else {
-            format!("{} × {}", s.w(), s.h())
+            // (a picture marked up again that is shown smaller: the size it has and is copied at)
+            let (w, h) = self.out_size().unwrap_or((s.w(), s.h()));
+            format!("{w} × {h}")
         };
         let (tw, th) = text::measure(&txt, Font::Small, self.scale);
         let (pw, ph) = (tw + self.px(36.0), th + 2 * self.px(5.0));
@@ -5230,6 +5248,8 @@ pub mod radial;
 pub mod colors;
 #[path = "count.rs"]
 pub mod count;
+#[path = "laid.rs"]
+pub mod laid;
 
 #[cfg(test)]
 #[path = "overlay_tests.rs"]

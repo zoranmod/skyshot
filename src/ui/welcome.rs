@@ -4,7 +4,7 @@
 //! the keys, "Try it now" and the Mac's permission checks are each system's own
 //! (src/win/welcome.rs). What a click on a switch, a theme or the folder does is what the
 //! panel's rows do: those parts are the panel's own items (`Item::P`). The step "How should the
-//! menu look?" saves its choices as Settings > Appearance does (`pick`), and its three small pictures
+//! menu look?" saves its choices as Settings > Menu does (`pick`), and its three small pictures
 //! are the program's own toolbar and rings (ui/preview.rs).
 
 // (the permission states are the Mac's; a system without the window yet uses none of this)
@@ -488,7 +488,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let head = match page {
             Page::Yours => Some(("Make it yours", "Three things worth setting. All of them are in Settings later.")),
             Page::Access => Some(("Permissions", "macOS asks before an app may see the screen. Grant them in System Settings.")),
-            Page::Menu => Some(("How should the menu look?", "It shows once an area is chosen. You can change it later in Settings > Appearance.")),
+            Page::Menu => Some(("How should the menu look?", "It shows once an area is chosen. You can change it later in Settings > Menu.")),
             Page::Extras => Some(("Extras", "Optional. Skip, and they stay as they are.")),
             _ => None,
         };
@@ -627,7 +627,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push((MENUS[i].into(), x + (w - tw(MENUS[i], Font::Small)) / 2.0, y + 10.0 + PIC_H + 8.0, Font::Small, if on { ink() } else { soft() }, 255));
                 }
                 // Under them, what matters most for any of the three: the look, the far side,
-                // the favourite. Rows as on Settings > Appearance.
+                // the favourite. Rows as on Settings > Menu.
                 card(&mut pm, CHIPS_Y, 2.0 * CHIP_ROW + FAV_ROW);
                 for (k, (label, n, w)) in [("Look", LOOKS.len(), LOOK_CHIP), ("See-through", FOCUSES.len(), SEE_CHIP)].into_iter().enumerate() {
                     let y = CHIPS_Y + k as f32 * CHIP_ROW;
@@ -1059,7 +1059,7 @@ mod tests {
             assert_eq!((fav[0], fav[2], fav[1] + fav[3]), (P, cw, foot));
             assert!(tw(MENU_SWITCHES[2].1, Font::Small) <= cw - 12.0 - 36.0 - 12.0 - 12.0, "at {s}");
             // The title and the line under it fit across.
-            assert!(tw("It shows once an area is chosen. You can change it later in Settings > Appearance.", Font::Body) <= cw - 2.0, "at {s}");
+            assert!(tw("It shows once an area is chosen. You can change it later in Settings > Menu.", Font::Body) <= cw - 2.0, "at {s}");
             // Nothing lies on anything else, and everything is in the window.
             for (i, (a, ra)) in its.iter().enumerate() {
                 assert!(ra[0] >= 0.0 && ra[1] >= 0.0 && ra[0] + ra[2] <= W && ra[1] + ra[3] <= H, "{a:?}");

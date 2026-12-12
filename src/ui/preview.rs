@@ -394,6 +394,7 @@ mod tests {
     /// asked for.
     #[test]
     fn a_moving_picture_comes_to_rest() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let k = key(radial::Look::default());
         for which in 0..3 {
             // (nothing glides, and it began long ago: every part of its motion is over)

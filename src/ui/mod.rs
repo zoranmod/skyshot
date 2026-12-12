@@ -14,6 +14,7 @@ pub mod print;
 pub mod private;
 pub mod recpill;
 pub mod settings;
+pub mod setpv;
 pub mod welcome;
 pub mod words;
 pub mod setup;

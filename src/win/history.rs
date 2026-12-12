@@ -258,6 +258,8 @@ enum Act {
     Copy(Entry),
     /// The window's own pin.
     PinWindow,
+    /// A picture, opened in the capture overlay to be marked up again.
+    MarkUp(Entry),
 }
 
 fn click(w: &mut Win, item: Item, right: bool) -> Act {
@@ -311,7 +313,10 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
             w.render();
             Act::None
         }
+        // ("Mark up" on a picture's row; a right click anywhere on that row does the same)
+        Item::RowEdit(i) => w.view.entries.get(i).cloned().map(Act::MarkUp).unwrap_or(Act::None),
         Item::Row(i) => match w.view.entries.get(i).cloned() {
+            Some(e) if right && crate::ui::history::marks_up(&e) => Act::MarkUp(e),
             Some(e) if right => Act::Copy(e),
             Some(e) => Act::Paste(e),
             None => Act::None,
@@ -431,6 +436,24 @@ fn perform(act: Act) {
                     w.render();
                 }
             });
+        }
+        Act::MarkUp(e) => {
+            // The picture as it is kept, whole; then this window goes (pinned or not: the
+            // overlay covers the screen) and the overlay opens on the picture.
+            let img = crate::history::image_png(&e).as_deref().and_then(crate::output::decode_png_clear).map(|(img, _)| img);
+            let Some(img) = img else {
+                crate::notify("Skyshot", "That screenshot could not be opened.");
+                return;
+            };
+            close(false);
+            // (off the screen before the screen is taken: it must not be in the picture)
+            unsafe {
+                windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            }
+            if !crate::overlay::open_picture(img) {
+                crate::notify("Skyshot", "That screenshot could not be opened. Try again.");
+            }
         }
         Act::Paste(e) => put_and(e, true),
         Act::Copy(e) => put_and(e, false),
@@ -629,10 +652,26 @@ pub fn selftest(path: &str) {
             Entry { text: "cargo build --release".into(), at: now - 90_000, from: "OFFICE-PC".into(), ..Default::default() },
         ]
     };
+    // (`SKYSHOT_HISTORY_MARKUP=row|pen`: two of the rows are pictures, and the pointer is on
+    // the first of them, or on its "Mark up")
+    let markup = std::env::var("SKYSHOT_HISTORY_MARKUP").ok();
+    let mut entries = entries;
+    if markup.is_some() {
+        for (i, size) in [(1usize, (1920, 1080)), (3, (640, 400))] {
+            if let Some(e) = entries.get_mut(i) {
+                (e.text, e.image, e.size) = (String::new(), format!("made-up-{i}"), size);
+            }
+        }
+    }
     let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
     // (the pills count these made-up rows, not what this computer's history holds)
     crate::ui::history::count_shown();
-    let view = View { entries, scroll: 0, selected: 2, hover: if pinned { None } else { Some(Item::Row(2)) }, this: "This PC", pinned, flash: pinned.then_some((1, 0.2, Did::Pasted)) };
+    let view = View { entries, scroll: 0, selected: if markup.is_some() { 1 } else { 2 }, hover: match markup.as_deref() {
+        Some("pen") => Some(Item::RowEdit(1)),
+        Some(_) => Some(Item::Row(1)),
+        None if pinned => None,
+        None => Some(Item::Row(2)),
+    }, this: "This PC", pinned, flash: pinned.then_some((1, 0.2, Did::Pasted)) };
     unsafe {
         let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);

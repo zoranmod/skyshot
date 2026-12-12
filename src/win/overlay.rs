@@ -568,7 +568,14 @@ fn spec_step(ov: &mut Overlay, w: &[&str]) {
 /// ...` (a freeform area drawn through those points) (colour: 0 to 4,
 /// one of the palette). The picture is then the selection with room for the toolbar.
 pub fn selftest(path: &str) {
-    open(false);
+    // (`SKYSHOT_SELFTEST_PICTURE=file.png`: opened on that picture, to mark it up again)
+    match crate::test_env("SKYSHOT_SELFTEST_PICTURE") {
+        Some(f) => {
+            let Some(img) = std::fs::read(f).ok().and_then(|d| output::decode_png(&d)) else { return };
+            open_picture(img);
+        }
+        None => open(false),
+    }
     let img = OV.with(|o| {
         let mut g = o.borrow_mut();
         let host = g.as_mut()?;
@@ -596,6 +603,10 @@ pub fn selftest(path: &str) {
             }
             // (the toolbar's row and the tile of the tool in use, as they are once open)
             ov.refresh();
+            // (`SKYSHOT_SELFTEST_COPY=file`: what Copy would give, written there)
+            if let Some(d) = crate::test_env("SKYSHOT_SELFTEST_COPY").and_then(|f| Some((f, ov.picture(true).as_ref().and_then(output::encode_png)?))) {
+                let _ = std::fs::write(d.0, d.1);
+            }
             // (`SKYSHOT_SELFTEST_TURN=0..1`: that moment of the toolbar turning from under the
             // selection to its right side; over 1, of gliding from under it to above it)
             if let Some(t) = std::env::var("SKYSHOT_SELFTEST_TURN").ok().and_then(|v| v.parse::<f32>().ok()) {
@@ -880,17 +891,29 @@ pub fn open_text() {
 }
 
 pub fn open(video: bool) {
-    open_with(video, false, None);
+    open_with(video, false, None, None);
+}
+
+/// Opens the overlay on a picture captured earlier, to mark it up again (ui/laid.rs): it lies
+/// over the screen, in the middle of the free part of the monitor the pointer is on, selected,
+/// with the menu open on it. False when the overlay did not open (one is open already, or the
+/// screen could not be captured).
+pub fn open_picture(img: output::Image) -> bool {
+    if img.w == 0 || img.h == 0 || is_open() {
+        return false;
+    }
+    open_with(false, false, None, Some(img));
+    is_open()
 }
 
 /// Opens the overlay from the right-click menu of the desktop or a folder, once that menu is off
 /// the screen (menucap.rs). `press`: what the left button did meanwhile, in screen pixels; the
 /// overlay goes on with it, so that an area begun too early is still the area dragged.
 pub fn open_from_menu(press: Option<Carried>) {
-    open_with(false, true, press);
+    open_with(false, true, press, None);
 }
 
-fn open_with(video: bool, menu: bool, press: Option<Carried>) {
+fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<output::Image>) {
     if is_open() || crate::rec::active() || crate::scroll::active() {
         return;
     }
@@ -898,7 +921,8 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
     let t0 = std::time::Instant::now();
     // (from the menu, the pointer is not drawn into the picture: while waiting it was the
     // selection cross of the window that listened, not the pointer the user had)
-    let Some(shot) = capture::capture(cfg.capture_cursor && !video && !menu) else {
+    // (nor over a picture that is marked up again: the pointer was on the history's window)
+    let Some(shot) = capture::capture(cfg.capture_cursor && !video && !menu && picture.is_none()) else {
         // (said, as the Mac says it: the shortcut used to do nothing at all. Not in a test,
         // where a made-up screen that cannot be read only means no picture)
         if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_none() {
@@ -963,7 +987,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
         let scale = if crate::oneshot() { GetDpiForSystem() as f32 / 96.0 } else { crate::scale_at(at.x, at.y) };
 
         let mut sel = None;
-        if cfg.keep_selection {
+        if cfg.keep_selection && picture.is_none() {
             if let Some([l, t, r, b]) = cfg.last_rect {
                 let rc = R { l: l - shot.x, t: t - shot.y, r: r - shot.x, b: b - shot.y };
                 if rc.l >= 0 && rc.t >= 0 && rc.r <= shot.w && rc.b <= shot.h && rc.w() > 2 && rc.h() > 2 {
@@ -976,7 +1000,18 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
         let wins = windows_on_screen(hwnd, &shot);
         let t_wins = t0.elapsed();
         let mons = monitors(&shot);
-        let mut ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
+        let width = cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX);
+        let mut ov = match picture {
+            Some(img) => {
+                // (the part of that monitor the taskbar leaves free, in the shot's coordinates)
+                let mut mi: MONITORINFO = zeroed();
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut mi);
+                let area = R { l: mi.rcWork.left - shot.x, t: mi.rcWork.top - shot.y, r: mi.rcWork.right - shot.x, b: mi.rcWork.bottom - shot.y };
+                Overlay::with_picture(shot, img, area, scale, wins, mons, cfg.arrow_color, width)
+            }
+            None => Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, width),
+        };
         if FROM_ICON.with(|f| f.replace(false)) {
             ov.opened_at = Some((at.x - ov.shot.x, at.y - ov.shot.y));
         }
@@ -1139,7 +1174,8 @@ fn close(hwnd: HWND) {
             (
                 ov.color,
                 ov.width,
-                ov.sel.map(|s| [s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y]),
+                // (the place of a picture marked up again is not an area the user chose)
+                ov.sel.filter(|_| ov.laid.is_none()).map(|s| [s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y]),
             )
         })
     });
@@ -1227,7 +1263,8 @@ fn perform(hwnd: HWND, act: Action) {
                 let img = if ov.shaped() { output::on_white(&img) } else { img };
                 // (a freeform edge makes the picture larger on every side: it stands that much
                 // further out)
-                let pad = ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0);
+                // (only that: a picture marked up again may be larger than it is shown)
+                let pad = if ov.shaped() { ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0) } else { 0 };
                 Some((img, s.l.max(0) + ov.shot.x - pad, s.t.max(0) + ov.shot.y - pad))
             })
         })
@@ -1237,7 +1274,7 @@ fn perform(hwnd: HWND, act: Action) {
     // The area of a capture that was completed (copied, saved, pinned): what "Repeat last
     // area" takes again. An area that was only selected and then closed is not one.
     let completed = || {
-        let rect = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.map(|s| [s.l + h.ov.shot.x, s.t + h.ov.shot.y, s.r + h.ov.shot.x, s.b + h.ov.shot.y])));
+        let rect = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.filter(|_| h.ov.laid.is_none()).map(|s| [s.l + h.ov.shot.x, s.t + h.ov.shot.y, s.r + h.ov.shot.x, s.b + h.ov.shot.y])));
         if let Some(rect) = rect {
             config::update(|c| c.last_shot = Some(rect));
         }

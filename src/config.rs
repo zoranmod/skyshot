@@ -100,7 +100,7 @@ pub struct Config {
     /// The edge a freeform area is given when it is copied, saved or pinned
     /// (`output::EDGES`): 0 none, 1 a white line, 2 the line and a soft shadow.
     pub cut_edge: u8,
-    /// What shows after an area is chosen (Settings > Capture): 0 the toolbar, 1 the round menu
+    /// What shows after an area is chosen (Settings > Menu): 0 the toolbar, 1 the round menu
     /// with one ring (the drawing tools in an inner band), 2 the round menu with two rings
     /// (Mark up opens the drawing tools).
     pub capture_menu: u8,
@@ -123,10 +123,10 @@ pub struct Config {
     pub menu_fav: bool,
     /// The most used commands sit nearest the pointer (the order changes, at most once a day).
     pub menu_order: bool,
-    /// Graduated sizes (Settings > Appearance): the commands are largest, and the tools and what
+    /// Graduated sizes (Settings > Menu): the commands are largest, and the tools and what
     /// opens from them are each a step smaller, in the rings and in the toolbar's row.
     pub menu_grad: bool,
-    /// How a delayed capture or recording counts down (Settings > Capture): 0 big bang, 1 it
+    /// How a delayed capture or recording counts down (Settings > Menu): 0 big bang, 1 it
     /// follows the menu, 2 a line round the area's edge.
     pub countdown: u8,
     /// How often each command of the menu was used (by name), and the order worked out from it
@@ -324,6 +324,77 @@ impl Default for Config {
     }
 }
 
+/// A preset of Settings > Appearance: one click sets how the menu is built and looks. It never
+/// touches the theme, nor the names on the ring and the shortcut in its middle.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Preset {
+    pub name: &'static str,
+    /// What it is, in a few words, under its name.
+    pub sub: &'static str,
+    pub capture_menu: u8,
+    pub menu_look: u8,
+    pub menu_focus: u8,
+    pub menu_far: u8,
+    pub menu_fav: bool,
+    pub menu_order: bool,
+    pub menu_size: u16,
+    pub menu_grad: bool,
+    pub countdown: u8,
+}
+
+/// The presets, in the order Settings shows them: Calm, Premium, Compact.
+pub const PRESETS: [Preset; 3] = [
+    Preset { name: "Calm", sub: "Plain toolbar", capture_menu: 0, menu_look: 0, menu_focus: 0, menu_far: 70, menu_fav: false, menu_order: false, menu_size: 100, menu_grad: false, countdown: 2 },
+    Preset { name: "Premium", sub: "Full ring", capture_menu: 1, menu_look: 0, menu_focus: 1, menu_far: 60, menu_fav: true, menu_order: false, menu_size: 100, menu_grad: true, countdown: 0 },
+    Preset { name: "Compact", sub: "Small ring", capture_menu: 2, menu_look: 1, menu_focus: 2, menu_far: 50, menu_fav: true, menu_order: true, menu_size: 80, menu_grad: false, countdown: 1 },
+];
+/// The preset a fresh Skyshot starts with: Premium.
+pub const FRESH_PRESET: usize = 1;
+
+impl Preset {
+    /// Sets everything the preset holds; the rest of the settings stay as they are.
+    pub fn apply(&self, c: &mut Config) {
+        c.capture_menu = self.capture_menu;
+        c.menu_look = self.menu_look;
+        c.menu_focus = self.menu_focus;
+        c.menu_far = self.menu_far;
+        c.menu_fav = self.menu_fav;
+        c.menu_order = self.menu_order;
+        c.menu_size = self.menu_size;
+        c.menu_grad = self.menu_grad;
+        c.countdown = self.countdown;
+    }
+
+    /// Whether the settings are this preset's. What cannot show does not count: how solid the
+    /// far side stays while nothing goes see-through, and the countdown where this system has
+    /// none (`ui::overlay::DELAYS`).
+    pub fn matches(&self, c: &Config) -> bool {
+        c.capture_menu == self.capture_menu
+            && c.menu_look == self.menu_look
+            && c.menu_focus == self.menu_focus
+            && (self.menu_focus == 0 || c.menu_far == self.menu_far)
+            && c.menu_fav == self.menu_fav
+            && c.menu_order == self.menu_order
+            && c.menu_size == self.menu_size
+            && c.menu_grad == self.menu_grad
+            && (!crate::ui::overlay::DELAYS || c.countdown == self.countdown)
+    }
+}
+
+/// Which preset the settings are now, if any: None is what Settings calls "Custom".
+pub fn preset_of(c: &Config) -> Option<usize> {
+    PRESETS.iter().position(|p| p.matches(c))
+}
+
+/// The settings a fresh Skyshot starts with: the usual ones, with the preset of a new user.
+/// (Not `Config::default`: that also fills in what an older settings file does not hold, and
+/// whoever has such a file keeps the menu they had.)
+pub fn fresh_config() -> Config {
+    let mut c = Config::default();
+    PRESETS[FRESH_PRESET].apply(&mut c);
+    c
+}
+
 thread_local! {
     static CFG: RefCell<Config> = RefCell::new(load());
 }
@@ -395,6 +466,8 @@ fn load() -> Config {
     }
     if !path().exists() {
         FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
+        // (a new user starts with the Premium preset)
+        return fresh_config();
     }
     match std::fs::read_to_string(path()) {
         // (a file that is there but is not settings is kept aside, not written over)
@@ -408,6 +481,11 @@ fn load() -> Config {
 }
 
 /// The settings files that could not be read at this start and were kept aside (their names).
+/// Held by the tests that set many settings at once (a preset's click) and by those whose
+/// pictures depend on them, so that neither sees the other half done.
+#[cfg(test)]
+pub static PRESET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 static SET_ASIDE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// A file of Skyshot's own that is there but cannot be read (cut short, edited by hand, half
@@ -485,6 +563,91 @@ fn unsaved() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_presets_are_what_the_owner_decided() {
+        let [calm, premium, compact] = PRESETS;
+        assert_eq!((calm.name, premium.name, compact.name), ("Calm", "Premium", "Compact"));
+        // Premium: ring with tools, Glass, Spotlight, 60 %, favourite, not most used, 100 %,
+        // graduated, Big bang.
+        assert_eq!((premium.capture_menu, premium.menu_look, premium.menu_focus, premium.menu_far), (1, 0, 1, 60));
+        assert_eq!((premium.menu_fav, premium.menu_order, premium.menu_size, premium.menu_grad, premium.countdown), (true, false, 100, true, 0));
+        // Calm: toolbar, Glass, nothing fades, neither switch, 100 %, not graduated, Edge line.
+        assert_eq!((calm.capture_menu, calm.menu_look, calm.menu_focus), (0, 0, 0));
+        assert_eq!((calm.menu_fav, calm.menu_order, calm.menu_size, calm.menu_grad, calm.countdown), (false, false, 100, false, 2));
+        // Compact: compact ring, Halo, near only, 50 %, both switches, 80 %, Follows the menu.
+        assert_eq!((compact.capture_menu, compact.menu_look, compact.menu_focus, compact.menu_far), (2, 1, 2, 50));
+        assert_eq!((compact.menu_fav, compact.menu_order, compact.menu_size, compact.menu_grad, compact.countdown), (true, true, 80, false, 1));
+        assert_eq!(crate::ui::overlay::count::STYLES, ["Big bang", "Follows the menu", "Edge line"]);
+    }
+
+    #[test]
+    fn a_preset_sets_the_menu_and_never_the_theme() {
+        for theme in 0..3u8 {
+            for (i, p) in PRESETS.iter().enumerate() {
+                let mut c = Config { theme, menu_labels: true, menu_keys: true, arrow_width: 9.0, ..Config::default() };
+                p.apply(&mut c);
+                assert_eq!(preset_of(&c), Some(i));
+                // (the theme, the names and the shortcut in the middle, and all else stay)
+                assert_eq!((c.theme, c.menu_labels, c.menu_keys, c.arrow_width), (theme, true, true, 9.0));
+                let mut rest = c.clone();
+                PRESETS[(i + 1) % 3].apply(&mut rest);
+                p.apply(&mut rest);
+                assert_eq!(serde_json::to_string(&rest).unwrap(), serde_json::to_string(&c).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn anything_changed_by_hand_is_custom_and_changed_back_is_the_preset_again() {
+        for (i, p) in PRESETS.iter().enumerate() {
+            let mut c = Config::default();
+            p.apply(&mut c);
+            let changes: [fn(&mut Config); 8] = [
+                |c| c.capture_menu = (c.capture_menu + 1) % 3,
+                |c| c.menu_look = 1 - c.menu_look,
+                |c| c.menu_focus = if c.menu_focus == 3 { 1 } else { 3 },
+                |c| c.menu_fav = !c.menu_fav,
+                |c| c.menu_order = !c.menu_order,
+                |c| c.menu_size += 5,
+                |c| c.menu_grad = !c.menu_grad,
+                |c| c.countdown = (c.countdown + 1) % 3,
+            ];
+            for (k, change) in changes.iter().enumerate() {
+                let mut d = c.clone();
+                change(&mut d);
+                // (the countdown counts only where there is one)
+                let counts = k != 7 || crate::ui::overlay::DELAYS;
+                assert_eq!(preset_of(&d).is_none(), counts, "preset {i}, change {k}");
+            }
+            // (how solid the far side stays counts while something goes see-through)
+            let mut d = c.clone();
+            d.menu_far = 90;
+            assert_eq!(preset_of(&d), if p.menu_focus == 0 { Some(i) } else { None });
+            // (what no preset holds changes nothing)
+            let mut d = c.clone();
+            (d.theme, d.menu_labels, d.menu_keys, d.toasts) = (2, true, true, false);
+            assert_eq!(preset_of(&d), Some(i));
+        }
+    }
+
+    #[test]
+    fn a_new_user_starts_with_premium_and_an_old_file_keeps_what_it_had() {
+        let fresh = fresh_config();
+        assert_eq!(preset_of(&fresh), Some(FRESH_PRESET));
+        assert_eq!(PRESETS[FRESH_PRESET].name, "Premium");
+        assert_eq!(fresh.theme, Config::default().theme);
+        // (a settings file of 2.4, which holds no graduated sizes and no countdown: the menu
+        // it had, and for what it does not hold the usual values, not Premium's)
+        let old = read(r#"{"capture_menu":0,"menu_look":0,"menu_focus":1,"menu_far":70,"menu_size":100}"#);
+        assert_eq!((old.capture_menu, old.menu_focus, old.menu_far, old.menu_grad, old.menu_fav, old.countdown), (0, 1, 70, false, false, 0));
+        assert_eq!(preset_of(&old), None, "an old file with the usual settings is Custom");
+        // (and one whose settings are a preset's says so)
+        let mut c = Config::default();
+        PRESETS[0].apply(&mut c);
+        let calm = read(&serde_json::to_string(&c).unwrap());
+        assert_eq!(preset_of(&calm), Some(0));
+    }
 
     fn folder(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("skyshot-write-tests-{}-{name}", std::process::id()));
