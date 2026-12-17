@@ -2480,7 +2480,7 @@ fn a_picture_with_every_kind_of_mark_is_saved_as_a_png_and_read_back() {
             at += 1;
         }
     }
-    assert_eq!(o.marks.len(), 20);
+    assert_eq!(o.marks.len(), 21, "one of every kind (Cover with them since 17 Dec 2026)");
     let img = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
     let png = output::encode_png(&img).unwrap();
     assert_eq!(output::png_size(&png), Some((SEL.w() as u32, SEL.h() as u32)));
@@ -2812,6 +2812,31 @@ fn delete_while_a_mark_is_being_drawn_keeps_the_others() {
 /// How many of the rows 60 to 200 of column `x` are the same in two pictures `w` wide.
 fn rows_alike(a: &[u8], b: &[u8], w: i32, x: i32) -> usize {
     (60..200).filter(|y| a[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize] == b[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize]).count()
+}
+
+#[test]
+/// A cover (Hide's fourth way): in the copied picture every pixel under it is the cover's
+/// colour, nothing of what was there, to its edges and to the selection's; and it is what the
+/// overlay shows.
+fn a_cover_leaves_nothing_of_what_was_under_it() {
+    let mut o = ov();
+    take(&mut o, Tool::Hide, 3);
+    drag(&mut o, (SEL.l + 100, SEL.t + 60), (SEL.l - 300, SEL.t + 200));
+    assert!(matches!(o.marks.last(), Some(Mark::Cover { .. })));
+    o.selected = None;
+    o.mouse = (-1, -1);
+    let shown = frame(&o);
+    let copied = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
+    let w = SEL.w();
+    let cov = [(crate::draw::COVER & 0xff) as u8, ((crate::draw::COVER >> 8) & 0xff) as u8, ((crate::draw::COVER >> 16) & 0xff) as u8];
+    for y in 60..200 {
+        for x in 0..100 {
+            let c = ((y * w + x) * 4) as usize;
+            assert_eq!(copied.px[c..c + 3], cov, "({x}, {y}) keeps something of the screen");
+            let a = (((SEL.t + y) * SW + SEL.l + x) * 4) as usize;
+            assert!(shown[a..a + 3] == copied.px[c..c + 3], "({x}, {y}): the copied picture is not what the overlay shows");
+        }
+    }
 }
 
 #[test]
