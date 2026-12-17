@@ -21,7 +21,10 @@ pub const W: f32 = 700.0;
 /// The tallest the window is (its own window is this tall; a shorter tab leaves the rest
 /// see-through, and the panel glides to each tab's own height: `tab_height`). The Appearance
 /// tab with a ring chosen and something see-through needs all of it.
-pub const H: f32 = 680.0;
+// (the Windows Capture tab has more rows: Sharper, the right-click menu; the test
+// `the_options_for_every_kind_stay_in_their_places` keeps each system's H within 12 of its
+// tallest tab)
+pub const H: f32 = if cfg!(target_os = "macos") { 632.0 } else { 680.0 };
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 /// The part at the top by which the window is moved (the × excepted).
