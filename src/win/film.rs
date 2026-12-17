@@ -186,6 +186,92 @@ pub fn play(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::atomic::A
     });
 }
 
+/// Plays the film's sound from `start_ms` to `end_ms` on the speakers, beside `play`'s pictures
+/// (started at the same moment, it keeps with them over a part of a film): nothing for a film
+/// without sound. Stops when `stop` is set.
+pub fn play_sound(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    let _ = with_mf(|| unsafe {
+        let Some(r) = sound_reader(path) else { return Ok(()) };
+        // (the same clock as the pictures: their first moment is the film's start)
+        let base = match next(&reader(path, false)?)? {
+            Some((ts, _)) => ts,
+            None => return Ok(()),
+        };
+        let want = MFCreateMediaType()?;
+        want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        want.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+        r.SetCurrentMediaType(AUDIO, None, &want)?;
+        let got = r.GetCurrentMediaType(AUDIO)?;
+        let (rate, ch) = (got.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?, got.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as u16);
+        seek(&r, base + start_ms as i64 * MS)?;
+        let (from, to) = (base + start_ms as i64 * MS, base + end_ms as i64 * MS);
+        // The speakers: Windows converts the film's sound to what they take.
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let client: IAudioClient = en.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)?;
+        let fmt = WAVEFORMATEX { wFormatTag: 3, nChannels: ch, nSamplesPerSec: rate, nAvgBytesPerSec: rate * 4 * ch as u32, nBlockAlign: 4 * ch, wBitsPerSample: 32, cbSize: 0 };
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 2_000_000, 0, &fmt, None)?;
+        let out: IAudioRenderClient = client.GetService()?;
+        let room = client.GetBufferSize()?;
+        let mut started = false;
+        'film: loop {
+            let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+            r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+            let Some(s) = sample else {
+                if flags & END != 0 {
+                    break;
+                }
+                continue;
+            };
+            if ts >= to {
+                break;
+            }
+            let buf = s.ConvertToContiguousBuffer()?;
+            let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+            buf.Lock(&mut p, None, Some(&mut n))?;
+            let all = std::slice::from_raw_parts(p as *const f32, n as usize / 4).to_vec();
+            buf.Unlock()?;
+            // (the part of the first sample before the start is left out, and of the last one
+            // what lies past the end)
+            let per = ch as i64;
+            let skip = if ts < from { (((from - ts) * rate as i64 / 10_000_000) * per).min(all.len() as i64) as usize } else { 0 };
+            let keep = (((to - ts) * rate as i64 / 10_000_000) * per).clamp(0, all.len() as i64) as usize;
+            let mut left = &all[skip.min(keep)..keep];
+            while !left.is_empty() {
+                if stop.load(Ordering::SeqCst) {
+                    break 'film;
+                }
+                let free = room - client.GetCurrentPadding()?;
+                let frames = (free as usize).min(left.len() / ch as usize);
+                if frames == 0 {
+                    if !started {
+                        client.Start()?;
+                        started = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                let dst = out.GetBuffer(frames as u32)?;
+                std::ptr::copy_nonoverlapping(left.as_ptr(), dst as *mut f32, frames * ch as usize);
+                out.ReleaseBuffer(frames as u32, 0)?;
+                left = &left[frames * ch as usize..];
+                if !started {
+                    client.Start()?;
+                    started = true;
+                }
+            }
+        }
+        // (what is still in the speakers' buffer plays out, unless it was stopped)
+        while started && !stop.load(Ordering::SeqCst) && client.GetCurrentPadding()? > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = client.Stop();
+        Ok(())
+    });
+}
+
 /// The film's picture at `ms` from its beginning.
 pub fn frame(path: &Path, ms: u64) -> Option<Image> {
     with_mf(|| unsafe {

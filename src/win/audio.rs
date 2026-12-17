@@ -183,6 +183,8 @@ pub struct Seen {
     pub broken: u64,
     /// The sizes of the packets, smallest and largest (frames).
     pub sizes: (u64, u64),
+    /// The loudest sample of all (0 to 1): a microphone that gave none was silent throughout.
+    pub peak: f32,
     /// The moments of the first and the last packet (100 ns).
     pub first: u64,
     pub last: u64,
@@ -459,6 +461,10 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
             }
             let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             SOUNDS.heard(src.which, peak);
+            {
+                let mut s = src.seen.lock().unwrap_or_else(|e| e.into_inner());
+                s.peak = s.peak.max(peak);
+            }
             src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: qpc, samples });
         }
     }

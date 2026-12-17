@@ -485,6 +485,20 @@ fn finish(ok: bool, quiet: bool) {
     wrap_up(ok, std::mem::take(&mut rec.path), rec.again.take());
 }
 
+/// Why the last recording's sound is not what was asked for, said once it is saved (set by the
+/// recording thread, taken on the main one): the title and the line of a note.
+static SOUND_NOTE: std::sync::Mutex<Option<(&'static str, &'static str)>> = std::sync::Mutex::new(None);
+
+/// The notes `SOUND_NOTE` can hold.
+pub const NO_AAC: (&str, &str) = ("Recorded without sound", "Windows has no AAC encoder here. On Windows N, install the Media Feature Pack.");
+pub const MIC_FAILED: (&str, &str) = ("Recorded without the microphone", "Windows did not let Skyshot use it. Check Settings > Privacy & security > Microphone, and that a microphone is connected.");
+pub const SYSTEM_FAILED: (&str, &str) = ("Recorded without the computer's sound", "Windows did not give Skyshot the sound. Try again; if it stays, restart Skyshot.");
+pub const MIC_SILENT: (&str, &str) = ("The microphone was silent", "It gave no sound at all. Check that it is not muted, in Windows or on the microphone itself.");
+
+fn sound_note(n: (&'static str, &'static str)) {
+    *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(n);
+}
+
 /// What follows once a recording's file is written: it is saved (its sound, its card), or
 /// said why not. One begun by a countdown (`again`) then has the overlay back over its area,
 /// once the control has left: on a fresh picture of the screen, with nothing of Skyshot in it.
@@ -494,7 +508,11 @@ pub(super) fn wrap_up(ok: bool, path: PathBuf, again: Option<Again>) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
                 crate::sound::play(crate::sound::Sound::RecordStop);
-                saved(&path)
+                saved(&path);
+                // (and why it has less sound than was asked for, when it has)
+                if let Some((title, line)) = SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    crate::notify(title, line);
+                }
             }
             None => crate::notify("Recording discarded", ""),
         }
@@ -1018,6 +1036,17 @@ mod mf {
                 );
             }
             let _ = std::fs::write(std::env::temp_dir().join("skyshot-sound-report.txt"), t);
+            // What the user is told: a source that could not be had, or a microphone that gave
+            // nothing at all in a recording of some length (the computer's sound may well be
+            // silent: nothing played).
+            for src in sources {
+                let s = src.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if src.failed.load(Ordering::SeqCst) {
+                    super::sound_note(if src.which == 0 { super::SYSTEM_FAILED } else { super::MIC_FAILED });
+                } else if src.which == 1 && film > 3 * 10_000_000 && s.peak < 0.0005 {
+                    super::sound_note(super::MIC_SILENT);
+                }
+            }
         }
 
         /// Paused: what the sources heard is dropped.
@@ -1136,6 +1165,10 @@ mod mf {
             super::super::audio::FAKE_EPOCH.store(super::super::audio::now_100ns(), Ordering::SeqCst);
         }
         let sound = if fake || c.rec_sound || c.rec_mic { sound_stream(&writer).ok() } else { None };
+        *super::SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if (c.rec_sound || c.rec_mic) && sound.is_none() {
+            super::sound_note(super::NO_AAC);
+        }
         writer.BeginWriting()?;
 
         // A bottom-up bitmap: the row order Media Foundation expects for RGB32.

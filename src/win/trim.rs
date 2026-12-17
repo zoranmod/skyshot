@@ -140,6 +140,9 @@ impl Trim {
             if trim::is_gif(&film) {
                 trim::gif_play(&film, a, b, &stop, post);
             } else {
+                // (its sound beside the pictures, from the same moment, stopped with them)
+                let (sf, ss) = (film.clone(), stop.clone());
+                std::thread::spawn(move || super::film::play_sound(&sf, a, b, &ss));
                 super::film::play(&film, a, b, &stop, post);
             }
             if !stop.load(std::sync::atomic::Ordering::SeqCst) {
