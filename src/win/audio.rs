@@ -261,12 +261,14 @@ impl Capture {
 }
 
 /// A source's friendly name and id, for Settings' choice of microphone.
+#[allow(dead_code)] // (for choosing the microphone in Settings: to come)
 pub struct Device {
     pub id: String,
     pub name: String,
 }
 
 /// The microphones (and other inputs) that work now, the default first.
+#[allow(dead_code)] // (for choosing the microphone in Settings: to come)
 pub fn microphones() -> Vec<Device> {
     unsafe { list().unwrap_or_default() }
 }
@@ -277,6 +279,7 @@ unsafe fn enumerator() -> windows::core::Result<windows::Win32::Media::Audio::IM
     CoCreateInstance(&windows::Win32::Media::Audio::MMDeviceEnumerator, None, CLSCTX_ALL)
 }
 
+#[allow(dead_code)] // (for choosing the microphone in Settings: to come)
 unsafe fn list() -> windows::core::Result<Vec<Device>> {
     use windows::Win32::Media::Audio::*;
     use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;

@@ -304,6 +304,7 @@ impl Joiner {
     /// Downsamples the stitched image so far (including the pinned bottom edge) into a
     /// compact BGRX preview `(pw, ph, px)` of width `target_w` and at most `max_h` rows.
     /// Once taller than `max_h`, anchors to the newest bottom rows at crisp `target_w`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
     pub fn render_preview(&self, target_w: usize, max_h: usize) -> Option<(usize, usize, Vec<u8>)> {
         if self.w == 0 || target_w == 0 || max_h == 0 || self.row == 0 {
             return None;
@@ -795,11 +796,15 @@ pub use crate::ui::recpill::{PH, PM};
 const DONE: (f32, f32, f32) = (PW - 62.0, PW - 6.0, 28.0);
 /// Interactive macOS capsule dimensions (adds a compact Cancel button beside Done so
 /// manual scrolling works with Screen Recording permission alone, no global event taps).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub const PW_INTERACTIVE: f32 = 248.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 const DONE_I: (f32, f32, f32) = (PW_INTERACTIVE - 94.0, PW_INTERACTIVE - 38.0, 28.0);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 const CANCEL_I: (f32, f32, f32) = (PW_INTERACTIVE - 34.0, PW_INTERACTIVE - 6.0, 28.0);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub enum PillHover {
     None,
     Done,
@@ -830,6 +835,7 @@ pub fn size(s: f32) -> (i32, i32) {
 }
 
 /// The size of the interactive macOS control (with Done + Cancel).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub fn size_interactive(s: f32) -> (i32, i32) {
     (((PW_INTERACTIVE + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32)
 }
@@ -877,6 +883,7 @@ pub fn on_done(px: i32, py: i32, s: f32) -> bool {
 }
 
 /// Hit-tests the interactive macOS capsule (`Done` or `Cancel`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub fn hit_interactive(px: i32, py: i32, s: f32) -> PillHover {
     let o = (PM * s).round();
     let (x, y) = ((px as f32 - o) / s, (py as f32 - o) / s);
@@ -1000,6 +1007,7 @@ pub fn leave(t: f32, reduced: bool) -> Option<u8> {
 }
 
 /// Interactive macOS capsule with `Done` and `×` (`Cancel`) buttons.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub fn render_interactive(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, hover: PillHover) {
     let label = words(says);
     let saving = says == Says::Saving;
@@ -1038,12 +1046,16 @@ pub fn render_interactive(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, 
 }
 
 /// Outer margin of the live side stitched preview window (for its drop shadow).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub const PREVIEW_W: f32 = 196.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub const PREVIEW_M: f32 = 14.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub const PREVIEW_PAD: f32 = 8.0;
 
 /// Draws the persistent capture boundary around the chosen rectangle `(pad, pad, aw, ah)`
 /// so the user always sees what area is being recorded while scrolling.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub fn render_frame(buf: &mut [u8], lw: i32, lh: i32, pad: i32, aw: i32, ah: i32, s: f32) {
     buf.fill(0);
     let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
@@ -1062,6 +1074,7 @@ pub fn render_frame(buf: &mut [u8], lw: i32, lh: i32, pad: i32, aw: i32, ah: i32
 
 /// Positions the side preview panel (`pw` x `ph` points) right beside the captured rectangle
 /// `(l, t, r, b)` inside screen bounds `m`, falling back left or inset on full-width areas.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub fn place_preview(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), pw: i32, ph: i32) -> (i32, i32) {
     let (l, t, r, _) = area;
     let gap = 12;
@@ -1077,6 +1090,7 @@ pub fn place_preview(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), pw: i3
 
 /// Renders the live stitched preview card into premultiplied BGRA `buf` (`lw` x `lh`), returning
 /// the rendered image bounds `[x, y, w, h]` in window-local design units for fly-out targeting.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
 pub fn render_preview_panel(buf: &mut [u8], lw: i32, lh: i32, s: f32, img: Option<(usize, usize, &[u8])>, total_rows: usize) -> [f32; 4] {
     buf.fill(0);
     let card_w = lw as f32 / s - 2.0 * PREVIEW_M;
