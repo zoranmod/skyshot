@@ -39,6 +39,8 @@ pub(super) static CUT: AtomicBool = AtomicBool::new(false);
 pub(super) static PART: AtomicBool = AtomicBool::new(false);
 /// Whether the user stopped the last capture (Esc, a click, or the mouse moved).
 pub(super) static STOPPED: AtomicBool = AtomicBool::new(false);
+/// Set by the temporary Carbon `Esc` hotkey while auto-scroll is active.
+static USER_STOP_REQ: AtomicBool = AtomicBool::new(false);
 /// The most picture the capture holds, whatever the height: as on Windows.
 pub(super) const MAX_BYTES: usize = 600_000_000;
 
@@ -46,28 +48,121 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
 
-/// Whether Skyshot may post and watch the mouse and the keys (Accessibility); when not,
-/// macOS is asked, and the user is told where to allow it.
+/// Signals an active auto-scroll capture to stop cleanly (from permission-free Carbon `Esc`).
+pub fn request_stop() {
+    if active() {
+        USER_STOP_REQ.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whether Skyshot already holds permission to inject synthetic scroll wheel events for
+/// automatic scrolling (no prompt triggered).
+pub fn can_auto() -> bool {
+    unsafe { CGPreflightPostEventAccess() || AXIsProcessTrusted() }
+}
+
+/// Checks whether Skyshot has the minimal Post Event permission needed to synthesize scroll
+/// wheel events for automatic scrolling. Requests lazily on demand and recommends `By hand`
+/// (which requires Screen Recording only) if declined.
 pub(super) fn trusted_or_ask() -> bool {
-    if unsafe { AXIsProcessTrusted() } {
+    if can_auto() {
         return true;
     }
-    // (macOS shows where to allow it)
-    unsafe {
-        let key = kAXTrustedCheckOptionPrompt as *const objc2::runtime::AnyObject;
-        let yes: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![objc2::class!(NSNumber), numberWithBool: true];
-        let opts: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![objc2::class!(NSDictionary), dictionaryWithObject: &*yes, forKey: key];
-        AXIsProcessTrustedWithOptions(objc2::rc::Retained::as_ptr(&opts) as Ref);
+    let granted = unsafe { CGRequestPostEventAccess() };
+    if granted {
+        return true;
     }
-    // (macOS only puts its question once: after that the settings page is opened here)
     let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
-    crate::notify("Skyshot needs permission", "Allow it under Accessibility to scroll pages");
+    crate::notify(
+        "Auto-scroll needs Post Event permission",
+        "Allow Skyshot under System & App Protection Override / Accessibility, or use Whole page > By hand (no extra permission needed).",
+    );
     false
+}
+
+/// Asks before triggering macOS's System & App Protection Override / Accessibility prompt for
+/// explicit Auto-scroll, offering `By hand` as a zero-override default.
+fn confirm_auto_permission() -> Option<bool> {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+
+    if objc2_foundation::MainThreadMarker::new().is_none() {
+        return None;
+    }
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+        let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
+        let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str("Auto-scroll requires macOS System & App Protection Override")];
+        let _: () = msg_send![
+            &*alert,
+            setInformativeText: &*NSString::from_str(
+                "To scroll another app automatically, macOS requires the broad \"System & App Protection Override\" permission (macOS displays a warning listing Messages, Mail, Photos, Safari, etc. for any app posting wheel events).\n\n\"By hand\" captures the same full page while you scroll manually using Screen Recording only."
+            )
+        ];
+        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Use By hand")];
+        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Request Auto-scroll Permission")];
+        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Cancel")];
+        let windows: Retained<AnyObject> = msg_send![&*app, windows];
+        let n: usize = msg_send![&*windows, count];
+        let mut lowered = Vec::new();
+        for k in 0..n {
+            let w: *mut AnyObject = msg_send![&*windows, objectAtIndex: k];
+            let level: isize = msg_send![w, level];
+            if level >= super::surface::LEVEL_FLOAT {
+                let _: () = msg_send![w, setLevel: 0isize];
+                lowered.push((Retained::retain(w), level));
+            }
+        }
+        let r: isize = msg_send![&*alert, runModal];
+        for (w, level) in lowered.into_iter().filter_map(|(w, l)| w.map(|w| (w, l))) {
+            let _: () = msg_send![&*w, setLevel: level];
+        }
+        match r {
+            1000 => Some(false),
+            1001 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// Starts default `Whole page` capture: uses Auto-scroll only when Post Event access is already
+/// granted, otherwise routes cleanly to `By hand` with zero extra permission prompts.
+pub fn start_default(x: f64, y: f64, w: f64, h: f64, scale: f64) {
+    if can_auto() {
+        start(x, y, w, h, scale);
+    } else {
+        super::byhand::start(x, y, w, h, scale);
+    }
+}
+
+/// Starts explicit `Whole page > Auto` capture: runs immediately if already permitted, or warns
+/// before invoking macOS's System & App Protection Override prompt.
+pub fn start_explicit_auto(x: f64, y: f64, w: f64, h: f64, scale: f64) {
+    if w < 60.0 || h < 120.0 {
+        crate::notify("Skyshot", "Select a taller area of the page to scroll through.");
+        return;
+    }
+    if can_auto() {
+        start(x, y, w, h, scale);
+        return;
+    }
+    match confirm_auto_permission() {
+        Some(false) => super::byhand::start(x, y, w, h, scale),
+        Some(true) => {
+            if trusted_or_ask() {
+                start(x, y, w, h, scale);
+            }
+        }
+        None => {}
+    }
 }
 
 /// Clears what the last capture left, before the next one begins.
 pub(super) fn reset() {
-    for flag in [&CUT, &PART, &STOPPED] {
+    for flag in [&CUT, &PART, &STOPPED, &USER_STOP_REQ] {
         flag.store(false, Ordering::SeqCst);
     }
 }
@@ -85,8 +180,9 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
         return;
     }
     reset();
+    super::register_scroll_esc();
     output::PNG_SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
-    crate::notify("Scrolling down the page", "Move the mouse, click or press Esc to stop here.");
+    crate::notify("Scrolling down the page", "Move the mouse or press Esc to stop here.");
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
         let mut wheel = Wheel { middle: (x + w / 2.0, y + h / 2.0), lens: Lens::new(x, y, w, h), first: None, scale: 1.0 };
@@ -127,9 +223,11 @@ pub fn finished(ptr: usize) {
         // (not one of ours: a stray call)
         return;
     }
+    super::unregister_scroll_esc();
     let done = (ptr != 0).then(|| unsafe { *Box::from_raw(ptr as *mut Done) });
-    // (scrolled by hand: its control and its watch on the mouse and the keys go first)
-    if super::byhand::close() {
+    // (scrolled by hand: its control, capture frame, side preview, and hotkey go first)
+    let (cancelled, preview_rect) = super::byhand::close();
+    if cancelled {
         // (Esc: nothing is kept, and nothing is said)
         return;
     }
@@ -188,6 +286,9 @@ pub fn finished(ptr: usize) {
     }
     // (the card in the corner, as after any capture: the page, and what to do with it next)
     if let Some(card) = card {
+        if let Some(rect) = preview_rect {
+            super::fly::fly_from_preview(rect);
+        }
         super::thumb::show(page, scale, card);
     }
 }
@@ -294,16 +395,12 @@ fn park(x: f64, y: f64) {
     }
 }
 
-/// Whether the user wants it to stop: Esc, a mouse button, or the pointer moved away from where
-/// the capture put it (the middle of the area, in points) by more than `ui::stitch::STOP_MOVE`
-/// points (a small twitch of the hand does not stop it).
+/// Whether the user wants it to stop: Esc (via permission-free Carbon hotkey) or moving the
+/// pointer away from `(cx, cy)` by more than `ui::stitch::STOP_MOVE` points.
+/// Avoids `CGEventSourceKeyState` / `CGEventSourceButtonState` global input polling.
 fn user_stops(cx: f64, cy: f64) -> Option<&'static str> {
-    if esc_down() {
+    if USER_STOP_REQ.load(Ordering::SeqCst) {
         return Some("Esc");
-    }
-    // (the combined state of every source: what the user's own mouse does counts)
-    if (0..3).any(|b| unsafe { CGEventSourceButtonState(0, b) }) {
-        return Some("a click");
     }
     let (mx, my) = super::capture::mouse();
     let far = crate::ui::stitch::STOP_MOVE as f64;
@@ -311,10 +408,6 @@ fn user_stops(cx: f64, cy: f64) -> Option<&'static str> {
         return Some("the mouse moved");
     }
     None
-}
-
-fn esc_down() -> bool {
-    unsafe { CGEventSourceKeyState(0, 53) }
 }
 
 /// How many points the wheel is turned for so many notches (down the page; up when negative).

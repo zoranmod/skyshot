@@ -1327,7 +1327,11 @@ fn perform(act: Action) {
             let auto = false;
             if auto {
                 #[cfg(not(feature = "appstore"))]
-                super::scroll::start(x, y, w, h, k);
+                if host.ov.scroll_explicit_auto {
+                    super::scroll::start_explicit_auto(x, y, w, h, k);
+                } else {
+                    super::scroll::start_default(x, y, w, h, k);
+                }
             } else if act == Action::ScrollHand || act == Action::Scroll {
                 super::byhand::start(x, y, w, h, k);
             } else {

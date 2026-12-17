@@ -406,17 +406,6 @@ pub fn update_done(ok: bool) {
 
 /// Lets go of the single-instance lock, so that the new version can start while this one is
 /// still on its way out.
-/// Asks macOS for Accessibility (for scrolling capture): it puts Skyshot on that settings
-/// page's list, and the first time it shows its own question.
-pub fn ask_accessibility() {
-    unsafe {
-        let key = kAXTrustedCheckOptionPrompt as *const AnyObject;
-        let yes: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: true];
-        let opts: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionaryWithObject: &*yes, forKey: key];
-        AXIsProcessTrustedWithOptions(Retained::as_ptr(&opts) as Ref);
-    }
-}
-
 /// Starts `app` as the copy that carries on (after an update, or a restart for a permission),
 /// and leaves once macOS has taken the request. If it would not start it, this copy stays,
 /// keeps being the one that runs, and says so: false then.
@@ -552,7 +541,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Trim => trim::event(ev),
         Kind::Pick => pick::event(ev),
         Kind::Print => print::event(ev),
-        Kind::Hand => byhand::event(ev),
+        Kind::Hand | Kind::HandFrame | Kind::HandPreview => byhand::event(kind, ev),
         Kind::TestPage => wholetest::event(ev),
         Kind::Count(i) => overlay::count_event(i, ev),
         Kind::Signal => signal::event(ev),
@@ -751,9 +740,41 @@ pub fn full_save() {
     }
 }
 
+const HOTKEY_SCROLL_ESC: u32 = 100;
+
+thread_local! {
+    static SCROLL_ESC_HK: Cell<Ref> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Registers a temporary permission-free Carbon `Esc` hotkey while scrolling capture runs.
+pub fn register_scroll_esc() {
+    unregister_scroll_esc();
+    let mut out: Ref = std::ptr::null();
+    let id = EventHotKeyID { signature: u32::from_be_bytes(*b"Skys"), id: HOTKEY_SCROLL_ESC };
+    let err = unsafe { RegisterEventHotKey(53, 0, id, GetApplicationEventTarget(), 0, &mut out) };
+    if err == 0 && !out.is_null() {
+        SCROLL_ESC_HK.with(|cell| cell.set(out));
+    }
+}
+
+/// Unregisters the temporary Carbon `Esc` hotkey used during scrolling capture.
+pub fn unregister_scroll_esc() {
+    let hk = SCROLL_ESC_HK.with(|cell| cell.replace(std::ptr::null()));
+    if !hk.is_null() {
+        unsafe {
+            UnregisterEventHotKey(hk);
+        }
+    }
+}
+
 /// One of the global shortcuts was pressed: its id is its place in `config::hotkeys` plus one
 /// (`ui::panel::ACT_*`).
 fn hotkey(id: u32) {
+    if id == HOTKEY_SCROLL_ESC {
+        scroll::request_stop();
+        byhand::cancel_from_key();
+        return;
+    }
     // While recording, any of the hotkeys stops it.
     if rec::active() {
         rec::stop();
