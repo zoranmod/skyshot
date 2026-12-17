@@ -519,6 +519,7 @@ static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// Whether the engine is here, for what Settings says under its switch while it is on. Not
 /// tried yet, it is loaded now on a thread of its own (as the first reading would; its files
 /// may be there and still refused), and is taken to be here meanwhile.
+#[cfg_attr(test, allow(dead_code))] // (Settings asks it; the tests do not)
 pub fn found() -> bool {
     match SLOT.try_lock().as_deref() {
         Ok(Slot::Gone) => false,
