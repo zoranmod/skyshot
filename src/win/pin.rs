@@ -635,8 +635,9 @@ fn perform(hwnd: HWND, act: Act) {
         }
         Act::Save => {
             let Some(img) = copy() else { return };
-            let Some(path) = output::target(false, "Screenshot", "png", hwnd as isize) else { return };
-            let ok = output::encode_cut(&img, "png", clear).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+            let (ext, data) = output::encode_for_file(&img, clear);
+            let Some(path) = output::target(false, "Screenshot", ext, hwnd as isize) else { return };
+            let ok = data.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
             if !ok {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);

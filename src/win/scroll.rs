@@ -118,10 +118,12 @@ pub fn finished() {
             super::clip::share_picture(p.to_vec());
         }
     }
-    let filed = match output::place(false, "Screenshot", "png", 0) {
+    // (as Settings' format says; the PNG made for the clipboard serves when it is PNG)
+    let (ext, file) = if crate::config::get().save_format == 0 { ("png", png.clone()) } else { output::encode_for_file(&img, false) };
+    let filed = match output::place(false, "Screenshot", ext, 0) {
         Ok(path) => {
             // (written whole or not at all: a picture that is replaced survives a full disk)
-            if png.as_deref().map(|d| crate::config::write_safely(&path, d)).unwrap_or(false) {
+            if file.as_deref().map(|d| crate::config::write_safely(&path, d)).unwrap_or(false) {
                 Filed::Written
             } else {
                 // (the empty file that held the name)

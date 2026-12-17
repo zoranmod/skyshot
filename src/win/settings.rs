@@ -665,6 +665,9 @@ fn perform(act: Act) {
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
                 Item::RecSound(i) => crate::ui::settings::toggle_rec_sound(i),
+                Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
+                Item::SaveQ => crate::ui::settings::next_quality(),
+                Item::SaveRow => {}
                 Item::Sharper => crate::ui::settings::toggle_sharper(),
                 Item::Sounds => crate::ui::settings::toggle_sounds(),
                 Item::DesktopMenu => crate::toggle_desktop_menu(),

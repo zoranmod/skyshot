@@ -190,6 +190,11 @@ pub struct Config {
     /// A window captured by a click on it while it is lit goes out with its rounded corners
     /// and a soft shadow, on nothing (Settings > Capture; off by default).
     pub window_shadow: bool,
+    /// How screenshots are saved to a file: 0 PNG, 1 JPEG, 2 Auto (JPEG for a photo-like
+    /// picture, PNG for text and screens). Copied pictures are always PNG.
+    pub save_format: u8,
+    /// The JPEG quality, 50 to 100.
+    pub jpeg_quality: u8,
     /// Text is read with the Snipping Tool's sharper engine when it is on this PC, else with
     /// Windows' own (win/oneocr.rs; Settings > Capture; off by default; Windows only).
     pub sharper_ocr: bool,
@@ -541,6 +546,8 @@ impl Default for Config {
             backdrop: 0,
             backdrop_pad: 1,
             window_shadow: false,
+            save_format: 0,
+            jpeg_quality: 90,
             sharper_ocr: false,
             sounds: false,
         }

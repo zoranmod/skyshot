@@ -18,6 +18,12 @@ code, so he may also publish it under Apple's terms. Check again before each sub
 `cargo metadata --filter-platform aarch64-apple-darwin` if a dependency was added, and before
 taking outside contributions into the Mac build.
 
+Since 17 Dec 2026 also `jpeg-encoder` (saving as JPEG): "(MIT OR Apache-2.0) AND IJG". The IJG
+licence allows selling; it asks for one line in the documentation of a program sold without
+its source: "This software is based in part on the work of the Independent JPEG Group." Put it
+in the store's licence notes and in About. Anurag Deshpande's contributions (PRs #7, #8, #9)
+may be distributed in the stores by his written consent on PR #7 (17 Dec 2026).
+
 Bundle ID: `com.zoranmod.skyshot`, as today.
 
 ## Who does what

@@ -205,10 +205,36 @@ pub enum Item {
     WinShadow,
     /// Sound in recordings: 0 the computer's, 1 the microphone.
     RecSound(u8),
+    /// "Save screenshots as": the row, its three kinds (0 PNG, 1 JPEG, 2 Auto) and the JPEG
+    /// quality, which takes the next of `QUALITIES` at a click.
+    SaveRow,
+    SaveFmt(u8),
+    SaveQ,
     /// "Sounds" on the General tab (`config.sounds`).
     Sounds,
     /// "Sharper text recognition" on the Capture tab (`config.sharper_ocr`).
     Sharper,
+}
+
+/// Whether this system saves as JPEG too (the Mac's saving comes with its own host).
+pub const SAVE_FORMATS: bool = cfg!(windows);
+/// The kinds a screenshot is saved as, and the JPEG qualities offered.
+pub const SAVE_KINDS: [&str; 3] = ["PNG", "JPEG", "Auto"];
+pub const QUALITIES: [u8; 4] = [95, 90, 80, 70];
+/// What the row says under its name, for each kind.
+pub const SAVE_SUBS: [&str; 3] = ["Sharp, larger files", "Smaller files; small text can blur a little", "JPEG for photos, PNG for text and screens"];
+
+/// A kind to save screenshots as is picked.
+pub fn pick_save_format(i: u8) {
+    crate::config::update(|c| c.save_format = i.min(2));
+}
+
+/// The JPEG quality chip is clicked: the next of `QUALITIES`, round.
+pub fn next_quality() {
+    crate::config::update(|c| {
+        let at = QUALITIES.iter().position(|q| *q == c.jpeg_quality).unwrap_or(1);
+        c.jpeg_quality = QUALITIES[(at + 1) % QUALITIES.len()];
+    });
 }
 
 /// A switch of sound in recordings is clicked (0 the computer's, 1 the microphone).
@@ -1156,10 +1182,23 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
                 }
                 y += 2.0 * ROW + GAP;
             }
-            cards.push([y, 2.0 * FOLD]);
+            cards.push([y, 2.0 * FOLD + if SAVE_FORMATS { ROW } else { 0.0 }]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
                 it.push((Item::P(PItem::Folder(i)), [cx, y + i as f32 * FOLD, cw, FOLD]));
+            }
+            // How screenshots are saved: the kinds, and (when JPEG can be had) its quality.
+            if SAVE_FORMATS {
+                let ry = y + 2.0 * FOLD;
+                let mut x = cx + cw - 12.0 - 3.0 * 56.0;
+                for i in 0..3u8 {
+                    it.push((Item::SaveFmt(i), [x + i as f32 * 56.0, ry + (ROW - 26.0) / 2.0, 56.0, 26.0]));
+                }
+                if crate::config::get().save_format != 0 {
+                    x -= 8.0 + 92.0;
+                    it.push((Item::SaveQ, [x, ry + (ROW - 26.0) / 2.0, 92.0, 26.0]));
+                }
+                it.push((Item::SaveRow, [cx, ry, cw, ROW]));
             }
         }
         PRESETS_TAB => {
@@ -2262,6 +2301,28 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     row_light(&mut pm);
                     labels.push(("Guide lines and a magnifier while selecting".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[GUIDES]);
+                }
+                Item::SaveRow => {
+                    line(&mut pm, y);
+                    let k = crate::config::get().save_format.min(2) as usize;
+                    labels.push(("Save screenshots as".into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((SAVE_SUBS[k].into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
+                    fill_rrect(&mut pm, u(x + w - 12.0 - 3.0 * 56.0 - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (3.0 * 56.0 + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
+                }
+                Item::SaveFmt(i) => {
+                    let chosen = crate::config::get().save_format.min(2) == *i;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
+                    }
+                    let name = SAVE_KINDS[*i as usize];
+                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
+                Item::SaveQ => {
+                    button(&mut pm, x, y, w, h, hot);
+                    let t = format!("Quality {} %", crate::config::get().jpeg_quality);
+                    labels.push((t.clone(), x + (w - tw(&t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::RecSound(i) => {
                     line(&mut pm, y);

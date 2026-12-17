@@ -215,6 +215,66 @@ pub fn encode_cut(img: &Image, ext: &str, clear: bool) -> Option<Vec<u8>> {
     encode_cut_at(img, ext, clear, PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// A JPEG of the picture at `quality` (50 to 100), with its density in percent as dots per inch
+/// (100: 96 dpi). None for one the format cannot hold (more than 65,535 pixels a side).
+pub fn encode_jpeg_at(img: &Image, quality: u8, scale: u32) -> Option<Vec<u8>> {
+    if img.w == 0 || img.h == 0 || img.w > 65_535 || img.h > 65_535 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut e = jpeg_encoder::Encoder::new(&mut out, quality.clamp(50, 100));
+    if scale > 100 {
+        let dpi = (96 * scale / 100).min(u16::MAX as u32) as u16;
+        e.set_density(jpeg_encoder::Density::Inch { x: dpi, y: dpi });
+    }
+    e.encode(&img.px, img.w as u16, img.h as u16, jpeg_encoder::ColorType::Bgra).ok()?;
+    Some(out)
+}
+
+/// What Auto takes for a photo-like picture: one whose PNG is large for its size (more than this
+/// many bytes a pixel: a photo, a gradient, a video's frame; text and screens pack to well under
+/// one) and whose JPEG is at least 40 % smaller.
+pub const AUTO_JPEG_BYTES_PER_PIXEL: f64 = 1.2;
+
+/// A screenshot as it is saved to a file, by Settings > Capture's format (`Config::save_format`):
+/// its extension and its bytes. A freeform area keeps its see-through pixels in a PNG, whatever
+/// the format; a JPEG the picture cannot be falls back to PNG.
+pub fn encode_for_file_at(img: &Image, clear: bool, scale: u32) -> (&'static str, Option<Vec<u8>>) {
+    let c = crate::config::get();
+    encode_as_kind(img, clear, scale, c.save_format, c.jpeg_quality)
+}
+
+/// The same for a kind (0 PNG, 1 JPEG, 2 Auto) and a JPEG quality given.
+pub fn encode_as_kind(img: &Image, clear: bool, scale: u32, kind: u8, quality: u8) -> (&'static str, Option<Vec<u8>>) {
+    if clear {
+        return ("png", encode_png_clear_at(img, scale));
+    }
+    let jpeg = || encode_jpeg_at(img, quality, scale);
+    match kind {
+        1 => match jpeg() {
+            Some(j) => ("jpg", Some(j)),
+            None => ("png", encode_png_at(img, scale)),
+        },
+        2 => {
+            let png = encode_png_at(img, scale);
+            let px = (img.w as f64 * img.h as f64).max(1.0);
+            match &png {
+                Some(p) if p.len() as f64 / px > AUTO_JPEG_BYTES_PER_PIXEL => match jpeg() {
+                    Some(j) if j.len() * 10 < p.len() * 6 => ("jpg", Some(j)),
+                    _ => ("png", png),
+                },
+                _ => ("png", png),
+            }
+        }
+        _ => ("png", encode_png_at(img, scale)),
+    }
+}
+
+/// The same at the density of the last capture.
+pub fn encode_for_file(img: &Image, clear: bool) -> (&'static str, Option<Vec<u8>>) {
+    encode_for_file_at(img, clear, PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Lossless PNG (RGB, 8 bits per channel), with the density of the last capture (`PNG_SCALE`).
 pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
     encode_png_at(img, PNG_SCALE.load(std::sync::atomic::Ordering::Relaxed))
@@ -697,6 +757,30 @@ fn place_of(chosen_dir: &str, videos: bool) -> Result<PathBuf, PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PNG, JPEG or Auto: a freeform area stays a PNG with its see-through pixels; Auto keeps
+    /// text and screens a PNG and makes a photo-like picture a JPEG; a picture too tall for a
+    /// JPEG falls back to PNG.
+    #[test]
+    fn a_screenshot_is_saved_as_its_kind_says() {
+        let flat = Image { w: 400, h: 300, px: (0..400 * 300).flat_map(|i| if (i / 7) % 9 == 0 { [20, 20, 20, 255] } else { [250, 250, 250, 255] }).collect() };
+        // (noise: every pixel its own colour, as a photo's grain)
+        let mut seed = 12345u32;
+        let photo = Image { w: 400, h: 300, px: (0..400 * 300 * 4).map(|i| if i % 4 == 3 { 255 } else { seed = seed.wrapping_mul(1103515245).wrapping_add(12345); ((seed >> 16) & 0xff) as u8 }).collect() };
+        assert_eq!(encode_as_kind(&flat, false, 100, 0, 90).0, "png");
+        let (ext, j) = encode_as_kind(&flat, false, 100, 1, 90);
+        assert_eq!(ext, "jpg");
+        assert_eq!(&j.unwrap()[..3], &[0xff, 0xd8, 0xff], "a JPEG's mark");
+        assert_eq!(encode_as_kind(&flat, false, 100, 2, 90).0, "png", "text and screens stay sharp");
+        assert_eq!(encode_as_kind(&photo, false, 100, 2, 90).0, "jpg", "a photo-like picture is smaller as JPEG");
+        assert_eq!(encode_as_kind(&photo, true, 100, 1, 90).0, "png", "see-through pixels need a PNG");
+        let tall = Image { w: 2, h: 70_000, px: vec![128; 2 * 70_000 * 4] };
+        assert_eq!(encode_as_kind(&tall, false, 100, 1, 90).0, "png", "too tall for a JPEG");
+        // (a lower quality, a smaller file)
+        let (_, hi) = encode_as_kind(&photo, false, 100, 1, 95);
+        let (_, lo) = encode_as_kind(&photo, false, 100, 1, 70);
+        assert!(lo.unwrap().len() < hi.unwrap().len());
+    }
 
     fn folder(name: &str) -> PathBuf {
         let d = crate::config::dir().join(name);

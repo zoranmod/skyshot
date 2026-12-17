@@ -668,8 +668,9 @@ fn perform(act: Act) {
             let Some((img, clear)) = THUMB.with(|t| t.borrow().as_ref().map(|t| (t.img.clone(), t.clear))) else { return };
             // Straight into the screenshots folder under the next free number (or where the
             // save dialog says, when Skyshot is set to ask); written whole or not at all.
-            let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-            let ok = output::encode_cut(&img, "png", clear).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+            let (ext, data) = output::encode_for_file(&img, clear);
+            let Some(path) = output::target(false, "Screenshot", ext, 0) else { return };
+            let ok = data.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
             if !ok && std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                 let _ = std::fs::remove_file(&path);
             }

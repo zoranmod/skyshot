@@ -358,6 +358,9 @@ fn perform(act: Act) {
                         super::audio::ask_microphone();
                     }
                 }
+                Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
+                Item::SaveQ => crate::ui::settings::next_quality(),
+                Item::SaveRow => {}
                 Item::Sharper => crate::ui::settings::toggle_sharper(),
                 Item::Sounds => crate::ui::settings::toggle_sounds(),
                 // (Windows only: never offered on a Mac)

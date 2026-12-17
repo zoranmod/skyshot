@@ -1814,12 +1814,17 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Save | Action::SavePdf => {
             // Straight into the folder chosen in the panel, under the next free number; or
             // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
-            let ext = if act == Action::SavePdf { "pdf" } else { "png" };
+            // (packed first: Settings' format, and Auto by the picture, decide the file's kind)
+            let (ext, data) = if act == Action::SavePdf { ("pdf", None) } else { output::encode_for_file(&img, clear) };
             let Some(path) = output::target(false, "Screenshot", ext, hwnd as isize) else { return };
             // Written beside its place and put there whole (a write that fails halfway leaves
             // no half file); and the picture stays open until it is saved, so that a save that
             // fails loses nothing.
-            if !write_out(&img, clear, ext, &path) {
+            let written = match data {
+                Some(d) => write_bytes(&d, &path),
+                None => write_out(&img, clear, ext, &path),
+            };
+            if !written {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again, or copy it.");
                 return;
@@ -1829,9 +1834,9 @@ fn perform(hwnd: HWND, act: Action) {
             config::count(config::Counted::Shot);
             crate::sound::play(crate::sound::Sound::Shutter);
             super::thumb::fly_from(from.0, from.1, from.2, from.3);
-            if notify && ext == "png" && clear {
+            if notify && ext != "pdf" && clear {
                 super::thumb::show_clear("Saved", img);
-            } else if notify && ext == "png" {
+            } else if notify && ext != "pdf" {
                 crate::shot_done("Saved", img);
             } else if notify {
                 // (a PDF: the same card in the corner, its buttons for the file; laid on white,
@@ -1841,6 +1846,15 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
+}
+
+/// Writes packed bytes to their file, whole or not at all (as `write_out`).
+fn write_bytes(d: &[u8], path: &std::path::Path) -> bool {
+    let ok = config::write_safely(path, d);
+    if !ok && std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false) {
+        let _ = std::fs::remove_file(path);
+    }
+    ok
 }
 
 /// Writes the picture to its file, whole or not at all; false when it could not be written
