@@ -966,6 +966,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn selftest(path: &str) {
     use crate::ui::settings::Opt;
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // (`SKYSHOT_SETTINGS_SUB`: the Shortcuts tab's Global (0) or Annotation (1))
+    if let Some(sub) = std::env::var("SKYSHOT_SETTINGS_SUB").ok().and_then(|v| v.parse().ok()) {
+        crate::ui::settings::set_keys_sub(sub);
+    }
     let mut view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
     if let Some((a, b)) = std::env::var("SKYSHOT_SETTINGS_REVEAL").ok().and_then(|v| v.split_once(' ').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) {
         crate::ui::settings::reveal_force(Some((a, b)));
