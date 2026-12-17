@@ -97,7 +97,7 @@ fn marked_part(sw: i32, sh: i32, r: i32, b: i32, marks: &[Mark]) -> (usize, usiz
                 (mr, mb) = (mr.max(*sx + (r - l).abs() + (b - t).abs()), mb.max(*sy + (r - l).abs() + (b - t).abs()));
                 0.0
             }
-            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } => 0.0,
+            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Spot { .. } => 0.0,
         };
         let reach = 64.0 + 8.0 * size;
         let (mr, mb) = (mr + reach, mb + reach);

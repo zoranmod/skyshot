@@ -85,7 +85,7 @@ impl Tool {
             Tool::Shape => 6,
             Tool::Text => 3,
             Tool::Step => 1,
-            Tool::Hide => 3,
+            Tool::Hide => 4,
             _ => 2,
         }
     }
@@ -115,6 +115,7 @@ impl Tool {
             (Tool::Step, _) => (Icon::Step, "Step (N): click to place 1, 2, 3..."),
             (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area (B)"),
             (Tool::Hide, 2) => (Icon::Lasso, "Blur a shape you draw (B)"),
+            (Tool::Hide, 3) => (Icon::Filled, "Cover with a solid box: nothing under it is kept (B)"),
             (Tool::Hide, _) => (Icon::Blur, "Blur an area (B)"),
             (Tool::Focus, 1) => (Icon::Lens, "Magnifier: drag over a detail to show it larger"),
             (Tool::Focus, _) => (Icon::Spot, "Spotlight (H): dims everything else"),
@@ -3058,7 +3059,7 @@ impl Overlay {
         let through = !matches!(self.tool, Tool::None | Tool::Hide);
         (0..self.marks.len()).rev().find(|i| {
             let m = &self.marks[*i];
-            !(through && matches!(m, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. })) && m.hit(x as f32, y as f32, tol)
+            !(through && matches!(m, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. })) && m.hit(x as f32, y as f32, tol)
         })
     }
 
@@ -3523,7 +3524,7 @@ impl Overlay {
                 // (no longer fading away as it comes back)
                 self.dying.retain(|d| d.0 != prev[i]);
             }
-            let back = back.filter(|&i| !matches!(prev[i], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. }));
+            let back = back.filter(|&i| !matches!(prev[i], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. }));
             self.marks = prev;
             self.born = None;
             if let Some(m) = last {
@@ -3618,6 +3619,7 @@ impl Overlay {
         let (l, t, r, b) = (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
         match (self.tool, self.vars[self.tool.idx()]) {
             (Tool::Hide, 1) => Mark::Pixel { l, t, r, b, k: strength(self.width, self.scale) },
+            (Tool::Hide, 3) => Mark::Cover { l, t, r, b },
             (Tool::Hide, _) => Mark::Blur { l, t, r, b, k: strength(self.width, self.scale) },
             (Tool::Focus, 1) => {
                 // The box marks the detail; the lens, twice as large, stands beside it where
@@ -3810,7 +3812,7 @@ impl Overlay {
                     return Cursor::Hand;
                 }
                 if let Some(idx) = self.mark_at(x, y) {
-                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. });
+                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. });
                     if !large || matches!(self.tool, Tool::None | Tool::Hide) {
                         // (a hand on both systems: the Mac's move pointer is an open hand,
                         // while Windows' is four small arrows that say much less)
@@ -3919,7 +3921,7 @@ impl Overlay {
             // be drawn over it.)
             if s.has(x, y) {
                 if let Some(idx) = self.mark_at(x, y) {
-                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. });
+                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. });
                     if !large || matches!(self.tool, Tool::None | Tool::Hide) {
                         // With the text tool, a plain click on text opens it for typing again
                         // (when the button is let go: a drag moves it, as any other mark).
@@ -5651,7 +5653,7 @@ impl Overlay {
             // The selected mark: a thin frame around what has no outline of its own, round
             // handles where it can be reshaped. None of this is part of the picture.
             if let Some(m) = self.selected.and_then(|i| self.marks.get(i)) {
-                if matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. } | Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Pen { .. } | Mark::Step { .. } | Mark::Lens { .. }) {
+                if matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. } | Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Pen { .. } | Mark::Step { .. } | Mark::Lens { .. }) {
                     let (l, t, r, b) = m.bbox();
                     stroke_rrect(&mut pm, l - 3.0 * sc, t - 2.0 * sc, r - l + 6.0 * sc, b - t + 4.0 * sc, 3.0 * sc, 1.0, 0xffffff, 190);
                     stroke_rrect(&mut pm, l - 3.0 * sc - 1.0, t - 2.0 * sc - 1.0, r - l + 6.0 * sc + 2.0, b - t + 4.0 * sc + 2.0, 3.0 * sc, 1.0, 0x000000, 90);

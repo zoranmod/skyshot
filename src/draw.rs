@@ -377,6 +377,9 @@ pub enum ShapeKind {
 pub const LENS_ZOOM: f32 = 2.0;
 
 /// Something drawn over the screenshot, in the order it was made.
+/// The colour of a cover: near black, as a pen blacks out a line.
+pub const COVER: u32 = 0x111111;
+
 #[derive(Clone, PartialEq)]
 pub enum Mark {
     Arrow(Arrow),
@@ -390,6 +393,9 @@ pub enum Mark {
     /// A rectangle whose contents are turned into squares; `k` is how large they are (as for
     /// the blur).
     Pixel { l: f32, t: f32, r: f32, b: f32, k: f32 },
+    /// A solid box over what must not be seen: nothing of what was under it is left in the
+    /// picture (a blur or squares keep a trace; this keeps none).
+    Cover { l: f32, t: f32, r: f32, b: f32 },
     /// The outline of a rectangle.
     Rect { l: f32, t: f32, r: f32, b: f32, color: u32, width: f32 },
     /// A numbered step: a filled circle of radius `r` around (x, y) with `n` in it.
@@ -496,7 +502,7 @@ impl Mark {
                 let (mx, my) = a.mid();
                 (a.x1.min(a.x2).min(mx), a.y1.min(a.y2).min(my), a.x1.max(a.x2).max(mx), a.y1.max(a.y2).max(my))
             }
-            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Cover { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 (l.min(*r), t.min(*b), l.max(*r), t.max(*b))
             }
             Mark::Text { x, y, text, px, .. } => {
@@ -581,7 +587,7 @@ impl Mark {
         match self {
             Mark::Arrow(a) => vec![(a.x1, a.y1), (a.x2, a.y2), a.mid()],
             Mark::Lens { l, t, r, b, sx, sy } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b), (*sx, *sy)],
-            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Cover { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)]
             }
             Mark::Callout { x, y, .. } => vec![(*x, *y)],
@@ -597,7 +603,7 @@ impl Mark {
                 a.y1 += dy;
                 a.y2 += dy;
             }
-            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Cover { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 *l += dx;
                 *r += dx;
                 *t += dy;
@@ -641,7 +647,7 @@ impl Mark {
             Mark::Rect { l, t, r, b, width, .. } | Mark::Shape { l, t, r, b, width, .. } => {
                 (*l, *t, *r, *b, *width) = (fx(*l), fy(*t), fx(*r), fy(*b), *width * k);
             }
-            Mark::Spot { l, t, r, b } => (*l, *t, *r, *b) = (fx(*l), fy(*t), fx(*r), fy(*b)),
+            Mark::Spot { l, t, r, b } | Mark::Cover { l, t, r, b } => (*l, *t, *r, *b) = (fx(*l), fy(*t), fx(*r), fy(*b)),
             Mark::Lens { l, t, r, b, sx, sy } => (*l, *t, *r, *b, *sx, *sy) = (fx(*l), fy(*t), fx(*r), fy(*b), fx(*sx), fy(*sy)),
             Mark::Step { x, y, r, .. } => (*x, *y, *r) = (fx(*x), fy(*y), *r * k),
             Mark::Text { x, y, px, .. } | Mark::Label { x, y, px, .. } => (*x, *y, *px) = (fx(*x), fy(*y), *px * k),
@@ -682,7 +688,7 @@ impl Mark {
                 *sx = x;
                 *sy = y;
             }
-            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Cover { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 if i.is_multiple_of(2) {
                     *l = x;
                 } else {
@@ -709,7 +715,7 @@ impl Mark {
         match self {
             Mark::Arrow(a) => Some(a.color),
             Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Label { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => Some(*color),
-            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => None,
+            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Spot { .. } | Mark::Lens { .. } => None,
         }
     }
 
@@ -725,26 +731,26 @@ impl Mark {
             Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => (px / scale - 10.0) / 2.4,
             Mark::Step { r, .. } => (r / scale - 9.0) / 0.9,
             Mark::Blur { k, .. } | Mark::BlurShape { k, .. } | Mark::Pixel { k, .. } => k * 5.0 / scale,
-            Mark::Spot { .. } | Mark::Lens { .. } => return None,
+            Mark::Spot { .. } | Mark::Lens { .. } | Mark::Cover { .. } => return None,
         })
     }
 
     /// Whether the colour means anything for this mark.
     pub fn styled(&self) -> bool {
-        !matches!(self, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. })
+        !matches!(self, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Spot { .. } | Mark::Lens { .. })
     }
 
     /// Whether the size means anything for it (for a blur and for pixels: how strong).
     pub fn sized(&self) -> bool {
         // (a filled box has no line to make thicker)
-        !matches!(self, Mark::Spot { .. } | Mark::Lens { .. } | Mark::Shape { kind: ShapeKind::Filled, .. })
+        !matches!(self, Mark::Spot { .. } | Mark::Lens { .. } | Mark::Cover { .. } | Mark::Shape { kind: ShapeKind::Filled, .. })
     }
 
     pub fn set_color(&mut self, c: u32) {
         match self {
             Mark::Arrow(a) => a.color = c,
             Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Label { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => *color = c,
-            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
+            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
         }
     }
 
@@ -756,7 +762,7 @@ impl Mark {
             Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => *px = text_px(size, scale),
             Mark::Step { r, .. } => *r = step_r(size, scale),
             Mark::Blur { k, .. } | Mark::BlurShape { k, .. } | Mark::Pixel { k, .. } => *k = strength(size, scale),
-            Mark::Spot { .. } | Mark::Lens { .. } => {}
+            Mark::Spot { .. } | Mark::Lens { .. } | Mark::Cover { .. } => {}
         }
     }
 }
@@ -1157,6 +1163,12 @@ pub fn draw_mark_in(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32, cl
         Mark::Pixel { k, .. } => {
             let (l, t, r, b) = m.bbox();
             pixelate(pm, l - ox, t - oy, r - ox, b - oy, k * 10.0, clip)
+        }
+        Mark::Cover { .. } => {
+            // (solid, whole pixels and beyond: no edge pixel keeps a blend of what was there)
+            let (l, t, r, b) = m.bbox();
+            let (x0, y0, x1, y1) = ((l - ox).floor(), (t - oy).floor(), (r - ox).ceil(), (b - oy).ceil());
+            fill_rect(pm, x0, y0, x1 - x0, y1 - y0, COVER, 255);
         }
         Mark::Spot { .. } => {}
         Mark::Lens { l, t, r, b, sx, sy } => {
