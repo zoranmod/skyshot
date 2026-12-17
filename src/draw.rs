@@ -1017,6 +1017,117 @@ fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, p
     stroke_circle(pm, cx, cy, rad - ring * 0.5 + 0.5, ring, 0xffffff, 255);
 }
 
+/// "Shadow on marks" (Settings > Capture, off at first): arrows, lines, shapes, pens, steps and
+/// texts get a soft shadow under them, so that they stand out on a busy picture. Set from the
+/// settings when a capture opens and when the switch is clicked; read by every drawing of a
+/// mark, on the screen and in the picture saved, so the two are the same.
+pub static MARK_SHADOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Drawing a mark for its own shadow (not again with a shadow).
+    static IN_SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a mark has a shadow: what is drawn over the picture does, what changes the picture
+/// itself (a blur, pixels, the spotlight, a lens) does not; nor a highlighter's see-through line.
+pub fn casts_shadow(m: &Mark) -> bool {
+    match m {
+        Mark::Arrow(_) | Mark::Rect { .. } | Mark::Shape { .. } | Mark::Step { .. } | Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. } => true,
+        Mark::Pen { marker, .. } => !marker,
+        _ => false,
+    }
+}
+
+/// How far a mark's shadow spreads (its blur) and how far down it lies, in pixels, from how
+/// thick the mark is drawn.
+pub fn shadow_reach(m: &Mark) -> (i32, f32) {
+    let w = match m {
+        Mark::Arrow(a) => a.width,
+        Mark::Rect { width, .. } | Mark::Shape { width, .. } | Mark::Pen { width, .. } => *width,
+        Mark::Step { r, .. } => r * 0.3,
+        Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => px * 0.2,
+        _ => 4.0,
+    };
+    let rad = (w * 0.6).clamp(2.0, 10.0);
+    (rad.round() as i32, (rad * 0.6).max(1.5))
+}
+
+/// A soft shadow under a mark: the mark drawn alone on a piece the size of its box (and the
+/// shadow's reach), its shape blurred and laid on the picture as a see-through dark, a little
+/// lower.
+fn mark_shadow(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32) {
+    let (rad, drop) = shadow_reach(m);
+    let (l, t, r, b) = m.bbox();
+    let margin = (rad * 3) as f32 + 2.0;
+    let (x0, y0) = ((l - ox - margin).floor(), (t - oy - margin).floor());
+    let (w, h) = (((r - l) + 2.0 * margin).ceil() as i32, ((b - t) + 2.0 * margin).ceil() as i32);
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+        return;
+    }
+    let Some(mut tmp) = Pixmap::new(w as u32, h as u32) else { return };
+    IN_SHADOW.with(|s| s.set(true));
+    draw_mark_in(&mut tmp.as_mut(), m, ox + x0, oy + y0, pop, None);
+    IN_SHADOW.with(|s| s.set(false));
+    // The shape's cover, blurred twice with a box of the reach (near enough to a soft round
+    // blur), across then down.
+    let (wu, hu) = (w as usize, h as usize);
+    let mut a: Vec<f32> = tmp.data().chunks(4).map(|p| p[3] as f32 / 255.0).collect();
+    let mut tmpv = vec![0.0f32; a.len()];
+    for _ in 0..2 {
+        box_blur(&a, &mut tmpv, wu, hu, rad as usize, true);
+        box_blur(&tmpv, &mut a, wu, hu, rad as usize, false);
+    }
+    // Laid on: black, at most this strong, `drop` lower. (The blurred cover of a thin line is
+    // faint: it is doubled first, so that a line's shadow shows as well as a block's.)
+    const STRENGTH: f32 = 0.5;
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let (dx, dy) = (x0 as i32, (y0 + drop).round() as i32);
+    let data = pm.data_mut();
+    for y in 0..h {
+        let py = y + dy;
+        if py < 0 || py >= ph {
+            continue;
+        }
+        for x in 0..w {
+            let px = x + dx;
+            if px < 0 || px >= pw {
+                continue;
+            }
+            let k = (a[(y * w + x) as usize] * 2.0).min(1.0) * STRENGTH;
+            if k < 0.004 {
+                continue;
+            }
+            let i = ((py * pw + px) * 4) as usize;
+            // (black over what is there, in the premultiplied colours of the picture)
+            for c in 0..3 {
+                data[i + c] = (data[i + c] as f32 * (1.0 - k)).round() as u8;
+            }
+            data[i + 3] = (data[i + 3] as f32 + (255.0 - data[i + 3] as f32) * k).round() as u8;
+        }
+    }
+}
+
+/// One pass of a box blur of radius `r`, along the rows (`across`) or the columns.
+fn box_blur(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, across: bool) {
+    let (n, lines, step, line_step) = if across { (w, h, 1, w) } else { (h, w, w, 1) };
+    let div = (2 * r + 1) as f32;
+    for li in 0..lines {
+        let base = li * line_step;
+        let at = |k: isize| -> f32 {
+            if k < 0 || k >= n as isize {
+                0.0
+            } else {
+                src[base + k as usize * step]
+            }
+        };
+        let mut sum: f32 = (-(r as isize)..=r as isize).map(at).sum();
+        for k in 0..n {
+            dst[base + k * step] = sum / div;
+            sum += at(k as isize + r as isize + 1) - at(k as isize - r as isize);
+        }
+    }
+}
+
 pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
     draw_mark_pop(pm, m, ox, oy, 1.0)
 }
@@ -1035,6 +1146,10 @@ pub fn draw_mark_in(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32, cl
     let clip = clip.map(|c| (c.0.clamp(0, pw), c.1.clamp(0, ph), c.2.clamp(0, pw), c.3.clamp(0, ph))).unwrap_or((0, 0, pw, ph));
     if clip.2 <= clip.0 || clip.3 <= clip.1 {
         return;
+    }
+    // (with "Shadow on marks" on: a soft shadow first, under the mark)
+    if MARK_SHADOW.load(std::sync::atomic::Ordering::Relaxed) && casts_shadow(m) && !IN_SHADOW.with(|s| s.get()) {
+        mark_shadow(pm, m, ox, oy, pop);
     }
     let thin = 0.7 + 0.3 * pop;
     match m {

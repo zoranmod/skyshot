@@ -966,3 +966,32 @@ fn the_words_the_audit_measured_read_at_4_5_to_1() {
     set_theme(before);
     assert!(low.is_empty(), "{low:?}");
 }
+
+/// "Shadow on marks": a mark's shadow only darkens, lies within the mark's box and its reach
+/// (a little lower), is darkest just under the mark, and a blur, pixels or a highlighter cast
+/// none.
+#[test]
+fn a_marks_shadow_darkens_only_near_it_and_lower() {
+    let m = Mark::Arrow(Arrow { x1: 80.0, y1: 150.0, x2: 300.0, y2: 150.0, color: 0xff3b30, width: 6.0, heads: 1, bx: 0.0, by: 0.0 });
+    let before = canvas();
+    // (the shadow alone, drawn as the switch would draw it under the mark)
+    let after_ = after(|pm| mark_shadow(pm, &m, 0.0, 0.0, 1.0));
+    let (rad, drop) = shadow_reach(&m);
+    let (l, t, r, b) = m.bbox();
+    let reach = (rad * 3) as f32 + 2.0;
+    let px = |buf: &[u8], x: i32, y: i32| { let i = ((y * W + x) * 4) as usize; buf[i] as u32 + buf[i + 1] as u32 + buf[i + 2] as u32 };
+    let mut darker = 0;
+    for (x, y) in changed(&before, &after_) {
+        assert!(px(&after_, x, y) <= px(&before, x, y), "a shadow never lightens ({x}, {y})");
+        assert!(x as f32 >= l - reach - 1.0 && x as f32 <= r + reach + 1.0 && y as f32 >= t - reach - 1.0 && y as f32 <= b + reach + drop + 1.0, "({x}, {y}) is beyond the shadow's reach");
+        darker += 1;
+    }
+    assert!(darker > 0, "the shadow shows");
+    // (lower: under the line it is darker than as far above it)
+    let (under, over) = (px(&before, 190, 158) - px(&after_, 190, 158), px(&before, 190, 142) - px(&after_, 190, 142));
+    assert!(under > over, "darker under ({under}) than over ({over})");
+    for m in [Mark::Blur { l: 10.0, t: 10.0, r: 90.0, b: 90.0, k: 1.0 }, Mark::Pen { pts: vec![(10.0, 10.0), (90.0, 90.0)], color: 0xffcc00, width: 20.0, marker: true }] {
+        assert!(!casts_shadow(&m));
+    }
+}
+

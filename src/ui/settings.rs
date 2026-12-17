@@ -21,7 +21,7 @@ pub const W: f32 = 700.0;
 /// The tallest the window is (its own window is this tall; a shorter tab leaves the rest
 /// see-through, and the panel glides to each tab's own height: `tab_height`). The Appearance
 /// tab with a ring chosen and something see-through needs all of it.
-pub const H: f32 = 632.0;
+pub const H: f32 = 680.0;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 /// The part at the top by which the window is moved (the × excepted).
@@ -93,7 +93,11 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the menu on the Appearance tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 23;
+pub const SWITCHES: usize = 24;
+/// "Shadow on marks", on the Capture tab.
+pub const MARK_SHADOW_SW: usize = 23;
+/// What the switch of shadows on marks says.
+pub const MARK_SHADOW_TEXT: (&str, &str) = ("Shadow on marks", "Arrows, shapes, lines and texts stand out on a busy picture");
 /// "Computer sound" and "Microphone" for recordings, on the Capture tab.
 pub const REC_SOUND_SW: usize = 21;
 pub const REC_MIC_SW: usize = 22;
@@ -122,7 +126,7 @@ pub const SOUNDS_SW: usize = 18;
 pub const SOUNDS: (&str, &str) = ("Sounds", "When a picture is taken, a countdown ticks and a recording starts or stops");
 /// How many rows of switches the Capture tab's first card has before the desktop's entry:
 /// guide lines and the panel's three, and the window's shadow where this system gives one.
-pub const CAPTURE_ROWS: f32 = if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 } + if SHARPER { 1.0 } else { 0.0 };
+pub const CAPTURE_ROWS: f32 = if crate::ui::overlay::backdrop::WIN_SHADOW { 6.0 } else { 5.0 } + if SHARPER { 1.0 } else { 0.0 };
 /// "Graduated sizes", the last of them.
 pub const GRAD_SW: usize = 16;
 /// What that switch says.
@@ -203,6 +207,7 @@ pub enum Item {
     DesktopMenu,
     /// "Shadow on clicked windows" on the Capture tab (`config.window_shadow`).
     WinShadow,
+    MarkShadow,
     /// Sound in recordings: 0 the computer's, 1 the microphone.
     RecSound(u8),
     /// "Save screenshots as": the row, its three kinds (0 PNG, 1 JPEG, 2 Auto) and the JPEG
@@ -251,6 +256,12 @@ pub fn toggle_rec_sound(i: u8) {
 /// The switch of the window's shadow is clicked.
 pub fn toggle_win_shadow() {
     crate::config::update(|c| c.window_shadow = !c.window_shadow);
+}
+
+/// The switch of shadows on marks is clicked.
+pub fn toggle_mark_shadow() {
+    crate::config::update(|c| c.mark_shadow = !c.mark_shadow);
+    crate::draw::MARK_SHADOW.store(crate::config::get().mark_shadow, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The switch of the sharper text recognition is clicked.
@@ -1023,7 +1034,7 @@ pub fn switches() -> [bool; SWITCHES] {
     let desk = crate::desktop_menu_on();
     #[cfg(not(windows))]
     let desk = c.desktop_menu;
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr, c.history_on, c.rec_sound, c.rec_mic]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr, c.history_on, c.rec_sound, c.rec_mic, c.mark_shadow]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -1167,6 +1178,7 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             if crate::ui::overlay::backdrop::WIN_SHADOW {
                 it.push((Item::WinShadow, [cx, TOP + 4.0 * ROW, cw, ROW]));
             }
+            it.push((Item::MarkShadow, [cx, TOP + (if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 }) * ROW, cw, ROW]));
             if SHARPER {
                 it.push((Item::Sharper, [cx, TOP + (CAPTURE_ROWS - 1.0) * ROW, cw, ROW]));
             }
@@ -2332,6 +2344,13 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[if *i == 0 { REC_SOUND_SW } else { REC_MIC_SW }]);
                 }
+                Item::MarkShadow => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    labels.push((MARK_SHADOW_TEXT.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((MARK_SHADOW_TEXT.1.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
+                    switch(&mut pm, x, y, w, h, v.knobs[MARK_SHADOW_SW]);
+                }
                 Item::WinShadow => {
                     line(&mut pm, y);
                     row_light(&mut pm);
@@ -2783,7 +2802,15 @@ mod tests {
         // (the tab at its fullest is within the window, and nothing scrolls)
         let foot = cards.iter().map(|c| c[0] + c[1]).fold(0.0f32, f32::max);
         assert!(foot + 26.0 <= H, "{foot}");
-        assert!((H - (foot + 26.0)).abs() < 12.0, "the window is as high as its tallest tab needs: {foot}");
+        // (the window is as high as its tallest tab needs: this one at its fullest, or another)
+        let tallest = (0..TABS.len())
+            .map(|tab| {
+                let v = View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+                let (cards, its) = build(&v, 1.0);
+                cards.iter().map(|c| c[0] + c[1]).chain(its.iter().map(|(_, r)| r[1] + r[3])).fold(0.0f32, f32::max)
+            })
+            .fold(foot, f32::max);
+        assert!(tallest + 26.0 <= H && (H - (tallest + 26.0)).abs() < 12.0, "the window is as high as its tallest tab needs: {tallest}");
     }
 
     /// A group opens with a short slide: its card grows from its top, its parts can be pointed

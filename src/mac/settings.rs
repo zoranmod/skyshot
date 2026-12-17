@@ -350,6 +350,7 @@ fn perform(act: Act) {
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
+                Item::MarkShadow => crate::ui::settings::toggle_mark_shadow(),
                 Item::RecSound(i) => {
                     crate::ui::settings::toggle_rec_sound(i);
                     // (the microphone just turned on: macOS asks for it now, not in the middle of

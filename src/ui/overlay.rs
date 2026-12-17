@@ -1439,6 +1439,8 @@ impl Overlay {
     }
 
     fn bare(shot: Shot, scale: f32, video: bool, sel: Option<R>, wins: Vec<R>, monitors: Vec<R>, color: u32, width: f32) -> Overlay {
+        // (marks are drawn with their shadow or without, as the settings say now)
+        crate::draw::MARK_SHADOW.store(crate::config::get().mark_shadow, std::sync::atomic::Ordering::Relaxed);
         Overlay {
             shot,
             scale,
