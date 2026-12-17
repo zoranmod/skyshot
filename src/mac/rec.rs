@@ -112,6 +112,13 @@ struct Shared {
     last_at: f64,
     /// The film's sound, when it has any: the encoder's input, and the mix not yet written.
     sound: Option<Sound>,
+    /// The sounds asked for (the computer's, the microphone), how many packets each gave,
+    /// the microphone's loudest sample, and whether the sound was lost on the way: for the
+    /// note said once it is saved (`sound_note`).
+    asked: [bool; 2],
+    packets: [u64; 2],
+    mic_peak: f32,
+    sound_lost: bool,
 }
 
 struct Sound {
@@ -176,7 +183,12 @@ impl Shared {
         let len = (samples.len() / audio::CHANNELS) as i64;
         let source = source.min(1);
         // (the control's bars hear it, muted or not; a muted sound leaves silence in the film)
-        SOUNDS.heard(source, samples.iter().fold(0f32, |m, v| m.max(v.abs())));
+        let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+        SOUNDS.heard(source, peak);
+        self.packets[source] += 1;
+        if source == 1 {
+            self.mic_peak = self.mic_peak.max(peak);
+        }
         let pos = audio::join(&mut snd.next[source], (at * audio::RATE as f64).round() as i64, len);
         if !SOUNDS.is_muted(source) {
             snd.mix.place(pos, &samples);
@@ -211,9 +223,29 @@ impl Shared {
             if !ok {
                 // (the sound is lost, not the film: it goes on without)
                 self.sound = None;
+                self.sound_lost = true;
                 return;
             }
         }
+    }
+
+    /// Why the film's sound is not what was asked for, if it is not: as on Windows (win/rec.rs).
+    fn sound_note(&self, film_s: f64) -> Option<(&'static str, &'static str)> {
+        if self.sound_lost {
+            return Some(recpill::SOUND_NO_AAC);
+        }
+        let mut note = None;
+        if self.asked[0] && self.packets[0] == 0 {
+            note = Some(recpill::SOUND_SYSTEM_FAILED);
+        }
+        if self.asked[1] {
+            if self.packets[1] == 0 {
+                note = Some(recpill::SOUND_MIC_FAILED);
+            } else if film_s > recpill::MIC_SILENT_AFTER_S && self.mic_peak < recpill::MIC_SILENT_PEAK {
+                note = Some(recpill::SOUND_MIC_SILENT);
+            }
+        }
+        note
     }
 
     /// One frame from the screen, taken at `host` on the host clock (when the stream says).
@@ -553,7 +585,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     // (the control shows a button for each sound the film has; a GIF has none)
     let mic_ok = with_mic && unsafe { msg_send![class!(SCStreamConfiguration), instancesRespondToSelector: objc2::sel!(setCaptureMicrophone:)] };
     SOUNDS.reset([with_system, mic_ok]);
-    let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None };
+    let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked: [false; 2], packets: [0; 2], mic_peak: 0.0, sound_lost: false };
     if gif {
         let enc = std::fs::File::create(&path).ok().and_then(|f| gif::Encoder::new(std::io::BufWriter::new(f), fw as u16, fh as u16, &[]).ok());
         let Some(mut enc) = enc else {
@@ -576,6 +608,9 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         shared.input = Some(input);
         shared.adaptor = Some(adaptor);
         shared.sound = snd.map(|input| Sound { input, mix: audio::Mix::default(), next: [None; 2] });
+        shared.asked = [with_system, mic_ok];
+        // (sound was asked for and the film cannot have it: said once it is saved)
+        shared.sound_lost = (with_system || mic_ok) && shared.sound.is_none();
     }
     let shared = Arc::new(Mutex::new(shared));
 
@@ -829,6 +864,7 @@ pub fn stop() {
             unsafe {
                 s.write_sound((film * audio::RATE as f64).round() as i64, true);
             }
+            *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = s.sound_note(film);
             let sound = s.sound.take();
             let (Some(writer), Some(input)) = (s.writer.take(), s.input.take()) else { return super::rec_done(false) };
             s.adaptor = None;
@@ -854,6 +890,15 @@ pub fn stop() {
     });
 }
 
+/// Why the last recording's sound is not what was asked for, said once it is saved (set on
+/// the stream's queue as it ends, taken on the main thread).
+static SOUND_NOTE: Mutex<Option<(&'static str, &'static str)>> = Mutex::new(None);
+
+/// For the tests: the note the last recording left, if any.
+pub fn test_sound_note() -> Option<(&'static str, &'static str)> {
+    *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The film is written (or not): tidy up and say where the file is.
 pub fn finished(ok: bool) {
     let Some(rec) = REC.with(|c| c.borrow_mut().take()) else { return };
@@ -875,7 +920,11 @@ pub fn finished(ok: bool) {
                 // (its card in the corner: its first picture, Trim, its folder, flying in from
                 // the area recorded)
                 super::fly::fly_from(area);
-                super::thumb::show_film("Recording saved", &path)
+                super::thumb::show_film("Recording saved", &path);
+                // (and why it has less sound than was asked for, when it has)
+                if let Some((title, line)) = SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    crate::notify(title, line);
+                }
             }
             None => crate::notify("Recording discarded", ""),
         }
@@ -1133,5 +1182,32 @@ impl Rec {
         self.easing = moving;
         let lit = |i: usize, b: Button| anim::lit(self.hot[i], self.press.of(b));
         recpill::Look { swap: self.swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)], sound_lit: [lit(2, Button::Sound(0)), lit(3, Button::Sound(1))], bars: self.bars, t: self.started.elapsed().as_secs_f32() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(asked: [bool; 2], packets: [u64; 2], mic_peak: f32, lost: bool) -> Shared {
+        Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked, packets, mic_peak, sound_lost: lost }
+    }
+
+    /// The note after a recording says what Windows says, by the same rules (win/rec.rs).
+    #[test]
+    fn a_recording_whose_sound_is_missing_says_why_as_on_windows() {
+        // (all well: nothing to say, even with a silent computer)
+        assert_eq!(shared([true, true], [40, 40], 0.3, false).sound_note(10.0), None);
+        assert_eq!(shared([false, false], [0, 0], 0.0, false).sound_note(10.0), None);
+        // (the encoder could not take the sound)
+        assert_eq!(shared([true, false], [40, 0], 0.0, true).sound_note(10.0), Some(recpill::SOUND_NO_AAC));
+        // (a source that gave nothing at all)
+        assert_eq!(shared([true, false], [0, 0], 0.0, false).sound_note(10.0), Some(recpill::SOUND_SYSTEM_FAILED));
+        assert_eq!(shared([false, true], [0, 0], 0.0, false).sound_note(10.0), Some(recpill::SOUND_MIC_FAILED));
+        // (a microphone that gave only silence, in a film long enough to tell)
+        assert_eq!(shared([false, true], [0, 300], 0.0001, false).sound_note(10.0), Some(recpill::SOUND_MIC_SILENT));
+        assert_eq!(shared([false, true], [0, 50], 0.0001, false).sound_note(2.0), None);
+        assert_eq!(shared([false, true], [0, 300], 0.01, false).sound_note(10.0), None);
+        assert!(recpill::SOUND_MIC_FAILED.1.contains("System Settings"));
     }
 }

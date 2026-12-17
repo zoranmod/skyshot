@@ -152,7 +152,7 @@ pub fn run() {
     later(7.2, super::rec::stop);
     later(10.0, || {
         let file = super::thumb::test_card().and_then(|(_, f)| f);
-        super::log(&format!("sound test: the film {file:?}"));
+        super::log(&format!("sound test: the film {file:?}; the note it left {:?}", super::rec::test_sound_note()));
         if let Some(f) = file {
             read_back(&f);
         }

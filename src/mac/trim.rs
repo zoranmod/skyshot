@@ -252,7 +252,24 @@ fn mp4_play(film: &Film, start: u64, end: u64, stop: &AtomicBool, mut each: impl
         if !ok {
             return;
         }
-        let t0 = std::time::Instant::now();
+        // The film's sound, from the start handle, begun with the pictures' clock (as on
+        // Windows: win/film.rs `play_sound`); stopped with them.
+        let sound = sound_from(&a, start);
+        // (the pictures' clock begins where the sound really is: a player takes a moment to
+        // be heard after it is told to play)
+        let mut t0 = std::time::Instant::now();
+        if let Some(p) = &sound {
+            let begun = std::time::Instant::now();
+            while begun.elapsed() < std::time::Duration::from_millis(600) {
+                let now: CMTime = msg_send![&**p, currentTime];
+                let at = now.value * 1000 / now.timescale.max(1) as i64;
+                if at > start as i64 + 2 {
+                    t0 = std::time::Instant::now() - std::time::Duration::from_millis((at - start as i64) as u64);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
         while !stop.load(Ordering::SeqCst) {
             let sb: *mut CMSampleBuffer = msg_send![&*out, copyNextSampleBuffer];
             if sb.is_null() {
@@ -289,8 +306,42 @@ fn mp4_play(film: &Film, start: u64, end: u64, stop: &AtomicBool, mut each: impl
                 break;
             }
         }
+        // (the last picture is up: the sound runs on to the end handle, unless stopped)
+        if let Some(p) = &sound {
+            let left = std::time::Duration::from_millis(end.saturating_sub(start)).saturating_sub(t0.elapsed());
+            let until = std::time::Instant::now() + left;
+            while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _: () = msg_send![&**p, pause];
+            if super::test_mode() {
+                let now: CMTime = msg_send![&**p, currentTime];
+                let rate: f32 = msg_send![&**p, rate];
+                super::log(&format!("trim: the sound played from {start} ms and stopped at {} ms (rate now {rate}); the handles {start} to {end} ms", now.value * 1000 / now.timescale.max(1) as i64));
+            }
+        }
         let _: () = msg_send![&*reader, cancelReading];
     }
+}
+
+/// A player of the film's sound, set exactly at `start` (ms) and playing; None for a film with
+/// no sound, or when it could not be set there within a second.
+unsafe fn sound_from(a: &AnyObject, start: u64) -> Option<Retained<AnyObject>> {
+    let tracks: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![a, tracksWithMediaType: &*NSString::from_str("soun")];
+    tracks.iter().next()?;
+    let item: Retained<AnyObject> = msg_send![class!(AVPlayerItem), playerItemWithAsset: a];
+    let player: Retained<AnyObject> = msg_send![class!(AVPlayer), playerWithPlayerItem: &*item];
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let done = block2::RcBlock::new(move |finished: objc2::runtime::Bool| {
+        let _ = tx.send(finished.as_bool());
+    });
+    let zero = CMTime { value: 0, timescale: 1, flags: 1, epoch: 0 };
+    let _: () = msg_send![&*player, seekToTime: CMTime::millis(start as i64), toleranceBefore: zero, toleranceAfter: zero, completionHandler: &*done];
+    if !rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(false) {
+        return None;
+    }
+    let _: () = msg_send![&*player, playImmediatelyAtRate: 1.0f32];
+    Some(player)
 }
 
 /// What is known of the film being trimmed.

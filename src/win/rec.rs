@@ -489,11 +489,7 @@ fn finish(ok: bool, quiet: bool) {
 /// recording thread, taken on the main one): the title and the line of a note.
 static SOUND_NOTE: std::sync::Mutex<Option<(&'static str, &'static str)>> = std::sync::Mutex::new(None);
 
-/// The notes `SOUND_NOTE` can hold.
-pub const NO_AAC: (&str, &str) = ("Recorded without sound", "Windows has no AAC encoder here. On Windows N, install the Media Feature Pack.");
-pub const MIC_FAILED: (&str, &str) = ("Recorded without the microphone", "Windows did not let Skyshot use it. Check Settings > Privacy & security > Microphone, and that a microphone is connected.");
-pub const SYSTEM_FAILED: (&str, &str) = ("Recorded without the computer's sound", "Windows did not give Skyshot the sound. Try again; if it stays, restart Skyshot.");
-pub const MIC_SILENT: (&str, &str) = ("The microphone was silent", "It gave no sound at all. Check that it is not muted, in Windows or on the microphone itself.");
+// (the notes it can hold: ui/recpill.rs `SOUND_*`, the same on the Mac but for where to look)
 
 fn sound_note(n: (&'static str, &'static str)) {
     *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(n);
@@ -1042,9 +1038,9 @@ mod mf {
             for src in sources {
                 let s = src.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if src.failed.load(Ordering::SeqCst) {
-                    super::sound_note(if src.which == 0 { super::SYSTEM_FAILED } else { super::MIC_FAILED });
-                } else if src.which == 1 && film > 3 * 10_000_000 && s.peak < 0.0005 {
-                    super::sound_note(super::MIC_SILENT);
+                    super::sound_note(if src.which == 0 { crate::ui::recpill::SOUND_SYSTEM_FAILED } else { crate::ui::recpill::SOUND_MIC_FAILED });
+                } else if src.which == 1 && film > (crate::ui::recpill::MIC_SILENT_AFTER_S * 1e7) as i64 && s.peak < crate::ui::recpill::MIC_SILENT_PEAK {
+                    super::sound_note(crate::ui::recpill::SOUND_MIC_SILENT);
                 }
             }
         }
@@ -1167,7 +1163,7 @@ mod mf {
         let sound = if fake || c.rec_sound || c.rec_mic { sound_stream(&writer).ok() } else { None };
         *super::SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if (c.rec_sound || c.rec_mic) && sound.is_none() {
-            super::sound_note(super::NO_AAC);
+            super::sound_note(crate::ui::recpill::SOUND_NO_AAC);
         }
         writer.BeginWriting()?;
 

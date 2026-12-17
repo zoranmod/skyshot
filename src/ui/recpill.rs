@@ -95,6 +95,33 @@ impl Sounds {
     }
 }
 
+/// Notes said once a recording is saved whose sound is not what was asked for: (title, line).
+/// The same on both systems but for where to look. Windows: win/rec.rs; the Mac: mac/rec.rs.
+pub const SOUND_NO_AAC: (&str, &str) = (
+    "Recorded without sound",
+    if cfg!(target_os = "macos") { "macOS could not make the film's sound here. Try again; if it stays, restart Skyshot." } else { "Windows has no AAC encoder here. On Windows N, install the Media Feature Pack." },
+);
+pub const SOUND_MIC_FAILED: (&str, &str) = (
+    "Recorded without the microphone",
+    if cfg!(target_os = "macos") {
+        "macOS did not let Skyshot use it. Check System Settings > Privacy & Security > Microphone, and that a microphone is connected."
+    } else {
+        "Windows did not let Skyshot use it. Check Settings > Privacy & security > Microphone, and that a microphone is connected."
+    },
+);
+pub const SOUND_SYSTEM_FAILED: (&str, &str) = (
+    "Recorded without the computer's sound",
+    if cfg!(target_os = "macos") { "macOS did not give Skyshot the sound. Try again; if it stays, restart Skyshot." } else { "Windows did not give Skyshot the sound. Try again; if it stays, restart Skyshot." },
+);
+pub const SOUND_MIC_SILENT: (&str, &str) = (
+    "The microphone was silent",
+    if cfg!(target_os = "macos") { "It gave no sound at all. Check that it is not muted, in macOS or on the microphone itself." } else { "It gave no sound at all. Check that it is not muted, in Windows or on the microphone itself." },
+);
+/// A microphone is silent when its loudest sample stays under this in a film longer than
+/// `MIC_SILENT_AFTER_S` seconds.
+pub const MIC_SILENT_PEAK: f32 = 0.0005;
+pub const MIC_SILENT_AFTER_S: f64 = 3.0;
+
 /// How long the control is, in units, with `n` sounds.
 pub fn width(n: usize) -> f32 {
     PW + n as f32 * SND_W
