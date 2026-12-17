@@ -434,7 +434,7 @@ pub fn chips(cmd: Btn) -> Vec<Btn> {
         vec![Btn::Auto, Btn::ByHand]
     } else if cmd == Btn::Backdrop {
         // (every ground, then the margin)
-        (0..backdrop::KINDS).map(Btn::Back).chain([Btn::BackPad]).collect()
+        backdrop::ORDER.iter().map(|k| Btn::Back(*k)).chain([Btn::BackPad]).collect()
     } else {
         let mut v: Vec<Btn> = std::iter::once(Btn::Now).chain(count::SECS.iter().map(|s| Btn::Secs(*s))).collect();
         // (Record's sound after its seconds: a GIF has none, and Delay capture takes a picture)
