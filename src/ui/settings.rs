@@ -2092,8 +2092,12 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                 for (i, (name, icon)) in TOOL_SHORTCUT_ROWS.iter().enumerate() {
                     let cell_x = cx + dx + (i % 2) as f32 * col_w;
                     let cell_y = KEYS_BODY + (i / 2) as f32 * TOOL_KEY_ROW;
-                    draw_icon(&mut pm, *icon, u(cell_x + 22.0), u(cell_y + TOOL_KEY_ROW / 2.0), 15.0 * s, muted());
-                    labels.push(((*name).into(), cell_x + 38.0, cell_y + (TOOL_KEY_ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    // (the tool's icon as on the toolbar, in one ink, on a neutral tile as large as
+                    // the commands' tiles of the Global tab: the two tabs keep one rhythm, and no
+                    // colour says what the tools do not have)
+                    fill_rrect(&mut pm, u(cell_x + 12.0), u(cell_y + (TOOL_KEY_ROW - 26.0) / 2.0), 26.0 * s, 26.0 * s, 6.0 * s, layer(), la(26));
+                    draw_icon(&mut pm, *icon, u(cell_x + 25.0), u(cell_y + TOOL_KEY_ROW / 2.0), 15.0 * s, soft());
+                    labels.push(((*name).into(), cell_x + 48.0, cell_y + (TOOL_KEY_ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
                 }
                 let y = KEYS_BODY + rows as f32 * TOOL_KEY_ROW + GAP;
                 labels.push(("Click a tool, press A–Z, Space, or Backspace".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
