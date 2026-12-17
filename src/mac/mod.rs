@@ -808,6 +808,8 @@ fn hotkey(id: u32) {
         byhand::cancel_from_key();
         return;
     }
+    // (the program in front now names what is captured, for "App + date": as on Windows)
+    note_front_app();
     // While recording, any of the hotkeys stops it.
     if rec::active() {
         rec::stop();
@@ -1114,7 +1116,27 @@ extern "C" fn pinch_tapped(_proxy: Ref, kind: u32, ev: Ref, _user: *mut c_void) 
 }
 
 /// Opens the panel under the menu bar icon.
+/// Notes the program in front (its own name, as the Dock shows it) for file names by app
+/// (output::note_app). Skyshot itself in front leaves the last one noted.
+fn note_front_app() {
+    unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+        let Some(app) = app else { return };
+        let pid: i32 = msg_send![&*app, processIdentifier];
+        if pid == std::process::id() as i32 {
+            return;
+        }
+        let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
+        if let Some(n) = name {
+            output::note_app(&n.to_string());
+        }
+    }
+}
+
 fn open_panel() {
+    // (opened from the menu bar: the program in front is still the one being worked in)
+    note_front_app();
     // Under the icon: the middle of its button, and the bottom edge of the menu bar.
     let at = STATUS.with(|s| {
         let s = s.borrow();
@@ -1372,6 +1394,10 @@ fn tests(args: &[String]) {
             // (`SKYSHOT_SAVE_TEST=rec` tries the film only)
             let all = test_env("SKYSHOT_SAVE_TEST").ok_or(()).map(|v| v != "rec").unwrap_or(true);
             later(1.0, move || {
+                // (`SKYSHOT_SAVE_TEST=app`: as from a hotkey, the program in front names the files)
+                if test_env("SKYSHOT_SAVE_TEST").as_deref() == Some("app") {
+                    note_front_app();
+                }
                 if all {
                     full_save();
                     log("save test: full screen done");
@@ -2460,4 +2486,20 @@ fn live_test(dir: std::path::PathBuf) {
         }
         quit();
     });
+}
+
+#[cfg(test)]
+mod clock_tests {
+    /// The clock file names are made from reads struct tm as macOS lays it out on this machine:
+    /// the same day and minute as the `date` command.
+    #[test]
+    fn local_now_is_the_clock_date_shows() {
+        let out = std::process::Command::new("date").arg("+%Y %m %d %H %M").output().unwrap();
+        let want: Vec<u32> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let got = super::local_now();
+        // (a minute may turn between the two reads)
+        assert_eq!(&got[..3], &want[..3], "{got:?} against {want:?}");
+        assert!(got[3] * 60 + got[4] >= want[3] * 60 + want[4] && got[3] * 60 + got[4] <= want[3] * 60 + want[4] + 1, "{got:?} against {want:?}");
+        assert!(got[5] < 61);
+    }
 }
