@@ -361,7 +361,8 @@ fn perform(act: Act) {
                 }
                 Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
                 Item::SaveQ => crate::ui::settings::next_quality(),
-                Item::SaveRow => {}
+                Item::SaveRow | Item::NameRow => {}
+                Item::NameFmt(i) => crate::ui::settings::pick_file_names(i),
                 Item::Sharper => crate::ui::settings::toggle_sharper(),
                 Item::Sounds => crate::ui::settings::toggle_sounds(),
                 // (Windows only: never offered on a Mac)

@@ -668,7 +668,8 @@ fn perform(act: Act) {
                 Item::RecSound(i) => crate::ui::settings::toggle_rec_sound(i),
                 Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
                 Item::SaveQ => crate::ui::settings::next_quality(),
-                Item::SaveRow => {}
+                Item::SaveRow | Item::NameRow => {}
+                Item::NameFmt(i) => crate::ui::settings::pick_file_names(i),
                 Item::Sharper => crate::ui::settings::toggle_sharper(),
                 Item::Sounds => crate::ui::settings::toggle_sounds(),
                 Item::DesktopMenu => crate::toggle_desktop_menu(),

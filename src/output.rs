@@ -523,7 +523,49 @@ pub fn numbered(dir: &std::path::Path, prefix: &str, ext: &str) -> String {
 /// The next free numbered name in `dir`, taken by creating the file at once (empty): two
 /// Skyshots saving into the same folder at the same moment, on one computer or two sharing
 /// a folder, cannot pick the same name.
+/// The app that was in front when the capture or the recording began, for file names
+/// (`Config::file_names` 2): each system's host says it; empty when not known.
+static APP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The host says which app was in front (its name as people know it, "Chrome", "Word").
+pub fn note_app(name: &str) {
+    *APP.lock().unwrap_or_else(|e| e.into_inner()) = clean_name(name);
+}
+
+/// A name made safe for a file: letters, digits, spaces and a few marks; at most 40 long.
+pub fn clean_name(s: &str) -> String {
+    let t: String = s.chars().filter(|c| c.is_alphanumeric() || " -_.+&()".contains(*c)).take(40).collect();
+    t.trim().trim_matches('.').to_string()
+}
+
+/// A file's name (without its extension) as Settings > Files names it, now: `kind` 0
+/// "<prefix> 7" (the example; the number is found when it is saved), 1 "<prefix> 2026-12-17
+/// 18.42.07", 2 "<app> 2026-12-17 18.42.07" (the prefix when the app is not known).
+pub fn name_now(kind: u8, prefix: &str, app: &str) -> String {
+    let [y, mo, d, h, mi, s] = crate::local_now();
+    let date = format!("{y:04}-{mo:02}-{d:02} {h:02}.{mi:02}.{s:02}");
+    match kind {
+        0 => format!("{prefix} 7"),
+        1 => format!("{prefix} {date}"),
+        _ => format!("{} {date}", if app.is_empty() { prefix } else { app }),
+    }
+}
+
 pub fn reserve(dir: &std::path::Path, prefix: &str, ext: &str) -> PathBuf {
+    // (by the date, or by the app and the date: that name, or "(2)", "(3)"... when it is taken)
+    let kind = crate::config::get().file_names;
+    if kind != 0 {
+        let app = APP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let base = name_now(kind, prefix, &app);
+        for n in 1..100u32 {
+            let p = dir.join(if n == 1 { format!("{base}.{ext}") } else { format!("{base} ({n}).{ext}") });
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(_) => return p,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return p,
+            }
+        }
+    }
     for _ in 0..50 {
         let p = dir.join(numbered(dir, prefix, ext));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
@@ -757,6 +799,26 @@ fn place_of(chosen_dir: &str, videos: bool) -> Result<PathBuf, PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// File names: numbered (the example), by the date, or by the app and the date; an app's
+    /// name made safe for a file, and the prefix when the app is not known.
+    #[test]
+    fn a_file_is_named_as_the_settings_say() {
+        let date = |s: &str| {
+            let d = s.rsplitn(3, ' ').collect::<Vec<_>>();
+            // ("2026-12-17 18.42.07": a date and a time of their own shape)
+            d.len() == 3 && d[1].len() == 10 && d[1].as_bytes()[4] == b'-' && d[0].len() == 8 && d[0].as_bytes()[2] == b'.'
+        };
+        assert_eq!(name_now(0, "Screenshot", "Chrome"), "Screenshot 7");
+        let n1 = name_now(1, "Screenshot", "Chrome");
+        assert!(n1.starts_with("Screenshot 20") && date(&n1), "{n1}");
+        let n2 = name_now(2, "Recording", "Chrome");
+        assert!(n2.starts_with("Chrome 20") && date(&n2), "{n2}");
+        assert!(name_now(2, "Recording", "").starts_with("Recording 20"));
+        assert_eq!(clean_name("Microsoft Word: \"Report\" / draft*?"), "Microsoft Word Report  draft");
+        assert_eq!(clean_name("..."), "");
+        assert!(clean_name(&"x".repeat(100)).len() == 40);
+    }
 
     /// PNG, JPEG or Auto: a freeform area stays a PNG with its see-through pixels; Auto keeps
     /// text and screens a PNG and makes a photo-like picture a JPEG; a picture too tall for a

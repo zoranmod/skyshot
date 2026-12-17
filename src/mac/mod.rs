@@ -54,6 +54,37 @@ use surface::{Ev, Kind};
 
 /// "⌥⇧4": a shortcut as the Mac writes it. (`mods` holds Carbon's modifier flags, `vk` a
 /// virtual key code.)
+/// Now on this computer's clock: year, month, day, hour, minute, second (for file names).
+pub fn local_now() -> [u32; 6] {
+    #[repr(C)]
+    struct Tm {
+        sec: i32,
+        min: i32,
+        hour: i32,
+        mday: i32,
+        mon: i32,
+        year: i32,
+        wday: i32,
+        yday: i32,
+        isdst: i32,
+        gmtoff: i64,
+        zone: *const i8,
+    }
+    extern "C" {
+        fn time(t: *mut i64) -> i64;
+        fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
+    }
+    unsafe {
+        let mut now = 0i64;
+        time(&mut now);
+        let mut tm: Tm = std::mem::zeroed();
+        if localtime_r(&now, &mut tm).is_null() {
+            return [1970, 1, 1, 0, 0, 0];
+        }
+        [(tm.year + 1900) as u32, (tm.mon + 1) as u32, tm.mday as u32, tm.hour as u32, tm.min as u32, tm.sec as u32]
+    }
+}
+
 pub fn hotkey_name(h: config::Hotkey) -> String {
     // (a cleared shortcut: no key)
     if h.is_none() {

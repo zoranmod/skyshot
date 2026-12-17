@@ -21,10 +21,10 @@ pub const W: f32 = 700.0;
 /// The tallest the window is (its own window is this tall; a shorter tab leaves the rest
 /// see-through, and the panel glides to each tab's own height: `tab_height`). The Appearance
 /// tab with a ring chosen and something see-through needs all of it.
-// (the Windows Capture tab has more rows: Sharper, the right-click menu; the test
-// `the_options_for_every_kind_stay_in_their_places` keeps each system's H within 12 of its
-// tallest tab)
-pub const H: f32 = if cfg!(target_os = "macos") { 632.0 } else { 680.0 };
+// (the same on both systems again since the folders, the kind of file and the file names
+// went to the Files tab: the test `the_options_for_every_kind_stay_in_their_places` keeps H
+// within 12 of the tallest tab)
+pub const H: f32 = 632.0;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 /// The part at the top by which the window is moved (the × excepted).
@@ -47,13 +47,13 @@ const GAP: f32 = 12.0;
 /// reach `pick_menu`, and the window must draw again for every frame while `animating()` says
 /// so, for the pictures that play). Where it does not yet, there is no Presets tab.
 pub const PRESETS_HERE: bool = cfg!(any(windows, target_os = "macos"));
-const N_TABS: usize = if PRESETS_HERE { 7 } else { 6 };
+const N_TABS: usize = if PRESETS_HERE { 8 } else { 7 };
 pub const TABS: [(&str, Icon); N_TABS] = {
-    let all = [("General", Icon::Gear), ("Capture", Icon::Area), ("Presets", Icon::Tiles), ("Appearance", Icon::Look), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
+    let all = [("General", Icon::Gear), ("Capture", Icon::Area), ("Files", Icon::Folder), ("Presets", Icon::Tiles), ("Appearance", Icon::Look), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
     let mut out = [("", Icon::Gear); N_TABS];
     let (mut i, mut k) = (0, 0);
     while i < all.len() {
-        if PRESETS_HERE || i != 2 {
+        if PRESETS_HERE || i != 3 {
             out[k] = all[i];
             k += 1;
         }
@@ -61,10 +61,13 @@ pub const TABS: [(&str, Icon); N_TABS] = {
     }
     out
 };
+/// Where pictures and recordings go and how their files are made (17 Dec 2026: Capture had
+/// grown too tall for a small screen).
+pub const FILES_TAB: usize = 2;
 /// The tab of the three presets (no tab is this one where there are no presets).
-pub const PRESETS_TAB: usize = if PRESETS_HERE { 2 } else { usize::MAX };
+pub const PRESETS_TAB: usize = if PRESETS_HERE { 3 } else { usize::MAX };
 /// The tab of how the menu and Skyshot look, every option to set by hand.
-pub const LOOK_TAB: usize = if PRESETS_HERE { 3 } else { 2 };
+pub const LOOK_TAB: usize = if PRESETS_HERE { 4 } else { 3 };
 pub const KEYS_TAB: usize = LOOK_TAB + 1;
 pub const DEVICES_TAB: usize = LOOK_TAB + 2;
 pub const ABOUT_TAB: usize = LOOK_TAB + 3;
@@ -218,6 +221,9 @@ pub enum Item {
     SaveRow,
     SaveFmt(u8),
     SaveQ,
+    /// "File names": the row and its three ways (0 numbered, 1 the date, 2 the app and the date).
+    NameRow,
+    NameFmt(u8),
     /// "Sounds" on the General tab (`config.sounds`).
     Sounds,
     /// "Sharper text recognition" on the Capture tab (`config.sharper_ocr`).
@@ -231,6 +237,15 @@ pub const SAVE_KINDS: [&str; 3] = ["PNG", "JPEG", "Auto"];
 pub const QUALITIES: [u8; 4] = [95, 90, 80, 70];
 /// What the row says under its name, for each kind.
 pub const SAVE_SUBS: [&str; 3] = ["Sharp, larger files", "Smaller files; fine text may blur", "JPEG for photos, PNG for the rest"];
+
+/// The three ways a saved file is named, and how wide each chip is.
+pub const NAME_KINDS: [&str; 3] = ["Number", "Date", "App + date"];
+const NAME_CHIPS: [f32; 3] = [66.0, 56.0, 88.0];
+
+/// A way to name saved files is picked.
+pub fn pick_file_names(i: u8) {
+    crate::config::update(|c| c.file_names = i.min(2));
+}
 
 /// A kind to save screenshots as is picked.
 pub fn pick_save_format(i: u8) {
@@ -1188,16 +1203,19 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             if offers_desktop_menu() {
                 it.push((Item::DesktopMenu, [cx, TOP + CAPTURE_ROWS * ROW, cw, desk]));
             }
-            let mut y = TOP + CAPTURE_ROWS * ROW + desk + GAP;
+            let y = TOP + CAPTURE_ROWS * ROW + desk + GAP;
             // Sound in recordings: the computer's and the microphone's.
             if REC_SOUND {
                 cards.push([y, 2.0 * ROW]);
                 for i in 0..2u8 {
                     it.push((Item::RecSound(i), [cx, y + i as f32 * ROW, cw, ROW]));
                 }
-                y += 2.0 * ROW + GAP;
             }
-            cards.push([y, 2.0 * FOLD + if SAVE_FORMATS { ROW } else { 0.0 }]);
+        }
+        FILES_TAB => {
+            // The folders, then how screenshots are saved and how files are named.
+            let y = TOP;
+            cards.push([y, 2.0 * FOLD + if SAVE_FORMATS { ROW } else { 0.0 } + ROW]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
                 it.push((Item::P(PItem::Folder(i)), [cx, y + i as f32 * FOLD, cw, FOLD]));
@@ -1215,6 +1233,15 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
                 }
                 it.push((Item::SaveRow, [cx, ry, cw, ROW]));
             }
+            // How a saved file is named: numbered, by the date, or by the app and the date.
+            let ry = y + 2.0 * FOLD + if SAVE_FORMATS { ROW } else { 0.0 };
+            let x = cx + cw - 12.0 - NAME_CHIPS.iter().sum::<f32>();
+            let mut at = x;
+            for (i, w) in NAME_CHIPS.iter().enumerate() {
+                it.push((Item::NameFmt(i as u8), [at, ry + (ROW - 26.0) / 2.0, *w, 26.0]));
+                at += w;
+            }
+            it.push((Item::NameRow, [cx, ry, cw, ROW]));
         }
         PRESETS_TAB => {
             // The three presets, side by side: each a picture of its menu over its words.
@@ -2324,6 +2351,25 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     labels.push((SAVE_SUBS[k].into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     fill_rrect(&mut pm, u(x + w - 12.0 - 3.0 * 56.0 - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (3.0 * 56.0 + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
                 }
+                Item::NameRow => {
+                    line(&mut pm, y);
+                    labels.push(("File names".into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    // (an example, of a screenshot taken now)
+                    let ex = format!("{}.png", crate::output::name_now(crate::config::get().file_names, "Screenshot", "Chrome"));
+                    labels.push((ex, x + 12.0, y + SUB_Y, Font::Small, muted()));
+                    let wide = NAME_CHIPS.iter().sum::<f32>();
+                    fill_rrect(&mut pm, u(x + w - 12.0 - wide - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (wide + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
+                }
+                Item::NameFmt(i) => {
+                    let chosen = crate::config::get().file_names.min(2) == *i;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
+                    }
+                    let name = NAME_KINDS[*i as usize];
+                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
                 Item::SaveFmt(i) => {
                     let chosen = crate::config::get().save_format.min(2) == *i;
                     if chosen {
@@ -2679,10 +2725,10 @@ mod tests {
     fn the_tabs_are_presets_and_appearance_and_there_is_no_menu_tab() {
         let names = TABS.map(|t| t.0);
         if PRESETS_HERE {
-            assert_eq!(names[..], ["General", "Capture", "Presets", "Appearance", "Shortcuts", "Devices", "About"][..]);
-            assert_eq!((PRESETS_TAB, LOOK_TAB), (2, 3));
+            assert_eq!(names[..], ["General", "Capture", "Files", "Presets", "Appearance", "Shortcuts", "Devices", "About"][..]);
+            assert_eq!((FILES_TAB, PRESETS_TAB, LOOK_TAB), (2, 3, 4));
         } else {
-            assert_eq!(names[..], ["General", "Capture", "Appearance", "Shortcuts", "Devices", "About"]);
+            assert_eq!(names[..], ["General", "Capture", "Files", "Appearance", "Shortcuts", "Devices", "About"]);
             assert!(PRESETS_TAB >= TABS.len());
         }
         assert!(!names.contains(&"Menu"));
@@ -2715,7 +2761,10 @@ mod tests {
                     assert!(has(LOOK_TAB, i), "{i:?} is gone from the Appearance tab");
                 }
                 let mut old_capture = vec![Item::Guides, Item::P(PItem::Toggle(0)), Item::P(PItem::Toggle(2)), Item::P(PItem::Toggle(3))];
-                old_capture.extend((0..2).flat_map(|i| [Item::P(PItem::Folder(i)), Item::P(PItem::Change(i))]));
+                // (the folders went to the Files tab, 17 Dec 2026)
+                for i in (0..2).flat_map(|i| [Item::P(PItem::Folder(i)), Item::P(PItem::Change(i))]) {
+                    assert!(has(FILES_TAB, i), "{i:?} is gone from the Files tab");
+                }
                 if offers_desktop_menu() {
                     old_capture.push(Item::DesktopMenu);
                 }
@@ -3344,7 +3393,7 @@ mod tests {
             return;
         }
         let was = crate::config::get().save_format;
-        let v = View { tab: 1, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let v = View { tab: FILES_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         for k in 0..3u8 {
             crate::config::update(|c| c.save_format = k);
             let its = items(&v, 1.0);

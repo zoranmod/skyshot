@@ -130,6 +130,48 @@ pub fn unregister_hotkeys() {
     }
 }
 
+/// Now on this computer's clock: year, month, day, hour, minute, second.
+pub fn local_now() -> [u32; 6] {
+    unsafe {
+        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        [t.wYear as u32, t.wMonth as u32, t.wDay as u32, t.wHour as u32, t.wMinute as u32, t.wSecond as u32]
+    }
+}
+
+/// The app whose window is in front, by the name of its program ("Chrome", "Winword"): for
+/// file names. Empty for Skyshot itself and when it cannot be read.
+pub fn front_app() -> String {
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let w = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, &mut pid);
+        if w.is_null() || pid == 0 || pid == std::process::id() {
+            return String::new();
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 520];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0;
+        windows_sys::Win32::Foundation::CloseHandle(h);
+        if !ok {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..n as usize]);
+        let stem = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        // (as people say it: "Chrome", not "chrome"; the desktop is "Explorer")
+        let mut c = stem.chars();
+        match c.next() {
+            Some(f) => f.to_uppercase().chain(c).collect(),
+            None => String::new(),
+        }
+    }
+}
+
 /// "Ctrl+Shift+PrtSc"
 pub fn hotkey_name(h: config::Hotkey) -> String {
     if h.is_none() {
@@ -722,6 +764,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             flyout::close();
+            // (the app in front now, before the overlay comes over it: for file names)
+            output::note_app(&front_app());
             use crate::ui::panel::*;
             match (wp as i32 - 1) as usize {
                 ACT_HISTORY => open_history(),

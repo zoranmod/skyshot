@@ -197,6 +197,9 @@ pub struct Config {
     pub save_format: u8,
     /// The JPEG quality, 50 to 100.
     pub jpeg_quality: u8,
+    /// How saved files are named: 0 "Screenshot 7", 1 "Screenshot 2026-12-17 18.42.07", 2 the
+    /// app that was in front and the date ("Chrome 2026-12-17 18.42.07").
+    pub file_names: u8,
     /// Text is read with the Snipping Tool's sharper engine when it is on this PC, else with
     /// Windows' own (win/oneocr.rs; Settings > Capture; off by default; Windows only).
     pub sharper_ocr: bool,
@@ -551,6 +554,7 @@ impl Default for Config {
             mark_shadow: false,
             save_format: 0,
             jpeg_quality: 90,
+            file_names: 0,
             sharper_ocr: false,
             sounds: false,
         }
