@@ -786,8 +786,10 @@ fn perform(id: u32, act: Act) {
         }
         Act::Save => {
             let Some((img, k)) = copy() else { return };
-            let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-            let ok = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+            // (packed first: the format in Settings decides the file's kind)
+            let (ext, data) = output::encode_for_file_at(&img, clear, (k * 100.0).round() as u32);
+            let Some(path) = output::target(false, "Screenshot", ext, 0) else { return };
+            let ok = data.map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
             if !ok {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);

@@ -255,9 +255,11 @@ pub fn finished(ptr: usize) {
             });
         }
     }
-    let filed = match output::place(false, "Screenshot", "png", 0) {
+    // (as Settings' format says; the PNG made for the clipboard serves when it is PNG)
+    let (ext, file) = if crate::config::get().save_format == 0 { ("png", Some(png.clone())) } else { output::encode_for_file_at(&page, false, (scale * 100.0).round() as u32) };
+    let filed = match output::place(false, "Screenshot", ext, 0) {
         Ok(path) => {
-            let written = crate::config::write_safely(&path, &png);
+            let written = file.as_deref().map(|d| crate::config::write_safely(&path, d)).unwrap_or(false);
             super::log(&format!("scroll: file written ({written}) {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
             if written {
                 Filed::Written

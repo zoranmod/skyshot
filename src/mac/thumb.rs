@@ -661,8 +661,10 @@ fn perform(item: Item) {
             } else {
                 // (as any save: into the folder chosen in Settings, or where the save dialog
                 // says when "Ask where to save each file" is on; cancelled there, nothing)
-                let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-                let ok = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+                // (packed first: the format in Settings decides the file's kind)
+                let (ext, data) = output::encode_for_file_at(&img, clear, (k * 100.0).round() as u32);
+                let Some(path) = output::target(false, "Screenshot", ext, 0) else { return };
+                let ok = data.map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
                 // (the capture was counted when it was taken: saving it again from its card is
                 // no new one, as on Windows)
                 if ok {

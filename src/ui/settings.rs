@@ -217,12 +217,12 @@ pub enum Item {
 }
 
 /// Whether this system saves as JPEG too (the Mac's saving comes with its own host).
-pub const SAVE_FORMATS: bool = cfg!(windows);
+pub const SAVE_FORMATS: bool = cfg!(any(windows, target_os = "macos"));
 /// The kinds a screenshot is saved as, and the JPEG qualities offered.
 pub const SAVE_KINDS: [&str; 3] = ["PNG", "JPEG", "Auto"];
 pub const QUALITIES: [u8; 4] = [95, 90, 80, 70];
 /// What the row says under its name, for each kind.
-pub const SAVE_SUBS: [&str; 3] = ["Sharp, larger files", "Smaller files; small text can blur a little", "JPEG for photos, PNG for text and screens"];
+pub const SAVE_SUBS: [&str; 3] = ["Sharp, larger files", "Smaller files; fine text may blur", "JPEG for photos, PNG for the rest"];
 
 /// A kind to save screenshots as is picked.
 pub fn pick_save_format(i: u8) {
@@ -3304,6 +3304,28 @@ mod tests {
                 assert!(SUB_Y + DESKTOP_LINE * (n - 1) as f32 + th(Font::Small) <= h - ROW_PAD, "scale {s}, {n} lines");
             }
         }
+    }
+
+    /// The line under "Save screenshots as" ends before the Quality button (or the kinds, for
+    /// PNG), whichever kind is chosen, with the system's own font at every scale.
+    #[test]
+    fn the_save_row_says_its_line_beside_its_buttons() {
+        if !SAVE_FORMATS {
+            return;
+        }
+        let was = crate::config::get().save_format;
+        let v = View { tab: 1, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        for k in 0..3u8 {
+            crate::config::update(|c| c.save_format = k);
+            let its = items(&v, 1.0);
+            let row = its.iter().find(|(i, _)| *i == Item::SaveRow).expect("the row").1;
+            let first = its.iter().filter(|(i, _)| matches!(i, Item::SaveQ | Item::SaveFmt(_))).map(|(_, r)| r[0]).fold(f32::MAX, f32::min);
+            for s in [1.0f32, 1.25, 1.5, 2.0, 2.5, 3.0] {
+                let wide = text::measure(SAVE_SUBS[k as usize], Font::Small, s).0 as f32 / s;
+                assert!(row[0] + 12.0 + wide + 6.0 <= first, "kind {k}, scale {s}: the line ends at {} and the buttons begin at {first}", row[0] + 12.0 + wide);
+            }
+        }
+        crate::config::update(|c| c.save_format = was);
     }
 
     #[test]

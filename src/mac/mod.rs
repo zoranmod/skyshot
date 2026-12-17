@@ -722,12 +722,14 @@ pub fn full_save() {
     };
     output::PNG_SCALE.store((screen.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
-    let Some(path) = output::target(false, "Screenshot", "png", 0) else {
+    // (packed first: the format in Settings decides the file's kind)
+    let (ext, data) = output::encode_for_file_at(&img, false, (screen.scale * 100.0).round() as u32);
+    let Some(path) = output::target(false, "Screenshot", ext, 0) else {
         log("full screen: no place to save (cancelled)");
         return;
     };
     log(&format!("full screen: saving to {}", path.display()));
-    let ok = output::encode_png_at(&img, (screen.scale * 100.0).round() as u32).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+    let ok = data.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);

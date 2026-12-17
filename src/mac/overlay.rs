@@ -1455,7 +1455,11 @@ fn perform(act: Action) {
             let Some(Made { img, clear, k, from, .. }) = made() else { return not_made() };
             // Straight into the folder chosen in the panel, under the next free number; or
             // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
-            let ext = if act == Action::SavePdf { "pdf" } else { "png" };
+            // (packed first: Settings' format, and Auto by the picture, decide the file's kind;
+            // with this picture's own density, whatever was captured since it was opened;
+            // see-through pixels are kept in a PNG, and laid on white in a PDF)
+            let pct = (k * 100.0).round() as u32;
+            let (ext, data) = if act == Action::SavePdf { ("pdf", output::encode_cut_at(&img, "pdf", clear, pct)) } else { output::encode_for_file_at(&img, clear, pct) };
             let Some(path) = output::target(false, "Screenshot", ext, 1) else {
                 OV.with(|o| {
                     if let Ok(g) = o.try_borrow() {
@@ -1466,10 +1470,7 @@ fn perform(act: Action) {
                 });
                 return;
             };
-            // (with this picture's own density, whatever was captured since it was opened; see-
-            // through pixels are kept in a PNG, and laid on white in a PDF)
-            let pct = (k * 100.0).round() as u32;
-            let ok = output::encode_cut_at(&img, ext, clear, pct).map(|d| write_beside(&path, &d)).unwrap_or(false);
+            let ok = data.map(|d| write_beside(&path, &d)).unwrap_or(false);
             if !ok {
                 // (a numbered name reserved for it stays empty: it goes)
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -1492,9 +1493,9 @@ fn perform(act: Action) {
                 if config::get().toasts {
                     super::fly::fly_from(from);
                 }
-                if config::get().toasts && ext == "png" && clear {
+                if config::get().toasts && ext != "pdf" && clear {
                     super::thumb::show_clear(img, k, "Saved");
-                } else if config::get().toasts && ext == "png" {
+                } else if config::get().toasts && ext != "pdf" {
                     super::thumb::show(img, k, "Saved");
                 } else if config::get().toasts {
                     // (a PDF: the same card, its buttons for the file; laid on white, as the
