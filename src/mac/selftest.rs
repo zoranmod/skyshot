@@ -644,6 +644,10 @@ fn settings(path: &str, s: f32) {
     use crate::ui::setlive;
     use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // (`SKYSHOT_SETTINGS_SUB=1`: Shortcuts shows its Annotation keys)
+    if let Some(sub) = std::env::var("SKYSHOT_SETTINGS_SUB").ok().and_then(|v| v.parse().ok()) {
+        crate::ui::settings::set_keys_sub(sub);
+    }
     // (`SKYSHOT_SETTINGS_HOVER`: the pointer on `tab N`, `close`, `guides`, `devices` or `link N`)
     let hv = std::env::var("SKYSHOT_SETTINGS_HOVER").unwrap_or_default();
     let hn = hv.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0usize);
