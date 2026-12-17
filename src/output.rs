@@ -532,6 +532,18 @@ pub fn note_app(name: &str) {
     *APP.lock().unwrap_or_else(|e| e.into_inner()) = clean_name(name);
 }
 
+/// The app last noted, or one of this system's own, for the example Settings > Files shows.
+pub fn example_app() -> String {
+    let a = APP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !a.is_empty() {
+        a
+    } else if cfg!(target_os = "macos") {
+        "Safari".into()
+    } else {
+        "Chrome".into()
+    }
+}
+
 /// A name made safe for a file: letters, digits, spaces and a few marks; at most 40 long.
 pub fn clean_name(s: &str) -> String {
     let t: String = s.chars().filter(|c| c.is_alphanumeric() || " -_.+&()".contains(*c)).take(40).collect();

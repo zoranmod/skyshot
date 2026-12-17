@@ -2355,7 +2355,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     line(&mut pm, y);
                     labels.push(("File names".into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
                     // (an example, of a screenshot taken now)
-                    let ex = format!("{}.png", crate::output::name_now(crate::config::get().file_names, "Screenshot", "Chrome"));
+                    let ex = format!("{}.png", crate::output::name_now(crate::config::get().file_names, "Screenshot", &crate::output::example_app()));
                     labels.push((ex, x + 12.0, y + SUB_Y, Font::Small, muted()));
                     let wide = NAME_CHIPS.iter().sum::<f32>();
                     fill_rrect(&mut pm, u(x + w - 12.0 - wide - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (wide + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
