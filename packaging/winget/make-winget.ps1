@@ -30,8 +30,6 @@ PackageIdentifier: $id
 PackageVersion: $version
 MinimumOSVersion: 10.0.17763.0
 InstallerType: exe
-Scope: machine
-ElevationRequirement: elevationRequired
 InstallModes:
 - silent
 - silentWithProgress
