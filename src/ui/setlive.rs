@@ -726,7 +726,7 @@ pub fn point(o: Option<Opt>, s: f32) {
         st.pointed = o;
         // (not while the user's own pointer is trying the menu, nor before there is a picture)
         if let (Some(o), None, true) = (o, st.hand, st.scene.is_some()) {
-            start(&mut *st, o, true, s);
+            start(&mut st, o, true, s);
             st.dirty = true;
         }
     });
@@ -1421,7 +1421,7 @@ mod tests {
                     let plain = rested();
                     for (what, change) in changes {
                         let saved = crate::config::get();
-                        crate::config::update(|c| change(c));
+                        crate::config::update(change);
                         // (made at the frame after the change)
                         drawn(S);
                         drawn(S);

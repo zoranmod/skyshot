@@ -2468,7 +2468,7 @@ fn live_test(dir: std::path::PathBuf) {
     let d = dir.clone();
     later(2.2, move || snap(&d, "1-overlay.png"));
     later(2.8, overlay::test_close);
-    later(3.2, || open_panel());
+    later(3.2, open_panel);
     let d = dir.clone();
     later(4.2, move || {
         log(&format!("panel open: {}", flyout::is_open()));

@@ -277,17 +277,6 @@ fn sure(prev: &[[u64; BANDS]], cur: &[[u64; BANDS]], bottom: usize, guess: Optio
     }
 }
 
-/// Paints over what stood still at the sides of the area while the page moved (a sidebar, the
-/// window's own edges) in the rows just added from `cur`, so that it shows once, at the top,
-/// instead of over and over down the picture. `rows` is the height of the part that moves;
-/// `gap` is how wide a stretch that does move (a scroll bar at the very edge) may be without
-/// ending a side.
-#[allow(dead_code)] // (one of the two systems does not use it yet)
-pub fn clear_sides(prev: &[u8], cur: &[u8], added: &mut [u8], w: usize, rows: usize, gap: usize) {
-    let (left, right) = still_sides(prev, cur, w, rows, gap);
-    paint_sides(cur, added, w, rows, left, right);
-}
-
 /// How many columns at the left and at the right of the area stood still between two pictures
 /// while the page moved: (left, right), 0 where there is no such side.
 pub fn still_sides(prev: &[u8], cur: &[u8], w: usize, rows: usize, gap: usize) -> (usize, usize) {

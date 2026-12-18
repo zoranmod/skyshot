@@ -140,13 +140,12 @@ pub const TOGGLES: [&str; 6] = [
 ];
 /// Which of the switches is "Check for updates".
 pub const UPDATES: usize = 4;
-/// The Devices row under the folders (sharing between computers). Only where the system has
-/// the Devices window: TODO (Mac): switch on when src/mac has one.
+/// The Devices row under the folders (sharing between computers): both systems have the
+/// Devices window.
 pub const DEVICES_ROW: bool = true;
 /// The slim panel: only what Skyshot does (the actions), a line about the devices while this
 /// computer is in a group, and Settings and Quit. Everything else is in the Settings window
-/// (ui/settings.rs). Only where the system has that window: TODO (Mac): switch on when
-/// src/mac has one.
+/// (ui/settings.rs), which both systems have.
 pub const SLIM: bool = true;
 pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
 pub const FOLD_H: f32 = 48.0;

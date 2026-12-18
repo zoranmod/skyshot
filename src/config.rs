@@ -871,7 +871,7 @@ pub fn locked(p: &std::path::Path) -> impl Drop {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
         Lock(None, p.to_path_buf())
     }
 }

@@ -54,11 +54,6 @@ impl Pick {
     }
 }
 
-#[allow(dead_code)]
-pub fn is_open() -> bool {
-    PICK.with(|t| t.try_borrow().map(|g| g.is_some()).unwrap_or(true))
-}
-
 /// The list goes (Esc, a click elsewhere, a row picked): it fades out over 110 ms from where it
 /// is, taking no clicks, as every window the user closes (win/fade.rs; at once with less
 /// motion).

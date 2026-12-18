@@ -212,13 +212,8 @@ pub fn size(w: u32, h: u32, zoom: f32) -> (i32, i32) {
 }
 
 /// The buttons and where they are, in pixels from the picture's top-left corner: as many as fit
-/// across it, the close button first.
-#[allow(dead_code)]
-pub fn items(pw: i32, ph: i32, s: f32) -> Vec<(Item, [f32; 4])> {
-    items_with(pw, ph, s, false)
-}
-
-/// The same, with the button that pins the picture on another computer when `send`.
+/// across it, the close button first; with the button that pins the picture on another
+/// computer when `send`.
 pub fn items_with(pw: i32, ph: i32, s: f32, send: bool) -> Vec<(Item, [f32; 4])> {
     let (b, gap, pad) = ((26.0 * s).round(), (4.0 * s).round(), (6.0 * s).round());
     let mut out = Vec::new();

@@ -7504,7 +7504,7 @@ fn the_frame_goes_round_the_countdown_and_never_touches_it() {
                     // (along the line from the shape's middle up and to the left, into the area)
                     let (cx, cy) = (n.0 - r.l as f32, n.1 - r.t as f32);
                     // (the outline is blue: how much blue there is at a pixel of the picture)
-                    let a_at = |d: f32| buf[(((cy - d * 0.7071).round() as i32 * r.w() + (cx - d * 0.7071).round() as i32) * 4) as usize];
+                    let a_at = |d: f32| buf[(((cy - d * std::f32::consts::FRAC_1_SQRT_2).round() as i32 * r.w() + (cx - d * std::f32::consts::FRAC_1_SQRT_2).round() as i32) * 4) as usize];
                     let edge = n.2 / 2.0;
                     assert!((-2..=2).any(|k| a_at(edge + k as f32) > 25), "{what}: no outline round the shape");
                     assert!(a_at(edge - 2.0 * scale) < 25 && a_at(edge - 3.0 * scale) < 25, "{what}: no gap between the shape and the outline");
