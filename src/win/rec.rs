@@ -193,10 +193,22 @@ pub fn prepare(l: i32, t: i32, r: i32, b: i32) {
         return;
     }
     unprepare();
+    // (into a hidden file of its own in the recordings folder: no "Recording 5.mp4" shows
+    // there until something is recorded, and the film is renamed on the same disk at the end)
     let Ok(dir) = output::videos_place() else { return };
-    let path = output::reserve(&dir, "Recording", "mp4");
-    let ready = mf::prepare(path, w, h);
+    let ready = mf::prepare(&dir, w, h);
     READY.with(|c| *c.borrow_mut() = ready);
+}
+
+/// Takes away, on a thread of its own, the hidden files of films made ready that a Skyshot
+/// which ended suddenly left in the recordings folder (`mf::prepare`; older than a minute: one
+/// that another Skyshot is using now is not, and could not be removed while open anyway).
+pub fn sweep_parts_later() {
+    std::thread::spawn(|| {
+        if let Ok(dir) = output::videos_place() {
+            mf::sweep_parts(&dir, std::time::Duration::from_secs(60));
+        }
+    });
 }
 
 /// The writer made ready is not needed (the overlay closed without recording): it goes, and
@@ -210,11 +222,6 @@ pub fn unprepare() {
 /// overlay closes, which would throw it away.
 pub fn take_ready() -> Option<Ready> {
     READY.with(|c| c.borrow_mut().take())
-}
-
-/// Starts recording the rectangle (screen coordinates), as an MP4 or as an animated GIF.
-pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handoff>) {
-    start_with(l, t, r, b, gif, from, take_ready())
 }
 
 /// Starts recording the rectangle (screen coordinates), as an MP4 or as an animated GIF; an
@@ -348,10 +355,7 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             windows_sys::Win32::Graphics::Dwm::DwmFlush();
         }
 
-        let path = match &ready {
-            Some(r) => r.path.clone(),
-            None => output::reserve(&output::videos_dir(), "Recording", if gif { "gif" } else { "mp4" }),
-        };
+        let path = output::reserve(&output::videos_dir(), "Recording", if gif { "gif" } else { "mp4" });
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let first = Arc::new(AtomicBool::new(false));
@@ -366,7 +370,7 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
                 }
             } else {
                 let made = match ready {
-                    Some(r) => r.record(l, t, stop2.clone(), paused2.clone(), first2.clone()),
+                    Some(r) => r.record(l, t, &path2, stop2.clone(), paused2.clone(), first2.clone()),
                     None => mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2),
                 };
                 match made {
@@ -1257,6 +1261,7 @@ mod mf {
     use std::time::Duration;
     use windows::core::{Result, HSTRING};
     use windows::Win32::Media::MediaFoundation::*;
+    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows_sys::Win32::Graphics::Gdi as gdi;
 
@@ -1311,7 +1316,8 @@ mod mf {
         pub h: i32,
         /// Made with a sound stream (`wants_sound` when it was made).
         pub sound: bool,
-        pub path: std::path::PathBuf,
+        /// The hidden file it writes into (`part_name`), renamed once the film is done.
+        pub part: std::path::PathBuf,
         go: Option<std::sync::mpsc::Sender<Go>>,
         thread: Option<std::thread::JoinHandle<std::result::Result<(), Ended>>>,
     }
@@ -1319,14 +1325,75 @@ mod mf {
     struct Go {
         x: i32,
         y: i32,
+        /// The film's own name, reserved when Record was pressed.
+        to: std::path::PathBuf,
         stop: std::sync::Arc<AtomicBool>,
         paused: std::sync::Arc<AtomicBool>,
         first: std::sync::Arc<AtomicBool>,
     }
 
-    /// Starts making the writer of a `w` x `h` film into `path` (a name already reserved).
-    pub fn prepare(path: std::path::PathBuf, w: i32, h: i32) -> Option<Ready> {
+    /// What the hidden file of a film made ready is called: a dot first and ".part" last, so
+    /// that no one takes it for a recording (and Skyshot's numbered names never count it).
+    const PART_HEAD: &str = ".Skyshot film ";
+    const PART_TAIL: &str = ".part";
+
+    fn is_part(name: &str) -> bool {
+        name.starts_with(PART_HEAD) && name.ends_with(PART_TAIL)
+    }
+
+    /// A new hidden file's name in `dir`, for a film made ready.
+    fn part_name(dir: &Path) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        dir.join(format!("{PART_HEAD}{}-{}{PART_TAIL}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)))
+    }
+
+    /// Takes away the hidden files of films made ready in `dir` that are older than `age`.
+    pub fn sweep_parts(dir: &Path, age: Duration) {
+        let Ok(list) = std::fs::read_dir(dir) else { return };
+        for e in list.flatten() {
+            let ours = e.file_name().to_str().is_some_and(is_part) && e.file_type().is_ok_and(|t| t.is_file());
+            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d >= age);
+            if ours && old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    fn set_hidden(path: &Path, hidden: bool) {
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL};
+        let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            SetFileAttributesW(w.as_ptr(), if hidden { FILE_ATTRIBUTE_HIDDEN } else { FILE_ATTRIBUTE_NORMAL });
+        }
+    }
+
+    /// The finished film, out of its hidden file and under its own name (over the empty file
+    /// that reserved the name). Media Foundation holds the file open, without leave to rename
+    /// it, until the writer is let go: so only now. Waits a little for a virus scanner that
+    /// looks at the new file; copies it when it cannot be moved.
+    fn settle(part: &Path, to: &Path) {
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+        if !part.exists() {
+            return;
+        }
+        set_hidden(part, false);
+        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+        let (from, into) = (wide(part), wide(to));
+        for _ in 0..20 {
+            if unsafe { MoveFileExW(from.as_ptr(), into.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if std::fs::copy(part, to).is_ok() {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+
+    /// Starts making the writer of a `w` x `h` film, into a hidden file of its own in `dir`.
+    pub fn prepare(dir: &Path, w: i32, h: i32) -> Option<Ready> {
         let (go, wait) = std::sync::mpsc::channel::<Go>();
+        let path = part_name(dir);
         let path2 = path.clone();
         READY_THREADS.fetch_add(1, Ordering::SeqCst);
         let thread = std::thread::Builder::new().name("film".into()).spawn(move || unsafe {
@@ -1334,8 +1401,16 @@ mod mf {
             let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 Ok(()) => {
                     let opened = open(&path2, w, h);
+                    // (hidden once it is made: Media Foundation makes the file anew, which a
+                    // hidden one already there would refuse)
+                    set_hidden(&path2, true);
                     let r = match wait.recv() {
-                        Ok(g) => Some(run(opened, g.x, g.y, w, h, &path2, &g.stop, &g.paused, &g.first)),
+                        Ok(g) => {
+                            // (the writer is let go inside `run`: the file can then be renamed)
+                            let r = run(opened, g.x, g.y, w, h, &path2, &g.stop, &g.paused, &g.first);
+                            settle(&path2, &g.to);
+                            Some(r)
+                        }
                         // Not recorded after all: the writer goes unfinished, and its file
                         // with it (once the writer has let go of it).
                         Err(_) => {
@@ -1362,7 +1437,7 @@ mod mf {
             r
         });
         match thread {
-            Ok(t) => Some(Ready { w, h, sound: wants_sound(), path, go: Some(go), thread: Some(t) }),
+            Ok(t) => Some(Ready { w, h, sound: wants_sound(), part: path, go: Some(go), thread: Some(t) }),
             Err(_) => {
                 READY_THREADS.fetch_sub(1, Ordering::SeqCst);
                 let _ = std::fs::remove_file(&path);
@@ -1372,12 +1447,12 @@ mod mf {
     }
 
     impl Ready {
-        /// Records the area at (x, y) with the writer made ready, until `stop`; on the
-        /// writer's own thread, waited for here.
-        pub fn record(mut self, x: i32, y: i32, stop: std::sync::Arc<AtomicBool>, paused: std::sync::Arc<AtomicBool>, first: std::sync::Arc<AtomicBool>) -> std::result::Result<(), Ended> {
+        /// Records the area at (x, y) with the writer made ready, until `stop`, into `to` (a
+        /// name already reserved); on the writer's own thread, waited for here.
+        pub fn record(mut self, x: i32, y: i32, to: &Path, stop: std::sync::Arc<AtomicBool>, paused: std::sync::Arc<AtomicBool>, first: std::sync::Arc<AtomicBool>) -> std::result::Result<(), Ended> {
             let go = self.go.take().expect("not sent before");
             let thread = self.thread.take().expect("not taken before");
-            let _ = go.send(Go { x, y, stop, paused, first });
+            let _ = go.send(Go { x, y, to: to.to_path_buf(), stop, paused, first });
             thread.join().unwrap_or_else(|_| Err(Ended { why: super::Why::Setup, kept: false }))
         }
     }
@@ -1693,9 +1768,11 @@ mod mf {
     /// and whether sound was chosen but could not be had (no AAC encoder).
     unsafe fn open(path: &Path, w: i32, h: i32) -> Result<(IMFSinkWriter, u32, Option<u32>, bool)> {
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 1)?;
+        MFCreateAttributes(&mut attrs, 2)?;
         let attrs = attrs.unwrap();
         attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        // (an MP4 whatever the file is called: a film made ready is written as ".part")
+        attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
         let url = HSTRING::from(path.as_os_str());
         let writer = MFCreateSinkWriterFromURL(&url, None, &attrs)?;
 
@@ -1951,7 +2028,7 @@ mod tests {
             let path = std::env::temp_dir().join(format!("skyshot-start-{}.mp4", std::process::id()));
             let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
             // (made ready while the area is chosen: a second, as a person takes at least)
-            let ready = made.then(|| mf::prepare(path.clone(), w, h).unwrap());
+            let ready = made.then(|| mf::prepare(&std::env::temp_dir(), w, h).unwrap());
             if made {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
@@ -1967,7 +2044,7 @@ mod tests {
                     took
                 });
                 let _ = match ready {
-                    Some(r) => r.record(0, 0, stop.clone(), paused.clone(), first.clone()),
+                    Some(r) => r.record(0, 0, &path, stop.clone(), paused.clone(), first.clone()),
                     None => mf::record(0, 0, w, h, &path, &stop, &paused, &first),
                 };
                 waiter.join().unwrap()
@@ -1983,18 +2060,41 @@ mod tests {
         super::super::audio::wait_for(|| mf::READY_THREADS.load(Ordering::SeqCst) == 0, std::time::Duration::from_secs(5))
     }
 
+    /// A folder of its own for a test, empty.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("skyshot-rec-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn names(d: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    fn hidden(p: &std::path::Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        std::fs::metadata(p).is_ok_and(|m| m.file_attributes() & 2 != 0)
+    }
+
     /// A film whose writer was made while the area was chosen starts at once when Record is
-    /// pressed (the writer takes some 0.4 s to make), into the file reserved for it, and plays.
+    /// pressed (the writer takes some 0.4 s to make), and plays. Until then it is written into
+    /// a hidden file of its own (no "Recording" shows in the folder); once done, the film is
+    /// under the name reserved for it, not hidden, and nothing else is left.
     #[test]
     fn a_film_made_ready_starts_at_once_and_plays() {
         let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("SKYSHOT_TESTS", "1");
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
-        let path = std::env::temp_dir().join(format!("skyshot-ready-{}.mp4", std::process::id()));
-        std::fs::write(&path, b"").unwrap();
-        let ready = mf::prepare(path.clone(), 320, 240).expect("made ready");
+        let dir = folder("ready");
+        let ready = mf::prepare(&dir, 320, 240).expect("made ready");
         assert_eq!((ready.w, ready.h, ready.sound), (320, 240, true));
         std::thread::sleep(std::time::Duration::from_millis(1_500));
+        let before = names(&dir);
+        let was_hidden = hidden(&ready.part);
+        let path = output::reserve(&dir, "Recording", "mp4");
         let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let t0 = Instant::now();
         let (made, took) = std::thread::scope(|sc| {
@@ -2005,16 +2105,21 @@ mod tests {
                 stop.store(true, Ordering::SeqCst);
                 seen.then_some(took)
             });
-            let made = ready.record(0, 0, stop.clone(), paused.clone(), first.clone());
+            let made = ready.record(0, 0, &path, stop.clone(), paused.clone(), first.clone());
             (made, waiter.join().unwrap())
         });
         std::env::remove_var("SKYSHOT_REC_FAKE");
         let clip = super::super::film::clip(&path);
-        let _ = std::fs::remove_file(&path);
+        let (after, film_hidden) = (names(&dir), hidden(&path));
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(made.is_ok(), "{made:?}");
+        assert!(before.len() == 1 && before[0].starts_with(".Skyshot film ") && before[0].ends_with(".part"), "{before:?}");
+        assert!(was_hidden, "the film made ready is not hidden");
         let took = took.expect("a first picture");
         assert!(took < std::time::Duration::from_millis(150), "first picture {took:?} after Record");
         assert!(clip.expect("it plays").len_ms >= 400);
+        assert_eq!(after, [path.file_name().unwrap().to_string_lossy().into_owned()]);
+        assert!(!film_hidden, "the film is hidden");
         assert!(ready_threads_end(), "the writer's thread did not end");
     }
 
@@ -2027,18 +2132,37 @@ mod tests {
         std::env::set_var("SKYSHOT_TESTS", "1");
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
         for wait in [0, 1_500] {
-            let path = std::env::temp_dir().join(format!("skyshot-unready-{}-{wait}.mp4", std::process::id()));
-            std::fs::write(&path, b"").unwrap();
-            let ready = mf::prepare(path.clone(), 640, 480).expect("made ready");
+            let dir = folder(&format!("unready-{wait}"));
+            let ready = mf::prepare(&dir, 640, 480).expect("made ready");
             std::thread::sleep(std::time::Duration::from_millis(wait));
             let t0 = Instant::now();
             drop(ready);
             // (dropping it does not wait for the writer: the overlay closes at once)
             assert!(t0.elapsed() < std::time::Duration::from_millis(50));
             assert!(ready_threads_end(), "the writer's thread did not end ({wait} ms)");
-            assert!(!path.exists(), "its file is left ({wait} ms)");
+            let left = names(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(left.is_empty(), "left behind ({wait} ms): {left:?}");
         }
         std::env::remove_var("SKYSHOT_REC_FAKE");
+    }
+
+    /// At start-up the hidden files of films made ready that a sudden end left behind go, if
+    /// older than a minute; one being made now, and anything not Skyshot's, stays.
+    #[test]
+    fn stale_films_made_ready_are_swept_away() {
+        let dir = folder("sweep");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        for (name, aged) in [(".Skyshot film 1-0.part", true), (".Skyshot film 2-0.part", false), (".other.part", true), ("Recording 1.mp4", true), (".Skyshot film 3-0.part.txt", true)] {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+        }
+        mf::sweep_parts(&dir, std::time::Duration::from_secs(60));
+        let left = names(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, [".Skyshot film 2-0.part", ".Skyshot film 3-0.part.txt", ".other.part", "Recording 1.mp4"]);
     }
 
     /// The CPU time this process has used so far.
