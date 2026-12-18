@@ -33,8 +33,11 @@ struct VirtualLayout {
 
 struct Host {
     panes: Vec<OverlayPane>,
-    /// Unified composited canvas (BGRX, `vw * vh * 4`) matching `ov.shot` dimensions.
+    /// Unified composited canvas (BGRX, `vw * vh * 4`) matching `ov.shot` dimensions. Empty
+    /// with one screen (`single`): the one window's own buffer is the canvas then, drawn into
+    /// straight, with no copy (as before several screens were taken together).
     frame: Vec<u8>,
+    single: bool,
     origin: (f64, f64),
     scale: f64,
     vw: i32,
@@ -311,12 +314,22 @@ fn open_with(video: bool, again: Option<Again>) {
             ov.open_ring((rc.l + rc.r) / 2, (rc.t + rc.b) / 2);
         }
     }
-    let mut frame = vec![0u8; layout.vw as usize * layout.vh as usize * 4];
-    ov.compose(&mut frame, bounds);
-    ov.prev_ext = ov.extent();
-    for p in &mut panes {
-        copy_canvas_rect_to_pane(&frame, layout.vw, p.rect, p.rect, &mut p.surface.buf, p.surface.w, p.surface.h);
+    // (one screen, its window the size of the canvas: the window's buffer is the canvas)
+    let single = panes.len() == 1 && {
+        let p = &panes[0];
+        (p.rect.l, p.rect.t, p.rect.r, p.rect.b) == (0, 0, layout.vw, layout.vh) && (p.surface.w, p.surface.h) == (layout.vw, layout.vh)
+    };
+    let mut frame = Vec::new();
+    if single {
+        ov.compose(&mut panes[0].surface.buf, bounds);
+    } else {
+        frame = vec![0u8; layout.vw as usize * layout.vh as usize * 4];
+        ov.compose(&mut frame, bounds);
+        for p in &mut panes {
+            copy_canvas_rect_to_pane(&frame, layout.vw, p.rect, p.rect, &mut p.surface.buf, p.surface.w, p.surface.h);
+        }
     }
+    ov.prev_ext = ov.extent();
     let t_compose = t0.elapsed();
 
     let (mx, my) = capture::mouse();
@@ -333,6 +346,7 @@ fn open_with(video: bool, again: Option<Again>) {
         *o.borrow_mut() = Some(Host {
             panes,
             frame,
+            single,
             origin: layout.origin,
             scale: layout.scale,
             vw: layout.vw,
@@ -432,10 +446,18 @@ pub fn try_open_picture(img: output::Image) -> Result<(), (super::markup::Refuse
     let scale = k as f32;
     let mut ov = Overlay::with_picture(shot, img, area, scale, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
     ov.animate = true;
-    let mut frame = vec![0u8; bounds.w() as usize * bounds.h() as usize * 4];
-    ov.compose(&mut frame, bounds);
+    // (one screen: its window's buffer is the canvas, drawn into straight; else a canvas and
+    // a copy, should the window's size differ from the picture's)
+    let single = (surface.w, surface.h) == (bounds.w(), bounds.h());
+    let mut frame = Vec::new();
+    if single {
+        ov.compose(&mut surface.buf, bounds);
+    } else {
+        frame = vec![0u8; bounds.w() as usize * bounds.h() as usize * 4];
+        ov.compose(&mut frame, bounds);
+        copy_canvas_rect_to_pane(&frame, bounds.w(), pane_rect, pane_rect, &mut surface.buf, surface.w, surface.h);
+    }
     ov.prev_ext = ov.extent();
-    copy_canvas_rect_to_pane(&frame, bounds.w(), pane_rect, pane_rect, &mut surface.buf, surface.w, surface.h);
     let before: Option<Retained<AnyObject>> = unsafe {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, frontmostApplication]
@@ -446,6 +468,7 @@ pub fn try_open_picture(img: output::Image) -> Result<(), (super::markup::Refuse
         *o.borrow_mut() = Some(Host {
             panes,
             frame,
+            single,
             origin: (screen.x, screen.y),
             scale: k,
             vw: bounds.w(),
@@ -596,6 +619,9 @@ impl Host {
     }
 
     fn sync_panes_rect(&mut self, dirty_canvas: R) {
+        if self.single {
+            return;
+        }
         for p in &mut self.panes {
             copy_canvas_rect_to_pane(&self.frame, self.vw, p.rect, dirty_canvas, &mut p.surface.buf, p.surface.w, p.surface.h);
         }
@@ -727,7 +753,10 @@ impl Host {
                 let t0 = std::time::Instant::now();
                 if self.frame_dirty {
                     let dirty_canvas = self.ov.dirty();
-                    self.ov.update_frame(&mut self.frame);
+                    match (self.single, self.panes.first_mut()) {
+                        (true, Some(p)) => self.ov.update_frame(&mut p.surface.buf),
+                        _ => self.ov.update_frame(&mut self.frame),
+                    }
                     self.frame_dirty = false;
                     if let Some(dc) = dirty_canvas {
                         self.sync_panes_rect(dc);
@@ -741,7 +770,9 @@ impl Host {
                         r: p.rect.l + ((dirty.origin.x + dirty.size.width) * s).ceil() as i32,
                         b: p.rect.t + ((dirty.origin.y + dirty.size.height) * s).ceil() as i32,
                     };
-                    copy_canvas_rect_to_pane(&self.frame, self.vw, p.rect, dc, &mut p.surface.buf, p.surface.w, p.surface.h);
+                    if !self.single {
+                        copy_canvas_rect_to_pane(&self.frame, self.vw, p.rect, dc, &mut p.surface.buf, p.surface.w, p.surface.h);
+                    }
                     p.surface.blit(dirty);
                 }
                 DRAWS.with(|d| d.borrow_mut().push((t0, t0.elapsed().as_secs_f32() * 1000.0)));
@@ -1055,7 +1086,10 @@ impl Host {
     /// The new picture is in the overlay: drawn whole into all pane windows.
     fn show_retaken(&mut self) {
         let bounds = self.ov.bounds();
-        self.ov.compose(&mut self.frame, bounds);
+        match (self.single, self.panes.first_mut()) {
+            (true, Some(p)) => self.ov.compose(&mut p.surface.buf, bounds),
+            _ => self.ov.compose(&mut self.frame, bounds),
+        }
         self.ov.prev_ext = self.ov.extent();
         self.frame_dirty = false;
         self.sync_panes_rect(bounds);
