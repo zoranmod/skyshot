@@ -58,6 +58,8 @@ pub enum Page {
     /// "How should the menu look?": the toolbar, one ring or two, and their look.
     Menu,
     Extras,
+    /// "In a capture": the tools and their single keys, and the sound of a recording.
+    Tools,
     Ready,
 }
 
@@ -65,9 +67,9 @@ pub enum Page {
 /// give.
 pub fn pages() -> &'static [Page] {
     if cfg!(target_os = "macos") {
-        &[Page::Hello, Page::Yours, Page::Access, Page::Menu, Page::Extras, Page::Ready]
+        &[Page::Hello, Page::Yours, Page::Access, Page::Menu, Page::Extras, Page::Tools, Page::Ready]
     } else {
-        &[Page::Hello, Page::Yours, Page::Menu, Page::Extras, Page::Ready]
+        &[Page::Hello, Page::Yours, Page::Menu, Page::Extras, Page::Tools, Page::Ready]
     }
 }
 
@@ -90,6 +92,8 @@ pub enum Access {
 pub enum Item {
     /// The × at the top right: closes the welcome, as skipping everything would.
     Close,
+    /// "Skip setup" on the first step: the same, said in words for whoever would rather not.
+    SkipAll,
     Back,
     /// Goes on without this step (only on steps that may be skipped).
     Skip,
@@ -313,6 +317,7 @@ pub fn key(v: &mut View, s: f32, k: Key) -> Press {
         }
         Key::Enter | Key::Space => match v.focus.filter(|f| focusable(v, s).contains(f)) {
             Some(Item::Next) | Some(Item::Skip) => Press::Step(1),
+            Some(Item::SkipAll) => Press::Close,
             Some(Item::Back) => Press::Step(-1),
             Some(item) => Press::Do(item),
             None if k == Key::Enter => Press::Step(1),
@@ -322,6 +327,23 @@ pub fn key(v: &mut View, s: f32, k: Key) -> Press {
 }
 
 const NEXT_W: f32 = 92.0;
+/// The first step's way out: every setting stays as it is, all of them in Settings later.
+pub const SKIP_ALL: &str = "Skip setup";
+/// The "In a capture" step: a tool, what it does, its tint, and the tool and way whose single
+/// key it shows (`Tool::shortcut`, so a key changed in Settings shows here as it is).
+const TOOLS: [(&str, &str, Icon, u32, crate::ui::overlay::Tool, u8); 8] = {
+    use crate::ui::overlay::Tool;
+    [
+        ("Arrow", "Point at something", Icon::Arrow, 0x7dacff, Tool::Arrow, 0),
+        ("Rectangle", "And other shapes", Icon::Rect, 0xb6a3ff, Tool::Shape, 0),
+        ("Text", "Click, then type", Icon::Text, 0xd99cf5, Tool::Text, 0),
+        ("Pen", "Draw by hand", Icon::Pen, 0x7fd9a4, Tool::Pen, 0),
+        ("Step", "1, 2, 3 where you click", Icon::Step, 0xf2c078, Tool::Step, 0),
+        ("Redact", "Blur, pixels or a cover", Icon::Blur, 0xf6809e, Tool::Hide, 0),
+        ("Highlighter", "Mark a line of text", Icon::Marker, 0xffd866, Tool::Pen, 1),
+        ("Spotlight", "Dim everything else", Icon::Spot, 0x6fd3e0, Tool::Focus, 0),
+    ]
+};
 const SMALL_W: f32 = 68.0;
 
 /// Every clickable part as (item, [x, y, w, h]) in design units.
@@ -338,6 +360,10 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
     if v.page > 0 {
         x -= 8.0 + SMALL_W;
         out.push((Item::Back, [x, FOOT_Y, SMALL_W, BTN_H]));
+    } else {
+        let w = chip(SKIP_ALL) + 12.0;
+        x -= 8.0 + w;
+        out.push((Item::SkipAll, [x, FOOT_Y, w, BTN_H]));
     }
     let cw = W - 2.0 * P;
     match page {
@@ -394,7 +420,7 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
                 out.push((Item::Guides, [P, 190.0, cw, ROW]));
             }
         }
-        Page::Ready => {}
+        Page::Tools | Page::Ready => {}
     }
     out
 }
@@ -516,6 +542,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             Page::Access => Some(("Permissions", "macOS asks before an app may see the screen. Grant them in System Settings.")),
             Page::Menu => Some(("How should the menu look?", "It shows once an area is chosen. You can change it later in Settings > Appearance.")),
             Page::Extras => Some(("Extras", "Optional. Skip, and they stay as they are.")),
+            Page::Tools => Some(("In a capture", "Choose an area, then pick a tool or press its key.")),
             _ => None,
         };
         if let Some((title, sub)) = head {
@@ -763,6 +790,38 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     pm.stroke_path(&p, &paint(0x000000, 200), &st, Transform::identity(), None);
                 }
             }
+            Page::Tools => {
+                // The tools two across, each with its key; under them, a recording's sound.
+                let (top, row) = (92.0, 44.0);
+                let half = cw / 2.0;
+                card(&mut pm, top, 4.0 * row);
+                for r in 1..4 {
+                    line(&mut pm, top + r as f32 * row);
+                }
+                fill_rect(&mut pm, u(P + dx + half).round(), u(top + 8.0), 1.0, (4.0 * row - 16.0) * s, layer(), la(16));
+                for (i, (name, what, icon, tint, tool, var)) in TOOLS.iter().enumerate() {
+                    let (x, y) = (P + dx + (i % 2) as f32 * half, top + (i / 2) as f32 * row);
+                    let tint = tinted(*tint);
+                    fill_rrect(&mut pm, u(x + 12.0), u(y + 8.0), 28.0 * s, 28.0 * s, 7.0 * s, tint, 46);
+                    draw_icon(&mut pm, *icon, u(x + 26.0), u(y + 22.0), 16.0 * s, tint);
+                    labels.push(((*name).into(), x + 50.0, y + 5.0, Font::Body, soft(), 255));
+                    labels.push(((*what).into(), x + 50.0, y + 23.0, Font::Small, muted(), 255));
+                    if let Some(k) = tool.shortcut(*var) {
+                        let kw = tw(&k, Font::Small) + 16.0;
+                        let (kx, ky) = (x + half - 12.0 - kw, y + 11.0);
+                        fill_rrect(&mut pm, u(kx), u(ky), kw * s, 22.0 * s, 6.0 * s, layer(), la(18));
+                        stroke_rrect(&mut pm, u(kx), u(ky), kw * s, 22.0 * s, 6.0 * s, 1.0, layer(), la(24));
+                        labels.push((k, kx + 8.0, ky + (22.0 - th(Font::Small)) / 2.0, Font::Small, ink(), 255));
+                    }
+                }
+                let y = top + 4.0 * row + 12.0;
+                card(&mut pm, y, 50.0);
+                let tint = tinted(0xf6809e);
+                fill_rrect(&mut pm, u(P + dx + 12.0), u(y + 11.0), 28.0 * s, 28.0 * s, 7.0 * s, tint, 46);
+                draw_icon(&mut pm, Icon::Speaker, u(P + dx + 26.0), u(y + 25.0), 16.0 * s, tint);
+                labels.push(("Sound in recordings".into(), P + dx + 50.0, y + 8.0, Font::Body, soft(), 255));
+                labels.push(("Turn on the computer's sound and the microphone beside Record's seconds".into(), P + dx + 50.0, y + 26.0, Font::Small, muted(), 255));
+            }
             Page::Ready => {
                 // A piece of the taskbar (the menu bar on a Mac) with Skyshot's icon, which
                 // pulses once every few seconds.
@@ -848,6 +907,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 Item::Back => {
                     button(&mut pm, *x, *y, *w, *h, hot);
                     "Back"
+                }
+                Item::SkipAll => {
+                    button(&mut pm, *x, *y, *w, *h, hot);
+                    SKIP_ALL
                 }
                 _ => continue,
             };

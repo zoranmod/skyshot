@@ -381,7 +381,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_LBUTTONUP => Some(match w.item_at(mx, my) {
-                Some(Item::Close) => Act::Close,
+                Some(Item::Close) | Some(Item::SkipAll) => Act::Close,
                 Some(Item::Next) | Some(Item::Skip) => step(w, 1),
                 Some(Item::Back) => step(w, -1),
                 Some(i) => Act::Do(i),

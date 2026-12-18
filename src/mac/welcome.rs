@@ -545,7 +545,7 @@ pub fn event(ev: Ev) {
                 Act::None
             }
             Ev::MouseUp(x, y) => match w.item_at(x, y) {
-                Some(Item::Close) => Act::Close,
+                Some(Item::Close) | Some(Item::SkipAll) => Act::Close,
                 Some(Item::Next) => w.step(1),
                 // (Skip goes on without the warning)
                 Some(Item::Skip) => {
@@ -602,7 +602,7 @@ pub fn test_click(item: Item) {
         let mut g = c.borrow_mut();
         let w = g.as_mut()?;
         Some(match item {
-            Item::Close => Act::Close,
+            Item::Close | Item::SkipAll => Act::Close,
             Item::Next => w.step(1),
             Item::Back => w.step(-1),
             i => Act::Do(i),
