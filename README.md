@@ -32,7 +32,7 @@
 ---
 
 Fast screenshots and screen recording for Windows 10 and 11 and for macOS, in one small program
-(under 4 MB) that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
+that sits in the tray (the menu bar on a Mac). Press Print Screen, drag over what you
 want, mark it up, and copy or save.
 
 Free and open source (GPL-3.0). No account, no upload: your pictures and recordings stay on your
