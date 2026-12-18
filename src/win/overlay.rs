@@ -2318,7 +2318,7 @@ mod tests {
         use super::*;
         use crate::sound::{asked, Sound};
         use crate::ui::overlay::{radial::Kind, Btn};
-        use crate::win::rec::{wrap_up, SAVED};
+        use crate::win::rec::{wrap_up, Why, SAVED};
         let _held = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (ask, menu) = (config::get().ask_save, config::get().capture_menu);
         // (the menu chosen in Settings is the toolbar: the ring it had comes back all the same)
@@ -2350,7 +2350,7 @@ mod tests {
             let path = film("a.gif");
             SAVED.with(|s| s.borrow_mut().clear());
             asked();
-            wrap_up(true, path.clone(), Some(again));
+            wrap_up(true, Why::Fine, path.clone(), Some(again));
             assert_eq!((SAVED.with(|s| s.borrow().clone()), asked()), (vec![path], vec![Sound::RecordStop]), "{what}");
             let back = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.shot.px[0], h.ov.sel, h.ov.ring_kind, h.ov.ring.is_some(), h.ov.count.is_none(), h.ov.marks.len(), unsafe { IsWindowVisible(h.hwnd) })));
             assert_eq!(back, Some((200, Some(area), kind, kind.is_some(), true, 0, 0)), "{what}: not back");
@@ -2361,13 +2361,13 @@ mod tests {
         let path = film("b.gif");
         SAVED.with(|s| s.borrow_mut().clear());
         asked();
-        wrap_up(true, path.clone(), None);
+        wrap_up(true, Why::Fine, path.clone(), None);
         assert_eq!((SAVED.with(|s| s.borrow().clone()), asked()), (vec![path], vec![Sound::RecordStop]));
         assert!(OV.with(|o| o.borrow().is_none()));
         // The screen cannot be taken: saved, and nothing more.
         TRIAL.with(|t| *t.borrow_mut() = Some(Trial { screen: None }));
         asked();
-        wrap_up(true, film("c.gif"), Some(Again { area: (100, 60, 500, 300), kind: None, video: false }));
+        wrap_up(true, Why::Fine, film("c.gif"), Some(Again { area: (100, 60, 500, 300), kind: None, video: false }));
         assert_eq!((asked(), OV.with(|o| o.borrow().is_none())), (vec![Sound::RecordStop], true));
         TRIAL.with(|t| *t.borrow_mut() = None);
         config::update(|c| (c.ask_save, c.capture_menu) = (ask, menu));

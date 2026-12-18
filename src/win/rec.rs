@@ -31,6 +31,9 @@ const FPS: u32 = 30;
 struct Rec {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// What the recording thread came to (saved, and why it ended), once it is done: for the end
+    /// of a session, which cannot wait for `WM_REC_DONE` (`session_end`).
+    done: Arc<std::sync::Mutex<Option<(bool, Why)>>>,
     path: PathBuf,
     frame: HWND,
     pill: HWND,
@@ -295,21 +298,32 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         let paused = Arc::new(AtomicBool::new(false));
         let first = Arc::new(AtomicBool::new(false));
         let (stop2, paused2, first2, path2, tray) = (stop.clone(), paused.clone(), first.clone(), path.clone(), crate::tray_hwnd() as isize);
+        let done = Arc::new(std::sync::Mutex::new(None));
+        let done2 = done.clone();
         let thread = std::thread::spawn(move || {
-            let ok = if gif {
-                gif_rec::record(l, t, w, h, &path2, &stop2, &paused2, &first2).is_some()
+            let (ok, why) = if gif {
+                match gif_rec::record(l, t, w, h, &path2, &stop2, &paused2, &first2) {
+                    Some(()) => (true, Why::Fine),
+                    None => (false, if low_space(&path2) { Why::DiskFull } else { Why::Setup }),
+                }
             } else {
-                mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2).is_ok()
+                match mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2) {
+                    Ok(()) => (true, Why::Fine),
+                    // (what was recorded until it broke stays when it can be played)
+                    Err(e) => (e.kept && super::film::clip(&path2).is_some(), e.why),
+                }
             };
             // (over, with or without a frame: whatever waits for the first need not)
             first2.store(true, Ordering::SeqCst);
-            PostMessageW(tray as HWND, WM_REC_DONE, ok as usize, 0);
+            *done2.lock().unwrap_or_else(|e| e.into_inner()) = Some((ok, why));
+            PostMessageW(tray as HWND, WM_REC_DONE, ok as usize, why as isize);
         });
 
         let mut rec = Rec {
             busy: windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide(BUSY).as_ptr()),
             stop,
             thread: Some(thread),
+            done,
             path,
             frame,
             pill,
@@ -398,6 +412,102 @@ fn saved(path: &std::path::Path) {
     }
 }
 
+/// What the end of the Windows session (logging off, shutting down, a restart for an update)
+/// does to a recording. Windows asks first (WM_QUERYENDSESSION): the recording is stopped and
+/// the end held up with a reason, so the file can be finished; then it says the session ends
+/// (WM_ENDSESSION) and ends the program as soon as that is answered: the file is waited for
+/// there, a few seconds at most. Without this a log-off lost the whole recording (the MP4 is
+/// only playable once finished). A recording that ends meanwhile is saved quietly: no dialog
+/// or note can hold a session's end up.
+#[derive(Default, Debug, PartialEq)]
+pub struct SessionEnd {
+    /// The end is held up with a reason.
+    blocked: bool,
+}
+
+impl SessionEnd {
+    /// Windows asks whether the session may end: it may, always. True when a recording runs:
+    /// then the end is held up with a reason and the recording stopped.
+    pub fn query(&mut self, recording: bool) -> bool {
+        if recording && !self.blocked {
+            self.blocked = true;
+            return true;
+        }
+        false
+    }
+
+    /// Whether a recording that is done now is saved without a dialog or a note.
+    pub fn quiet(&self) -> bool {
+        self.blocked
+    }
+
+    /// The session ends (`ending`) or the end was called off: (wait for the recording's file,
+    /// let the end go on). Called off, the recording that was stopped is saved as any other.
+    pub fn end(&mut self, ending: bool, recording: bool) -> (bool, bool) {
+        let unblock = std::mem::take(&mut self.blocked);
+        (ending && recording, unblock)
+    }
+}
+
+/// How long the end of a session waits for a recording's file. Windows shows its "apps are
+/// keeping Windows from shutting down" screen after about five seconds, with the reason given.
+pub const SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The reason shown while a recording holds the end of the session up.
+pub const SESSION_REASON: &str = "Saving the recording";
+
+thread_local! {
+    static SESSION: RefCell<SessionEnd> = RefCell::new(SessionEnd::default());
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn ShutdownBlockReasonCreate(hwnd: HWND, reason: *const u16) -> BOOL;
+    fn ShutdownBlockReasonDestroy(hwnd: HWND) -> BOOL;
+}
+
+/// WM_QUERYENDSESSION on the tray's window: a recording is stopped and the end held up.
+pub fn session_query(hwnd: HWND) {
+    if SESSION.with(|s| s.borrow_mut().query(active())) {
+        unsafe {
+            ShutdownBlockReasonCreate(hwnd, wide(SESSION_REASON).as_ptr());
+        }
+        stop();
+    }
+}
+
+/// WM_ENDSESSION: the recording's file is finished (waited for, at most `SESSION_WAIT`) before
+/// Windows ends the program.
+pub fn session_end(hwnd: HWND, ending: bool) {
+    let (wait, unblock) = SESSION.with(|s| s.borrow_mut().end(ending, active()));
+    if wait {
+        save_before(SESSION_WAIT);
+    }
+    if unblock {
+        unsafe {
+            ShutdownBlockReasonDestroy(hwnd);
+        }
+    }
+}
+
+/// Whether a recording done now is saved quietly (the session is ending).
+pub fn session_quiet() -> bool {
+    SESSION.with(|s| s.borrow().quiet())
+}
+
+/// Stops the recording and waits, at most `limit`, for its file; then tidies up quietly as
+/// `finished_quietly` does. (`WM_REC_DONE` cannot be waited for: it comes through the
+/// messages, and the session's end does not wait for them.)
+fn save_before(limit: std::time::Duration) {
+    let Some(done) = REC.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|r| r.done.clone()))) else { return };
+    stop();
+    let result = || *done.lock().unwrap_or_else(|e| e.into_inner());
+    if super::audio::wait_for(|| result().is_some(), limit) {
+        let (ok, _) = result().unwrap_or((false, Why::Fine));
+        finish(ok, Why::Fine, true);
+    }
+}
+
 /// For the tests: what shows when this recording was just saved.
 pub fn selftest_saved(path: &std::path::Path) {
     saved(path)
@@ -419,18 +529,19 @@ pub fn selftest_record(path: &std::path::Path, ms: u64) {
     }
 }
 
-/// The recording thread is done: tidy up and say where the file is.
-pub fn finished(ok: bool) {
-    finish(ok, false)
+/// The recording thread is done (`why` it ended, as `WM_REC_DONE` brings it): tidy up and say
+/// where the file is.
+pub fn finished(ok: bool, why: isize) {
+    finish(ok, Why::from_code(why), false)
 }
 
 /// The same when the program is leaving: the file stays in the recordings folder under its
 /// own name, and no dialog or note holds the program up.
 pub fn finished_quietly(ok: bool) {
-    finish(ok, true)
+    finish(ok, Why::Fine, true)
 }
 
-fn finish(ok: bool, quiet: bool) {
+fn finish(ok: bool, why: Why, quiet: bool) {
     let Some(mut rec) = REC.with(|c| c.borrow_mut().take()) else { return };
     if let Some(t) = rec.thread.take() {
         let _ = t.join();
@@ -482,7 +593,7 @@ fn finish(ok: bool, quiet: bool) {
         }
         return;
     }
-    wrap_up(ok, std::mem::take(&mut rec.path), rec.again.take());
+    wrap_up(ok, why, std::mem::take(&mut rec.path), rec.again.take());
 }
 
 /// Why the last recording's sound is not what was asked for, said once it is saved (set by the
@@ -495,18 +606,75 @@ fn sound_note(n: (&'static str, &'static str)) {
     *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(n);
 }
 
+/// Why a recording ended before it was stopped, or could not be saved: what its note says.
+/// (Every failure used to say "Try a smaller area", a full disk too, and the file was deleted.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// Nothing went wrong.
+    Fine = 0,
+    /// It failed before its first picture: mostly an area the encoder does not take.
+    Setup = 1,
+    DiskFull = 2,
+    /// It failed halfway: the drive, the graphics driver or the encoder stopped working.
+    Broke = 3,
+}
+
+impl Why {
+    fn from_code(n: isize) -> Why {
+        [Why::Fine, Why::Setup, Why::DiskFull, Why::Broke].into_iter().find(|w| *w as isize == n).unwrap_or(Why::Setup)
+    }
+}
+
+/// Why from what failed: its error code, whether the recording's drive is (nearly) full, and
+/// whether a picture was written before. A full disk shows itself as many errors (the sink
+/// writer passes on whatever the file system said), so the free space is looked at too.
+pub fn why_of(code: i32, low_space: bool, framed: bool) -> Why {
+    // (ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL as HRESULTs, and STG_E_MEDIUMFULL)
+    const FULL: [u32; 3] = [0x8007_0070, 0x8007_0027, 0x8003_0070];
+    if low_space || FULL.contains(&(code as u32)) {
+        Why::DiskFull
+    } else if framed {
+        Why::Broke
+    } else {
+        Why::Setup
+    }
+}
+
+/// Whether the drive a recording is written to has (nearly) no room left: under 32 MB.
+fn low_space(path: &std::path::Path) -> bool {
+    let dir = path.parent().unwrap_or(path);
+    let mut free = 0u64;
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide(&dir.to_string_lossy()).as_ptr(), &mut free, null_mut(), null_mut()) } != 0;
+    ok && free < 32 << 20
+}
+
+/// What the note says of a recording that ended for `why`, saved (`kept`, up to where it broke)
+/// or not: (title, line). None when nothing went wrong.
+pub fn ended_note(why: Why, kept: bool) -> Option<(&'static str, &'static str)> {
+    Some(match (why, kept) {
+        (Why::Fine, _) => return None,
+        (Why::DiskFull, true) => ("Recording stopped early", "The disk is full. What was recorded until then is saved."),
+        (Why::DiskFull, false) => ("The recording could not be saved", "The disk is full. Free some space, then record again."),
+        (Why::Broke, true) => ("Recording stopped early", "The drive, the graphics driver or the video encoder stopped working. What was recorded until then is saved."),
+        (Why::Broke, false) => ("The recording could not be saved", "The drive, the graphics driver or the video encoder stopped working. Try again; if it stays, restart Skyshot."),
+        (Why::Setup, _) => ("Skyshot", "The recording could not be saved. Try a smaller area."),
+    })
+}
+
 /// What follows once a recording's file is written: it is saved (its sound, its card), or
 /// said why not. One begun by a countdown (`again`) then has the overlay back over its area,
 /// once the control has left: on a fresh picture of the screen, with nothing of Skyshot in it.
-pub(super) fn wrap_up(ok: bool, path: PathBuf, again: Option<Again>) {
+pub(super) fn wrap_up(ok: bool, why: Why, path: PathBuf, again: Option<Again>) {
     if ok {
         match output::ask_where_recording(path) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
                 crate::sound::play(crate::sound::Sound::RecordStop);
                 saved(&path);
-                // (and why it has less sound than was asked for, when it has)
-                if let Some((title, line)) = SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // (why it ended early, when it did: that matters more than its sound; else why
+                // it has less sound than was asked for, when it has)
+                let sound = SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((title, line)) = ended_note(why, true).or(sound) {
                     crate::notify(title, line);
                 }
             }
@@ -515,7 +683,8 @@ pub(super) fn wrap_up(ok: bool, path: PathBuf, again: Option<Again>) {
     } else {
         let _ = std::fs::remove_file(&path);
         crate::sound::play(crate::sound::Sound::Error);
-        crate::notify("Skyshot", "The recording could not be saved. Try a smaller area.");
+        let (title, line) = ended_note(why, false).unwrap_or(("Skyshot", "The recording could not be saved."));
+        crate::notify(title, line);
     }
     if let Some(a) = again {
         if LEAVING.with(|l| l.borrow().is_some()) {
@@ -949,16 +1118,39 @@ mod mf {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows_sys::Win32::Graphics::Gdi as gdi;
 
-    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> Result<()> {
+    /// How a recording that did not end well ended: why, and whether its file was finished all
+    /// the same (with what it had until then: worth keeping when it can be played).
+    #[derive(Debug)]
+    pub struct Ended {
+        pub why: super::Why,
+        pub kept: bool,
+    }
+
+    /// What failed before (`framed` false) or after the first picture, as an `Ended` whose file
+    /// was not finished.
+    fn ended(e: &windows::core::Error, path: &Path, framed: bool) -> Ended {
+        Ended { why: super::why_of(e.code().0, super::low_space(path), framed), kept: false }
+    }
+
+    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> std::result::Result<(), Ended> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let r = run(x, y, w, h, path, stop, paused, first);
-            let _ = MFShutdown();
+            let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                Ok(()) => {
+                    let r = run(x, y, w, h, path, stop, paused, first);
+                    let _ = MFShutdown();
+                    r
+                }
+                Err(e) => Err(ended(&e, path, false)),
+            };
             CoUninitialize();
             r
         }
     }
+
+    /// Tests: the picture after which writing fails as on a full disk (0: none fails).
+    #[cfg(test)]
+    pub static FAIL_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// How far behind now the sound is written (frames of 48 kHz): a packet comes some
     /// milliseconds after it was heard, and it should find its place still open.
@@ -1231,8 +1423,8 @@ mod mf {
         Ok(t)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn run(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> Result<()> {
+    /// The sink writer for the film, its picture's stream and its sound's (when it has sound).
+    unsafe fn open(path: &Path, w: i32, h: i32) -> Result<(IMFSinkWriter, u32, Option<u32>)> {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1)?;
         let attrs = attrs.unwrap();
@@ -1262,13 +1454,21 @@ mod mf {
         let c = crate::config::get();
         // (tests: a made-up screen and sound, see audio::fake_flash)
         let fake = crate::test_env("SKYSHOT_REC_FAKE").is_some();
-        let fake_pc = crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("pc");
         let sound = if fake || c.rec_sound || c.rec_mic { sound_stream(&writer).ok() } else { None };
         *super::SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if (c.rec_sound || c.rec_mic) && sound.is_none() {
             super::sound_note(crate::ui::recpill::SOUND_NO_AAC);
         }
         writer.BeginWriting()?;
+        Ok((writer, stream, sound))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> std::result::Result<(), Ended> {
+        let (writer, stream, sound) = open(path, w, h).map_err(|e| ended(&e, path, false))?;
+        let c = crate::config::get();
+        let fake = crate::test_env("SKYSHOT_REC_FAKE").is_some();
+        let fake_pc = crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("pc");
 
         // A bottom-up bitmap: the row order Media Foundation expects for RGB32.
         let screen = gdi::GetDC(null_mut());
@@ -1284,9 +1484,9 @@ mod mf {
         let old = gdi::SelectObject(mem, dib);
         let len = (w * h * 4) as u32;
 
-        let res = (|| -> Result<()> {
+        let res = (|| -> std::result::Result<(), Ended> {
             if dib.is_null() || bits.is_null() {
-                return Err(windows::core::Error::from_win32());
+                return Err(ended(&windows::core::Error::from_win32(), path, false));
             }
             if fake {
                 super::super::audio::FAKE_EPOCH.store(super::super::audio::now_100ns(), Ordering::SeqCst);
@@ -1301,102 +1501,122 @@ mod mf {
             let frame = Duration::from_nanos(1_000_000_000 / FPS as u64);
             let mut n = 0u64;
             let mut grabs = Grabs::default();
-            loop {
-                if paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
-                    let start = now_100ns();
-                    let cut = frame_of(start, t0q, 0);
-                    ear.cuts.pauses.push_back(cut..i64::MAX);
-                    while paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(10));
-                        // Keep draining. Packets still in flight can belong before the cut.
-                        if let (Some(s), Some(cap)) = (sound, &capture) {
-                            let now = frame_of(now_100ns(), t0q, 0);
-                            ear.write_to(&writer, s, cap, t0q, now - SOUND_LAG)?;
+            // (pictures written: a film with none is not worth keeping)
+            let mut framed = 0u64;
+            // A failure halfway (a full disk, a graphics device lost) ends the loop, not the
+            // film: what was recorded until then is finished below and kept if it plays.
+            let mut went = (|| -> Result<()> {
+                loop {
+                    if paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                        let start = now_100ns();
+                        let cut = frame_of(start, t0q, 0);
+                        ear.cuts.pauses.push_back(cut..i64::MAX);
+                        while paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                            // Keep draining. Packets still in flight can belong before the cut.
+                            if let (Some(s), Some(cap)) = (sound, &capture) {
+                                let now = frame_of(now_100ns(), t0q, 0);
+                                ear.write_to(&writer, s, cap, t0q, now - SOUND_LAG)?;
+                            }
                         }
+                        if stop.load(Ordering::SeqCst) {
+                            end = cut;
+                            break;
+                        }
+                        let resume = now_100ns();
+                        held += resume - start;
+                        ear.cuts.pauses.back_mut().unwrap().end = frame_of(resume, t0q, 0);
+                        continue;
                     }
-                    if stop.load(Ordering::SeqCst) {
-                        end = cut;
+                    let last = stop.load(Ordering::SeqCst);
+                    if last && paused.load(Ordering::SeqCst) {
+                        // Stopped while paused: what is on the screen now was not meant to be
+                        // recorded. The film ends with the frames it has.
                         break;
                     }
-                    let resume = now_100ns();
-                    held += resume - start;
-                    ear.cuts.pauses.back_mut().unwrap().end = frame_of(resume, t0q, 0);
-                    continue;
-                }
-                let last = stop.load(Ordering::SeqCst);
-                if last && paused.load(Ordering::SeqCst) {
-                    // Stopped while paused: what is on the screen now was not meant to be
-                    // recorded. The film ends with the frames it has.
-                    break;
-                }
-                // The picture's moment is when its reading begins: what comes back is the screen
-                // as it stood then or a little later, and reading a large area takes tens of
-                // milliseconds. Stamped once it was read, every picture lay that much late in
-                // the film, behind its sound.
-                let grab = now_100ns();
-                let ts = (grab - t0q - held) as i64;
-                if fake {
-                    let v = if super::super::audio::fake_flash(super::super::audio::now_100ns()) { 0xff } else { 0 };
-                    std::ptr::write_bytes(bits as *mut u8, v, len as usize);
-                    if fake_pc {
-                        std::thread::sleep(Duration::from_millis(super::super::audio::FAKE_GRAB_MS));
+                    // The picture's moment is when its reading begins: what comes back is the screen
+                    // as it stood then or a little later, and reading a large area takes tens of
+                    // milliseconds. Stamped once it was read, every picture lay that much late in
+                    // the film, behind its sound.
+                    let grab = now_100ns();
+                    let ts = (grab - t0q - held) as i64;
+                    if fake {
+                        let v = if super::super::audio::fake_flash(super::super::audio::now_100ns()) { 0xff } else { 0 };
+                        std::ptr::write_bytes(bits as *mut u8, v, len as usize);
+                        if fake_pc {
+                            std::thread::sleep(Duration::from_millis(super::super::audio::FAKE_GRAB_MS));
+                        }
+                    // (a frame Windows did not give is left out, not written again as the last one)
+                    } else if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                        if last {
+                            break;
+                        }
+                        std::thread::sleep(frame);
+                        continue;
                     }
-                // (a frame Windows did not give is left out, not written again as the last one)
-                } else if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                    if !fake {
+                        crate::capture::draw_cursor(mem, x, y);
+                    }
+                    gdi::GdiFlush();
+                    first.store(true, Ordering::SeqCst);
+                    let took = Duration::from_nanos((now_100ns() - grab) * 100);
+                    grabs = Grabs { n: grabs.n + 1, sum: grabs.sum + took, max: grabs.max.max(took) };
+
+                    let buf = MFCreateMemoryBuffer(len)?;
+                    let mut p: *mut u8 = null_mut();
+                    buf.Lock(&mut p, None, None)?;
+                    std::ptr::copy_nonoverlapping(bits as *const u8, p, len as usize);
+                    buf.Unlock()?;
+                    buf.SetCurrentLength(len)?;
+                    let sample = MFCreateSample()?;
+                    sample.AddBuffer(&buf)?;
+                    sample.SetSampleTime(ts)?;
+                    sample.SetSampleDuration(10_000_000 / FPS as i64)?;
+                    #[cfg(test)]
+                    if FAIL_AFTER.load(Ordering::SeqCst) == framed + 1 {
+                        return Err(windows::core::HRESULT(0x8007_0070_u32 as i32).into());
+                    }
+                    writer.WriteSample(stream, &sample)?;
+                    framed += 1;
+                    last_ts = ts;
+                    end = frame_of(grab, t0q, 0) + RATE as i64 / FPS as i64;
+                    // (the sound up to a little before now: what was heard until then has come)
+                    if let (Some(s), Some(cap)) = (sound, &capture) {
+                        let now = frame_of(now_100ns(), t0q, 0);
+                        ear.write_to(&writer, s, cap, t0q, end.min(now - SOUND_LAG))?;
+                    }
                     if last {
                         break;
                     }
-                    std::thread::sleep(frame);
-                    continue;
-                }
-                if !fake {
-                    crate::capture::draw_cursor(mem, x, y);
-                }
-                gdi::GdiFlush();
-                first.store(true, Ordering::SeqCst);
-                let took = Duration::from_nanos((now_100ns() - grab) * 100);
-                grabs = Grabs { n: grabs.n + 1, sum: grabs.sum + took, max: grabs.max.max(took) };
 
-                let buf = MFCreateMemoryBuffer(len)?;
-                let mut p: *mut u8 = null_mut();
-                buf.Lock(&mut p, None, None)?;
-                std::ptr::copy_nonoverlapping(bits as *const u8, p, len as usize);
-                buf.Unlock()?;
-                buf.SetCurrentLength(len)?;
-                let sample = MFCreateSample()?;
-                sample.AddBuffer(&buf)?;
-                sample.SetSampleTime(ts)?;
-                sample.SetSampleDuration(10_000_000 / FPS as i64)?;
-                writer.WriteSample(stream, &sample)?;
-                last_ts = ts;
-                end = frame_of(grab, t0q, 0) + RATE as i64 / FPS as i64;
-                // (the sound up to a little before now: what was heard until then has come)
-                if let (Some(s), Some(cap)) = (sound, &capture) {
-                    let now = frame_of(now_100ns(), t0q, 0);
-                    ear.write_to(&writer, s, cap, t0q, end.min(now - SOUND_LAG))?;
+                    // Sleep to the next frame; when the machine fell behind, skip the missed ones.
+                    let elapsed = now_100ns() - t0q - held;
+                    n = n.max(elapsed * FPS as u64 / 10_000_000) + 1;
+                    let next = n * 10_000_000 / FPS as u64;
+                    if next > elapsed {
+                        std::thread::sleep(Duration::from_nanos((next - elapsed) * 100));
+                    }
                 }
-                if last {
-                    break;
-                }
-
-                // Sleep to the next frame; when the machine fell behind, skip the missed ones.
-                let elapsed = now_100ns() - t0q - held;
-                n = n.max(elapsed * FPS as u64 / 10_000_000) + 1;
-                let next = n * 10_000_000 / FPS as u64;
-                if next > elapsed {
-                    std::thread::sleep(Duration::from_nanos((next - elapsed) * 100));
-                }
-            }
+                Ok(())
+            })();
             // The sound to the end of the last frame: what was heard last is waited for, then
-            // the sources stop.
+            // the sources stop (after a failure too: the microphone is not left open).
             if let (Some(s), Some(cap)) = (sound, capture) {
-                std::thread::sleep(Duration::from_millis((SOUND_LAG * 1000 / super::super::audio::RATE as i64) as u64));
-                ear.write_to(&writer, s, &cap, t0q, end)?;
+                if went.is_ok() {
+                    std::thread::sleep(Duration::from_millis((SOUND_LAG * 1000 / super::super::audio::RATE as i64) as u64));
+                    went = ear.write_to(&writer, s, &cap, t0q, end);
+                }
                 let sources = cap.sources.clone();
                 cap.stop();
                 ear.report(&sources, last_ts, &grabs);
             }
-            writer.Finalize()
+            match went {
+                Ok(()) => writer.Finalize().map_err(|e| ended(&e, path, true)),
+                Err(e) => {
+                    let why = super::why_of(e.code().0, super::low_space(path), framed > 0);
+                    Err(Ended { why, kept: framed > 0 && writer.Finalize().is_ok() })
+                }
+            }
         })();
 
         gdi::SelectObject(mem, old);
@@ -1412,6 +1632,90 @@ mod mf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One made-up recording at a time: the switches they set (`SKYSHOT_REC_FAKE`) are the
+    /// process's, and one recording without them would read the real screen and sound.
+    static RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A recording whose writing fails halfway, as on a full disk (`mf::FAIL_AFTER`): the film
+    /// is finished with what it had and plays, the note says the disk is full (not "Try a
+    /// smaller area"), and its sound's sources are stopped (they ran on, the microphone open).
+    #[test]
+    fn a_recording_that_breaks_halfway_keeps_what_it_had_and_says_why() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        let path = std::env::temp_dir().join(format!("skyshot-broken-{}.mp4", std::process::id()));
+        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        mf::FAIL_AFTER.store(20, Ordering::SeqCst);
+        // (a stop all the same, should it not break)
+        let stopper = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let limit = Instant::now() + std::time::Duration::from_secs(5);
+                while Instant::now() < limit && !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+            let made = mf::record(0, 0, 320, 240, &path, &stop, &paused, &first);
+            stop.store(true, Ordering::SeqCst);
+            made
+        });
+        mf::FAIL_AFTER.store(0, Ordering::SeqCst);
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        let running = super::super::audio::FAKE_RUNNING.load(Ordering::SeqCst);
+        let clip = super::super::film::clip(&path);
+        let _ = std::fs::remove_file(&path);
+        let e = stopper.expect_err("it broke");
+        assert_eq!(e.why, Why::DiskFull);
+        assert!(e.kept, "the film was not finished");
+        let clip = clip.expect("the film it had plays");
+        assert!(clip.len_ms >= 400, "{} ms", clip.len_ms);
+        assert_eq!(running, 0, "its sound is still being captured");
+        assert_eq!(ended_note(e.why, true).unwrap().0, "Recording stopped early");
+    }
+
+    /// What a failure is said to be: a full disk by its codes or by the room left, wherever it
+    /// came; before the first picture the area (as before); after it, what stopped working.
+    #[test]
+    fn a_failure_says_what_went_wrong() {
+        assert_eq!(why_of(0x8007_0070_u32 as i32, false, true), Why::DiskFull);
+        assert_eq!(why_of(0x8007_0027_u32 as i32, false, false), Why::DiskFull);
+        assert_eq!(why_of(0x8000_4005_u32 as i32, true, true), Why::DiskFull);
+        assert_eq!(why_of(0x887A_0005_u32 as i32, false, true), Why::Broke);
+        assert_eq!(why_of(0x8000_4005_u32 as i32, false, false), Why::Setup);
+        assert_eq!(ended_note(Why::Fine, true), None);
+        assert!(ended_note(Why::DiskFull, false).unwrap().1.contains("disk is full"));
+        assert!(ended_note(Why::Broke, true).unwrap().1.contains("is saved"));
+        assert!(!ended_note(Why::DiskFull, true).unwrap().1.contains("smaller area"));
+        for w in [Why::Fine, Why::Setup, Why::DiskFull, Why::Broke] {
+            assert_eq!(Why::from_code(w as isize), w);
+        }
+    }
+
+    /// The end of a session while recording: asked, the recording stops and the end is held up
+    /// once; meanwhile a recording that is done is saved quietly; when it ends the file is
+    /// waited for and the end let go. Called off, it is let go and all is as before.
+    #[test]
+    fn the_end_of_a_session_saves_the_recording_first() {
+        let mut s = SessionEnd::default();
+        assert!(!s.query(false) && !s.quiet(), "nothing recording: nothing to do");
+        assert_eq!(s.end(true, false), (false, false));
+        // (recording: stopped and held up, once however often Windows asks)
+        assert!(s.query(true));
+        assert!(!s.query(true));
+        assert!(s.quiet());
+        assert_eq!(s.end(true, true), (true, true), "the file waited for, then let go");
+        assert!(!s.quiet());
+        // (done before the end came: nothing to wait for, let go all the same)
+        assert!(s.query(true));
+        assert_eq!(s.end(true, false), (false, true));
+        // (called off: let go, and a recording done later is saved as any other)
+        assert!(s.query(true));
+        assert_eq!(s.end(false, true), (false, true));
+        assert_eq!(s, SessionEnd::default());
+        assert!(SESSION_REASON.encode_utf16().count() < 64);
+    }
 
     /// UI sounds on, constant computer sound and a pause. Neither the chime nor the
     /// recorder's look-back buffer should cost the film the beginning or half a word.
@@ -1578,6 +1882,7 @@ mod tests {
     /// said.
     #[test]
     fn the_sound_stays_with_the_lips_on_a_slow_screen_and_late_speakers() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("SKYSHOT_TESTS", "1");
         std::env::set_var("SKYSHOT_REC_FAKE", "pc");
         let path = std::env::temp_dir().join(format!("skyshot-lips-{}.mp4", std::process::id()));
