@@ -837,7 +837,7 @@ static HELD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 pub fn hold(file: &std::path::Path) {
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
     HELD.lock().unwrap_or_else(|e| e.into_inner()).push(file.to_path_buf());
-    notice(format!("{name} could not be opened (another program may be using it, or it is not downloaded yet). Skyshot uses the usual settings for it this time and leaves the file as it is until the next start."));
+    notice(format!("{name} could not be opened (another program may be using it, or it is not downloaded yet). Skyshot goes on without it this time and leaves it as it is: changes made until the next start are not saved to it."));
 }
 
 /// For the tests: keeps a file from being opened by anyone else while the lock lives (as a
