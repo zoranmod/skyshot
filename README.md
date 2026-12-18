@@ -70,9 +70,9 @@ Silicon Mac with macOS 26 or later.
 The app is not signed with an Apple Developer ID, so the first time macOS refuses to open it:
 open System Settings > Privacy & Security, scroll down, and choose **Open Anyway**. The welcome
 then helps with the permissions, each with a button to its page in System Settings and a check
-mark once it is given: **Screen & System Audio Recording** (needed), **Accessibility** (for
-scrolling capture) and **Paste from Other Apps** (for sharing what you copy between your
-computers). One given while Skyshot runs may count only after a restart: the welcome says so and
+mark once it is given: **Screen & System Audio Recording** (needed), **Paste from Other Apps** (for
+sharing what you copy between your computers) and **Microphone** (for your voice in recordings,
+when you turn it on). One given while Skyshot runs may count only after a restart: the welcome says so and
 has a **Restart** button.
 
 Everything below works the same, with these keys instead: Option+Shift+4 captures an area,
@@ -80,9 +80,11 @@ Option+Shift+3 saves the full screen, Option+Shift+5 records video, Option+Shift
 clipboard history, Option+Shift+T copies text from an area, and Cmd takes the place of Ctrl.
 Text is read by macOS's own text recognition, which has no Bosnian or Croatian: small print may
 lose some of its č, ć, ž, š and đ. A click on the feather in the menu bar
-captures; a right click opens the panel, where Cmd+, opens Settings. A click in the clipboard
-history pastes when Skyshot is allowed under **Accessibility** (as for scrolling capture);
-without it, a click copies and you paste with Cmd+V.
+captures; a right click opens the panel, where Cmd+, opens Settings. Accessibility is not asked for: Whole page
+**By hand** needs only Screen Recording. Allowed under **Accessibility** in System Settings, Skyshot
+also scrolls a page for you (Whole page **Auto**), pastes with a click in the clipboard history
+(without it, a click copies and you paste with Cmd+V) and zooms a pinned picture with a pinch
+while another app is in front.
 
 To remove it, turn off **Start at login** in Settings > General, quit Skyshot and move it from
 Applications to the Bin.

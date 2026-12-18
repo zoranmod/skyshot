@@ -64,8 +64,8 @@ Delay capture: start a screenshot, a video or a GIF now or after 3, 5 or 10 seco
 5. Scrolling capture of a whole page into one tall picture
 6. Copy the text in any area (read on your computer)
 7. Pin a screenshot above your windows, zoom it with the wheel or a pinch
-8. Record the screen as MP4 or GIF, then trim without encoding again
-9. Save as lossless PNG or PDF, or print with a preview
+8. Record the screen as MP4 with the computer's sound and your mic, or as GIF; trim without encoding again
+9. Save as PNG, JPEG or Auto, or PDF, named by date or app; or print with a preview
 10. Clipboard history with pictures and pinned entries
 11. Share what you copy between your computers on your local network, no account
 12. No account, no upload, no telemetry; open source (GPLv3)
