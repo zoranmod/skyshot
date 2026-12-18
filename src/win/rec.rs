@@ -1317,6 +1317,9 @@ mod mf {
                 if let Some((_, _, track)) = self.pieces.iter().find(|(w, _, _)| *w == src.which) {
                     t += &format!("frames put in (+) or left out (-) to keep on the clock {}\n", track.bent);
                 }
+                if s.changes > 0 || src.lost.load(Ordering::SeqCst) {
+                    t += &format!("device changed {} times and was opened again; gone at the end {}\n", s.changes, src.lost.load(Ordering::SeqCst));
+                }
                 if src.which == 0 {
                     t += &format!("speakers: latency {:.1} ms, mixing every {:.1} ms; placed {:.1} ms after its moment\n", s.speakers.0 as f64 / 1e4, s.speakers.1 as f64 / 1e4, src.delay.load(Ordering::SeqCst) as f64 / 1e4);
                 }
@@ -1329,10 +1332,8 @@ mod mf {
             // silent: nothing played).
             for src in sources {
                 let s = src.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if src.failed.load(Ordering::SeqCst) {
-                    super::sound_note(if src.which == 0 { crate::ui::recpill::SOUND_SYSTEM_FAILED } else { crate::ui::recpill::SOUND_MIC_FAILED });
-                } else if src.which == 1 && film > (crate::ui::recpill::MIC_SILENT_AFTER_S * 1e7) as i64 && s.peak < crate::ui::recpill::MIC_SILENT_PEAK {
-                    super::sound_note(crate::ui::recpill::SOUND_MIC_SILENT);
+                if let Some(n) = source_note(src.which, src.failed.load(Ordering::SeqCst), src.lost.load(Ordering::SeqCst), film, s.peak) {
+                    super::sound_note(n);
                 }
             }
         }
@@ -1413,6 +1414,25 @@ mod mf {
             writer.WriteSample(stream, &sample)?;
             self.written = end;
             Ok(())
+        }
+    }
+
+    /// What the user is told of a source's sound once the recording is saved, if anything: it
+    /// could not be had at all (`failed`: the privacy settings, no device); its device went
+    /// during the recording and none came in its place (`lost`: not a matter of privacy, as
+    /// the note used to say); a microphone silent throughout a recording of some length (`film`,
+    /// 100 ns; `peak` its loudest). The computer's sound may well be silent: nothing played.
+    pub(super) fn source_note(which: usize, failed: bool, lost: bool, film: i64, peak: f32) -> Option<(&'static str, &'static str)> {
+        use crate::ui::recpill::*;
+        let system = which == super::super::audio::SYSTEM;
+        if failed {
+            Some(if system { SOUND_SYSTEM_FAILED } else { SOUND_MIC_FAILED })
+        } else if lost {
+            Some(if system { SOUND_SYSTEM_LOST } else { SOUND_MIC_LOST })
+        } else if !system && film > (MIC_SILENT_AFTER_S * 1e7) as i64 && peak < MIC_SILENT_PEAK {
+            Some(SOUND_MIC_SILENT)
+        } else {
+            None
         }
     }
 
@@ -1677,6 +1697,24 @@ mod tests {
         assert!(clip.len_ms >= 400, "{} ms", clip.len_ms);
         assert_eq!(running, 0, "its sound is still being captured");
         assert_eq!(ended_note(e.why, true).unwrap().0, "Recording stopped early");
+    }
+
+    /// Speakers or a microphone that went during the recording, with none in their place, are
+    /// said as that, not as the privacy settings (which the note said on an unplug).
+    #[test]
+    fn a_device_gone_during_the_recording_is_said_so() {
+        use crate::ui::recpill::*;
+        assert_eq!(mf::source_note(0, false, true, 50_000_000, 0.5), Some(SOUND_SYSTEM_LOST));
+        assert_eq!(mf::source_note(1, false, true, 50_000_000, 0.5), Some(SOUND_MIC_LOST));
+        assert!(SOUND_SYSTEM_LOST.1.contains("speakers changed") && !SOUND_SYSTEM_LOST.1.contains("rivacy"));
+        assert!(!SOUND_MIC_LOST.1.contains("rivacy"));
+        // (not had at all: as before)
+        assert_eq!(mf::source_note(1, true, false, 50_000_000, 0.0), Some(SOUND_MIC_FAILED));
+        assert_eq!(mf::source_note(0, true, true, 50_000_000, 0.0), Some(SOUND_SYSTEM_FAILED));
+        // (a silent microphone, the computer's sound silent, all well)
+        assert_eq!(mf::source_note(1, false, false, 50_000_000, 0.0), Some(SOUND_MIC_SILENT));
+        assert_eq!(mf::source_note(0, false, false, 50_000_000, 0.0), None);
+        assert_eq!(mf::source_note(1, false, false, 50_000_000, 0.3), None);
     }
 
     /// What a failure is said to be: a full disk by its codes or by the room left, wherever it

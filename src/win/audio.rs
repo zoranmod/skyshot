@@ -408,14 +408,20 @@ pub struct Seen {
     /// What the speakers say of themselves (100 ns): the latency of a stream played on them
     /// and how often Windows mixes for them (`Source::delay` comes of the two, `delay_of`).
     pub speakers: (i64, i64),
+    /// How often its device changed during the recording (another default, or the one it had
+    /// gone) and the source was opened again on the new one.
+    pub changes: u64,
 }
 
 /// One source being captured: its packets wait here for the recorder.
 pub struct Source {
     pub which: usize,
     pub packets: Mutex<Vec<Packet>>,
-    /// Set when the device could not be opened or stopped giving sound.
+    /// Set when the device could not be opened at the start.
     pub failed: AtomicBool,
+    /// Set while the device it had is gone (unplugged, or the default changed) and no other
+    /// could be opened in its place.
+    pub lost: AtomicBool,
     pub seen: Mutex<Seen>,
     /// How long after the moment its packets are stamped with the sound is heard (100 ns): for
     /// the computer's sound the speakers' latency (`speakers_delay`), else nothing.
@@ -424,7 +430,7 @@ pub struct Source {
 
 impl Source {
     fn new(which: usize) -> Arc<Source> {
-        Arc::new(Source { which, packets: Mutex::new(Vec::new()), failed: AtomicBool::new(false), seen: Mutex::new(Seen { sizes: (u64::MAX, 0), ..Default::default() }), delay: AtomicU64::new(0) })
+        Arc::new(Source { which, packets: Mutex::new(Vec::new()), failed: AtomicBool::new(false), lost: AtomicBool::new(false), seen: Mutex::new(Seen { sizes: (u64::MAX, 0), ..Default::default() }), delay: AtomicU64::new(0) })
     }
 
     /// The packets heard so far, taken out.
@@ -664,27 +670,110 @@ unsafe fn speakers_delay(device: &windows::Win32::Media::Audio::IMMDevice) -> Op
     Some((client.GetStreamLatency().ok()?, period))
 }
 
-/// Captures one source until `stop`: packets with their moment into `src`.
-unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option<std::sync::mpsc::Sender<()>>) -> windows::core::Result<()> {
+/// Tells a source's capture that the default device it follows changed: a headset plugged in
+/// takes the speakers' sound with it, and loopback on the old device recorded silence.
+#[windows::core::implement(windows::Win32::Media::Audio::IMMNotificationClient)]
+struct Watch {
+    flow: windows::Win32::Media::Audio::EDataFlow,
+    moved: Arc<AtomicBool>,
+}
+
+impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for Watch_Impl {
+    fn OnDefaultDeviceChanged(&self, flow: windows::Win32::Media::Audio::EDataFlow, role: windows::Win32::Media::Audio::ERole, _id: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        if concerns(self.flow, flow, role) {
+            self.moved.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    fn OnDeviceStateChanged(&self, _id: &windows::core::PCWSTR, _state: windows::Win32::Media::Audio::DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _id: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _id: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _id: &windows::core::PCWSTR, _key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether a change of the default device (`flow`, `role`) is one a source of `watched` follows:
+/// the console role, the one it opens (Windows tells each role apart).
+fn concerns(watched: windows::Win32::Media::Audio::EDataFlow, flow: windows::Win32::Media::Audio::EDataFlow, role: windows::Win32::Media::Audio::ERole) -> bool {
+    flow == watched && role == windows::Win32::Media::Audio::eConsole
+}
+
+/// A device opened for capture: its client, where its packets are read, the event they come
+/// by (process loopback only), its id (empty when it has none) and whether it is the default
+/// one, which is followed when it changes.
+struct Opened {
+    client: windows::Win32::Media::Audio::IAudioClient,
+    cap: windows::Win32::Media::Audio::IAudioCaptureClient,
+    event: Option<windows_sys::Win32::Foundation::HANDLE>,
+    id: String,
+    follows: bool,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+            if let Some(e) = self.event {
+                windows_sys::Win32::Foundation::CloseHandle(e);
+            }
+        }
+    }
+}
+
+/// Why reading a device ended.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gone {
+    /// The recording stopped.
+    Stopped,
+    /// The default device it followed is another one now.
+    Moved,
+    /// The device stopped giving sound (unplugged, disabled: AUDCLNT_E_DEVICE_INVALIDATED).
+    Lost,
+}
+
+/// A device's id, as Windows names it.
+unsafe fn id_of(d: &windows::Win32::Media::Audio::IMMDevice) -> String {
+    d.GetId().ok().map(|p| {
+        let s = p.to_string().unwrap_or_default();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }).unwrap_or_default()
+}
+
+/// The default device of `which` now.
+unsafe fn default_of(en: &windows::Win32::Media::Audio::IMMDeviceEnumerator, which: usize) -> windows::core::Result<windows::Win32::Media::Audio::IMMDevice> {
+    use windows::Win32::Media::Audio::*;
+    en.GetDefaultAudioEndpoint(if which == SYSTEM { eRender } else { eCapture }, eConsole)
+}
+
+/// Opens `src`'s device (the chosen microphone `mic_id`, else the default one) and starts it.
+unsafe fn open(src: &Source, en: &windows::Win32::Media::Audio::IMMDeviceEnumerator, mic_id: &str) -> windows::core::Result<Opened> {
     use windows::core::HSTRING;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::CLSCTX_ALL;
-    let en = enumerator()?;
     // (the computer's sound: what the speakers play, see `PROCESS_LOOPBACK`)
     let own_left_out = if src.which == SYSTEM && PROCESS_LOOPBACK { all_but_skyshot() } else { None };
     let event = own_left_out.as_ref().map(|_| windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())).filter(|e| !e.is_null());
     let mut device_name = if own_left_out.is_some() { "every app but Skyshot (process loopback)".to_string() } else { String::new() };
+    let (mut id, mut follows) = (String::new(), false);
     let client: IAudioClient = match &own_left_out {
         Some(c) => c.clone(),
         None => {
-            let device = if src.which == SYSTEM {
-                en.GetDefaultAudioEndpoint(eRender, eConsole)?
-            } else if mic_id.is_empty() {
-                en.GetDefaultAudioEndpoint(eCapture, eConsole)?
-            } else {
-                // (the chosen microphone; gone, the default one)
-                en.GetDevice(&HSTRING::from(mic_id)).or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))?
+            // (the chosen microphone; gone, the default one, followed from then on)
+            let chosen = if src.which == MIC && !mic_id.is_empty() { en.GetDevice(&HSTRING::from(mic_id)).ok().filter(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE)) } else { None };
+            follows = chosen.is_none();
+            let device = match chosen {
+                Some(d) => d,
+                None => default_of(en, src.which)?,
             };
+            id = id_of(&device);
             {
                 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
                 const FRIENDLY: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
@@ -708,7 +797,6 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
             windows::Win32::System::Com::CoTaskMemFree(Some(m as *const _));
         }
     }
-    src.seen.lock().unwrap_or_else(|e| e.into_inner()).device = device_name;
     // (Windows converts whatever the device has to this: 48 kHz stereo float)
     let fmt = WAVEFORMATEX {
         wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -727,20 +815,45 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
     if event.is_some() {
         flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     }
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)?;
-    if let Some(e) = event {
-        client.SetEventHandle(windows::Win32::Foundation::HANDLE(e))?;
+    let opened = |client: IAudioClient| -> windows::core::Result<Opened> {
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)?;
+        if let Some(e) = event {
+            client.SetEventHandle(windows::Win32::Foundation::HANDLE(e))?;
+        }
+        let cap: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+        Ok(Opened { client, cap, event: None, id: id.clone(), follows })
+    };
+    match opened(client) {
+        Ok(mut o) => {
+            o.event = event;
+            // (a device opened again in the place of another is added to the note's line)
+            let mut s = src.seen.lock().unwrap_or_else(|e| e.into_inner());
+            s.device = if s.device.is_empty() { device_name } else { format!("{}; then {device_name}", s.device) };
+            Ok(o)
+        }
+        Err(e) => {
+            if let Some(e) = event {
+                windows_sys::Win32::Foundation::CloseHandle(e);
+            }
+            Err(e)
+        }
     }
-    let cap: IAudioCaptureClient = client.GetService()?;
-    client.Start()?;
+}
+
+/// Reads an opened device's packets into `src` until the recording stops, the default device
+/// it follows changes (`moved`), or the device stops giving sound.
+unsafe fn read(src: &Source, en: &windows::Win32::Media::Audio::IMMDeviceEnumerator, o: &Opened, stop: &AtomicBool, moved: &AtomicBool, started: &mut Option<std::sync::mpsc::Sender<()>>) -> Gone {
+    use windows::Win32::Media::Audio::*;
     // Start may return several periods before the first useful sound. Give a
     // playing source time to fill the queue. A silent endpoint may never send data.
-    let mut started = started;
     let opened = std::time::Instant::now();
     let mut batch = Vec::new();
+    // (a clock of its own for each device: another one's packets come on another)
     let mut clock = PacketClock::default();
-    while !stop.load(Ordering::SeqCst) {
-        match event {
+    let mut gone = Gone::Stopped;
+    'reading: while !stop.load(Ordering::SeqCst) {
+        match o.event {
             Some(e) => {
                 windows_sys::Win32::System::Threading::WaitForSingleObject(e, 50);
             }
@@ -749,20 +862,36 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
         if started.is_some() && opened.elapsed() >= std::time::Duration::from_millis(80) {
             started.take();
         }
+        // (told the default changed: only another device is a change; Windows also says so
+        // when the same one is chosen again)
+        if moved.swap(false, Ordering::SeqCst) && o.follows && default_of(en, src.which).map(|d| id_of(&d)).ok().as_deref() != Some(o.id.as_str()) {
+            gone = Gone::Moved;
+            break;
+        }
         loop {
-            let n = cap.GetNextPacketSize()?;
+            // (any failure here is the device's: unplugged, disabled, its driver started again)
+            let Ok(n) = o.cap.GetNextPacketSize() else {
+                gone = Gone::Lost;
+                break 'reading;
+            };
             if n == 0 {
                 break;
             }
             let (mut data, mut frames, mut fl, mut qpc) = (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64);
-            cap.GetBuffer(&mut data, &mut frames, &mut fl, None, Some(&mut qpc))?;
+            if o.cap.GetBuffer(&mut data, &mut frames, &mut fl, None, Some(&mut qpc)).is_err() {
+                gone = Gone::Lost;
+                break 'reading;
+            }
             let count = frames as usize * CHANNELS;
             let samples = if fl & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
                 vec![0.0; count]
             } else {
                 std::slice::from_raw_parts(data as *const f32, count).to_vec()
             };
-            cap.ReleaseBuffer(frames)?;
+            if o.cap.ReleaseBuffer(frames).is_err() {
+                gone = Gone::Lost;
+                break 'reading;
+            }
             if fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
                 qpc = 0;
             }
@@ -795,10 +924,62 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
             src.packets.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
         }
     }
-    src.seen.lock().unwrap_or_else(|e| e.into_inner()).adjusted = clock.adjusted;
-    let _ = client.Stop();
-    if let Some(e) = event {
-        windows_sys::Win32::Foundation::CloseHandle(e);
+    // (what was read before the device went still counts)
+    if !batch.is_empty() {
+        clock.align(&mut batch, now_100ns());
+        src.packets.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
+    }
+    src.seen.lock().unwrap_or_else(|e| e.into_inner()).adjusted += clock.adjusted;
+    gone
+}
+
+/// Captures one source until `stop`: packets with their moment into `src`. When its device
+/// goes (unplugged) or the default one it follows changes (a headset plugged in), it is opened
+/// again on the default one: the recording goes on with the new device's sound, each packet
+/// on the film's timeline by its moment as before. With none to be had it waits for one.
+unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option<std::sync::mpsc::Sender<()>>) -> windows::core::Result<()> {
+    use windows::Win32::Media::Audio::*;
+    let en = enumerator()?;
+    let moved = Arc::new(AtomicBool::new(false));
+    let watch: IMMNotificationClient = Watch { flow: if src.which == SYSTEM { eRender } else { eCapture }, moved: moved.clone() }.into();
+    let watching = en.RegisterEndpointNotificationCallback(&watch).is_ok();
+    let mut started = started;
+    // (the first device must open: one that does not is said as before, privacy and all)
+    let mut device = Some(open(src, &en, mic_id)?);
+    let mut tried = std::time::Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        let Some(o) = device.take() else {
+            // (none to be had: tried again when the default changes, and each second)
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if moved.swap(false, Ordering::SeqCst) || tried.elapsed() >= std::time::Duration::from_secs(1) {
+                tried = std::time::Instant::now();
+                if let Ok(o) = open(src, &en, "") {
+                    src.lost.store(false, Ordering::SeqCst);
+                    src.seen.lock().unwrap_or_else(|e| e.into_inner()).changes += 1;
+                    device = Some(o);
+                }
+            }
+            continue;
+        };
+        match read(src, &en, &o, stop, &moved, &mut started) {
+            Gone::Stopped => break,
+            gone => {
+                drop(o);
+                // (a microphone chosen in Settings that went: the default one in its place)
+                let again = if gone == Gone::Moved { open(src, &en, mic_id) } else { open(src, &en, "") };
+                tried = std::time::Instant::now();
+                match again {
+                    Ok(o) => {
+                        src.seen.lock().unwrap_or_else(|e| e.into_inner()).changes += 1;
+                        device = Some(o);
+                    }
+                    Err(_) => src.lost.store(true, Ordering::SeqCst),
+                }
+            }
+        }
+    }
+    if watching {
+        let _ = en.UnregisterEndpointNotificationCallback(&watch);
     }
     Ok(())
 }
@@ -975,6 +1156,19 @@ mod tests {
             assert!(step(&b) <= own * 1.05, "{k}: a step of {} in a tone of {own}", step(&b));
         }
         assert_eq!(bend(vec![0.0; 480 * CHANNELS], -2).len(), 478 * CHANNELS);
+    }
+
+    /// A source follows the default device of its own kind, in the role it opened it in: a
+    /// headset plugged in as the speakers moves the computer's sound, not the microphone's, and
+    /// not when it becomes only the device for calls.
+    #[test]
+    fn a_source_follows_its_own_default_device() {
+        use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eMultimedia, eRender};
+        assert!(concerns(eRender, eRender, eConsole));
+        assert!(!concerns(eRender, eRender, eCommunications));
+        assert!(!concerns(eRender, eRender, eMultimedia));
+        assert!(!concerns(eRender, eCapture, eConsole));
+        assert!(concerns(eCapture, eCapture, eConsole));
     }
 
     /// A recording that fails halfway drops its capture without stopping it: the sources stop
