@@ -136,6 +136,11 @@ struct Inner {
     note: String,
     /// Computers taken out of the group: one that comes back is told so and not let in.
     removed: std::collections::HashSet<Id>,
+    /// The group's id from sync.json when its key could not be had at this start (`group` is
+    /// then None): written back as it was, until the user leaves or joins another group. The
+    /// cause may pass (a profile not loaded yet, a file in use), and the group comes back at
+    /// the next start; written as no group, it was lost for good.
+    unkeyed: String,
 }
 
 type Core = Arc<Mutex<Inner>>;
@@ -332,8 +337,9 @@ fn stored_path() -> PathBuf {
 }
 
 fn load_stored() -> Stored {
-    match std::fs::read_to_string(stored_path()) {
-        Ok(s) => match serde_json::from_str(&s) {
+    use crate::config::Found;
+    match crate::config::read_own(&stored_path()) {
+        Found::Text(s) => match serde_json::from_str(&s) {
             Ok(st) => st,
             // (not readable: kept aside, not replaced by a new identity without a word)
             Err(_) if !s.trim().is_empty() => {
@@ -342,7 +348,17 @@ fn load_stored() -> Stored {
             }
             Err(_) => Stored::default(),
         },
-        Err(_) => Stored::default(),
+        Found::NotText => {
+            crate::config::set_aside(&stored_path());
+            Stored::default()
+        }
+        // (there, but it would not open: not written over in this run with a new identity and
+        // no group; see `save`)
+        Found::Unreadable => {
+            crate::config::hold(&stored_path());
+            Stored::default()
+        }
+        Found::Missing => Stored::default(),
     }
 }
 
@@ -354,7 +370,7 @@ fn snapshot(i: &Inner) -> Stored {
     Stored {
         device_id: hex(&i.me),
         device_name: i.name.clone(),
-        group_id: i.group.as_ref().map(|g| hex(&g.id)).unwrap_or_default(),
+        group_id: i.group.as_ref().map(|g| hex(&g.id)).unwrap_or_else(|| i.unkeyed.clone()),
         devices: i.peers.iter().map(|(id, p)| (hex(id), p.name.clone())).collect(),
         nicknames: i.peers.iter().filter(|(_, p)| !p.nick.is_empty()).map(|(id, p)| (hex(id), p.nick.clone())).collect(),
         removed: i.removed.iter().map(|id| hex(id)).collect(),
@@ -362,6 +378,10 @@ fn snapshot(i: &Inner) -> Stored {
 }
 
 fn save(s: Stored) {
+    // (a sync.json that could not be read at the start is left as it is in this run)
+    if crate::config::held(&stored_path()) {
+        return;
+    }
     let _ = std::fs::create_dir_all(crate::config::dir());
     if let Ok(t) = serde_json::to_string_pretty(&s) {
         crate::config::write_safely(&stored_path(), t.as_bytes());
@@ -383,7 +403,7 @@ fn load_key() -> Option<[u8; 32]> {
 
 fn save_key(k: &[u8; 32]) -> bool {
     if test_dir() {
-        std::fs::write(crate::config::dir().join("group.key"), k).is_ok()
+        crate::config::write_safely(&crate::config::dir().join("group.key"), k)
     } else {
         sys::store(k)
     }
@@ -459,16 +479,29 @@ fn core() -> &'static Core {
         let s = load_stored();
         let me = unhex::<16>(&s.device_id).unwrap_or_else(random);
         let name = if s.device_name.trim().is_empty() { computer_name() } else { s.device_name.clone() };
-        let group = unhex::<8>(&s.group_id).and_then(|id| load_key().map(|key| Group { id, key }));
+        let (group, unkeyed) = group_of(&s.group_id, load_key);
         let peers = s
             .devices
             .iter()
             .filter_map(|(id, n)| Some((unhex::<16>(id)?, Peer { name: n.clone(), nick: s.nicknames.get(id).cloned().unwrap_or_default(), addr: None, connected: false, connecting: false, first_seen: None, pictures: false, pin: false })))
             .collect();
-        let inner = Inner { me, name, port: port(), group, pairing: None, peers, joinable: HashMap::new(), conns: HashMap::new(), note: String::new(), removed: s.removed.iter().filter_map(|id| unhex::<16>(id)).collect() };
+        let inner = Inner { me, name, port: port(), group, pairing: None, peers, joinable: HashMap::new(), conns: HashMap::new(), note: String::new(), removed: s.removed.iter().filter_map(|id| unhex::<16>(id)).collect(), unkeyed };
         persist(&inner);
         Arc::new(Mutex::new(inner))
     })
+}
+
+/// The group that sync.json's `group_id` and the stored key (`key`) make; or, when the key
+/// cannot be had, none, and the id to be kept as it was (see `Inner::unkeyed`).
+fn group_of(group_id: &str, key: impl FnOnce() -> Option<[u8; 32]>) -> (Option<Group>, String) {
+    let Some(id) = unhex::<8>(group_id) else { return (None, String::new()) };
+    match key() {
+        Some(key) => (Some(Group { id, key }), String::new()),
+        None => {
+            log("sharing: the group's key could not be read; the group is kept for the next start");
+            (None, group_id.to_string())
+        }
+    }
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Inner> {
@@ -640,6 +673,7 @@ pub fn create_group() -> bool {
         return false;
     }
     i.group = Some(g);
+    i.unkeyed.clear();
     GROUP_GEN.fetch_add(1, Ordering::SeqCst);
     JOIN_GEN.fetch_add(1, Ordering::SeqCst);
     persist(&i);
@@ -674,6 +708,7 @@ pub fn leave() {
     forget_key();
     let mut i = lock();
     i.group = None;
+    i.unkeyed.clear();
     GROUP_GEN.fetch_add(1, Ordering::SeqCst);
     JOIN_GEN.fetch_add(1, Ordering::SeqCst);
     i.pairing = None;
@@ -1752,6 +1787,7 @@ fn pair_ask(addr: SocketAddr, code: &str, joining: u64, group: u64) -> Result<St
         return Err("The group's key could not be stored".into());
     }
     i.group = Some(g);
+    i.unkeyed.clear();
     GROUP_GEN.fetch_add(1, Ordering::SeqCst);
     i.joinable.clear();
     i.peers.insert(member, Peer { name: name.clone(), nick: String::new(), addr: Some(addr), connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
@@ -1975,10 +2011,26 @@ mod tests {
         assert_eq!(got, [&(word.len() as u32).to_be_bytes()[..], word].concat());
     }
 
+    /// The group's key cannot be had at a start (a file in use, a profile not loaded yet): the
+    /// group's id is written back as it was, not as no group, so that the group is there again
+    /// at the next start. Only leaving, or another group, lets go of it.
+    #[test]
+    fn a_group_whose_key_cannot_be_read_is_kept() {
+        let id = hex(&random::<8>());
+        let (group, unkeyed) = group_of(&id, || None);
+        assert!(group.is_none());
+        let i = Inner { me: [0xff; 16], name: "Here".into(), port: 0, group, pairing: None, peers: HashMap::new(), joinable: HashMap::new(), conns: HashMap::new(), note: String::new(), removed: Default::default(), unkeyed };
+        assert_eq!(snapshot(&i).group_id, id, "the group was lost because its key could not be read");
+        // (with its key, it is the group itself; and no group stays none)
+        let (group, unkeyed) = group_of(&id, || Some([7; 32]));
+        assert!(group.is_some_and(|g| hex(&g.id) == id && g.key == [7; 32]) && unkeyed.is_empty());
+        assert_eq!(group_of("", || Some([7; 32])).1, "");
+    }
+
     #[test]
     fn a_computer_taken_out_that_still_announces_itself_does_not_come_back() {
         let g = Group { id: random(), key: random() };
-        let mut i = Inner { me: [0xff; 16], name: "Here".into(), port: 0, group: Some(g.clone()), pairing: None, peers: HashMap::new(), joinable: HashMap::new(), conns: HashMap::new(), note: String::new(), removed: Default::default() };
+        let mut i = Inner { me: [0xff; 16], name: "Here".into(), port: 0, group: Some(g.clone()), pairing: None, peers: HashMap::new(), joinable: HashMap::new(), conns: HashMap::new(), note: String::new(), removed: Default::default(), unkeyed: String::new() };
         let gone: Id = [1; 16];
         i.removed.insert(gone);
         let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);

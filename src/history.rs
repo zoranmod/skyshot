@@ -189,18 +189,7 @@ fn file() -> std::path::PathBuf {
 
 fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     LIST.get_or_init(|| {
-        let mut l: Vec<Entry> = match std::fs::read_to_string(file()) {
-            Ok(s) => match serde_json::from_str(&s) {
-                Ok(l) => l,
-                // (not a list: kept aside, not written over with an empty one)
-                Err(_) if !s.trim().is_empty() => {
-                    crate::config::set_aside(&file());
-                    Vec::new()
-                }
-                Err(_) => Vec::new(),
-            },
-            Err(_) => Vec::new(),
-        };
+        let mut l = read_list(&file());
         // (the file may have been restored or edited: a picture's name has to be one of this
         // folder's own, never a path to somewhere else; and no more entries than are kept)
         l.retain(|e| e.image.is_empty() || own_name(&e.image));
@@ -225,6 +214,33 @@ fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     })
     .lock()
     .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The list in its file `p`, as it was written. Empty when there is none, or when it cannot
+/// be read: then it is kept aside (not a list) or left alone for this run (it would not open;
+/// see `config::hold`), and never written over with the empty one, pinned entries and all.
+fn read_list(p: &std::path::Path) -> Vec<Entry> {
+    use crate::config::Found;
+    match crate::config::read_own(p) {
+        Found::Text(s) => match serde_json::from_str(&s) {
+            Ok(l) => l,
+            // (not a list: kept aside, not written over with an empty one)
+            Err(_) if !s.trim().is_empty() => {
+                crate::config::set_aside(p);
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        },
+        Found::NotText => {
+            crate::config::set_aside(p);
+            Vec::new()
+        }
+        Found::Unreadable => {
+            crate::config::hold(p);
+            Vec::new()
+        }
+        Found::Missing => Vec::new(),
+    }
 }
 
 fn folder() -> std::path::PathBuf {
@@ -751,10 +767,12 @@ fn keep_image(e: &Entry, png: &[u8], small: Vec<u8>) -> bool {
     write_image(e, png, &small)
 }
 
-/// Writes a picture entry's PNG and its thumbnail into the history's folder.
+/// Writes a picture entry's PNG and its thumbnail into the history's folder, each whole or
+/// not at all (a full disk halfway left a pinned picture cut short, in place of a whole one
+/// written before).
 fn write_image(e: &Entry, png: &[u8], small: &[u8]) -> bool {
     let _ = std::fs::create_dir_all(folder());
-    let ok = std::fs::write(image_path(e).unwrap(), png).is_ok() && std::fs::write(thumb_path(e), small).is_ok();
+    let ok = crate::config::write_safely(&image_path(e).unwrap(), png) && crate::config::write_safely(&thumb_path(e), small);
     if !ok {
         return false;
     }
@@ -978,9 +996,20 @@ fn to_json(l: &[Entry]) -> Option<(String, std::collections::HashSet<String>)> {
 
 /// Writes the list's file.
 fn write_list(json: &str) -> bool {
-    let _ = std::fs::create_dir_all(crate::config::dir());
+    write_list_to(&file(), json)
+}
+
+fn write_list_to(p: &std::path::Path, json: &str) -> bool {
+    // (a list that could not be read at the start is not written over in this run: false, as
+    // for any write that failed, so that nothing it names loses its picture either)
+    if crate::config::held(p) {
+        return false;
+    }
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
     // (written beside and put in place: a write that fails halfway leaves the list as it was)
-    let ok = crate::config::write_safely(&file(), json.as_bytes());
+    let ok = crate::config::write_safely(p, json.as_bytes());
     #[cfg(test)]
     if ok {
         tests::WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -990,7 +1019,7 @@ fn write_list(json: &str) -> bool {
     #[cfg(unix)]
     if ok {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(file(), std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
     }
     ok
 }
@@ -1321,6 +1350,31 @@ mod tests {
     fn files_of(name: &str) -> (bool, bool) {
         flush();
         (folder().join(format!("{name}.png")).exists(), folder().join(format!("{name}-t.png")).exists())
+    }
+
+    /// A list that is there but will not open (in use, a OneDrive file not downloaded) is
+    /// taken as empty for this run and never written over: its pinned entries are there at the
+    /// next start. A list that is not text is kept aside. Both used to be taken for no list,
+    /// and the empty one was written over them.
+    #[test]
+    fn a_list_that_will_not_open_is_never_written_over() {
+        let d = std::env::temp_dir().join(format!("skyshot-history-read-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("history.json");
+        let pinned = r#"[{"text":"pinned long ago","at":1,"pinned":true,"pin_at":2}]"#;
+        std::fs::write(&f, pinned).unwrap();
+        assert_eq!(read_list(&f).len(), 1);
+        let lock = crate::config::locked(&f);
+        assert!(read_list(&f).is_empty());
+        drop(lock);
+        assert!(!write_list_to(&f, "[]"), "a list that would not open was written over");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), pinned);
+        let g = d.join("not-text.json");
+        std::fs::write(&g, b"[{\"text\":\"\xff\"}]").unwrap();
+        assert!(read_list(&g).is_empty());
+        assert!(!g.exists() && d.join("not-text.json.bad").exists(), "a list that is not text was not kept aside");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Pins from another computer never push this one's own out: once `MAX_PINNED` are pinned,

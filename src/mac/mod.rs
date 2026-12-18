@@ -760,7 +760,8 @@ pub fn full_save() {
         return;
     };
     log(&format!("full screen: saving to {}", path.display()));
-    let ok = data.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+    // (written whole or not at all; not written, the empty file that held its name goes)
+    let ok = output::write_file(&path, data.as_deref());
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
@@ -1321,10 +1322,10 @@ pub fn start_in_place() {
         start_sharing();
     }
     clip::start();
-    // (a settings file that could not be read was kept aside: the user is told)
-    for name in crate::config::take_set_aside() {
-        log(&format!("settings: {name} could not be read, kept as {name}.bad"));
-        crate::notify("Settings could not be read", &format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));
+    // (a settings file that could not be read was kept aside, or left alone: the user is told)
+    for text in crate::config::take_notices() {
+        log(&format!("settings could not be read: {text}"));
+        crate::notify("Settings could not be read", &text);
     }
     tests(&args);
 }

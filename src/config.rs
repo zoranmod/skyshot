@@ -763,21 +763,115 @@ fn load() -> Config {
     }
     // (what is still on its way to the file is there first)
     wait_written(Some(std::time::Duration::from_secs(5)));
-    rescue(&path());
-    if !path().exists() {
-        FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
-        // (a new user starts with the Premium preset)
-        return fresh_config();
-    }
-    match std::fs::read_to_string(path()) {
+    load_from(&path())
+}
+
+/// The settings in the file `p` (see `load`).
+fn load_from(p: &std::path::Path) -> Config {
+    rescue(p);
+    match read_own(p) {
+        Found::Missing => {
+            FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
+            // (a new user starts with the Premium preset)
+            fresh_config()
+        }
         // (a file that is there but is not settings is kept aside, not written over)
-        Ok(s) if serde_json::from_str::<Config>(&s).is_err() && !s.trim().is_empty() => {
-            set_aside(&path());
+        Found::Text(s) if serde_json::from_str::<Config>(&s).is_err() && !s.trim().is_empty() => {
+            set_aside(p);
             Config::default()
         }
-        Ok(s) => read(&s),
-        Err(_) => Config::default(),
+        Found::Text(s) => read(&s),
+        Found::NotText => {
+            set_aside(p);
+            Config::default()
+        }
+        // (there, but it would not open: the usual settings for this run, and the file is
+        // left as it is, to be read at the next start)
+        Found::Unreadable => {
+            hold(p);
+            Config::default()
+        }
     }
+}
+
+/// What reading one of Skyshot's own files came to (`read_own`).
+pub enum Found {
+    /// There is no such file.
+    Missing,
+    Text(String),
+    /// There, but not text (cut short in the middle of a letter, or not Skyshot's at all): it
+    /// is set aside, as a file that is not what it should be.
+    NotText,
+    /// There, but it could not be read, even after a few tries: locked by a backup or a virus
+    /// scanner, a OneDrive file that is not on this computer and could not be fetched. What it
+    /// holds may be fine, so it is neither set aside nor written over (`hold`).
+    Unreadable,
+}
+
+/// How many times a file that is there is tried before it counts as unreadable, and the rest
+/// between two tries: a scanner or a backup lets go of a file within a moment.
+const READ_TRIES: u32 = 5;
+const READ_REST: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Reads one of Skyshot's own files (the settings, the history, sharing's list). A read that
+/// fails is tried again for a moment: taken for a missing file, the usual values were written
+/// over the real file later, pinned entries and the computer's group included.
+pub fn read_own(p: &std::path::Path) -> Found {
+    for n in 1..=READ_TRIES {
+        match std::fs::read(p) {
+            Ok(b) => return String::from_utf8(b).map(Found::Text).unwrap_or(Found::NotText),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Found::Missing,
+            Err(_) if n < READ_TRIES => std::thread::sleep(READ_REST),
+            Err(_) => {}
+        }
+    }
+    Found::Unreadable
+}
+
+/// The files that could not be read at this start (`Found::Unreadable`): not written in this
+/// run, so that what they hold is still there at the next start.
+static HELD: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// `file` could not be read: it is not written in this run (see `held`), and the user is told
+/// once Skyshot is up (`take_notices`), as for a file set aside.
+pub fn hold(file: &std::path::Path) {
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).push(file.to_path_buf());
+    notice(format!("{name} could not be opened (another program may be using it, or it is not downloaded yet). Skyshot uses the usual settings for it this time and leaves the file as it is until the next start."));
+}
+
+/// For the tests: keeps a file from being opened by anyone else while the lock lives (as a
+/// backup or a virus scanner may): on Windows shared with no one, elsewhere readable by no one.
+#[cfg(test)]
+pub fn locked(p: &std::path::Path) -> impl Drop {
+    #[allow(dead_code)]
+    struct Lock(Option<std::fs::File>, PathBuf);
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            self.0.take();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.1, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        Lock(Some(std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap()), p.to_path_buf())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0)).unwrap();
+        Lock(None, p.to_path_buf())
+    }
+}
+
+/// Whether `file` is not to be written in this run (see `hold`).
+pub fn held(file: &std::path::Path) -> bool {
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|f| f == file)
 }
 
 /// The settings files that could not be read at this start and were kept aside (their names).
@@ -786,11 +880,17 @@ fn load() -> Config {
 #[cfg(test)]
 pub static PRESET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-static SET_ASIDE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// What to tell the user about the files that could not be read at this start (see
+/// `set_aside` and `hold`).
+static NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn notice(text: String) {
+    NOTICES.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+}
 
 /// A file of Skyshot's own that is there but cannot be read (cut short, edited by hand, half
 /// synced) is kept beside itself as "<name>.bad", an older one replaced, and the user is told
-/// once Skyshot is up (`take_set_aside`). Without this, the next save wrote over it with the
+/// once Skyshot is up (`take_notices`). Without this, the next save wrote over it with the
 /// usual values: every shortcut, folder, pinned entry or the computer's place in its group
 /// was gone without a word.
 pub fn set_aside(file: &std::path::Path) {
@@ -798,13 +898,14 @@ pub fn set_aside(file: &std::path::Path) {
     let bad = file.with_file_name(format!("{name}.bad"));
     let _ = std::fs::remove_file(&bad);
     if std::fs::rename(file, &bad).is_ok() {
-        SET_ASIDE.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+        notice(format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));
     }
 }
 
-/// The files kept aside since the last call (see `set_aside`), to tell the user about.
-pub fn take_set_aside() -> Vec<String> {
-    std::mem::take(&mut *SET_ASIDE.lock().unwrap_or_else(|e| e.into_inner()))
+/// What to tell the user (under "Settings could not be read") about the files that could not
+/// be read since the last call: kept aside (`set_aside`) or left alone (`hold`).
+pub fn take_notices() -> Vec<String> {
+    std::mem::take(&mut *NOTICES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The settings a file's text holds; text that is not settings gives the usual ones.
@@ -828,14 +929,35 @@ fn shadow_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> 
 /// its place: it was set aside by a version that could not read it (the shadow's switch in
 /// the 2.6 builds of 18 Dec), and holds the user's real settings. One that still cannot be
 /// read stays aside.
+///
+/// Only when there are no settings, or older ones than those kept aside: settings saved since
+/// are the user's newer choices, and were lost to any old .bad that could be read. The
+/// settings it replaces are kept beside it as "<name>.replaced".
 fn rescue(file: &std::path::Path) {
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
     let bad = file.with_file_name(format!("{name}.bad"));
     let Ok(text) = std::fs::read_to_string(&bad) else { return };
-    if serde_json::from_str::<Config>(&text).is_ok() {
-        let _ = std::fs::remove_file(file);
-        let _ = std::fs::rename(&bad, file);
+    if serde_json::from_str::<Config>(&text).is_err() {
+        return;
     }
+    let changed = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified());
+    match std::fs::metadata(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            match (changed(file), changed(&bad)) {
+                (Ok(now), Ok(aside)) if now < aside => {}
+                _ => return,
+            }
+            // (copied, not moved: the settings stay in their place until the rename below
+            // puts the others there in one step, so no moment is left without a file)
+            if std::fs::copy(file, file.with_file_name(format!("{name}.replaced"))).is_err() {
+                return;
+            }
+        }
+        // (there but not to be looked at: left as it is)
+        Err(_) => return,
+    }
+    let _ = std::fs::rename(&bad, file);
 }
 
 fn read(text: &str) -> Config {
@@ -979,6 +1101,11 @@ fn writer() {
 }
 
 fn write_file(p: &std::path::Path, c: &Config) -> bool {
+    // (the file could not be read at the start: written now, the usual settings would take
+    // the place of the user's own; the user was told so at the start)
+    if held(p) {
+        return true;
+    }
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1470,6 +1597,9 @@ mod tests {
         let f = d.join("config.json");
         std::fs::write(&f, "{}").unwrap();
         std::fs::write(d.join("config.json.bad"), r#"{"mark_shadow": true, "history_max": 7}"#).unwrap();
+        // (the usual settings written after the file was set aside... an hour before that:
+        // only settings older than those kept aside are replaced)
+        aged(&f, 3600);
         rescue(&f);
         assert!(!d.join("config.json.bad").exists());
         assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 7);
@@ -1477,6 +1607,82 @@ mod tests {
         rescue(&f);
         assert!(d.join("config.json.bad").exists());
         assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 7);
+    }
+
+    /// Makes a file look as if it was last written `secs` seconds ago.
+    fn aged(p: &std::path::Path, secs: u64) {
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+    }
+
+    /// Settings kept aside are put back only in place of none, or of older ones: settings
+    /// saved after them are the user's newer choices. Those they replace are kept beside as
+    /// "config.json.replaced".
+    #[test]
+    fn settings_kept_aside_never_replace_newer_ones() {
+        let d = folder("rescue-newer");
+        let f = d.join("config.json");
+        let bad = d.join("config.json.bad");
+        std::fs::write(&f, r#"{"history_max": 9}"#).unwrap();
+        std::fs::write(&bad, r#"{"history_max": 7}"#).unwrap();
+        aged(&bad, 3600);
+        rescue(&f);
+        assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 9, "newer settings were replaced by older ones kept aside");
+        assert!(bad.exists());
+        // (now the settings are older than those kept aside: these come back, the others stay
+        // beside them)
+        aged(&f, 7200);
+        rescue(&f);
+        assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 7);
+        assert_eq!(read(&std::fs::read_to_string(d.join("config.json.replaced")).unwrap()).history_max, 9);
+        assert!(!bad.exists());
+        // (and with no settings at all, those kept aside come back too)
+        std::fs::remove_file(&f).unwrap();
+        std::fs::write(&bad, r#"{"history_max": 5}"#).unwrap();
+        rescue(&f);
+        assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 5);
+        assert!(!bad.exists());
+    }
+
+    /// A settings file that is there but will not open is tried again for a moment; when it
+    /// still will not, the usual settings are used, the user is told, and the file is not
+    /// written over in this run. It used to be taken for no file, and the usual settings were
+    /// written over the user's own at the next change.
+    #[test]
+    fn a_settings_file_that_will_not_open_is_never_written_over() {
+        let d = folder("held");
+        let f = d.join("held-settings.json");
+        std::fs::write(&f, r#"{"history_max": 9}"#).unwrap();
+        // (let go of within a moment: read after all)
+        let lock = locked(&f);
+        let freed = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(lock);
+        });
+        assert!(matches!(read_own(&f), Found::Text(t) if t.contains("9")), "a file let go of within a moment was not read");
+        freed.join().unwrap();
+        assert!(!held(&f));
+        // (held for longer: the usual settings, and the file is left alone)
+        let lock = locked(&f);
+        assert_eq!(load_from(&f).history_max, Config::default().history_max);
+        drop(lock);
+        assert!(held(&f));
+        assert!(NOTICES.lock().unwrap().iter().any(|t| t.contains("held-settings.json")), "the user is not told");
+        write_soon(f.clone(), Config { history_max: 3, ..Config::default() });
+        assert!(wait_written(Some(std::time::Duration::from_secs(10))));
+        assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 9, "the settings that would not open were written over");
+        assert!(!d.join("held-settings.json.bad").exists());
+    }
+
+    /// A settings file that is not text at all is kept aside, as one that is not settings.
+    #[test]
+    fn a_settings_file_that_is_not_text_is_kept_aside() {
+        let d = folder("not-text");
+        let f = d.join("config.json");
+        std::fs::write(&f, b"{\"history_max\": 9, \"x\": \"\xff\xfe\"}").unwrap();
+        assert_eq!(load_from(&f).history_max, Config::default().history_max);
+        assert!(!f.exists());
+        assert_eq!(std::fs::read(d.join("config.json.bad")).unwrap(), b"{\"history_max\": 9, \"x\": \"\xff\xfe\"}");
     }
 
     /// The program ends right after a change, or panics: the change is in the file. (This test
