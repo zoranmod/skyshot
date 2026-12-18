@@ -57,19 +57,30 @@ static PROBED: AtomicU8 = AtomicU8::new(0);
 static PROBING: AtomicBool = AtomicBool::new(false);
 
 /// What this running copy sees of each permission.
-fn here() -> [bool; 2] {
+fn here() -> [bool; 3] {
     [
         capture::allowed(),
         super::clip::access() == super::clip::Access::Allowed,
+        mic_status() == 3,
     ]
+}
+
+/// What macOS says of the microphone for Skyshot: 0 not asked yet, 1 restricted, 2 denied,
+/// 3 allowed.
+fn mic_status() -> isize {
+    unsafe {
+        let media = objc2_foundation::NSString::from_str("soun");
+        objc2::msg_send![objc2::class!(AVCaptureDevice), authorizationStatusForMediaType: &*media]
+    }
 }
 
 /// The permissions as the step shows them: given and counting, given but waiting for a
 /// restart, or not given.
-fn access_now() -> [Access; 2] {
+fn access_now() -> [Access; 3] {
     let h = here();
     let p = PROBED.load(Ordering::SeqCst);
-    let fresh = [p & 1 != 0, p & 2 != 0];
+    // (the microphone counts at once: no restart, no probe)
+    let fresh = [p & 1 != 0, p & 2 != 0, false];
     std::array::from_fn(|i| {
         if h[i] {
             Access::Granted
@@ -462,6 +473,12 @@ fn open_access(i: usize) {
             capture::ask();
             "Privacy_ScreenCapture"
         }
+        // (never asked yet: macOS's own question comes, and nothing else is opened)
+        Some("Microphone") if mic_status() == 0 => {
+            super::audio::ask_microphone();
+            return;
+        }
+        Some("Microphone") => "Privacy_Microphone",
         _ => "Privacy_Pasteboard",
     };
     let _ = std::process::Command::new("/usr/bin/open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{page}")).spawn();
@@ -624,7 +641,7 @@ pub fn test_focus() -> Option<(Option<Item>, bool)> {
 }
 
 /// For the tests: which step is showing, and whether the warning line is.
-pub fn test_state() -> Option<(usize, bool, [Access; 2])> {
+pub fn test_state() -> Option<(usize, bool, [Access; 3])> {
     WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.page, w.view.warn, w.view.access)))
 }
 

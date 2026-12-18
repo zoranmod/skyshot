@@ -77,7 +77,12 @@ pub fn pages() -> &'static [Page] {
 pub const ACCESS: &[(&str, &str, bool)] = &[
     ("Screen Recording", "Needed: without it nothing can be captured", true),
     ("Paste from Other Apps", "For sharing what you copy with your computers", false),
+    ("Microphone", "For your voice in recordings, when you turn it on", false),
 ];
+/// Each permission's icon and tint, on the Permissions step.
+const ACCESS_LOOK: [(Icon, u32); 3] = [(Icon::Monitor, 0x0a84ff), (Icon::Copy, 0x30d158), (Icon::Mic, 0xf6809e)];
+/// The height of a permission's row.
+const AROW: f32 = 76.0;
 
 /// How a permission stands.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -143,8 +148,8 @@ pub struct View {
     /// "Set up now" was chosen for more than one computer.
     pub devices: bool,
     /// The permissions (Mac), and how far each one's check mark has popped, 0 to 1.
-    pub access: [Access; 2],
-    pub pop: [f32; 2],
+    pub access: [Access; 3],
+    pub pop: [f32; 3],
     /// Next was pressed on the permissions step without Screen Recording: the line that says
     /// so shows.
     pub warn: bool,
@@ -154,7 +159,7 @@ pub struct View {
 
 impl View {
     pub fn new() -> View {
-        View { page: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 2], pop: [0.0; 2], warn: false, focus: None }
+        View { page: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 3], pop: [0.0; 3], warn: false, focus: None }
     }
 
     pub fn current(&self) -> Page {
@@ -381,7 +386,7 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
         }
         Page::Access => {
             for (i, a) in v.access.iter().enumerate().take(ACCESS.len()) {
-                let y = 92.0 + i as f32 * 62.0;
+                let y = 92.0 + i as f32 * AROW + (AROW - 62.0) / 2.0;
                 match a {
                     Access::Needs => {
                         let w = chip("Open System Settings") + 8.0;
@@ -620,14 +625,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
             }
             Page::Access => {
-                card(&mut pm, 92.0, ACCESS.len() as f32 * 62.0);
+                // Each permission with its icon, as the tools are shown (the step has room for
+                // all three: the screen, the pasteboard, the microphone)
+                card(&mut pm, 92.0, ACCESS.len() as f32 * AROW);
                 for (i, (name, what, _)) in ACCESS.iter().enumerate() {
-                    let y = 92.0 + i as f32 * 62.0;
+                    let row = 92.0 + i as f32 * AROW;
                     if i > 0 {
-                        line(&mut pm, y);
+                        line(&mut pm, row);
                     }
-                    labels.push(((*name).into(), P + dx + 14.0, y + 12.0, Font::Body, soft(), 255));
-                    labels.push(((*what).into(), P + dx + 14.0, y + 33.0, Font::Small, muted(), 255));
+                    let (icon, tint) = ACCESS_LOOK[i.min(ACCESS_LOOK.len() - 1)];
+                    let tint = tinted(tint);
+                    fill_rrect(&mut pm, u(P + dx + 14.0), u(row + (AROW - 34.0) / 2.0), 34.0 * s, 34.0 * s, 8.0 * s, tint, 46);
+                    draw_icon(&mut pm, icon, u(P + dx + 31.0), u(row + AROW / 2.0), 18.0 * s, tint);
+                    // (the rest of the row as it was, in the middle of its taller row)
+                    let y = row + (AROW - 62.0) / 2.0;
+                    labels.push(((*name).into(), P + dx + 60.0, y + 12.0, Font::Body, soft(), 255));
+                    labels.push(((*what).into(), P + dx + 60.0, y + 33.0, Font::Small, muted(), 255));
                     match v.access[i] {
                         Access::Granted => {
                             // (the green check pops: from 60 %, a little past, and back)
@@ -654,7 +667,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                 }
                 if v.warn {
-                    labels.push(("Skyshot cannot capture without Screen Recording. Press Next again to go on anyway.".into(), P + dx + 2.0, 92.0 + ACCESS.len() as f32 * 62.0 + 12.0, Font::Small, 0xff9f0a, 255));
+                    labels.push(("Skyshot cannot capture without Screen Recording. Press Next again to go on anyway.".into(), P + dx + 2.0, 92.0 + ACCESS.len() as f32 * AROW + 12.0, Font::Small, 0xff9f0a, 255));
                 }
             }
             Page::Menu => {
