@@ -1939,10 +1939,14 @@ mod tests {
         t.join().unwrap();
         made.expect("recorded");
         let (flashes, beeps) = super::super::film::flashes_and_beeps(&path).expect("read back");
+        let len = super::super::film::clip(&path).map(|c| c.len_ms as i64).expect("its length");
         let _ = std::fs::remove_file(&path);
         eprintln!("flashes {flashes:?}\nbeeps   {beeps:?}");
         assert!(beeps.len() >= 2, "flashes {flashes:?} beeps {beeps:?}");
-        for b in &beeps {
+        // (a beep that begins in the film's last tenth of a second has its flash in a picture
+        // that was never read: the sound goes on a frame past the last picture's start, which
+        // was read before the flash. Which recordings end so depends on how long starting took)
+        for b in beeps.iter().filter(|b| **b < len - 100) {
             // (a picture every 67 ms, on the 33 ms grid: the flash is in the first read after it began)
             let f = flashes.iter().min_by_key(|f| (*f - b).abs()).expect("a flash");
             assert!((-15..=55).contains(&(f - b)), "a beep at {b} ms, its flash at {f} ms");
