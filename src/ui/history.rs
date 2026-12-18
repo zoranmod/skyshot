@@ -1449,7 +1449,7 @@ mod tests {
     fn a_long_computer_name_never_hides_how_long_ago() {
         for s in [1.0, 1.5, 2.0] {
             for ago in ["now", "5 min", "23 h", "12 d"] {
-                let m = came("Zoran's MacBook Pro of many words", ago, 112.0, s);
+                let m = came("The MacBook Pro in the studio of many words", ago, 112.0, s);
                 assert!(m.ends_with(&format!(" · {ago}")), "{m}");
                 assert!(m.contains('…'), "the name was not cut: {m}");
                 assert!(text::measure(&m, Font::Small, s).0 as f32 / s <= 112.0 + 1.0, "{m} is too wide at {s}");

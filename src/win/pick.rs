@@ -227,7 +227,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Renders the list to a PNG without showing it (`skyshot --selftest-pick out.png`).
 pub fn selftest(out: &str) {
     let s = crate::selftest_scale();
-    let mut view = View::new("Pin on", &["Office PC".to_string(), "Zoran's MacBook Pro".to_string(), "Studio".to_string()]).with_marks(&[true, false, false]);
+    let mut view = View::new("Pin on", &["Office PC".to_string(), "MacBook Pro".to_string(), "Studio".to_string()]).with_marks(&[true, false, false]);
     view.hover = Some(1);
     let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((view.height() + 2.0 * M) * s).round() as i32);
     let Some(mut layer) = Layer::new(lw, lh) else { return };
