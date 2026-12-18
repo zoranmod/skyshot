@@ -1238,8 +1238,8 @@ pub fn run() {
             }
         }
         // `skyshot --do <task>` (the Jump list, jump.rs): the Skyshot that runs is handed the
-        // task, as if its shortcut were pressed; with none running, this one starts as usual
-        // and then does it.
+        // task, as if its shortcut were pressed; with none running, this one does it once, as
+        // --capture does, and ends when it is done (no tray icon left behind: amymor, #6).
         let jumped = if args.len() == 3 && args[1] == "--do" { jump::task(&args[2]) } else { None };
         if let Some(id) = jumped {
             let w = FindWindowW(wide("SkyshotTray").as_ptr(), std::ptr::null());
@@ -1256,7 +1256,7 @@ pub fn run() {
                 return;
             }
         }
-        let oneshot = checking || text_shot || capture || (args.len() == 2 && args[1] == "--shot");
+        let oneshot = checking || text_shot || capture || jumped.is_some() || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
 
         if !oneshot && !repeating {
@@ -1293,6 +1293,12 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
 
         if checking {
             update::check(true);
+            SetTimer(hwnd, 99, 200, None);
+        } else if let Some(id) = jumped {
+            // (once the list has faded off the screen; it ends by the timer below when the
+            // capture, the recording or the scroll is done, or nothing came of it)
+            wait_for_menu_gone();
+            PostMessageW(hwnd, WM_HOTKEY, id + 1, 0);
             SetTimer(hwnd, 99, 200, None);
         } else if capture {
             // (it ends by the timer below when nothing came of it: Esc, or no picture)
@@ -1358,11 +1364,6 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             // The first start after a fresh install: the welcome.
             if config::fresh() {
                 welcome::open(0);
-            } else if let Some(id) = jumped {
-                // (started from the Jump list with no Skyshot running: now the task, once the
-                // list has faded off the screen)
-                wait_for_menu_gone();
-                PostMessageW(hwnd, WM_HOTKEY, id + 1, 0);
             }
             if !test_mode() {
                 jump::set_aside();
