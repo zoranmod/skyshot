@@ -143,6 +143,109 @@ pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
     at
 }
 
+/// How far (frames) the joined sound may come off its moments, either way, before it is brought
+/// back: 10 ms. A device's clock is never quite the computer's: 50 to 100 parts in a million
+/// fast or slow, 180 to 360 ms an hour. Joined on and on (`join`), a fast one's sound fell
+/// behind its picture until it was a second off and jumped back; a slow one's went ahead and
+/// jumped forward by a gap of 20 ms (`JOIN`) every few minutes. Kept under `JOIN`, so drift
+/// never reaches the jump.
+pub const SLIP: i64 = RATE as i64 / 100;
+
+/// Brought back to within this: 2 ms.
+pub const SETTLED: i64 = RATE as i64 / 500;
+
+/// While it is brought back, one frame in this many is doubled or left out: 0.1 %, a change of
+/// pitch under two cents, not heard; ten times what the worst clock drifts.
+pub const BEND: i64 = 1000;
+
+/// How much sound (frames) the drift is judged over: half a second.
+const WINDOW: i64 = RATE as i64 / 2;
+
+/// One source's sound on its way into the film: packets joined on (`join`), and kept on their
+/// moments over a long recording, gently (`SLIP`).
+///
+/// How far the sound is off is judged by the packet of a window whose moment lies furthest
+/// after its place: moments come too early when several packets are handed over at once with
+/// one moment (the echo of issue #10, see `BEHIND`), never too late, so that one is the truest.
+#[derive(Default)]
+pub struct Track {
+    /// Where the last packet ended (`join`).
+    pub next: Option<i64>,
+    /// The window's furthest lead of a moment over its place, and how much sound it has seen.
+    most: Option<i64>,
+    seen: i64,
+    /// How far the moments lie after the places now (frames; above zero the sound is early):
+    /// as last judged, less what was put in since.
+    off: i64,
+    bending: bool,
+    /// Frames joined since the last one put in or left out (towards `BEND`).
+    owed: i64,
+    /// Frames put in (above zero) or left out over the recording, for the note.
+    pub bent: i64,
+}
+
+impl Track {
+    /// Where a packet of `len` frames whose own moment falls on frame `at` goes, and how many
+    /// frames are to be put into it (above zero) or left out (`bend`).
+    pub fn join(&mut self, at: i64, len: i64) -> (i64, i64) {
+        let was = self.next;
+        let place = join(&mut self.next, at, len);
+        if was != Some(place) {
+            // (placed by its own moment: on its moments again)
+            *self = Track { next: self.next, bent: self.bent, ..Default::default() };
+            return (place, 0);
+        }
+        let lead = at - place;
+        self.most = Some(self.most.map_or(lead, |m| m.max(lead)));
+        self.seen += len;
+        if self.seen >= WINDOW {
+            self.off = self.most.take().unwrap_or(0);
+            self.seen = 0;
+        }
+        if self.off.abs() > SLIP {
+            self.bending = true;
+        } else if self.off.abs() <= SETTLED {
+            self.bending = false;
+            self.owed = 0;
+        }
+        // (a packet too short to bend unheard waits for the next)
+        if !self.bending || len < 16 {
+            return (place, 0);
+        }
+        self.owed += len;
+        let k = (self.owed / BEND).min(len / 4);
+        self.owed -= k * BEND;
+        let k = if self.off > 0 { k } else { -k };
+        // (frames put in move every later packet that much later: their moments lead less)
+        self.off -= k;
+        self.bent += k;
+        self.next = Some(place + len + k);
+        (place, k)
+    }
+}
+
+/// `samples` (frames of two channels) with `k` frames doubled or, below zero, left out, each
+/// where the sound changes least from the frame before to the one after (a peak of a wave,
+/// a silence): there neither is heard. A packet keeps at least half its frames.
+pub fn bend(mut samples: Vec<f32>, k: i64) -> Vec<f32> {
+    for _ in 0..k.unsigned_abs() {
+        let n = samples.len() / CHANNELS;
+        if n < 3 {
+            break;
+        }
+        let change = |i: usize| (0..CHANNELS).map(|c| (samples[(i + 1) * CHANNELS + c] - samples[(i - 1) * CHANNELS + c]).abs()).sum::<f32>();
+        let i = (1..n - 1).min_by(|a, b| change(*a).total_cmp(&change(*b))).unwrap_or(1);
+        let at = i * CHANNELS;
+        if k > 0 {
+            let frame: Vec<f32> = samples[at..at + CHANNELS].to_vec();
+            samples.splice(at..at, frame);
+        } else {
+            samples.drain(at..at + CHANNELS);
+        }
+    }
+    samples
+}
+
 /// Whether the computer's sound is every app but Skyshot (`all_but_skyshot`) instead of what the
 /// default speakers play. Off since 2.6.1: the process loopback takes each app's sound on its
 /// way to *every* device, so on a PC where the same sound also goes a second way (a virtual
@@ -792,6 +895,86 @@ mod tests {
         // (a packet far from where the last ended, after a silence of loopback: its own moment)
         assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
         assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
+    }
+
+    /// Two hours of 10 ms packets from a device whose clock runs fast or slow (up to 100 parts
+    /// in a million, moments jittering by a millisecond): the sound stays within `SLIP` and a
+    /// little of its moments throughout, with no packet placed by its own moment (a jump: a
+    /// gap or a second gone). Joined on alone, a fast clock was soon 40 ms and more behind.
+    #[test]
+    fn a_device_clock_that_drifts_stays_on_its_moments_for_hours() {
+        let packets = 2 * 3600 * 100;
+        for ppm in [100.0, -100.0, 50.0, -30.0, 0.0] {
+            let mut track = Track::default();
+            let mut old = None;
+            let (mut worst, mut worst_old) = (0i64, 0i64);
+            let mut held = 0i64;
+            for k in 0..packets as i64 {
+                // (the device's 480 frames take a little less or more than 10 ms of the computer's)
+                let at = (k as f64 * 480.0 / (1.0 + ppm * 1e-6)).round() as i64 + (k * 7919 % 97 - 48);
+                let was = track.next;
+                let (place, bent) = track.join(at, 480);
+                assert!(k == 0 || was == Some(place), "{ppm} ppm: packet {k} placed by its own moment");
+                assert!(bent.abs() <= 1);
+                held += bent;
+                worst = worst.max((at - place).abs());
+                worst_old = worst_old.max((at - join(&mut old, at, 480)).abs());
+            }
+            assert!(worst <= SLIP + 120, "{ppm} ppm: {:.1} ms off", worst as f64 / 48.0);
+            assert_eq!(held, track.bent);
+            if ppm == 100.0 {
+                assert!(worst_old > 2 * RATE as i64 / 50, "joined alone it drifted {:.1} ms", worst_old as f64 / 48.0);
+                // (left out: about the frames the fast clock gave too many, 0.72 s of two hours)
+                assert!((-36_000..=-33_000).contains(&track.bent), "{}", track.bent);
+            }
+            if ppm == 0.0 {
+                assert_eq!(track.bent, 0, "a true clock is left alone");
+            }
+        }
+    }
+
+    /// The echo's packets (issue #10) and a jittering device of packets of uneven length, ten
+    /// minutes of each: nothing is bent, every packet follows the one before.
+    #[test]
+    fn packets_handed_over_at_once_or_jittering_are_never_bent() {
+        let mut track = Track::default();
+        let mut want = 0i64;
+        for burst in 0..10 * 60 * 100 / 6i64 {
+            let read = burst * 6 * 480;
+            for _ in 0..6 {
+                let (at, bent) = track.join(read + (burst % 2) * 7, 480);
+                assert_eq!((at, bent), (want, 0), "burst {burst}");
+                want += 480;
+            }
+        }
+        let mut track = Track::default();
+        let (mut frame, mut k) = (0i64, 0i64);
+        while frame < 10 * 60 * RATE as i64 {
+            let len = 440 + (k * 37 % 80);
+            // (the first one on its moment: the rest follow it)
+            let jitter = if k == 0 { 0 } else { (k * 7919 % 31) * 48 / 10 - 72 };
+            assert_eq!(track.join(frame + jitter, len), (frame, 0), "packet {k}");
+            frame += len;
+            k += 1;
+        }
+    }
+
+    /// A frame doubled or left out of a loud tone, where it changes least: the packet is that
+    /// much longer or shorter and no step in it is larger than the tone's own (no click).
+    #[test]
+    fn a_bent_packet_has_no_click() {
+        let tone: Vec<f32> = (0..480).flat_map(|n| {
+            let v = 0.4 * (std::f64::consts::TAU * 440.0 * n as f64 / RATE as f64).sin() as f32;
+            [v, v]
+        }).collect();
+        let step = |s: &[f32]| s.chunks_exact(CHANNELS).collect::<Vec<_>>().windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0f32, f32::max);
+        let own = step(&tone);
+        for k in [1i64, -1, 3, -3] {
+            let b = bend(tone.clone(), k);
+            assert_eq!(b.len() as i64, (480 + k) * CHANNELS as i64);
+            assert!(step(&b) <= own * 1.05, "{k}: a step of {} in a tone of {own}", step(&b));
+        }
+        assert_eq!(bend(vec![0.0; 480 * CHANNELS], -2).len(), 478 * CHANNELS);
     }
 
     /// A recording that fails halfway drops its capture without stopping it: the sources stop

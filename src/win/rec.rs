@@ -1253,8 +1253,8 @@ mod mf {
     #[derive(Default)]
     struct Ear {
         cuts: Cuts,
-        /// Each source's pieces, and where its last packet ended (`audio::join`).
-        pieces: Vec<(usize, std::collections::VecDeque<super::super::audio::Piece>, Option<i64>)>,
+        /// Each source's pieces, and how its packets are joined on (`audio::Track`).
+        pieces: Vec<(usize, std::collections::VecDeque<super::super::audio::Piece>, super::super::audio::Track)>,
         written: i64,
         /// For the note (`report`), per source: packets joined on, packets placed by their own
         /// moment (and how far off they were, ms, the first 40), the largest offset of a joined
@@ -1314,6 +1314,9 @@ mod mf {
                         loud.map(|f| format!("{:.0}", ms(f))).unwrap_or("-".into())
                     );
                 }
+                if let Some((_, _, track)) = self.pieces.iter().find(|(w, _, _)| *w == src.which) {
+                    t += &format!("frames put in (+) or left out (-) to keep on the clock {}\n", track.bent);
+                }
                 if src.which == 0 {
                     t += &format!("speakers: latency {:.1} ms, mixing every {:.1} ms; placed {:.1} ms after its moment\n", s.speakers.0 as f64 / 1e4, s.speakers.1 as f64 / 1e4, src.delay.load(Ordering::SeqCst) as f64 / 1e4);
                 }
@@ -1337,12 +1340,12 @@ mod mf {
         /// Writes the sound from where it is up to frame `upto` (silence where nothing was
         /// heard, a muted source left out).
         unsafe fn write_to(&mut self, writer: &IMFSinkWriter, stream: u32, cap: &super::super::audio::Capture, t0q: u64, upto: i64) -> Result<()> {
-            use super::super::audio::{frame_of, join, place, to_i16, Piece, CHANNELS, RATE};
+            use super::super::audio::{bend, frame_of, place, to_i16, Piece, CHANNELS, RATE};
             for src in &cap.sources {
                 if !self.pieces.iter().any(|(w, _, _)| *w == src.which) {
-                    self.pieces.push((src.which, Default::default(), None));
+                    self.pieces.push((src.which, Default::default(), Default::default()));
                 }
-                let (_, pieces, next) = self.pieces.iter_mut().find(|(w, _, _)| *w == src.which).unwrap();
+                let (_, pieces, track) = self.pieces.iter_mut().find(|(w, _, _)| *w == src.which).unwrap();
                 let note = &mut self.notes[src.which];
                 // (in the film when it is heard: the computer's sound comes before the speakers
                 // play it)
@@ -1350,8 +1353,9 @@ mod mf {
                 for p in src.take() {
                     let len = (p.samples.len() / CHANNELS) as i64;
                     let own = frame_of(p.at + delay, t0q, 0);
-                    let was = *next;
-                    let at = join(next, own, len);
+                    let was = track.next;
+                    // (and kept on its moments: a frame doubled or left out now and then)
+                    let (at, k) = track.join(own, len);
                     match was {
                         Some(n) if at == n => {
                             note.0 += 1;
@@ -1372,7 +1376,7 @@ mod mf {
                     if st.1.is_none() && p.samples.iter().any(|v| v.abs() > 0.01) {
                         st.1 = Some(at);
                     }
-                    pieces.push_back(Piece { at, samples: p.samples });
+                    pieces.push_back(Piece { at, samples: if k == 0 { p.samples } else { bend(p.samples, k) } });
                 }
             }
             if upto <= self.cuts.read {
