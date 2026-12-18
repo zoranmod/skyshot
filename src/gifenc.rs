@@ -362,9 +362,9 @@ impl Maker {
         }
         let mut pal = self.learn(p, before, rect, SAMPLE);
         let (mut idx, mut fit) = self.map(&pal, p, before, rect);
-        // (a sample with few colours that missed some: learnt again from every pixel)
+        // (a sample with few colours that missed some: learnt again from a larger one)
         if fit.bad > 0 && pal.n < 255 && n > SAMPLE {
-            pal = self.learn(p, before, rect, usize::MAX);
+            pal = self.learn(p, before, rect, SAMPLE * 8);
             (idx, fit) = self.map(&pal, p, before, rect);
         }
         for _ in 0..2 {
@@ -418,7 +418,9 @@ impl Maker {
             }
             i += step;
         }
-        // (whole rows of 256 for the frame it is learnt through; at least one pixel)
+        // (whole rows of 256 for the frame it is learnt through, at most 65 535 of them; at
+        // least one pixel)
+        rgba.truncate(256 * 4 * 65_535);
         if rgba.is_empty() {
             rgba.extend_from_slice(&[0, 0, 0, 255]);
         }
@@ -428,9 +430,11 @@ impl Maker {
         }
         let rows = rgba.len() / 1024;
         // NeuQuant through the gif crate: an exact palette when there are 256 colours or fewer.
-        // (speed 2 on a sample of ~100 000, then two steps of k-means over every pixel, see
-        // `encode`: closer colours than speed 20 on the whole picture, in half the time)
-        let f = gif::Frame::from_rgba_speed(256, rows as u16, &mut rgba, 2);
+        // (learning from some 50 000 of them, speed 2 on the usual sample, then two steps of
+        // k-means over every pixel, see `encode`: closer colours than speed 20 on the whole
+        // picture, in half the time)
+        let speed = (rgba.len() / 4 / (SAMPLE / 2)).clamp(2, 30) as i32;
+        let f = gif::Frame::from_rgba_speed(256, rows as u16, &mut rgba, speed);
         let mut rgb = f.palette.unwrap_or_default();
         if rgb.len() > 255 * 3 {
             // One entry gives way to the see-through slot: the one closest to another.
