@@ -234,6 +234,11 @@ impl Engine {
         Some(words)
     }
 
+    /// Lets go of its models and threads. Its libraries stay loaded, on purpose: oneocr.dll
+    /// holds three references to itself and keeps five threads of its own after this, so
+    /// FreeLibrary leaves it where it is; freed until it went (tried by hand, 18 Dec 2026), it
+    /// saved 12 MB but left those threads waiting in code no longer there, four more each time
+    /// it was loaded again: a crash whenever one wakes.
     fn release(self) {
         // SAFETY: each handle was made by the engine and is released once.
         unsafe {
