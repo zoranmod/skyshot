@@ -1083,6 +1083,9 @@ mod mf {
                 let s = src.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let n = &self.notes[src.which];
                 let span = s.last.saturating_sub(s.first) as f64 / 1e7;
+                if s.adjusted > 0 {
+                    t += &format!("source {}: {} packet stamps corrected against the capture clock\n", src.which, s.adjusted);
+                }
                 let rate = if span > 0.5 { s.frames as f64 / span } else { 0.0 };
                 t += &format!(
                     "\n[{}] {}\npackets {}, frames {}, sizes {}..{}, without moment {}, silent {}, after a gap {}, failed {}\nframes per second by their moments {:.1}\njoined {}, placed by own moment {} (off by, ms: {:?}), largest offset joined {:.2} ms, late frames dropped {}\n",
@@ -1232,9 +1235,6 @@ mod mf {
         // (tests: a made-up screen and sound, see audio::fake_flash)
         let fake = crate::test_env("SKYSHOT_REC_FAKE").is_some();
         let fake_pc = crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("pc");
-        if fake {
-            super::super::audio::FAKE_EPOCH.store(super::super::audio::now_100ns(), Ordering::SeqCst);
-        }
         let sound = if fake || c.rec_sound || c.rec_mic { sound_stream(&writer).ok() } else { None };
         *super::SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if (c.rec_sound || c.rec_mic) && sound.is_none() {
@@ -1259,6 +1259,9 @@ mod mf {
         let res = (|| -> Result<()> {
             if dib.is_null() || bits.is_null() {
                 return Err(windows::core::Error::from_win32());
+            }
+            if fake {
+                super::super::audio::FAKE_EPOCH.store(super::super::audio::now_100ns(), Ordering::SeqCst);
             }
             let capture = sound.and_then(|_| super::super::audio::Capture::start(c.rec_sound, c.rec_mic, &c.rec_mic_id));
             use super::super::audio::{frame_of, now_100ns, RATE};
@@ -1451,6 +1454,43 @@ mod tests {
         eprintln!("peak {peak:.3}, the largest step {jump:.4} at {:.3} s", (a + i) as f32 / rate as f32);
         assert!((0.3..0.5).contains(&peak), "the tone is {peak}");
         assert!(jump < 0.06, "a click of {jump} at {:.3} s", (a + i) as f32 / rate as f32);
+    }
+
+    /// Run alone: the recording switches are process-wide. Check even the last
+    /// signal, which a track shifted by four seconds would lose altogether.
+    #[test]
+    #[ignore]
+    fn future_stamps_in_a_minute_of_irregular_beeps() {
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "future");
+        super::super::audio::FUTURE.store(true, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("skyshot-clock-{}.mp4", std::process::id()));
+        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let limit = Instant::now() + std::time::Duration::from_secs(10);
+                while !first.load(Ordering::SeqCst) {
+                    if Instant::now() >= limit {
+                        stop.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                stop.store(true, Ordering::SeqCst);
+            });
+            mf::record(0, 0, 320, 240, &path, &stop, &paused, &first).expect("recorded");
+        });
+        super::super::audio::FUTURE.store(false, Ordering::Relaxed);
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        let (flashes, beeps) = super::super::film::flashes_and_beeps(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+        eprintln!("flashes {flashes:?}\nbeeps {beeps:?}");
+        assert_eq!(flashes.len(), 75);
+        assert_eq!(beeps.len(), flashes.len());
+        for (v, a) in flashes.iter().zip(beeps) {
+            assert!((a - v).abs() <= 40, "picture {v} ms, sound {a} ms");
+        }
     }
 
     /// A recording with sound, of a made-up screen and sound that flash together once a second

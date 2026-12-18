@@ -31,6 +31,44 @@ pub struct Packet {
     pub samples: Vec<f32>,
 }
 
+/// Some devices return evenly spaced stamps on the wrong clock. The first packet
+/// on one USB output landed 4.171 s into the film. Compare against the time of
+/// collection, not the film's start: the source may really have been quiet.
+#[derive(Default)]
+struct PacketClock {
+    offset: i128,
+    adjusted: u64,
+}
+
+impl PacketClock {
+    fn align(&mut self, batch: &mut [Packet], now: u64) {
+        // Work back from the last packet. Stamping the first as if it had just
+        // finished would shift the entire track by the rest of the batch.
+        let mut end = now;
+        for p in batch.iter_mut().rev() {
+            let frames = (p.samples.len() / CHANNELS) as u64;
+            end = end.saturating_sub(frames * 10_000_000 / RATE as u64);
+            if p.at == 0 {
+                p.at = end;
+                continue;
+            }
+            // A packet cannot come from the future. Half a second is already
+            // more than twice the capture buffer. Leave good stamps alone.
+            let plausible = |t: i128| (0..=5_000_000).contains(&(now as i128 - t));
+            let raw = p.at as i128;
+            if plausible(raw) && (self.offset == 0 || !plausible(raw + self.offset)) {
+                continue;
+            }
+            // Keep the device's spacing across reads, including real gaps.
+            if !plausible(raw + self.offset) {
+                self.offset = end as i128 - raw;
+            }
+            p.at = (raw + self.offset).max(0) as u64;
+            self.adjusted += 1;
+        }
+    }
+}
+
 /// A packet placed on the film's timeline: the frame it begins at (may be before the film).
 pub struct Piece {
     pub at: i64,
@@ -145,10 +183,20 @@ pub fn now_100ns() -> u64 {
 /// `FAKE_EPOCH`, so the film shows whether they stay together.
 pub static FAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+pub static FUTURE: AtomicBool = AtomicBool::new(false);
+
 /// Whether the made-up screen and sound flash at `at` (100 ns of the performance counter): at
 /// 0.3 s past each second from `FAKE_EPOCH`, for 0.1 s.
 pub fn fake_flash(at: u64) -> bool {
     let t = at.saturating_sub(FAKE_EPOCH.load(Ordering::SeqCst));
+    #[cfg(test)]
+    if FUTURE.load(Ordering::Relaxed) {
+        // Whole seconds of error can hide in a test with a regular beat.
+        let ms = t / 10_000 % 8000;
+        return [250, 920, 1610, 2570, 3060, 4100, 4930, 5640, 6170, 7190]
+            .iter().any(|&start| (start..start + 100).contains(&ms));
+    }
     (t + 7_000_000) % 10_000_000 < 1_000_000
 }
 
@@ -164,6 +212,11 @@ pub const FAKE_SPEAKERS: u64 = 1_000_000;
 /// `SKYSHOT_REC_FAKE=pc`: each packet stamped `FAKE_SPEAKERS` before it is heard.
 fn fake(src: &Source, stop: &AtomicBool) {
     let mode = crate::test_env("SKYSHOT_REC_FAKE");
+    #[cfg(test)]
+    if FUTURE.load(Ordering::Relaxed) {
+        future_packets(src, stop);
+        return;
+    }
     let tone = mode.as_deref() == Some("tone");
     let early = if mode.as_deref() == Some("pc") { FAKE_SPEAKERS } else { 0 };
     src.delay.store(early, Ordering::SeqCst);
@@ -198,6 +251,33 @@ fn fake(src: &Source, stop: &AtomicBool) {
     }
 }
 
+/// Six 10 ms packets at a time, stamped 4.171 s ahead, heard 3 ms before collection.
+#[cfg(test)]
+fn future_packets(src: &Source, stop: &AtomicBool) {
+    let mut clock = PacketClock::default();
+    let mut at = FAKE_EPOCH.load(Ordering::SeqCst);
+    while !stop.load(Ordering::SeqCst) {
+        let read = at + 630_000;
+        if now_100ns() < read {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        let mut batch = Vec::new();
+        for _ in 0..6 {
+            let mut samples = Vec::with_capacity(480 * CHANNELS);
+            for i in 0..480 {
+                let loud = fake_flash(at + i * 10_000_000 / RATE as u64);
+                let v = if loud { 0.5 * (std::f32::consts::TAU * i as f32 / 48.0).sin() } else { 0.0 };
+                samples.extend([v, v]);
+            }
+            batch.push(Packet { at: at + 41_710_000, samples });
+            at += 100_000;
+        }
+        clock.align(&mut batch, read);
+        src.packets.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
+    }
+}
+
 /// What a source's capture saw, for the note a recording leaves of its sound (`report`):
 /// numbers only, nothing of the sound itself.
 #[derive(Default, Clone, Debug)]
@@ -208,6 +288,7 @@ pub struct Seen {
     pub frames: u64,
     /// Packets without their moment, silent ones, and ones after a gap the device reported.
     pub no_moment: u64,
+    pub adjusted: u64,
     pub silent: u64,
     pub broken: u64,
     /// The sizes of the packets, smallest and largest (frames).
@@ -505,6 +586,8 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
     // playing source time to fill the queue. A silent endpoint may never send data.
     let mut started = started;
     let opened = std::time::Instant::now();
+    let mut batch = Vec::new();
+    let mut clock = PacketClock::default();
     while !stop.load(Ordering::SeqCst) {
         match event {
             Some(e) => {
@@ -545,22 +628,23 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
                 }
                 s.last = qpc;
             }
-            // (a packet without its moment, as some loopbacks give: taken as heard just now)
-            if qpc == 0 {
-                qpc = now_100ns().saturating_sub(frames as u64 * 10_000_000 / RATE as u64);
-            }
             let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             SOUNDS.heard(src.which, peak);
             {
                 let mut s = src.seen.lock().unwrap_or_else(|e| e.into_inner());
                 s.peak = s.peak.max(peak);
             }
-            src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: qpc, samples });
+            batch.push(Packet { at: qpc, samples });
             if peak > 0.0 {
                 started.take();
             }
         }
+        if !batch.is_empty() {
+            clock.align(&mut batch, now_100ns());
+            src.packets.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
+        }
     }
+    src.seen.lock().unwrap_or_else(|e| e.into_inner()).adjusted = clock.adjusted;
     let _ = client.Stop();
     if let Some(e) = event {
         windows_sys::Win32::Foundation::CloseHandle(e);
@@ -571,6 +655,24 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_clock_does_not_move_a_burst_or_close_a_real_silence() {
+        let mut clock = PacketClock::default();
+        let start = 200_000_000;
+        let packet = |at| Packet { at, samples: vec![0.0; 480 * CHANNELS] };
+        for (gap, late) in [(0, 0), (40_000_000, 90_000)] {
+            let mut batch: Vec<_> = (0..6).map(|n| packet(start + gap + n * 100_000 + 41_710_000)).collect();
+            clock.align(&mut batch, start + gap + 600_000 + late);
+            for (i, p) in batch.iter().enumerate() {
+                assert_eq!(p.at, start + gap + i as u64 * 100_000);
+            }
+        }
+        assert_eq!(clock.adjusted, 12);
+        let mut normal = [packet(start), packet(0), packet(0)];
+        clock.align(&mut normal, start + 350_000);
+        assert_eq!(normal.map(|p| p.at), [start, start + 150_000, start + 250_000]);
+    }
 
     fn piece(at: i64, frames: usize, v: f32) -> Piece {
         Piece { at, samples: vec![v; frames * CHANNELS] }
