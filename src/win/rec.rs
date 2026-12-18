@@ -989,6 +989,14 @@ mod mf {
 
     /// The sound of a recording on its way into the film: each source's packets placed on the
     /// film's timeline, and how many frames are written.
+    /// How long the screen took to read, over a recording, for the note (`Ear::report`).
+    #[derive(Default)]
+    struct Grabs {
+        n: u32,
+        sum: Duration,
+        max: Duration,
+    }
+
     struct Ear {
         /// Each source's pieces, and where its last packet ended (`audio::join`).
         pieces: Vec<(usize, std::collections::VecDeque<super::super::audio::Piece>, Option<i64>)>,
@@ -1003,9 +1011,11 @@ mod mf {
         /// Leaves a note of how the recording's sound went, numbers only (nothing of the sound),
         /// in the temporary folder: `skyshot-sound-report.txt`, the last recording's. What to
         /// look at when a recording sounds wrong.
-        fn report(&self, sources: &[std::sync::Arc<super::super::audio::Source>], film: i64) {
+        fn report(&self, sources: &[std::sync::Arc<super::super::audio::Source>], film: i64, grabs: &Grabs) {
             use super::super::audio::RATE;
             let mut t = format!("Skyshot {} sound report\nfilm {:.2} s, sound written {:.2} s\n", env!("CARGO_PKG_VERSION"), film as f64 / 1e7, self.written as f64 / RATE as f64);
+            // (how long the screen took to read: a picture is stamped when its reading begins)
+            t += &format!("pictures {}, reading one took {:.1} ms on average, {:.1} ms at most\n", grabs.n, grabs.sum.as_secs_f64() * 1000.0 / grabs.n.max(1) as f64, grabs.max.as_secs_f64() * 1000.0);
             for src in sources {
                 let s = src.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let n = &self.notes[src.which];
@@ -1030,8 +1040,13 @@ mod mf {
                     n.3 as f64 * 1000.0 / RATE as f64,
                     n.4
                 );
+                if src.which == 0 {
+                    t += &format!("speakers: latency {:.1} ms, mixing every {:.1} ms; placed {:.1} ms after its moment\n", s.speakers.0 as f64 / 1e4, s.speakers.1 as f64 / 1e4, src.delay.load(Ordering::SeqCst) as f64 / 1e4);
+                }
             }
-            let _ = std::fs::write(std::env::temp_dir().join("skyshot-sound-report.txt"), t);
+            // (a test's made-up recording leaves the user's own last note alone)
+            let name = if crate::test_env("SKYSHOT_REC_FAKE").is_some() { "skyshot-sound-report-test.txt" } else { "skyshot-sound-report.txt" };
+            let _ = std::fs::write(std::env::temp_dir().join(name), t);
             // What the user is told: a source that could not be had, or a microphone that gave
             // nothing at all in a recording of some length (the computer's sound may well be
             // silent: nothing played).
@@ -1067,9 +1082,12 @@ mod mf {
                 }
                 let (_, pieces, next) = self.pieces.iter_mut().find(|(w, _, _)| *w == src.which).unwrap();
                 let note = &mut self.notes[src.which];
+                // (in the film when it is heard: the computer's sound comes before the speakers
+                // play it)
+                let delay = src.delay.load(Ordering::SeqCst);
                 for p in src.take() {
                     let len = (p.samples.len() / CHANNELS) as i64;
-                    let own = frame_of(p.at, t0q, held);
+                    let own = frame_of(p.at + delay, t0q, held);
                     let was = *next;
                     let at = join(next, own, len);
                     match was {
@@ -1166,6 +1184,7 @@ mod mf {
         let c = crate::config::get();
         // (tests: a made-up screen and sound, see audio::fake_flash)
         let fake = crate::test_env("SKYSHOT_REC_FAKE").is_some();
+        let fake_pc = crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("pc");
         if fake {
             super::super::audio::FAKE_EPOCH.store(super::super::audio::now_100ns(), Ordering::SeqCst);
         }
@@ -1202,6 +1221,7 @@ mod mf {
             let mut last_ts = 0i64;
             let frame = Duration::from_nanos(1_000_000_000 / FPS as u64);
             let mut n: u32 = 0;
+            let mut grabs = Grabs::default();
             loop {
                 // Paused: no frames, and the time spent waiting is cut out of the film.
                 if paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
@@ -1220,9 +1240,18 @@ mod mf {
                     // recorded. The film ends with the frames it has.
                     break;
                 }
+                // The picture's moment is when its reading begins: what comes back is the screen
+                // as it stood then or a little later, and reading a large area takes tens of
+                // milliseconds. Stamped once it was read, every picture lay that much late in
+                // the film, behind its sound.
+                let grab = t0.elapsed();
+                let ts = (grab.saturating_sub(held).as_nanos() / 100) as i64;
                 if fake {
                     let v = if super::super::audio::fake_flash(super::super::audio::now_100ns()) { 0xff } else { 0 };
                     std::ptr::write_bytes(bits as *mut u8, v, len as usize);
+                    if fake_pc {
+                        std::thread::sleep(Duration::from_millis(super::super::audio::FAKE_GRAB_MS));
+                    }
                 // (a frame Windows did not give is left out, not written again as the last one)
                 } else if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
                     if last {
@@ -1236,7 +1265,8 @@ mod mf {
                 }
                 gdi::GdiFlush();
                 first.store(true, Ordering::SeqCst);
-                let ts = (t0.elapsed().saturating_sub(held).as_nanos() / 100) as i64;
+                let took = t0.elapsed().saturating_sub(grab);
+                grabs = Grabs { n: grabs.n + 1, sum: grabs.sum + took, max: grabs.max.max(took) };
 
                 let buf = MFCreateMemoryBuffer(len)?;
                 let mut p: *mut u8 = null_mut();
@@ -1275,7 +1305,7 @@ mod mf {
                 ear.write_to(&writer, s, &cap, t0q, &held, end)?;
                 let sources = cap.sources.clone();
                 cap.stop();
-                ear.report(&sources, last_ts);
+                ear.report(&sources, last_ts, &grabs);
             }
             writer.Finalize()
         })();
@@ -1373,6 +1403,42 @@ mod tests {
         for (f, b) in f2.iter().zip(&b2) {
             assert!((f - b).abs() <= 40, "trimmed: a flash at {f} ms, its beep at {b} ms");
         }
+    }
+
+    /// A recording of a made-up PC that behaves as a real one does (`SKYSHOT_REC_FAKE=pc`): its
+    /// screen takes 60 ms to read, and its sound is handed over 100 ms before the speakers play
+    /// it, which is when the picture flashes. In the film each beep still has its flash: the
+    /// picture is stamped when its reading begins and the sound placed when it is heard. (Each
+    /// stamped as it came, the beep was 160 ms and more before its flash: the sound ahead of the
+    /// lips, 18 Dec 2026.) The note it leaves says how long reading took and what the speakers
+    /// said.
+    #[test]
+    fn the_sound_stays_with_the_lips_on_a_slow_screen_and_late_speakers() {
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "pc");
+        let path = std::env::temp_dir().join(format!("skyshot-lips-{}.mp4", std::process::id()));
+        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false), AtomicBool::new(false));
+        let s2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(3600));
+            s2.store(true, Ordering::SeqCst);
+        });
+        let made = mf::record(0, 0, 320, 240, &path, &stop, &paused, &first);
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        t.join().unwrap();
+        made.expect("recorded");
+        let (flashes, beeps) = super::super::film::flashes_and_beeps(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+        eprintln!("flashes {flashes:?}\nbeeps   {beeps:?}");
+        // (a beep in the first 0.4 s may be hushed with Skyshot's own start sound: two at least)
+        assert!(beeps.len() >= 2, "flashes {flashes:?} beeps {beeps:?}");
+        for b in &beeps {
+            // (a picture every 67 ms, on the 33 ms grid: the flash is in the first read after it began)
+            let f = flashes.iter().min_by_key(|f| (*f - b).abs()).expect("a flash");
+            assert!((-15..=55).contains(&(f - b)), "a beep at {b} ms, its flash at {f} ms");
+        }
+        let note = std::fs::read_to_string(std::env::temp_dir().join("skyshot-sound-report-test.txt")).unwrap_or_default();
+        assert!(note.contains("reading one took 6") && note.contains("placed 100.0 ms after its moment"), "{note}");
     }
 
     /// Not a test: pictures of a recording's stop for a look at the way back to the menu
