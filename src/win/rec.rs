@@ -1068,6 +1068,11 @@ mod mf {
         /// moment (and how far off they were, ms, the first 40), the largest offset of a joined
         /// one (frames), and frames that came too late.
         notes: [(u64, u64, Vec<f32>, i64, i64); 2],
+        /// For the note, per source: where its first packet went in the film and its own
+        /// moment there (frames), and where its first loud packet went; and the film's frame
+        /// of the first loud sound written. What tells a lost start apart from a quiet one.
+        starts: [(Option<(i64, i64)>, Option<i64>); 2],
+        first_loud: Option<i64>,
     }
 
     impl Ear {
@@ -1077,6 +1082,7 @@ mod mf {
         fn report(&self, sources: &[std::sync::Arc<super::super::audio::Source>], film: i64, grabs: &Grabs) {
             use super::super::audio::RATE;
             let mut t = format!("Skyshot {} sound report\nfilm {:.2} s, sound written {:.2} s\n", env!("CARGO_PKG_VERSION"), film as f64 / 1e7, self.written as f64 / RATE as f64);
+            t += &format!("first loud sound in the film at {}\n", self.first_loud.map(|f| format!("{:.0} ms", f as f64 * 1000.0 / RATE as f64)).unwrap_or("-".into()));
             // (how long the screen took to read: a picture is stamped when its reading begins)
             t += &format!("pictures {}, reading one took {:.1} ms on average, {:.1} ms at most\n", grabs.n, grabs.sum.as_secs_f64() * 1000.0 / grabs.n.max(1) as f64, grabs.max.as_secs_f64() * 1000.0);
             for src in sources {
@@ -1106,6 +1112,16 @@ mod mf {
                     n.3 as f64 * 1000.0 / RATE as f64,
                     n.4
                 );
+                {
+                    let ms = |f: i64| f as f64 * 1000.0 / RATE as f64;
+                    let (first, loud) = self.starts[src.which];
+                    t += &format!(
+                        "first packet placed at {} ms (its moment {} ms), first loud one at {} ms\n",
+                        first.map(|f| format!("{:.0}", ms(f.0))).unwrap_or("-".into()),
+                        first.map(|f| format!("{:.0}", ms(f.1))).unwrap_or("-".into()),
+                        loud.map(|f| format!("{:.0}", ms(f))).unwrap_or("-".into())
+                    );
+                }
                 if src.which == 0 {
                     t += &format!("speakers: latency {:.1} ms, mixing every {:.1} ms; placed {:.1} ms after its moment\n", s.speakers.0 as f64 / 1e4, s.speakers.1 as f64 / 1e4, src.delay.load(Ordering::SeqCst) as f64 / 1e4);
                 }
@@ -1157,6 +1173,13 @@ mod mf {
                         }
                         None => {}
                     }
+                    let st = &mut self.starts[src.which];
+                    if st.0.is_none() {
+                        st.0 = Some((at, own));
+                    }
+                    if st.1.is_none() && p.samples.iter().any(|v| v.abs() > 0.01) {
+                        st.1 = Some(at);
+                    }
                     pieces.push_back(Piece { at, samples: p.samples });
                 }
             }
@@ -1168,6 +1191,11 @@ mod mf {
             for (which, q, _) in &mut self.pieces {
                 let gain = if crate::ui::recpill::SOUNDS.is_muted(*which) { 0.0 } else { 1.0 };
                 self.notes[*which].4 += place(q, self.cuts.read, &mut mix, gain);
+            }
+            if self.first_loud.is_none() {
+                if let Some(i) = mix.iter().position(|v| v.abs() > 0.01) {
+                    self.first_loud = Some(self.cuts.read + (i / CHANNELS) as i64);
+                }
             }
             self.cuts.apply(&mut mix);
             if mix.is_empty() {
