@@ -49,10 +49,11 @@ pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32
     while let Some(p) = pieces.pop_front() {
         let len = (p.samples.len() / CHANNELS) as i64;
         if p.at + len <= from {
-            late += len;
+            // Pre-roll belongs before the film and is never a late delivery.
+            late += (p.at + len).max(0) - p.at.max(0);
             continue; // (too late: that part of the film is written)
         }
-        late += (from - p.at).max(0);
+        late += (from - p.at.max(0)).max(0);
         if p.at >= end {
             keep.push_back(p);
             continue;
@@ -109,31 +110,8 @@ pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
 /// way to *every* device, so on a PC where the same sound also goes a second way (a virtual
 /// cable, "Listen to this device", an app playing to two outputs) it came twice, some 20 to 30
 /// ms apart: an echo (GitHub issue #10, and on the owner's PC). What the speakers play is what
-/// the user hears, as OBS records it; Skyshot's own start sound is kept out by `hush_start`.
+/// the user hears, as OBS records it. The recorder skips its chime when recording this source.
 pub const PROCESS_LOOPBACK: bool = false;
-
-/// The first part of a recording's computer sound that is kept quiet (frames): 0.4 s, where
-/// Skyshot's own start sound (or the countdown's last tick) plays, then a 20 ms fade in.
-pub const HUSH: i64 = RATE as i64 * 2 / 5;
-const HUSH_FADE: i64 = RATE as i64 / 50;
-
-/// Quiets the start of the computer's sound in `buf` (two channels, the film's frames from
-/// `from` on) while Skyshot's own sounds are on: nothing before `HUSH`, then fading in.
-pub fn hush_start(buf: &mut [f32], from: i64, sounds_on: bool) {
-    if !sounds_on || from >= HUSH + HUSH_FADE {
-        return;
-    }
-    for (f, frame) in buf.chunks_mut(CHANNELS).enumerate() {
-        let t = from + f as i64;
-        if t >= HUSH + HUSH_FADE {
-            break;
-        }
-        let g = if t < HUSH { 0.0 } else { (t - HUSH) as f32 / HUSH_FADE as f32 };
-        for v in frame {
-            *v *= g;
-        }
-    }
-}
 
 /// The mixed sound as the encoder takes it: 16-bit, clipped.
 pub fn to_i16(mix: &[f32]) -> Vec<i16> {
@@ -291,14 +269,18 @@ impl Capture {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let mut c = Capture { sources: Vec::new(), stop: stop.clone(), threads: Vec::new() };
+        // Let the devices start before the picture. Otherwise opening a device costs
+        // the recording its first sounds. A stuck driver must not prevent recording.
+        let (ready, wait) = std::sync::mpsc::channel::<()>();
         for (which, wanted) in [(SYSTEM, system), (MIC, mic)] {
             if !wanted {
                 continue;
             }
             let src = Source::new(which);
+            let started = ready.clone();
             let (s, st, id) = (src.clone(), stop.clone(), mic_id.to_string());
             if let Ok(t) = std::thread::Builder::new().name("recording sound".into()).spawn(move || {
-                if unsafe { capture(&s, &st, &id) }.is_err() {
+                if unsafe { capture(&s, &st, &id, Some(started)) }.is_err() {
                     s.failed.store(true, Ordering::SeqCst);
                 }
             }) {
@@ -306,6 +288,9 @@ impl Capture {
                 c.sources.push(src);
             }
         }
+        drop(ready);
+        // Each worker drops its sender once ready or on failure.
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
         Some(c)
     }
 
@@ -448,7 +433,7 @@ unsafe fn speakers_delay(device: &windows::Win32::Media::Audio::IMMDevice) -> Op
 }
 
 /// Captures one source until `stop`: packets with their moment into `src`.
-unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::core::Result<()> {
+unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option<std::sync::mpsc::Sender<()>>) -> windows::core::Result<()> {
     use windows::core::HSTRING;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::CLSCTX_ALL;
@@ -516,12 +501,19 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
     }
     let cap: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
+    // Start may return several periods before the first useful sound. Give a
+    // playing source time to fill the queue. A silent endpoint may never send data.
+    let mut started = started;
+    let opened = std::time::Instant::now();
     while !stop.load(Ordering::SeqCst) {
         match event {
             Some(e) => {
                 windows_sys::Win32::System::Threading::WaitForSingleObject(e, 50);
             }
             None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+        if started.is_some() && opened.elapsed() >= std::time::Duration::from_millis(80) {
+            started.take();
         }
         loop {
             let n = cap.GetNextPacketSize()?;
@@ -537,6 +529,9 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
                 std::slice::from_raw_parts(data as *const f32, count).to_vec()
             };
             cap.ReleaseBuffer(frames)?;
+            if fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
+                qpc = 0;
+            }
             {
                 let mut s = src.seen.lock().unwrap_or_else(|e| e.into_inner());
                 s.packets += 1;
@@ -561,6 +556,9 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
                 s.peak = s.peak.max(peak);
             }
             src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: qpc, samples });
+            if peak > 0.0 {
+                started.take();
+            }
         }
     }
     let _ = client.Stop();
@@ -611,7 +609,7 @@ mod tests {
     fn what_came_too_late_is_dropped_and_two_sources_add_up() {
         let mut late: VecDeque<Piece> = [piece(-30, 10, 0.9), piece(-5, 10, 0.3)].into();
         let mut out = vec![0.0; 10 * CHANNELS];
-        place(&mut late, 0, &mut out, 1.0);
+        assert_eq!(place(&mut late, 0, &mut out, 1.0), 0);
         // (the first wholly before the film's part: gone; the second's last five frames in)
         assert_eq!(out[0], 0.3);
         assert_eq!(out[4 * CHANNELS], 0.3);
@@ -646,28 +644,8 @@ mod tests {
         assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
     }
 
-    /// The start of the computer's sound is quiet while Skyshot's own start sound plays, then
-    /// fades in; with Skyshot's sounds off, or past the start, nothing is touched.
     #[test]
-    fn the_start_of_the_computers_sound_keeps_skyshots_own_chime_out() {
-        let n = (HUSH + HUSH_FADE + 100) as usize;
-        let mut a = vec![0.5f32; n * CHANNELS];
-        hush_start(&mut a, 0, true);
-        assert_eq!(a[0], 0.0);
-        assert_eq!(a[(HUSH as usize - 1) * CHANNELS], 0.0);
-        let mid = a[(HUSH + HUSH_FADE / 2) as usize * CHANNELS];
-        assert!(mid > 0.2 && mid < 0.3, "{mid}");
-        assert_eq!(a[(n - 1) * CHANNELS], 0.5);
-        let mut b = vec![0.5f32; 100 * CHANNELS];
-        hush_start(&mut b, 0, false);
-        hush_start(&mut b, HUSH + HUSH_FADE, true);
-        assert!(b.iter().all(|v| *v == 0.5));
-        // (in pieces, as the film is written: the same as at once)
-        let mut c = vec![0.5f32; n * CHANNELS];
-        let (head, tail) = c.split_at_mut(1000 * CHANNELS);
-        hush_start(head, 0, true);
-        hush_start(tail, 1000, true);
-        assert_eq!(c, a);
+    fn computer_sound_comes_from_one_endpoint() {
         assert!(!PROCESS_LOOPBACK, "the echo of issue #10");
     }
 
@@ -710,7 +688,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
                 stop.store(true, Ordering::SeqCst);
             });
-            unsafe { capture(&src, &stop, "") }.expect("captured");
+            unsafe { capture(&src, &stop, "", None) }.expect("captured");
         });
         let got = src.take();
         let frames: usize = got.iter().map(|p| p.samples.len() / CHANNELS).sum();

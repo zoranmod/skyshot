@@ -341,7 +341,7 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             rec.render();
         }
         REC.with(|c| *c.borrow_mut() = Some(rec));
-        crate::sound::play(crate::sound::Sound::RecordStart);
+        if gif || !c.rec_sound { crate::sound::play(crate::sound::Sound::RecordStart); }
         if !pill.is_null() {
             // (a control that is in captures and could only lie over the area never shows
             // while it records: not in the first frame, nor in any after it. The tray icon
@@ -943,7 +943,7 @@ mod mf {
     use std::path::Path;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use windows::core::{Result, HSTRING};
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -997,7 +997,70 @@ mod mf {
         max: Duration,
     }
 
+    /// Device packets keep their original times, even when delivered across a pause.
+    /// Cut only the paused samples from the mix, just before encoding it.
+    #[derive(Default)]
+    struct Cuts {
+        read: i64,
+        pauses: std::collections::VecDeque<std::ops::Range<i64>>,
+    }
+
+    impl Cuts {
+        fn apply(&mut self, mix: &mut Vec<f32>) {
+            use super::super::audio::{CHANNELS, RATE};
+            let from = self.read;
+            self.read += (mix.len() / CHANNELS) as i64;
+            if self.pauses.is_empty() {
+                return;
+            }
+            // Ease the two edges over 3 ms so joining different phases cannot click.
+            const FADE: i64 = RATE as i64 * 3 / 1000;
+            let mut keep = 0;
+            for i in 0..mix.len() / CHANNELS {
+                let at = from + i as i64;
+                let mut gain = FADE;
+                for p in &self.pauses {
+                    if at < p.start {
+                        gain = gain.min(p.start - at);
+                        break;
+                    }
+                    gain = gain.min(at - p.end);
+                }
+                if gain < 0 {
+                    continue;
+                }
+                for ch in 0..CHANNELS {
+                    mix[keep] = mix[i * CHANNELS + ch] * (gain as f32 / FADE as f32);
+                    keep += 1;
+                }
+            }
+            mix.truncate(keep);
+            while self.pauses.front().is_some_and(|p| p.end <= self.read - FADE) {
+                self.pauses.pop_front();
+            }
+        }
+    }
+
+    #[test]
+    fn pauses_cut_only_the_samples_inside_them_even_across_buffers() {
+        let mut cuts = Cuts::default();
+        cuts.pauses.extend([500..800, 900..1100]);
+        let mut result = Vec::new();
+        for start in [0, 600, 1200] {
+            let mut mix: Vec<_> = (start..start + 600).flat_map(|i| [i as f32, -1.0]).collect();
+            cuts.apply(&mut mix);
+            result.extend(mix);
+        }
+        assert_eq!(result.len(), 1300 * 2);
+        assert_eq!(&result[600..602], &[300.0, -1.0]);
+        assert_eq!(&result[1600..1602], &[1300.0, -1.0]);
+        assert_eq!(result[1000], 0.0);
+        assert!(cuts.pauses.is_empty());
+    }
+
+    #[derive(Default)]
     struct Ear {
+        cuts: Cuts,
         /// Each source's pieces, and where its last packet ended (`audio::join`).
         pieces: Vec<(usize, std::collections::VecDeque<super::super::audio::Piece>, Option<i64>)>,
         written: i64,
@@ -1060,22 +1123,10 @@ mod mf {
             }
         }
 
-        /// Paused: what the sources heard is dropped.
-        fn forget(&mut self, cap: &super::super::audio::Capture) {
-            for src in &cap.sources {
-                src.take();
-            }
-            for (_, q, next) in &mut self.pieces {
-                q.clear();
-                *next = None;
-            }
-        }
-
         /// Writes the sound from where it is up to frame `upto` (silence where nothing was
         /// heard, a muted source left out).
-        unsafe fn write_to(&mut self, writer: &IMFSinkWriter, stream: u32, cap: &super::super::audio::Capture, t0q: u64, held: &Duration, upto: i64) -> Result<()> {
+        unsafe fn write_to(&mut self, writer: &IMFSinkWriter, stream: u32, cap: &super::super::audio::Capture, t0q: u64, upto: i64) -> Result<()> {
             use super::super::audio::{frame_of, join, place, to_i16, Piece, CHANNELS, RATE};
-            let held = (held.as_nanos() / 100) as u64;
             for src in &cap.sources {
                 if !self.pieces.iter().any(|(w, _, _)| *w == src.which) {
                     self.pieces.push((src.which, Default::default(), None));
@@ -1087,7 +1138,7 @@ mod mf {
                 let delay = src.delay.load(Ordering::SeqCst);
                 for p in src.take() {
                     let len = (p.samples.len() / CHANNELS) as i64;
-                    let own = frame_of(p.at + delay, t0q, held);
+                    let own = frame_of(p.at + delay, t0q, 0);
                     let was = *next;
                     let at = join(next, own, len);
                     match was {
@@ -1106,24 +1157,20 @@ mod mf {
                     pieces.push_back(Piece { at, samples: p.samples });
                 }
             }
-            if upto <= self.written {
+            if upto <= self.cuts.read {
                 return Ok(());
             }
-            let frames = (upto - self.written) as usize;
+            let frames = (upto - self.cuts.read) as usize;
             let mut mix = vec![0.0f32; frames * CHANNELS];
-            let sounds_on = crate::config::get().sounds;
             for (which, q, _) in &mut self.pieces {
                 let gain = if crate::ui::recpill::SOUNDS.is_muted(*which) { 0.0 } else { 1.0 };
-                // (each source on its own first: the computer's has Skyshot's start sound in it)
-                let mut own = vec![0.0f32; frames * CHANNELS];
-                self.notes[*which].4 += place(q, self.written, &mut own, gain);
-                if *which == super::super::audio::SYSTEM {
-                    super::super::audio::hush_start(&mut own, self.written, sounds_on);
-                }
-                for (m, o) in mix.iter_mut().zip(own) {
-                    *m += o;
-                }
+                self.notes[*which].4 += place(q, self.cuts.read, &mut mix, gain);
             }
+            self.cuts.apply(&mut mix);
+            if mix.is_empty() {
+                return Ok(());
+            }
+            let end = self.written + (mix.len() / CHANNELS) as i64;
             let pcm = to_i16(&mix);
             let bytes = (pcm.len() * 2) as u32;
             let buf = MFCreateMemoryBuffer(bytes)?;
@@ -1135,9 +1182,9 @@ mod mf {
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buf)?;
             sample.SetSampleTime(self.written * 10_000_000 / RATE as i64)?;
-            sample.SetSampleDuration(frames as i64 * 10_000_000 / RATE as i64)?;
+            sample.SetSampleDuration(end * 10_000_000 / RATE as i64 - self.written * 10_000_000 / RATE as i64)?;
             writer.WriteSample(stream, &sample)?;
-            self.written = upto;
+            self.written = end;
             Ok(())
         }
     }
@@ -1214,24 +1261,35 @@ mod mf {
                 return Err(windows::core::Error::from_win32());
             }
             let capture = sound.and_then(|_| super::super::audio::Capture::start(c.rec_sound, c.rec_mic, &c.rec_mic_id));
-            let mut ear = Ear { pieces: Vec::new(), written: 0, notes: Default::default() };
-            let t0 = Instant::now();
-            let t0q = super::super::audio::now_100ns();
-            let mut held = Duration::ZERO;
+            use super::super::audio::{frame_of, now_100ns, RATE};
+            let mut ear = Ear::default();
+            let t0q = now_100ns();
+            let mut held = 0u64;
             let mut last_ts = 0i64;
+            let mut end = 0;
             let frame = Duration::from_nanos(1_000_000_000 / FPS as u64);
-            let mut n: u32 = 0;
+            let mut n = 0u64;
             let mut grabs = Grabs::default();
             loop {
-                // Paused: no frames, and the time spent waiting is cut out of the film.
                 if paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
-                    let p = Instant::now();
-                    std::thread::sleep(Duration::from_millis(30));
-                    held += p.elapsed();
-                    // (and what was heard meanwhile is cut out too)
-                    if let Some(cap) = &capture {
-                        ear.forget(cap);
+                    let start = now_100ns();
+                    let cut = frame_of(start, t0q, 0);
+                    ear.cuts.pauses.push_back(cut..i64::MAX);
+                    while paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                        // Keep draining. Packets still in flight can belong before the cut.
+                        if let (Some(s), Some(cap)) = (sound, &capture) {
+                            let now = frame_of(now_100ns(), t0q, 0);
+                            ear.write_to(&writer, s, cap, t0q, now - SOUND_LAG)?;
+                        }
                     }
+                    if stop.load(Ordering::SeqCst) {
+                        end = cut;
+                        break;
+                    }
+                    let resume = now_100ns();
+                    held += resume - start;
+                    ear.cuts.pauses.back_mut().unwrap().end = frame_of(resume, t0q, 0);
                     continue;
                 }
                 let last = stop.load(Ordering::SeqCst);
@@ -1244,8 +1302,8 @@ mod mf {
                 // as it stood then or a little later, and reading a large area takes tens of
                 // milliseconds. Stamped once it was read, every picture lay that much late in
                 // the film, behind its sound.
-                let grab = t0.elapsed();
-                let ts = (grab.saturating_sub(held).as_nanos() / 100) as i64;
+                let grab = now_100ns();
+                let ts = (grab - t0q - held) as i64;
                 if fake {
                     let v = if super::super::audio::fake_flash(super::super::audio::now_100ns()) { 0xff } else { 0 };
                     std::ptr::write_bytes(bits as *mut u8, v, len as usize);
@@ -1265,7 +1323,7 @@ mod mf {
                 }
                 gdi::GdiFlush();
                 first.store(true, Ordering::SeqCst);
-                let took = t0.elapsed().saturating_sub(grab);
+                let took = Duration::from_nanos((now_100ns() - grab) * 100);
                 grabs = Grabs { n: grabs.n + 1, sum: grabs.sum + took, max: grabs.max.max(took) };
 
                 let buf = MFCreateMemoryBuffer(len)?;
@@ -1280,29 +1338,29 @@ mod mf {
                 sample.SetSampleDuration(10_000_000 / FPS as i64)?;
                 writer.WriteSample(stream, &sample)?;
                 last_ts = ts;
+                end = frame_of(grab, t0q, 0) + RATE as i64 / FPS as i64;
                 // (the sound up to a little before now: what was heard until then has come)
                 if let (Some(s), Some(cap)) = (sound, &capture) {
-                    let now = super::super::audio::frame_of(super::super::audio::now_100ns(), t0q, (held.as_nanos() / 100) as u64);
-                    ear.write_to(&writer, s, cap, t0q, &held, now - SOUND_LAG)?;
+                    let now = frame_of(now_100ns(), t0q, 0);
+                    ear.write_to(&writer, s, cap, t0q, end.min(now - SOUND_LAG))?;
                 }
                 if last {
                     break;
                 }
 
                 // Sleep to the next frame; when the machine fell behind, skip the missed ones.
-                n = n.max((t0.elapsed().as_nanos() / frame.as_nanos()) as u32) + 1;
-                let next = frame * n;
-                let now = t0.elapsed();
-                if next > now {
-                    std::thread::sleep(next - now);
+                let elapsed = now_100ns() - t0q - held;
+                n = n.max(elapsed * FPS as u64 / 10_000_000) + 1;
+                let next = n * 10_000_000 / FPS as u64;
+                if next > elapsed {
+                    std::thread::sleep(Duration::from_nanos((next - elapsed) * 100));
                 }
             }
             // The sound to the end of the last frame: what was heard last is waited for, then
             // the sources stop.
             if let (Some(s), Some(cap)) = (sound, capture) {
                 std::thread::sleep(Duration::from_millis((SOUND_LAG * 1000 / super::super::audio::RATE as i64) as u64));
-                let end = (last_ts + 10_000_000 / FPS as i64) * super::super::audio::RATE as i64 / 10_000_000;
-                ear.write_to(&writer, s, &cap, t0q, &held, end)?;
+                ear.write_to(&writer, s, &cap, t0q, end)?;
                 let sources = cap.sources.clone();
                 cap.stop();
                 ear.report(&sources, last_ts, &grabs);
@@ -1323,6 +1381,44 @@ mod mf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// UI sounds on, constant computer sound and a pause. Neither the chime nor the
+    /// recorder's look-back buffer should cost the film the beginning or half a word.
+    #[test]
+    #[ignore] // Sets process-wide test switches. Run by itself with --ignored tone_across_pause.
+    fn tone_across_pause() {
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "tone");
+        crate::config::update(|c| {
+            c.sounds = true;
+            c.rec_sound = true;
+            c.rec_mic = false;
+        });
+        let path = std::env::temp_dir().join(format!("skyshot-pause-{}.mp4", std::process::id()));
+        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
+                ms(1300);
+                paused.store(true, Ordering::SeqCst);
+                ms(500);
+                paused.store(false, Ordering::SeqCst);
+                ms(1100);
+                stop.store(true, Ordering::SeqCst);
+            });
+            mf::record(0, 0, 320, 240, &path, &stop, &paused, &first).expect("recorded");
+        });
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        let (samples, rate) = super::super::film::sound_samples(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+        let ms = rate as usize / 1000;
+        assert!(samples.len() > 1600 * ms);
+        let quiet: Vec<_> = samples[..samples.len() - 80 * ms].chunks_exact(10 * ms).enumerate()
+            .filter(|(_, part)| part.iter().all(|v| v.abs() < 0.1)).map(|(i, _)| i * 10).collect();
+        // Allow the AAC decoder one block at the head.
+        assert!(quiet.iter().all(|&t| t < 30), "silent 10 ms windows at {quiet:?} ms");
+    }
+
 
     /// A recording of a steady made-up tone that comes in packets of uneven length whose moments
     /// jitter as a real device's do (`SKYSHOT_REC_FAKE=tone`): the film's sound is the tone
@@ -1430,7 +1526,6 @@ mod tests {
         let (flashes, beeps) = super::super::film::flashes_and_beeps(&path).expect("read back");
         let _ = std::fs::remove_file(&path);
         eprintln!("flashes {flashes:?}\nbeeps   {beeps:?}");
-        // (a beep in the first 0.4 s may be hushed with Skyshot's own start sound: two at least)
         assert!(beeps.len() >= 2, "flashes {flashes:?} beeps {beeps:?}");
         for b in &beeps {
             // (a picture every 67 ms, on the 33 ms grid: the flash is in the first read after it began)

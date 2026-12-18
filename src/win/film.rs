@@ -485,7 +485,7 @@ pub fn flashes_and_beeps(path: &Path) -> Option<(Vec<i64>, Vec<i64>)> {
                 let loud = (f[0] as f32 / 32767.0).abs() > 0.1;
                 let at_ms = ts / MS + i as i64 * 1000 / rate;
                 if loud {
-                    if quiet != i64::MAX && at_ms - quiet >= 50 {
+                    if quiet != i64::MIN && quiet != i64::MAX && at_ms - quiet >= 50 {
                         beeps.push(at_ms);
                     } else if quiet == i64::MAX && beeps.is_empty() {
                         beeps.push(at_ms);
