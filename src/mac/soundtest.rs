@@ -1,8 +1,10 @@
 //! `SKYSHOT_SOUND_SYNC_TEST=1`, for the live tests: whether the sound of a recording stays
 //! with its picture, as on Windows (`sound_stays_with_the_picture`). A window of the test's
 //! own, black, is recorded with "Computer sound in recordings" on (and Skyshot's own sound let
-//! into the recording: `SKYSHOT_REC_OWN`); it flashes white with a short beep at once, three
-//! times, then once more after a pause. The film is read back: the moments the picture turns
+//! into the recording: `SKYSHOT_REC_OWN`); it flashes white with a short beep at once, four
+//! times at uneven spaces (the first just after the film begins: the sound is there from the
+//! start; uneven, so a sound moved by whole seconds cannot meet the wrong flash), then once more
+//! after a pause. The film is read back: the moments the picture turns
 //! white and the moments the beeps begin, side by side, in the log ("sound test: ...").
 
 use super::later;
@@ -115,7 +117,7 @@ pub fn run() {
         super::rec::start(x + 20.0, y + 20.0, w - 40.0, h - 40.0, scale, false);
         super::log(&format!("sound test: recording {}", super::rec::active()));
     });
-    for t in if tone() { vec![1.5] } else { vec![1.8, 2.8, 3.8] } {
+    for t in if tone() { vec![1.5] } else { vec![1.0, 1.7, 3.05, 3.55] } {
         later(t, flash);
     }
     later(1.9, move || {
@@ -134,15 +136,15 @@ pub fn run() {
     // back before the fourth: that one beep is not in the film; the control's width and the
     // bars' level are in the log)
     if super::test_env("SKYSHOT_SOUND_SYNC_TEST").as_deref() == Some("mute") {
-        later(3.6, || {
+        later(2.85, || {
             super::rec::test_click_sound(0);
             super::log(&format!("sound test: muted: {}; the control {:?}", crate::ui::recpill::SOUNDS.is_muted(0), super::rec::test_pill()));
         });
-        later(4.2, || {
+        later(3.3, || {
             super::rec::test_click_sound(0);
             super::log(&format!("sound test: muted again: {}", crate::ui::recpill::SOUNDS.is_muted(0)));
         });
-        later(2.0, || super::log(&format!("sound test: during the first beep the level {:.2}; the control {:?}", crate::ui::recpill::SOUNDS.level(0), super::rec::test_pill())));
+        later(1.05, || super::log(&format!("sound test: during the first beep the level {:.2}; the control {:?}", crate::ui::recpill::SOUNDS.level(0), super::rec::test_pill())));
     }
     later(4.4, super::rec::toggle_pause);
     later(5.6, super::rec::toggle_pause);
@@ -236,6 +238,7 @@ fn read_back(path: &std::path::Path) {
         let _: () = msg_send![&*aset, setObject: &*no, forKey: &*NSString::from_str("AVLinearPCMIsNonInterleaved")];
         let _: () = msg_send![&*aset, setObject: &*no, forKey: &*NSString::from_str("AVLinearPCMIsBigEndianKey")];
         let mut beeps = Vec::new();
+        let mut first: Option<f64> = None;
         let (mut samples, mut quiet, mut loudest) = (0usize, 1_000_000usize, 0f32);
         let (mut prev, mut clicks, mut biggest): (Option<f32>, Vec<f64>, f32) = (None, Vec::new(), 0.0);
         let mut env: Vec<f32> = Vec::new();
@@ -248,6 +251,9 @@ fn read_back(path: &std::path::Path) {
                         break;
                     }
                     let t0 = super::audio::heard_at(sb).unwrap_or(0.0);
+                    if first.is_none() {
+                        first = Some(t0);
+                    }
                     if samples == 0 && loudest == 0.0 && beeps.is_empty() && super::test_env("SKYSHOT_SOUND_DESCRIBE").is_some() {
                         super::log(&format!("sound test: the first sound buffer: {}", super::audio::describe(sb)));
                     }
@@ -296,6 +302,7 @@ fn read_back(path: &std::path::Path) {
         super::log(&format!("sound test: the biggest step between two samples where there is sound {biggest:.3}; clicks at {:?} ms", ms(&clicks)));
         super::log(&format!("sound test: loudest in each tenth of a second {:?}", env.iter().map(|v| (v * 100.0).round() as i32).collect::<Vec<_>>()));
         super::log(&format!("sound test: where the step grew {:?}", steps.iter().rev().take(4).map(|(t, d)| ((t * 1000.0).round() as i64, (d * 1000.0).round() as i32)).collect::<Vec<_>>()));
+        super::log(&format!("sound test: the sound track begins at {:?} ms, the first beep at {:?} ms, the first flash at {:?} ms", first.map(|t| (t * 1000.0).round() as i64), beeps.first().map(|t| (t * 1000.0).round() as i64), flashes.first().map(|t| (t * 1000.0).round() as i64)));
         let gaps: Vec<i64> = flashes.iter().zip(&beeps).map(|(f, b)| ((b - f) * 1000.0).round() as i64).collect();
         super::log(&format!("sound test: each beep after its flash by {gaps:?} ms"));
     }

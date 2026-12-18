@@ -7,7 +7,7 @@
 //! a pause is cut out of the sound as it is out of the picture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The film's sound: 48 kHz, two channels.
@@ -23,11 +23,50 @@ pub const MIC: usize = 1;
 /// control itself, the same on every system: `ui::recpill::SOUNDS`.
 use crate::ui::recpill::SOUNDS;
 
-/// A packet of sound as it was heard: when (100 ns units of the performance counter) and its
-/// samples, two channels interleaved.
+/// A packet of sound as its device gave it: the moment it is stamped with (100 ns units of the
+/// performance counter) and its samples, two channels interleaved. The computer's sound is
+/// stamped when Windows mixed it, `Source::delay` before the speakers play it.
 pub struct Packet {
     pub at: u64,
     pub samples: Vec<f32>,
+}
+
+/// Some devices return evenly spaced stamps on the wrong clock. The first packet
+/// on one USB output landed 4.171 s into the film. Compare against the time of
+/// collection, not the film's start: the source may really have been quiet.
+#[derive(Default)]
+struct PacketClock {
+    offset: i128,
+    adjusted: u64,
+}
+
+impl PacketClock {
+    fn align(&mut self, batch: &mut [Packet], now: u64) {
+        // Work back from the last packet. Stamping the first as if it had just
+        // finished would shift the entire track by the rest of the batch.
+        let mut end = now;
+        for p in batch.iter_mut().rev() {
+            let frames = (p.samples.len() / CHANNELS) as u64;
+            end = end.saturating_sub(frames * 10_000_000 / RATE as u64);
+            if p.at == 0 {
+                p.at = end;
+                continue;
+            }
+            // A packet cannot come from the future. Half a second is already
+            // more than twice the capture buffer. Leave good stamps alone.
+            let plausible = |t: i128| (0..=5_000_000).contains(&(now as i128 - t));
+            let raw = p.at as i128;
+            if plausible(raw) && (self.offset == 0 || !plausible(raw + self.offset)) {
+                continue;
+            }
+            // Keep the device's spacing across reads, including real gaps.
+            if !plausible(raw + self.offset) {
+                self.offset = end as i128 - raw;
+            }
+            p.at = (raw + self.offset).max(0) as u64;
+            self.adjusted += 1;
+        }
+    }
 }
 
 /// A packet placed on the film's timeline: the frame it begins at (may be before the film).
@@ -48,10 +87,11 @@ pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32
     while let Some(p) = pieces.pop_front() {
         let len = (p.samples.len() / CHANNELS) as i64;
         if p.at + len <= from {
-            late += len;
+            // Pre-roll belongs before the film and is never a late delivery.
+            late += (p.at + len).max(0) - p.at.max(0);
             continue; // (too late: that part of the film is written)
         }
-        late += (from - p.at).max(0);
+        late += (from - p.at.max(0)).max(0);
         if p.at >= end {
             keep.push_back(p);
             continue;
@@ -82,17 +122,34 @@ pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32
 /// by its own moment again.
 pub const JOIN: i64 = RATE as i64 / 50;
 
+/// How far (frames) a packet's own moment may lie *before* where the last one ended and still
+/// be joined on: 1 s. Sound runs on, never back: a packet stamped earlier than the end of the one
+/// before is the next piece of the same sound, whatever its stamp says. Some systems hand several
+/// packets over at once with about the same moment (or none, so the moment it was read); placed
+/// by those, each lay over the one before, and the sound was heard twice, some 30 ms apart, as an
+/// echo (GitHub issue #10). Only a moment far back (a clock that started again) goes by itself.
+pub const BEHIND: i64 = RATE as i64;
+
 /// Where a packet of `len` frames goes whose own moment falls on frame `at`: straight after the
-/// one before (`next`, where that one ended) when it is within `JOIN` of it, else at `at`.
-/// `next` becomes where this one ends.
+/// one before (`next`, where that one ended) when it is up to `JOIN` after it or up to `BEHIND`
+/// before it, else at `at` (a gap: the sound stopped for a while). `next` becomes where this one
+/// ends.
 pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
     let at = match *next {
-        Some(n) if (at - n).abs() <= JOIN => n,
+        Some(n) if at - n <= JOIN && n - at <= BEHIND => n,
         _ => at,
     };
     *next = Some(at + len);
     at
 }
+
+/// Whether the computer's sound is every app but Skyshot (`all_but_skyshot`) instead of what the
+/// default speakers play. Off since 2.6.1: the process loopback takes each app's sound on its
+/// way to *every* device, so on a PC where the same sound also goes a second way (a virtual
+/// cable, "Listen to this device", an app playing to two outputs) it came twice, some 20 to 30
+/// ms apart: an echo (GitHub issue #10, and on the owner's PC). What the speakers play is what
+/// the user hears, as OBS records it. The recorder skips its chime when recording this source.
+pub const PROCESS_LOOPBACK: bool = false;
 
 /// The mixed sound as the encoder takes it: 16-bit, clipped.
 pub fn to_i16(mix: &[f32]) -> Vec<i16> {
@@ -126,18 +183,43 @@ pub fn now_100ns() -> u64 {
 /// `FAKE_EPOCH`, so the film shows whether they stay together.
 pub static FAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+pub static FUTURE: AtomicBool = AtomicBool::new(false);
+
 /// Whether the made-up screen and sound flash at `at` (100 ns of the performance counter): at
 /// 0.3 s past each second from `FAKE_EPOCH`, for 0.1 s.
 pub fn fake_flash(at: u64) -> bool {
     let t = at.saturating_sub(FAKE_EPOCH.load(Ordering::SeqCst));
+    #[cfg(test)]
+    if FUTURE.load(Ordering::Relaxed) {
+        // Whole seconds of error can hide in a test with a regular beat.
+        let ms = t / 10_000 % 8000;
+        return [250, 920, 1610, 2570, 3060, 4100, 4930, 5640, 6170, 7190]
+            .iter().any(|&start| (start..start + 100).contains(&ms));
+    }
     (t + 7_000_000) % 10_000_000 < 1_000_000
 }
+
+/// `SKYSHOT_REC_FAKE=pc`: the made-up screen and sound behave as a real PC's do. The screen
+/// takes `FAKE_GRAB_MS` to read, and the sound is handed over `FAKE_SPEAKERS` (100 ns) before
+/// the made-up speakers play it, which is when the picture flashes.
+pub const FAKE_GRAB_MS: u64 = 60;
+pub const FAKE_SPEAKERS: u64 = 1_000_000;
 
 /// The made-up sound: 10 ms packets, each coming 30 ms after it was "heard", as a device's do.
 /// `SKYSHOT_REC_FAKE=tone`: a steady 440 Hz tone instead, in packets of uneven length whose
 /// moments jitter by up to 1.5 ms, as a real device's do (the film must have no click in it).
+/// `SKYSHOT_REC_FAKE=pc`: each packet stamped `FAKE_SPEAKERS` before it is heard.
 fn fake(src: &Source, stop: &AtomicBool) {
-    let tone = crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("tone");
+    let mode = crate::test_env("SKYSHOT_REC_FAKE");
+    #[cfg(test)]
+    if FUTURE.load(Ordering::Relaxed) {
+        future_packets(src, stop);
+        return;
+    }
+    let tone = mode.as_deref() == Some("tone");
+    let early = if mode.as_deref() == Some("pc") { FAKE_SPEAKERS } else { 0 };
+    src.delay.store(early, Ordering::SeqCst);
     let epoch = FAKE_EPOCH.load(Ordering::SeqCst);
     let (mut frame, mut k) = (0u64, 0u64);
     while !stop.load(Ordering::SeqCst) {
@@ -162,10 +244,37 @@ fn fake(src: &Source, stop: &AtomicBool) {
                 samples.extend([v, v]);
             }
             let jitter = if tone { (k * 7919 % 31) as i64 * 1_000 - 15_000 } else { 0 };
-            src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: (heard as i64 + jitter) as u64, samples });
+            src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: (heard as i64 + jitter) as u64 - early, samples });
             frame += frames;
             k += 1;
         }
+    }
+}
+
+/// Six 10 ms packets at a time, stamped 4.171 s ahead, heard 3 ms before collection.
+#[cfg(test)]
+fn future_packets(src: &Source, stop: &AtomicBool) {
+    let mut clock = PacketClock::default();
+    let mut at = FAKE_EPOCH.load(Ordering::SeqCst);
+    while !stop.load(Ordering::SeqCst) {
+        let read = at + 630_000;
+        if now_100ns() < read {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        let mut batch = Vec::new();
+        for _ in 0..6 {
+            let mut samples = Vec::with_capacity(480 * CHANNELS);
+            for i in 0..480 {
+                let loud = fake_flash(at + i * 10_000_000 / RATE as u64);
+                let v = if loud { 0.5 * (std::f32::consts::TAU * i as f32 / 48.0).sin() } else { 0.0 };
+                samples.extend([v, v]);
+            }
+            batch.push(Packet { at: at + 41_710_000, samples });
+            at += 100_000;
+        }
+        clock.align(&mut batch, read);
+        src.packets.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
     }
 }
 
@@ -179,6 +288,7 @@ pub struct Seen {
     pub frames: u64,
     /// Packets without their moment, silent ones, and ones after a gap the device reported.
     pub no_moment: u64,
+    pub adjusted: u64,
     pub silent: u64,
     pub broken: u64,
     /// The sizes of the packets, smallest and largest (frames).
@@ -188,6 +298,9 @@ pub struct Seen {
     /// The moments of the first and the last packet (100 ns).
     pub first: u64,
     pub last: u64,
+    /// What the speakers say of themselves (100 ns): the latency of a stream played on them
+    /// and how often Windows mixes for them (`Source::delay` comes of the two, `delay_of`).
+    pub speakers: (i64, i64),
 }
 
 /// One source being captured: its packets wait here for the recorder.
@@ -197,11 +310,14 @@ pub struct Source {
     /// Set when the device could not be opened or stopped giving sound.
     pub failed: AtomicBool,
     pub seen: Mutex<Seen>,
+    /// How long after the moment its packets are stamped with the sound is heard (100 ns): for
+    /// the computer's sound the speakers' latency (`speakers_delay`), else nothing.
+    pub delay: AtomicU64,
 }
 
 impl Source {
     fn new(which: usize) -> Arc<Source> {
-        Arc::new(Source { which, packets: Mutex::new(Vec::new()), failed: AtomicBool::new(false), seen: Mutex::new(Seen { sizes: (u64::MAX, 0), ..Default::default() }) })
+        Arc::new(Source { which, packets: Mutex::new(Vec::new()), failed: AtomicBool::new(false), seen: Mutex::new(Seen { sizes: (u64::MAX, 0), ..Default::default() }), delay: AtomicU64::new(0) })
     }
 
     /// The packets heard so far, taken out.
@@ -234,14 +350,18 @@ impl Capture {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let mut c = Capture { sources: Vec::new(), stop: stop.clone(), threads: Vec::new() };
+        // Let the devices start before the picture. Otherwise opening a device costs
+        // the recording its first sounds. A stuck driver must not prevent recording.
+        let (ready, wait) = std::sync::mpsc::channel::<()>();
         for (which, wanted) in [(SYSTEM, system), (MIC, mic)] {
             if !wanted {
                 continue;
             }
             let src = Source::new(which);
+            let started = ready.clone();
             let (s, st, id) = (src.clone(), stop.clone(), mic_id.to_string());
             if let Ok(t) = std::thread::Builder::new().name("recording sound".into()).spawn(move || {
-                if unsafe { capture(&s, &st, &id) }.is_err() {
+                if unsafe { capture(&s, &st, &id, Some(started)) }.is_err() {
                     s.failed.store(true, Ordering::SeqCst);
                 }
             }) {
@@ -249,6 +369,9 @@ impl Capture {
                 c.sources.push(src);
             }
         }
+        drop(ready);
+        // Each worker drops its sender once ready or on failure.
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
         Some(c)
     }
 
@@ -361,14 +484,43 @@ unsafe fn all_but_skyshot() -> Option<windows::Win32::Media::Audio::IAudioClient
     unk?.cast().ok()
 }
 
+/// The longest the speakers' latency is taken to be (100 ns): 0.5 s. A device that says more
+/// is not believed.
+pub const DELAY_MAX: u64 = 5_000_000;
+
+/// How long after Windows mixed it the computer's sound is heard (100 ns), from what the
+/// speakers say of themselves (`speakers_delay`): one period of mixing, which Windows keeps
+/// ahead of the device (measured with a silent stream on Realtek USB speakers, 18 Dec 2026: the
+/// device's clock plays a period 9.5 to 10 ms after Windows took it, while it says its latency
+/// is 0), and the latency it admits to. Never negative, at most `DELAY_MAX`.
+pub fn delay_of(latency: i64, period: i64) -> u64 {
+    (latency.max(0) as u64).saturating_add(period.max(0) as u64).min(DELAY_MAX)
+}
+
+/// What the speakers say of a stream played on them (100 ns): its latency, and how often
+/// Windows mixes for them. Loopback hands the computer's sound over as Windows mixes it, before
+/// it is heard; a player (a browser, a film) shows its picture when its sound is *heard*, so in
+/// a recording the sound ran ahead of the lips. Only asked: nothing is played or captured.
+unsafe fn speakers_delay(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<(i64, i64)> {
+    use windows::Win32::Media::Audio::*;
+    let client: IAudioClient = device.Activate(windows::Win32::System::Com::CLSCTX_ALL, None).ok()?;
+    let mix = client.GetMixFormat().ok()?;
+    let opened = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, None);
+    windows::Win32::System::Com::CoTaskMemFree(Some(mix as *const _));
+    opened.ok()?;
+    let mut period = 0i64;
+    let _ = client.GetDevicePeriod(Some(&mut period), None);
+    Some((client.GetStreamLatency().ok()?, period))
+}
+
 /// Captures one source until `stop`: packets with their moment into `src`.
-unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::core::Result<()> {
+unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option<std::sync::mpsc::Sender<()>>) -> windows::core::Result<()> {
     use windows::core::HSTRING;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::CLSCTX_ALL;
     let en = enumerator()?;
-    // (the computer's sound without Skyshot's own where Windows can, see `all_but_skyshot`)
-    let own_left_out = if src.which == SYSTEM { all_but_skyshot() } else { None };
+    // (the computer's sound: what the speakers play, see `PROCESS_LOOPBACK`)
+    let own_left_out = if src.which == SYSTEM && PROCESS_LOOPBACK { all_but_skyshot() } else { None };
     let event = own_left_out.as_ref().map(|_| windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())).filter(|e| !e.is_null());
     let mut device_name = if own_left_out.is_some() { "every app but Skyshot (process loopback)".to_string() } else { String::new() };
     let client: IAudioClient = match &own_left_out {
@@ -386,6 +538,12 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
                 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
                 const FRIENDLY: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
                 device_name = device.OpenPropertyStore(windows::Win32::System::Com::STGM_READ).ok().and_then(|s| s.GetValue(&FRIENDLY).ok()).map(|v| v.to_string()).unwrap_or_default();
+            }
+            if src.which == SYSTEM {
+                if let Some(said) = speakers_delay(&device) {
+                    src.delay.store(delay_of(said.0, said.1), Ordering::SeqCst);
+                    src.seen.lock().unwrap_or_else(|e| e.into_inner()).speakers = said;
+                }
             }
             device.Activate(CLSCTX_ALL, None)?
         }
@@ -424,12 +582,21 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
     }
     let cap: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
+    // Start may return several periods before the first useful sound. Give a
+    // playing source time to fill the queue. A silent endpoint may never send data.
+    let mut started = started;
+    let opened = std::time::Instant::now();
+    let mut batch = Vec::new();
+    let mut clock = PacketClock::default();
     while !stop.load(Ordering::SeqCst) {
         match event {
             Some(e) => {
                 windows_sys::Win32::System::Threading::WaitForSingleObject(e, 50);
             }
             None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+        if started.is_some() && opened.elapsed() >= std::time::Duration::from_millis(80) {
+            started.take();
         }
         loop {
             let n = cap.GetNextPacketSize()?;
@@ -445,6 +612,9 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
                 std::slice::from_raw_parts(data as *const f32, count).to_vec()
             };
             cap.ReleaseBuffer(frames)?;
+            if fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
+                qpc = 0;
+            }
             {
                 let mut s = src.seen.lock().unwrap_or_else(|e| e.into_inner());
                 s.packets += 1;
@@ -458,19 +628,23 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
                 }
                 s.last = qpc;
             }
-            // (a packet without its moment, as some loopbacks give: taken as heard just now)
-            if qpc == 0 {
-                qpc = now_100ns().saturating_sub(frames as u64 * 10_000_000 / RATE as u64);
-            }
             let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             SOUNDS.heard(src.which, peak);
             {
                 let mut s = src.seen.lock().unwrap_or_else(|e| e.into_inner());
                 s.peak = s.peak.max(peak);
             }
-            src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: qpc, samples });
+            batch.push(Packet { at: qpc, samples });
+            if peak > 0.0 {
+                started.take();
+            }
+        }
+        if !batch.is_empty() {
+            clock.align(&mut batch, now_100ns());
+            src.packets.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
         }
     }
+    src.seen.lock().unwrap_or_else(|e| e.into_inner()).adjusted = clock.adjusted;
     let _ = client.Stop();
     if let Some(e) = event {
         windows_sys::Win32::Foundation::CloseHandle(e);
@@ -481,6 +655,24 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_clock_does_not_move_a_burst_or_close_a_real_silence() {
+        let mut clock = PacketClock::default();
+        let start = 200_000_000;
+        let packet = |at| Packet { at, samples: vec![0.0; 480 * CHANNELS] };
+        for (gap, late) in [(0, 0), (40_000_000, 90_000)] {
+            let mut batch: Vec<_> = (0..6).map(|n| packet(start + gap + n * 100_000 + 41_710_000)).collect();
+            clock.align(&mut batch, start + gap + 600_000 + late);
+            for (i, p) in batch.iter().enumerate() {
+                assert_eq!(p.at, start + gap + i as u64 * 100_000);
+            }
+        }
+        assert_eq!(clock.adjusted, 12);
+        let mut normal = [packet(start), packet(0), packet(0)];
+        clock.align(&mut normal, start + 350_000);
+        assert_eq!(normal.map(|p| p.at), [start, start + 150_000, start + 250_000]);
+    }
 
     fn piece(at: i64, frames: usize, v: f32) -> Piece {
         Piece { at, samples: vec![v; frames * CHANNELS] }
@@ -519,7 +711,7 @@ mod tests {
     fn what_came_too_late_is_dropped_and_two_sources_add_up() {
         let mut late: VecDeque<Piece> = [piece(-30, 10, 0.9), piece(-5, 10, 0.3)].into();
         let mut out = vec![0.0; 10 * CHANNELS];
-        place(&mut late, 0, &mut out, 1.0);
+        assert_eq!(place(&mut late, 0, &mut out, 1.0), 0);
         // (the first wholly before the film's part: gone; the second's last five frames in)
         assert_eq!(out[0], 0.3);
         assert_eq!(out[4 * CHANNELS], 0.3);
@@ -554,6 +746,35 @@ mod tests {
         assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
     }
 
+    #[test]
+    fn computer_sound_comes_from_one_endpoint() {
+        assert!(!PROCESS_LOOPBACK, "the echo of issue #10");
+    }
+
+    /// Packets handed over several at once, all with about the moment they were read: they follow
+    /// one another and none lies over another, so nothing is heard twice (the echo of issue #10).
+    #[test]
+    fn packets_handed_over_at_once_are_not_heard_twice() {
+        let mut next = None;
+        let mut q = VecDeque::new();
+        let mut want = 0i64;
+        // (five bursts of six 10 ms packets, each burst stamped as read: 60 ms of sound a time)
+        for burst in 0..5i64 {
+            let read = burst * 6 * 480;
+            for _ in 0..6 {
+                let at = join(&mut next, read + (burst % 2) * 7, 480);
+                assert_eq!(at, want, "a packet out of its place");
+                want += 480;
+                q.push_back(piece(at, 480, 0.25));
+            }
+        }
+        let mut out = vec![0.0; 5 * 6 * 480 * CHANNELS];
+        place(&mut q, 0, &mut out, 1.0);
+        assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-6), "a gap, or a part heard twice");
+        // (a clock that started again, far back: that packet goes by its own moment)
+        assert_eq!(join(&mut next, want - 2 * RATE as i64, 480), want - 2 * RATE as i64);
+    }
+
     /// The computer's sound without Skyshot's own opens on this Windows, and its packets come
     /// with their moments, on the counter's clock, at the rate asked for. (Only counted: nothing
     /// of the sound is kept. Run by hand: `cargo test --release -- --ignored all_but_skyshot`.)
@@ -569,7 +790,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
                 stop.store(true, Ordering::SeqCst);
             });
-            unsafe { capture(&src, &stop, "") }.expect("captured");
+            unsafe { capture(&src, &stop, "", None) }.expect("captured");
         });
         let got = src.take();
         let frames: usize = got.iter().map(|p| p.samples.len() / CHANNELS).sum();
@@ -577,6 +798,19 @@ mod tests {
         eprintln!("{} packets, {frames} frames in about a second, {late} with a moment out of place", got.len());
         // (a second of 48 kHz, give or take what was still on its way)
         assert!(got.len() > 10 && (30_000..60_000).contains(&frames) && late == 0);
+    }
+
+    /// The computer's sound goes into the film when the speakers play it: what they say of
+    /// their latency after the moment Windows mixed it, never before it and never absurdly late.
+    #[test]
+    fn the_computers_sound_is_placed_when_the_speakers_play_it() {
+        assert_eq!(delay_of(0, 100_000), 100_000);
+        assert_eq!(delay_of(120_000, 100_000), 220_000);
+        assert_eq!(delay_of(-1, -1), 0);
+        assert_eq!(delay_of(i64::MAX, i64::MAX), DELAY_MAX);
+        // (a packet mixed at 1 s and heard 22 ms later lies 1056 frames further on in the film)
+        let t0 = 1_000_000_000;
+        assert_eq!(frame_of(t0 + 10_000_000 + delay_of(120_000, 100_000), t0, 0), 48_000 + 1056);
     }
 
     #[test]

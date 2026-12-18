@@ -106,6 +106,8 @@ struct Shared {
     /// and sound with: when the first frame was taken, the pauses so far, and the one going
     /// on (`film_at`).
     t0_host: Option<f64>,
+    /// What each source's moments are moved by (`audio::sane_moment`), seconds.
+    shift: [f64; 2],
     pauses: Vec<(f64, f64)>,
     pause_host: Option<f64>,
     /// Where the last frame was put on the film (seconds): the next goes after it.
@@ -169,13 +171,16 @@ impl Shared {
         if self.done || self.failed || self.sound.is_none() {
             return;
         }
-        let heard = audio::heard_at(buf);
-        let film = heard.and_then(|h| self.film_at(h));
         let samples = audio::samples_of(buf);
+        // (a moment that cannot be, in the future or long past, is moved to when it came)
+        let dur = samples.as_ref().map(|s| (s.len() / audio::CHANNELS) as f64 / audio::RATE as f64).unwrap_or(0.0);
+        let stamped = audio::heard_at(buf);
+        let heard = stamped.map(|h| audio::sane_moment(&mut self.shift[source.min(1)], h, audio::host_now(), dur));
+        let film = heard.and_then(|h| self.film_at(h));
         // (`SKYSHOT_SOUND_LOG`, for the tests: each packet as it comes)
         if super::test_env("SKYSHOT_SOUND_LOG").is_some() {
             let loud = samples.as_ref().map(|s| s.iter().fold(0f32, |m, v| m.max(v.abs()))).unwrap_or(-1.0);
-            super::log(&format!("sound packet {source}: heard {:?} (now {:.3}), film {film:?}, {} frames, loudest {loud:.2}; t0 {:?}, pauses {:?} {:?}", heard.map(|h| (h * 1000.0).round() / 1000.0), audio::host_now(), samples.as_ref().map(|s| s.len() / 2).unwrap_or(0), self.t0_host, self.pauses, self.pause_host));
+            super::log(&format!("sound packet {source}: stamped {:?}, heard {:?} (now {:.3}), film {film:?}, {} frames, loudest {loud:.2}; t0 {:?}, pauses {:?} {:?}", stamped.map(|h| (h * 1000.0).round() / 1000.0), heard.map(|h| (h * 1000.0).round() / 1000.0), audio::host_now(), samples.as_ref().map(|s| s.len() / 2).unwrap_or(0), self.t0_host, self.pauses, self.pause_host));
         }
         let Some(at) = film else { return };
         let Some(samples) = samples else { return };
@@ -585,7 +590,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     // (the control shows a button for each sound the film has; a GIF has none)
     let mic_ok = with_mic && unsafe { msg_send![class!(SCStreamConfiguration), instancesRespondToSelector: objc2::sel!(setCaptureMicrophone:)] };
     SOUNDS.reset([with_system, mic_ok]);
-    let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked: [false; 2], packets: [0; 2], mic_peak: 0.0, sound_lost: false };
+    let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, shift: [0.0; 2], pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked: [false; 2], packets: [0; 2], mic_peak: 0.0, sound_lost: false };
     if gif {
         let enc = std::fs::File::create(&path).ok().and_then(|f| gif::Encoder::new(std::io::BufWriter::new(f), fw as u16, fh as u16, &[]).ok());
         let Some(mut enc) = enc else {
@@ -1190,7 +1195,7 @@ mod tests {
     use super::*;
 
     fn shared(asked: [bool; 2], packets: [u64; 2], mic_peak: f32, lost: bool) -> Shared {
-        Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked, packets, mic_peak, sound_lost: lost }
+        Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, shift: [0.0; 2], pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked, packets, mic_peak, sound_lost: lost }
     }
 
     /// The note after a recording says what Windows says, by the same rules (win/rec.rs).
