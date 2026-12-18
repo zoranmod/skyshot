@@ -591,9 +591,7 @@ pub fn check_updates(manual: bool) {
     update::check(manual);
 }
 
-/// Opens the clipboard history (the panel's fourth action, and its shortcut).
-/// TODO (Windows): the window is not written yet. See src/mac/history.rs, the shared list in
-/// src/history.rs (fill it with history::add from clip.rs) and the picture in src/ui/history.rs.
+/// Opens the clipboard history (the panel's fourth action, and its shortcut): win/history.rs.
 pub fn open_history() {
     // (off and empty: there is nothing to show, and the note says how to turn it on)
     if !crate::history::on() && crate::history::summary().is_empty() && !history::is_open() {

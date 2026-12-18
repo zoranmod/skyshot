@@ -705,13 +705,6 @@ pub fn showing(picture: bool) -> bool {
     if picture { c.history_pictures } else { c.history_text }
 }
 
-/// The entries the list shows: those of the kinds whose pill is on, newest first. (A window
-/// with the search field asks `Found::shown`.)
-#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
-pub fn shown() -> Vec<Entry> {
-    crate::history::entries().into_iter().filter(|e| showing(e.is_image())).collect()
-}
-
 /// A click on a pill: it turns its kind on or off; the last one on stays on (with only one
 /// on, the list would otherwise show nothing).
 pub fn toggle_show(picture: bool) {
