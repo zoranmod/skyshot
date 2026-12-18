@@ -138,7 +138,8 @@ pub const GRAD: (&str, &str) = ("Graduated sizes", "The commands are largest; to
 pub const LINKS: [(&str, &str); 4] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
-    ("Licence", "https://github.com/zoranmod/skyshot/blob/main/LICENSE"),
+    // (the README's Licence section: the GPL, and the credits the libraries ask for)
+    ("Licence", "https://github.com/zoranmod/skyshot#licence"),
     ("Send feedback", "https://github.com/zoranmod/skyshot/discussions"),
 ];
 /// Which of `LINKS` is "Send feedback": it has a row of its own on the About tab, over the
@@ -644,8 +645,8 @@ static SLIDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// How far the slider's knob stays from the ends of its track (design units).
 const SLIDER_PAD: f32 = 9.0;
 /// A row of the Shortcuts tab's list, and a row of the fixed keys under it.
-const KEY_ROW: f32 = 36.0;
-const FIXED_ROW: f32 = 21.0;
+const KEY_ROW: f32 = 38.0;
+const FIXED_ROW: f32 = 19.0;
 const KEYS_SUB_H: f32 = 28.0;
 const KEYS_BODY: f32 = TOP + KEYS_SUB_H + 6.0;
 const TOOL_KEY_ROW: f32 = 42.0;
@@ -2156,8 +2157,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     let tint = tinted(*tint);
                     fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 26.0) / 2.0), 26.0 * s, 26.0 * s, 6.0 * s, tint, 46);
                     draw_icon(&mut pm, *icon, u(cx + dx + 25.0), u(y + KEY_ROW / 2.0), 15.0 * s, tint);
-                    labels.push(((*title).into(), cx + dx + 48.0, y + 2.0, Font::Body, soft()));
-                    labels.push(((*sub).into(), cx + dx + 48.0, y + 19.0, Font::Small, muted()));
+                    labels.push(((*title).into(), cx + dx + 48.0, y + 3.0, Font::Body, soft()));
+                    labels.push(((*sub).into(), cx + dx + 48.0, y + 20.0, Font::Small, muted()));
                 }
                 let y = KEYS_BODY + panel::shortcut_acts().count() as f32 * KEY_ROW + GAP;
                 labels.push(("Click a shortcut, then press the new keys (Backspace clears it)".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));

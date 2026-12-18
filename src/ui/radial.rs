@@ -1739,7 +1739,8 @@ impl Overlay {
             }
             parts.push((Some(Btn::Palette), deg(23.0)));
         }
-        if style & 2 != 0 {
+        // (a cover has no strength, as on the toolbar)
+        if style & 2 != 0 && !(tool == Tool::Hide && self.vars[Tool::Hide.idx()] == 3) {
             if !parts.is_empty() {
                 parts.push((None, deg(10.0)));
             }

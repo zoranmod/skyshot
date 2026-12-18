@@ -229,3 +229,5 @@ and shown with plain Win32 on Windows and AppKit on a Mac. The look follows
 ## Licence
 
 [GPL-3.0-or-later](LICENSE).
+
+Skyshot is built on open-source Rust crates under MIT, Apache-2.0 or similar licences (the full list is in `Cargo.lock`). JPEG files are written with [jpeg-encoder](https://crates.io/crates/jpeg-encoder): this software is based in part on the work of the Independent JPEG Group.

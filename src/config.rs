@@ -192,6 +192,7 @@ pub struct Config {
     pub window_shadow: bool,
     /// A soft shadow under arrows, lines, shapes, pens, steps and texts: 0 none (the default),
     /// 1 soft, 2 medium, 3 strong.
+    #[serde(deserialize_with = "shadow_level")]
     pub mark_shadow: u8,
     /// How screenshots are saved to a file: 0 PNG, 1 JPEG, 2 Auto (JPEG for a photo-like
     /// picture, PNG for text and screens). Copied pictures are always PNG.
@@ -762,6 +763,7 @@ fn load() -> Config {
     }
     // (what is still on its way to the file is there first)
     wait_written(Some(std::time::Duration::from_secs(5)));
+    rescue(&path());
     if !path().exists() {
         FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
         // (a new user starts with the Premium preset)
@@ -806,6 +808,36 @@ pub fn take_set_aside() -> Vec<String> {
 }
 
 /// The settings a file's text holds; text that is not settings gives the usual ones.
+/// "Shadow on marks" as written: a level 0 to 3, or the switch it was before (`true` is the
+/// medium shadow it gave). Without this a file with the switch could not be read at all, and
+/// was set aside with every other setting in it.
+fn shadow_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Level {
+        Switch(bool),
+        Number(u64),
+    }
+    Ok(match <Level as serde::Deserialize>::deserialize(d)? {
+        Level::Switch(on) => if on { 2 } else { 0 },
+        Level::Number(n) => n.min(3) as u8,
+    })
+}
+
+/// A settings file kept aside ("<name>.bad") that this version reads after all is put back in
+/// its place: it was set aside by a version that could not read it (the shadow's switch in
+/// the 2.6 builds of 18 Dec), and holds the user's real settings. One that still cannot be
+/// read stays aside.
+fn rescue(file: &std::path::Path) {
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
+    let bad = file.with_file_name(format!("{name}.bad"));
+    let Ok(text) = std::fs::read_to_string(&bad) else { return };
+    if serde_json::from_str::<Config>(&text).is_ok() {
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::rename(&bad, file);
+    }
+}
+
 fn read(text: &str) -> Config {
     let mut c: Config = serde_json::from_str(text).unwrap_or_default();
     // (a file from before each kind of menu kept its own values: what it had is every kind's)
@@ -1424,6 +1456,27 @@ mod tests {
             now && std::fs::read_to_string(path()).map(|t| t.contains("\"soon\"")).unwrap_or(false)
         });
         assert!(ok, "a change is in memory at once and in its file after a flush");
+    }
+
+    /// The shadow written as the switch it was is read as a level, and a file set aside for
+    /// it is put back with everything in it; one that still cannot be read stays aside.
+    #[test]
+    fn a_file_with_the_old_shadow_switch_is_read_and_put_back() {
+        assert_eq!(read(r#"{"mark_shadow": true}"#).mark_shadow, 2);
+        assert_eq!(read(r#"{"mark_shadow": false}"#).mark_shadow, 0);
+        assert_eq!(read(r#"{"mark_shadow": 9}"#).mark_shadow, 3);
+        assert_eq!(read(r#"{"mark_shadow": 1, "history_max": 7}"#).history_max, 7);
+        let d = folder("rescue");
+        let f = d.join("config.json");
+        std::fs::write(&f, "{}").unwrap();
+        std::fs::write(d.join("config.json.bad"), r#"{"mark_shadow": true, "history_max": 7}"#).unwrap();
+        rescue(&f);
+        assert!(!d.join("config.json.bad").exists());
+        assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 7);
+        std::fs::write(d.join("config.json.bad"), "{ cut sho").unwrap();
+        rescue(&f);
+        assert!(d.join("config.json.bad").exists());
+        assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 7);
     }
 
     /// The program ends right after a change, or panics: the change is in the file. (This test
