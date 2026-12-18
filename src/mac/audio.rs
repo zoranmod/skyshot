@@ -25,12 +25,19 @@ pub const OPEN_S: f64 = 0.3;
 /// by its own moment again.
 pub const JOIN: i64 = RATE as i64 / 50;
 
+/// How far (samples) a packet's own moment may lie *before* where the last one from the same
+/// source ended and still be joined on: 1 s. As on Windows (win/audio.rs `BEHIND`): sound runs
+/// on, never back, so a packet stamped earlier than the end of the one before is the next piece
+/// of the same sound. Placed by its stamp it would lie over the one before and be added to it,
+/// heard twice as an echo (GitHub issue #10). Only a moment far back goes by itself.
+pub const BEHIND: i64 = RATE as i64;
+
 /// Where a packet of `len` samples goes whose own moment falls on `at`: straight after the one
-/// before (`next`, where that one ended) when it is within `JOIN` of it, else at `at`. `next`
-/// becomes where this one ends.
+/// before (`next`, where that one ended) when it is up to `JOIN` after it or up to `BEHIND`
+/// before it, else at `at`. `next` becomes where this one ends.
 pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
     let at = match *next {
-        Some(n) if (at - n).abs() <= JOIN => n,
+        Some(n) if at - n <= JOIN && n - at <= BEHIND => n,
         _ => at,
     };
     *next = Some(at + len);
@@ -393,6 +400,27 @@ mod tests {
         // (far from where the last ended, after a silence: its own moment)
         assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
         assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
+    }
+
+    #[test]
+    fn packets_handed_over_at_once_are_not_heard_twice() {
+        let mut next = None;
+        let mut m = Mix::default();
+        let mut want = 0i64;
+        // (five bursts of six 10 ms packets, each burst stamped about when it was read)
+        for burst in 0..5i64 {
+            let read = burst * 6 * 480;
+            for _ in 0..6 {
+                let at = join(&mut next, read + (burst % 2) * 7, 480);
+                assert_eq!(at, want, "a packet out of its place");
+                want += 480;
+                m.place(at, &tone(480, 0.25));
+            }
+        }
+        let (_, out) = m.take(want).unwrap();
+        assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-6), "a gap, or a part heard twice");
+        // (a clock that started again, far back: that packet goes by its own moment)
+        assert_eq!(join(&mut next, want - 2 * RATE as i64, 480), want - 2 * RATE as i64);
     }
 
     #[test]
