@@ -2117,6 +2117,25 @@ pub fn test_text_drag() {
     perform(act);
 }
 
+/// For the tests: "Copy all text" opened, an area dragged as a user would; its words are read
+/// and copied at once, with none to pick.
+pub fn test_alltext_drag() {
+    open_alltext();
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+        let s = R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 };
+        h.ov.lbutton_down(s.l, s.t);
+        h.ov.mouse_move(s.r, s.b);
+        let a = h.ov.lbutton_up(s.r, s.b);
+        h.invalidate();
+        a
+    });
+    super::log(&format!("ocr test: all text: letting go asked for Ocr: {}", act == Action::Ocr));
+    perform(act);
+}
+
 /// How many times a reading's wait looked (for the tests: it must stop).
 static WAITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 

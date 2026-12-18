@@ -1821,7 +1821,7 @@ fn tests(args: &[String]) {
         // `SKYSHOT_OCR_TEST=1` (with `SKYSHOT_OCR_OUT=file`): the overlay opens, the middle of
         // the screen is selected, its text is read into the file; then the same selection is
         // pinned and the pinned picture closed.
-        // (`SKYSHOT_OCR_TEST=pin`: the selection is pinned instead)
+        // (`SKYSHOT_OCR_TEST=pin`: the selection is pinned instead; `all`: "Copy all text")
         if let Some(what) = test_env("SKYSHOT_OCR_TEST") {
             later(1.0, move || {
                 overlay::open(false);
@@ -1850,6 +1850,20 @@ fn tests(args: &[String]) {
                     }
                     let pick = what == "pick";
                     later(0.1, move || wait(pick, 0));
+                } else if what == "all" {
+                    // ("Copy all text": the words go to the file at once, the overlay closes)
+                    overlay::close_for_test();
+                    overlay::test_alltext_drag();
+                    fn wait(n: u32) {
+                        if !overlay::is_open() || n >= 600 {
+                            let out = test_env("SKYSHOT_OCR_OUT").map(|f| std::fs::read_to_string(f).unwrap_or_default()).unwrap_or_default();
+                            log(&format!("ocr test: all text copied: {} characters; overlay open {}", out.chars().count(), overlay::is_open()));
+                            later(0.5, quit);
+                        } else {
+                            later(0.1, move || wait(n + 1));
+                        }
+                    }
+                    later(0.1, || wait(0));
                 } else if what == "pin" {
                     overlay::test_pin();
                     log(&format!("ocr test: pinned {}, overlay still open {}", pin::count(), overlay::is_open()));
