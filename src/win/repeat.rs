@@ -426,7 +426,7 @@ fn actions() -> Vec<(&'static str, Box<dyn Fn()>)> {
         (
             "recording of a second (GIF), started and stopped",
             Box::new(|| {
-                super::rec::start_from(200, 200, 840, 680, true, None);
+                super::rec::start_with(200, 200, 840, 680, true, None, None);
                 pump(1000);
                 super::rec::stop();
                 pump_until(|| !super::rec::active(), 5000);

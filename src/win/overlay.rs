@@ -115,11 +115,24 @@ pub fn count_clicked(x: i32, y: i32) {
 }
 
 impl Host {
+    /// The area chosen may be recorded soon: the film's writer is made for it now
+    /// (`rec::prepare`), so that Record starts at once.
+    fn prepare_film(&self) {
+        if let Some(s) = self.ov.sel {
+            let (x, y) = (self.ov.shot.x, self.ov.shot.y);
+            crate::rec::prepare(s.l + x, s.t + y, s.r + x, s.b + y);
+        }
+    }
+
     /// A countdown has begun: its windows are made, and the overlay's own window starts to
     /// fade away and lets the mouse through.
     fn count_open(&mut self) {
         if self.ov.count.is_none() || self.count.is_some() {
             return;
+        }
+        // (a countdown to Record: the film's writer is made while it runs)
+        if self.ov.count.as_ref().is_some_and(|c| c.src == crate::ui::overlay::Btn::Record) {
+            self.prepare_film();
         }
         use super::count::Pane;
         self.count = Some(CountWin { main: Pane::new(true), strips: [Pane::new(true), Pane::new(true), Pane::new(true), Pane::new(true)], hidden: false });
@@ -1268,6 +1281,13 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
+        // (opened for video on an area already chosen, as the last one kept or come back
+        // after a recording: it is likely to be recorded)
+        OV.with(|o| {
+            if let Some(h) = o.borrow().as_ref().filter(|h| h.ov.video) {
+                h.prepare_film();
+            }
+        });
         match carried {
             // The button is still down: the rest of the drag, and its end, come to this window
             // wherever the mouse goes (as after a press of its own).
@@ -1408,6 +1428,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if msg == WM_DESTROY {
         let taken = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.take()));
         drop(taken);
+        // (a film's writer made ready for an area of it that was not recorded goes too)
+        crate::rec::unprepare();
         if crate::oneshot() {
             // The one-shot run ends once nothing is left on screen (see main's timer).
             SetTimer(crate::tray_hwnd(), 99, 200, None);
@@ -1570,6 +1592,9 @@ fn perform(hwnd: HWND, act: Action) {
             return;
         }
         Action::Record | Action::Gif | Action::Scroll | Action::ScrollHand => {
+            // (the film's writer made ready while the area was chosen goes on to the
+            // recording: closing the overlay would throw it away)
+            let ready = crate::rec::take_ready();
             let from = HANDOFF.with(|h| h.take());
             let again = AGAIN.with(|a| a.take());
             let rect = OV.with(|o| {
@@ -1584,7 +1609,7 @@ fn perform(hwnd: HWND, act: Action) {
             } else if act == Action::ScrollHand {
                 crate::scroll::start_hand(l, t, r, b);
             } else {
-                crate::rec::start_from(l, t, r, b, act == Action::Gif, from);
+                crate::rec::start_with(l, t, r, b, act == Action::Gif, from, ready);
                 // (begun by a countdown: once saved, the overlay comes back over the area)
                 if let Some(a) = again {
                     crate::rec::come_back(a);
@@ -2065,6 +2090,10 @@ impl Host {
                     // (MK_MBUTTON: the middle button is still dragging an area of its own)
                     if wp & 0x10 == 0 {
                         ReleaseCapture();
+                    }
+                    // (opened for video, an area chosen: it is likely to be recorded)
+                    if self.ov.video && self.ov.count.is_none() && wp & 0x10 == 0 {
+                        self.prepare_film();
                     }
                     // The selection may now lie on a monitor with another scaling: the toolbar
                     // and the handles are sized for the monitor it is on. (A test renders at

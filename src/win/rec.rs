@@ -155,6 +155,8 @@ pub fn recording_somewhere() -> bool {
 
 thread_local! {
     static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
+    /// A film's writer made ready for the area being chosen (`prepare`).
+    static READY: RefCell<Option<mf::Ready>> = const { RefCell::new(None) };
     static LEAVING: RefCell<Option<Leaving>> = const { RefCell::new(None) };
     /// The overlay that comes back once the control has left (`wrap_up`).
     static BACK: std::cell::Cell<Option<Again>> = const { std::cell::Cell::new(None) };
@@ -164,13 +166,72 @@ pub fn active() -> bool {
     REC.with(|r| r.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }
 
-/// Starts recording the rectangle (screen coordinates), as an MP4 or as an animated GIF.
+/// A film's writer, made ready ahead of its recording (`prepare`, `take_ready`).
+pub type Ready = mf::Ready;
+
+/// The size of the film of an area: even, as the encoder wants it.
+fn film_size(l: i32, t: i32, r: i32, b: i32) -> (i32, i32) {
+    ((r - l) & !1, (b - t) & !1)
+}
+
+/// The area (l, t, r, b) is likely to be recorded soon (chosen in the overlay opened for
+/// video, or counted down to): the film's writer is made for its size now, on the thread that
+/// will record it, so that Record starts at once rather than some 0.4 s later. A writer made
+/// for another size or sound goes. Nothing is made while a recording runs, while the program is
+/// being replaced, or in tests that do not ask for it.
+pub fn prepare(l: i32, t: i32, r: i32, b: i32) {
+    let (w, h) = film_size(l, t, r, b);
+    if w < 32 || h < 32 || active() || held(INSTALLING) {
+        return;
+    }
+    // (a test drives the overlay without meaning to make films in the Videos folder)
+    if (cfg!(test) || crate::test_mode()) && crate::test_env("SKYSHOT_REC_FAKE").is_none() {
+        return;
+    }
+    let sound = mf::wants_sound();
+    if READY.with(|c| c.borrow().as_ref().is_some_and(|r| (r.w, r.h, r.sound) == (w, h, sound))) {
+        return;
+    }
+    unprepare();
+    // (into a hidden file of its own in the recordings folder: no "Recording 5.mp4" shows
+    // there until something is recorded, and the film is renamed on the same disk at the end)
+    let Ok(dir) = output::videos_place() else { return };
+    let ready = mf::prepare(&dir, w, h);
+    READY.with(|c| *c.borrow_mut() = ready);
+}
+
+/// Takes away, on a thread of its own, the hidden files of films made ready that a Skyshot
+/// which ended suddenly left in the recordings folder (`mf::prepare`; older than a minute: one
+/// that another Skyshot is using now is not, and could not be removed while open anyway).
+pub fn sweep_parts_later() {
+    std::thread::spawn(|| {
+        if let Ok(dir) = output::videos_place() {
+            mf::sweep_parts(&dir, std::time::Duration::from_secs(60));
+        }
+    });
+}
+
+/// The writer made ready is not needed (the overlay closed without recording): it goes, and
+/// its file with it.
+pub fn unprepare() {
+    let old = READY.with(|c| c.borrow_mut().take());
+    drop(old);
+}
+
+/// The writer made ready, for the recording about to start (`start_with`): taken before the
+/// overlay closes, which would throw it away.
+pub fn take_ready() -> Option<Ready> {
+    READY.with(|c| c.borrow_mut().take())
+}
+
+/// Starts recording the rectangle (screen coordinates), as an MP4 or as an animated GIF; an
+/// MP4 with the writer made ready for it (`prepare`) when it fits.
 ///
 /// At the end of a countdown (`from`: its shape as it stood at zero) the recording starts at
 /// once all the same, and what shows of it arrives from the countdown: the control flows out
 /// of the shape and travels to its place, and the frame draws itself round the area. Neither
 /// is in the recording.
-pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handoff>) {
+pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handoff>, ready: Option<Ready>) {
     if active() {
         return;
     }
@@ -186,7 +247,9 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
     // (the sounds it records, for its control: a GIF has none)
     let c = crate::config::get();
     crate::ui::recpill::SOUNDS.reset([c.rec_sound && !gif, c.rec_mic && !gif]);
-    let (w, h) = ((r - l) & !1, (b - t) & !1);
+    let (w, h) = film_size(l, t, r, b);
+    // (made for this film: its size and its sound; any other goes, its file with it)
+    let ready = ready.filter(|r| !gif && (r.w, r.h, r.sound) == (w, h, mf::wants_sound()));
     if w < 32 || h < 32 {
         crate::notify("Skyshot", "That area is too small to record.");
         return;
@@ -292,8 +355,7 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             windows_sys::Win32::Graphics::Dwm::DwmFlush();
         }
 
-        let dir = output::videos_dir();
-        let path = output::reserve(&dir, "Recording", if gif { "gif" } else { "mp4" });
+        let path = output::reserve(&output::videos_dir(), "Recording", if gif { "gif" } else { "mp4" });
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let first = Arc::new(AtomicBool::new(false));
@@ -307,7 +369,11 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
                     None => (false, if low_space(&path2) { Why::DiskFull } else { Why::Setup }),
                 }
             } else {
-                match mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2) {
+                let made = match ready {
+                    Some(r) => r.record(l, t, &path2, stop2.clone(), paused2.clone(), first2.clone()),
+                    None => mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2),
+                };
+                match made {
                     Ok(()) => (true, Why::Fine),
                     // (what was recorded until it broke stays when it can be played)
                     Err(e) => (e.kept && super::film::clip(&path2).is_some(), e.why),
@@ -1004,7 +1070,8 @@ fn look_of(swap: f32, hot: [f32; 4], press: &crate::ui::anim::Press<Button>) -> 
     recpill::Look { swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)], sound_lit: [lit(2, Button::Sound(0)), lit(3, Button::Sound(1))], bars: [0.0; 2], t: 0.0 }
 }
 
-/// The GIF loop: about 12 frames a second, each with its own 256-colour palette.
+/// The GIF loop: about 12 frames a second. The screen is read here; the frames are made and
+/// written on the encoder's own threads (`gifenc`), each with only what changed.
 mod gif_rec {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
@@ -1019,8 +1086,7 @@ mod gif_rec {
             return None;
         }
         let file = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
-        let mut enc = gif::Encoder::new(file, w as u16, h as u16, &[]).ok()?;
-        enc.set_repeat(gif::Repeat::Infinite).ok()?;
+        let mut gif = crate::gifenc::Recorder::new(file, w as u16, h as u16)?;
         unsafe {
             let screen = gdi::GetDC(null_mut());
             let mem = gdi::CreateCompatibleDC(screen);
@@ -1033,58 +1099,73 @@ mod gif_rec {
             let mut bits: *mut c_void = null_mut();
             let dib = gdi::CreateDIBSection(mem, &bi, gdi::DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             let old = gdi::SelectObject(mem, dib);
-            let len = (w * h * 4) as usize;
+            let len = (w * h) as usize;
 
             let res = (|| -> Option<()> {
                 if dib.is_null() || bits.is_null() {
                     return None;
                 }
                 let step = Duration::from_millis(80);
-                let mut rgba = vec![0u8; len];
-                let mut prev = Instant::now();
+                let mut fake = crate::test_env("SKYSHOT_REC_FAKE").map(|v| Fake::new(w as usize, h as usize, v == "motion"));
+                let t0 = Instant::now();
+                // (the time spent paused, left out of the GIF's)
+                let mut held = Duration::ZERO;
+                // (when the last picture was taken: the GIF ends one step after it)
+                let mut last_at = None;
+                let end = |gif: crate::gifenc::Recorder<_>, last_at: Option<Duration>| -> Option<()> {
+                    let file: std::io::BufWriter<std::fs::File> = gif.finish(last_at.map_or(Duration::ZERO, |a| a + step))?;
+                    // (the end of the file written and on the disk, or it does not count)
+                    file.into_inner().ok()?.sync_all().ok()
+                };
                 loop {
                     // Paused: no frames, and the wait does not count towards the next one.
                     if paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                        let from = Instant::now();
                         std::thread::sleep(Duration::from_millis(30));
-                        prev = Instant::now();
+                        held += from.elapsed();
                         continue;
                     }
                     let last = stop.load(Ordering::SeqCst);
                     if last && paused.load(Ordering::SeqCst) {
                         // Stopped while paused: what is on the screen now was not meant to be
                         // recorded. The file ends with the frames it has.
-                        let file = enc.into_inner().ok()?.into_inner().ok()?;
-                        file.sync_all().ok()?;
-                        return Some(());
+                        return end(gif, last_at);
                     }
                     let tick = Instant::now();
+                    // (the frames before this one are still being made: the machine is behind,
+                    // and this moment is left out rather than waited for; the frame before
+                    // shows until the next, so the GIF keeps its time. The last is waited for)
+                    let Some(mut pic) = gif.picture(last) else {
+                        std::thread::sleep(step.saturating_sub(tick.elapsed()).max(Duration::from_millis(5)));
+                        continue;
+                    };
+                    let px = std::slice::from_raw_parts_mut(bits as *mut u32, len);
+                    if let Some(f) = &mut fake {
+                        f.draw(px);
                     // (a frame Windows did not give is left out, not written again as the last one)
-                    if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                    } else if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
                         if last {
-                            let file = enc.into_inner().ok()?.into_inner().ok()?;
-                            file.sync_all().ok()?;
-                            return Some(());
+                            return end(gif, last_at);
                         }
                         std::thread::sleep(step);
                         continue;
                     }
-                    crate::capture::draw_cursor(mem, x, y);
+                    if fake.is_none() {
+                        crate::capture::draw_cursor(mem, x, y);
+                    }
                     gdi::GdiFlush();
                     first.store(true, Ordering::SeqCst);
-                    let src = std::slice::from_raw_parts(bits as *const u8, len);
-                    for (d, s) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(src.chunks_exact(4)) {
-                        d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+                    // (GDI's fourth byte means nothing: cleared, so equal pixels compare equal)
+                    for (d, s) in pic.iter_mut().zip(px.iter()) {
+                        *d = s & 0x00ff_ffff;
                     }
-                    let mut frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba, 20);
-                    // Each frame is shown for as long as it really took to get to the next.
-                    frame.delay = ((tick - prev).as_millis() / 10).clamp(4, 100) as u16;
-                    prev = tick;
-                    enc.write_frame(&frame).ok()?;
+                    let at = tick.duration_since(t0).saturating_sub(held);
+                    if !gif.push(pic, at) {
+                        return None;
+                    }
+                    last_at = Some(at);
                     if last {
-                        // (the end of the file written and on the disk, or it does not count)
-                        let file = enc.into_inner().ok()?.into_inner().ok()?;
-                        file.sync_all().ok()?;
-                        return Some(());
+                        return end(gif, last_at);
                     }
                     let used = tick.elapsed();
                     if used < step {
@@ -1102,6 +1183,71 @@ mod gif_rec {
             res
         }
     }
+
+    /// Tests and measuring (`SKYSHOT_REC_FAKE`): made-up pictures in place of the screen, so a
+    /// GIF can be recorded without reading the real one. A desktop-like picture (a gradient
+    /// with lines of "text" and a photo-like panel) with a window gliding over it; with
+    /// `SKYSHOT_REC_FAKE=motion` the whole picture slides on every frame, as a film playing
+    /// full screen does (the slowest case).
+    pub struct Fake {
+        w: usize,
+        h: usize,
+        bg: Vec<u32>,
+        k: usize,
+        motion: bool,
+    }
+
+    impl Fake {
+        pub fn new(w: usize, h: usize, motion: bool) -> Fake {
+            let mut bg = vec![0u32; w * h];
+            let mut seed = 0x1234_5678u32;
+            for y in 0..h {
+                for x in 0..w {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let (r, g, b) = if x > w / 2 && y > h / 2 {
+                        // (photo-like: smooth colour with grain)
+                        let n = (seed >> 27) as usize;
+                        ((x * 3 + n) % 256, (y * 2 + n) % 256, ((x + y) / 3 + n) % 256)
+                    } else if (y / 18) % 3 == 1 && x % 600 < 520 && (x * 7 + y * 13) % 5 < 2 {
+                        (25, 25, 32)
+                    } else {
+                        (230 - y * 40 / h, 235 - x * 30 / w, 245)
+                    };
+                    bg[y * w + x] = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+                }
+            }
+            Fake { w, h, bg, k: 0, motion }
+        }
+
+        /// The next picture, as GDI gives it (B, G, R and a fourth byte).
+        pub fn draw(&mut self, px: &mut [u32]) {
+            let (w, h, k) = (self.w, self.h, self.k);
+            self.k += 1;
+            if self.motion {
+                let s = k * 7 % w;
+                for y in 0..h {
+                    let row = &self.bg[y * w..y * w + w];
+                    px[y * w..y * w + w - s].copy_from_slice(&row[s..]);
+                    px[y * w + w - s..y * w + w].copy_from_slice(&row[..s]);
+                }
+            } else {
+                px.copy_from_slice(&self.bg);
+            }
+            // (a window gliding, and the pointer beside it)
+            let (ww, wh) = (w / 4, h / 4);
+            let (wx, wy) = ((k * 13) % (w - ww), (k * 7) % (h - wh));
+            for y in wy..wy + wh {
+                for x in wx..wx + ww {
+                    px[y * w + x] = if y < wy + 30 { 0x30_3a_4a } else if (x - wx) % 40 < 30 && (y - wy) % 24 < 3 { 0x60_60_60 } else { 0xfa_fa_fa };
+                }
+            }
+            for y in 0..20.min(h - wy - wh) {
+                for x in 0..12.min(y + 1) {
+                    px[(wy + wh + y) * w + wx + ww / 2 + x] = if x == 0 || x == y { 0xff_ff_ff } else { 0 };
+                }
+            }
+        }
+    }
 }
 
 /// The recording loop: GDI frames into Media Foundation's sink writer.
@@ -1115,6 +1261,7 @@ mod mf {
     use std::time::Duration;
     use windows::core::{Result, HSTRING};
     use windows::Win32::Media::MediaFoundation::*;
+    use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows_sys::Win32::Graphics::Gdi as gdi;
 
@@ -1132,12 +1279,13 @@ mod mf {
         Ended { why: super::why_of(e.code().0, super::low_space(path), framed), kept: false }
     }
 
+    /// Records the area into `path` on this thread, the film's writer made first.
     pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> std::result::Result<(), Ended> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 Ok(()) => {
-                    let r = run(x, y, w, h, path, stop, paused, first);
+                    let r = run(open(path, w, h), x, y, w, h, path, stop, paused, first);
                     let _ = MFShutdown();
                     r
                 }
@@ -1145,6 +1293,175 @@ mod mf {
             };
             CoUninitialize();
             r
+        }
+    }
+
+    /// Whether a film's sound stream is made for the sound chosen now (a test's made-up
+    /// recording always has one).
+    pub fn wants_sound() -> bool {
+        let c = crate::config::get();
+        crate::test_env("SKYSHOT_REC_FAKE").is_some() || c.rec_sound || c.rec_mic
+    }
+
+    /// The prepared writers' threads still running (for the tests: a cancelled one ends).
+    pub static READY_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A film's writer made ready ahead of the recording, on the thread that will record it.
+    /// Making the H.264 encoder takes some 0.4 s (measured: 365 to 565 ms each time, nearly all
+    /// of it in `SetInputMediaType`); made while the area is chosen or the countdown runs, the
+    /// recording starts at once. Dropped without `record`, the thread throws the writer away
+    /// and removes its file.
+    pub struct Ready {
+        pub w: i32,
+        pub h: i32,
+        /// Made with a sound stream (`wants_sound` when it was made).
+        pub sound: bool,
+        /// The hidden file it writes into (`part_name`), renamed once the film is done.
+        pub part: std::path::PathBuf,
+        go: Option<std::sync::mpsc::Sender<Go>>,
+        thread: Option<std::thread::JoinHandle<std::result::Result<(), Ended>>>,
+    }
+
+    struct Go {
+        x: i32,
+        y: i32,
+        /// The film's own name, reserved when Record was pressed.
+        to: std::path::PathBuf,
+        stop: std::sync::Arc<AtomicBool>,
+        paused: std::sync::Arc<AtomicBool>,
+        first: std::sync::Arc<AtomicBool>,
+    }
+
+    /// What the hidden file of a film made ready is called: a dot first and ".part" last, so
+    /// that no one takes it for a recording (and Skyshot's numbered names never count it).
+    const PART_HEAD: &str = ".Skyshot film ";
+    const PART_TAIL: &str = ".part";
+
+    fn is_part(name: &str) -> bool {
+        name.starts_with(PART_HEAD) && name.ends_with(PART_TAIL)
+    }
+
+    /// A new hidden file's name in `dir`, for a film made ready.
+    fn part_name(dir: &Path) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        dir.join(format!("{PART_HEAD}{}-{}{PART_TAIL}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)))
+    }
+
+    /// Takes away the hidden files of films made ready in `dir` that are older than `age`.
+    pub fn sweep_parts(dir: &Path, age: Duration) {
+        let Ok(list) = std::fs::read_dir(dir) else { return };
+        for e in list.flatten() {
+            let ours = e.file_name().to_str().is_some_and(is_part) && e.file_type().is_ok_and(|t| t.is_file());
+            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d >= age);
+            if ours && old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    fn set_hidden(path: &Path, hidden: bool) {
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL};
+        let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            SetFileAttributesW(w.as_ptr(), if hidden { FILE_ATTRIBUTE_HIDDEN } else { FILE_ATTRIBUTE_NORMAL });
+        }
+    }
+
+    /// The finished film, out of its hidden file and under its own name (over the empty file
+    /// that reserved the name). Media Foundation holds the file open, without leave to rename
+    /// it, until the writer is let go: so only now. Waits a little for a virus scanner that
+    /// looks at the new file; copies it when it cannot be moved.
+    fn settle(part: &Path, to: &Path) {
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+        if !part.exists() {
+            return;
+        }
+        set_hidden(part, false);
+        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+        let (from, into) = (wide(part), wide(to));
+        for _ in 0..20 {
+            if unsafe { MoveFileExW(from.as_ptr(), into.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if std::fs::copy(part, to).is_ok() {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+
+    /// Starts making the writer of a `w` x `h` film, into a hidden file of its own in `dir`.
+    pub fn prepare(dir: &Path, w: i32, h: i32) -> Option<Ready> {
+        let (go, wait) = std::sync::mpsc::channel::<Go>();
+        let path = part_name(dir);
+        let path2 = path.clone();
+        READY_THREADS.fetch_add(1, Ordering::SeqCst);
+        let thread = std::thread::Builder::new().name("film".into()).spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                Ok(()) => {
+                    let opened = open(&path2, w, h);
+                    // (hidden once it is made: Media Foundation makes the file anew, which a
+                    // hidden one already there would refuse)
+                    set_hidden(&path2, true);
+                    let r = match wait.recv() {
+                        Ok(g) => {
+                            // (the writer is let go inside `run`: the file can then be renamed)
+                            let r = run(opened, g.x, g.y, w, h, &path2, &g.stop, &g.paused, &g.first);
+                            settle(&path2, &g.to);
+                            Some(r)
+                        }
+                        // Not recorded after all: the writer goes unfinished, and its file
+                        // with it (once the writer has let go of it).
+                        Err(_) => {
+                            drop(opened);
+                            None
+                        }
+                    };
+                    let _ = MFShutdown();
+                    r
+                }
+                Err(e) => wait.recv().ok().map(|_| Err(ended(&e, &path2, false))),
+            };
+            CoUninitialize();
+            let r = r.unwrap_or_else(|| {
+                for _ in 0..20 {
+                    if std::fs::remove_file(&path2).is_ok() || !path2.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(())
+            });
+            READY_THREADS.fetch_sub(1, Ordering::SeqCst);
+            r
+        });
+        match thread {
+            Ok(t) => Some(Ready { w, h, sound: wants_sound(), part: path, go: Some(go), thread: Some(t) }),
+            Err(_) => {
+                READY_THREADS.fetch_sub(1, Ordering::SeqCst);
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
+    }
+
+    impl Ready {
+        /// Records the area at (x, y) with the writer made ready, until `stop`, into `to` (a
+        /// name already reserved); on the writer's own thread, waited for here.
+        pub fn record(mut self, x: i32, y: i32, to: &Path, stop: std::sync::Arc<AtomicBool>, paused: std::sync::Arc<AtomicBool>, first: std::sync::Arc<AtomicBool>) -> std::result::Result<(), Ended> {
+            let go = self.go.take().expect("not sent before");
+            let thread = self.thread.take().expect("not taken before");
+            let _ = go.send(Go { x, y, to: to.to_path_buf(), stop, paused, first });
+            thread.join().unwrap_or_else(|_| Err(Ended { why: super::Why::Setup, kept: false }))
+        }
+    }
+
+    impl Drop for Ready {
+        fn drop(&mut self) {
+            // (the thread sees the channel closed: it throws the writer away, removes the
+            // file and ends, without being waited for here)
+            self.go.take();
         }
     }
 
@@ -1447,12 +1764,15 @@ mod mf {
         Ok(t)
     }
 
-    /// The sink writer for the film, its picture's stream and its sound's (when it has sound).
-    unsafe fn open(path: &Path, w: i32, h: i32) -> Result<(IMFSinkWriter, u32, Option<u32>)> {
+    /// The sink writer for the film, its picture's stream and its sound's (when it has sound);
+    /// and whether sound was chosen but could not be had (no AAC encoder).
+    unsafe fn open(path: &Path, w: i32, h: i32) -> Result<(IMFSinkWriter, u32, Option<u32>, bool)> {
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 1)?;
+        MFCreateAttributes(&mut attrs, 2)?;
         let attrs = attrs.unwrap();
         attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        // (an MP4 whatever the file is called: a film made ready is written as ".part")
+        attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
         let url = HSTRING::from(path.as_os_str());
         let writer = MFCreateSinkWriterFromURL(&url, None, &attrs)?;
 
@@ -1477,19 +1797,20 @@ mod mf {
         // as on Windows "N" without its media pack: the film is made without sound.)
         let c = crate::config::get();
         // (tests: a made-up screen and sound, see audio::fake_flash)
-        let fake = crate::test_env("SKYSHOT_REC_FAKE").is_some();
-        let sound = if fake || c.rec_sound || c.rec_mic { sound_stream(&writer).ok() } else { None };
-        *super::SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if (c.rec_sound || c.rec_mic) && sound.is_none() {
-            super::sound_note(crate::ui::recpill::SOUND_NO_AAC);
-        }
+        let sound = if wants_sound() { sound_stream(&writer).ok() } else { None };
         writer.BeginWriting()?;
-        Ok((writer, stream, sound))
+        Ok((writer, stream, sound, (c.rec_sound || c.rec_mic) && sound.is_none()))
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn run(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> std::result::Result<(), Ended> {
-        let (writer, stream, sound) = open(path, w, h).map_err(|e| ended(&e, path, false))?;
+    unsafe fn run(opened: Result<(IMFSinkWriter, u32, Option<u32>, bool)>, x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> std::result::Result<(), Ended> {
+        let (writer, stream, sound, no_aac) = opened.map_err(|e| ended(&e, path, false))?;
+        // (said when this recording starts: a writer made ahead must not touch the note of
+        // the recording before it)
+        *super::SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if no_aac {
+            super::sound_note(crate::ui::recpill::SOUND_NO_AAC);
+        }
         let c = crate::config::get();
         let fake = crate::test_env("SKYSHOT_REC_FAKE").is_some();
         let fake_pc = crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("pc");
@@ -1660,6 +1981,241 @@ mod tests {
     /// One made-up recording at a time: the switches they set (`SKYSHOT_REC_FAKE`) are the
     /// process's, and one recording without them would read the real screen and sound.
     static RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A GIF recorded from made-up pictures: about 12 frames a second, the first one whole and
+    /// the rest only what changed, its length the time recorded, and readable by the trimmer.
+    #[test]
+    fn a_gif_recording_keeps_its_frames_and_its_time() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        let path = std::env::temp_dir().join(format!("skyshot-gif-rec-{}.gif", std::process::id()));
+        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let made = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1_000));
+                stop.store(true, Ordering::SeqCst);
+            });
+            gif_rec::record(0, 0, 320, 240, &path, &stop, &paused, &first)
+        });
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        let clip = crate::trim::gif_clip(&path);
+        let mut d = gif::DecodeOptions::new().read_info(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut whole = Vec::new();
+        while let Some(f) = d.read_next_frame().unwrap() {
+            whole.push((f.left, f.top, f.width, f.height) == (0, 0, 320, 240));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(made.is_some() && first.load(Ordering::SeqCst));
+        let clip = clip.expect("it reads");
+        assert!(clip.keys.len() >= 10, "{} frames", clip.keys.len());
+        assert!((950..=1_250).contains(&clip.len_ms), "{} ms", clip.len_ms);
+        assert!(whole[0] && !whole[1..].iter().any(|&w| w), "{whole:?}");
+    }
+
+    /// Measuring, not a check (run alone, with `SKYSHOT_REC_START_MEASURE=1` and
+    /// `--nocapture`): how long a film takes from the call that records it to its first picture,
+    /// three times in a row, made-up pictures and sound.
+    #[test]
+    fn record_start_measured() {
+        if std::env::var("SKYSHOT_REC_START_MEASURE").is_err() {
+            return;
+        }
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        for (w, h, made) in [(1920, 1080, false), (1920, 1080, false), (3840, 2160, false), (1920, 1080, true), (1920, 1080, true), (3840, 2160, true)] {
+            let path = std::env::temp_dir().join(format!("skyshot-start-{}.mp4", std::process::id()));
+            let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            // (made ready while the area is chosen: a second, as a person takes at least)
+            let ready = made.then(|| mf::prepare(&std::env::temp_dir(), w, h).unwrap());
+            if made {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            let t0 = Instant::now();
+            let took = std::thread::scope(|sc| {
+                let waiter = sc.spawn(|| {
+                    while !first.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    let took = t0.elapsed();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    stop.store(true, Ordering::SeqCst);
+                    took
+                });
+                let _ = match ready {
+                    Some(r) => r.record(0, 0, &path, stop.clone(), paused.clone(), first.clone()),
+                    None => mf::record(0, 0, w, h, &path, &stop, &paused, &first),
+                };
+                waiter.join().unwrap()
+            });
+            let _ = std::fs::remove_file(&path);
+            println!("{w}x{h} {}: first picture {:.0} ms after the call", if made { "made ready" } else { "made then" }, took.as_secs_f64() * 1000.0);
+        }
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+    }
+
+    /// Waits up to 5 s for every prepared writer's thread to end.
+    fn ready_threads_end() -> bool {
+        super::super::audio::wait_for(|| mf::READY_THREADS.load(Ordering::SeqCst) == 0, std::time::Duration::from_secs(5))
+    }
+
+    /// A folder of its own for a test, empty.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("skyshot-rec-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn names(d: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    fn hidden(p: &std::path::Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        std::fs::metadata(p).is_ok_and(|m| m.file_attributes() & 2 != 0)
+    }
+
+    /// A film whose writer was made while the area was chosen starts at once when Record is
+    /// pressed (the writer takes some 0.4 s to make), and plays. Until then it is written into
+    /// a hidden file of its own (no "Recording" shows in the folder); once done, the film is
+    /// under the name reserved for it, not hidden, and nothing else is left.
+    #[test]
+    fn a_film_made_ready_starts_at_once_and_plays() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        let dir = folder("ready");
+        let ready = mf::prepare(&dir, 320, 240).expect("made ready");
+        assert_eq!((ready.w, ready.h, ready.sound), (320, 240, true));
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        let before = names(&dir);
+        let was_hidden = hidden(&ready.part);
+        let path = output::reserve(&dir, "Recording", "mp4");
+        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let t0 = Instant::now();
+        let (made, took) = std::thread::scope(|sc| {
+            let waiter = sc.spawn(|| {
+                let seen = super::super::audio::wait_for(|| first.load(Ordering::SeqCst), std::time::Duration::from_secs(5));
+                let took = t0.elapsed();
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                stop.store(true, Ordering::SeqCst);
+                seen.then_some(took)
+            });
+            let made = ready.record(0, 0, &path, stop.clone(), paused.clone(), first.clone());
+            (made, waiter.join().unwrap())
+        });
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        let clip = super::super::film::clip(&path);
+        let (after, film_hidden) = (names(&dir), hidden(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(made.is_ok(), "{made:?}");
+        assert!(before.len() == 1 && before[0].starts_with(".Skyshot film ") && before[0].ends_with(".part"), "{before:?}");
+        assert!(was_hidden, "the film made ready is not hidden");
+        let took = took.expect("a first picture");
+        assert!(took < std::time::Duration::from_millis(150), "first picture {took:?} after Record");
+        assert!(clip.expect("it plays").len_ms >= 400);
+        assert_eq!(after, [path.file_name().unwrap().to_string_lossy().into_owned()]);
+        assert!(!film_hidden, "the film is hidden");
+        assert!(ready_threads_end(), "the writer's thread did not end");
+    }
+
+    /// A writer made ready for an area that is not recorded after all (the overlay closed, the
+    /// area changed size) is thrown away with its file, whether it was still being made or
+    /// was done, and its thread ends.
+    #[test]
+    fn a_film_made_ready_and_not_recorded_leaves_nothing() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        for wait in [0, 1_500] {
+            let dir = folder(&format!("unready-{wait}"));
+            let ready = mf::prepare(&dir, 640, 480).expect("made ready");
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            let t0 = Instant::now();
+            drop(ready);
+            // (dropping it does not wait for the writer: the overlay closes at once)
+            assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+            assert!(ready_threads_end(), "the writer's thread did not end ({wait} ms)");
+            let left = names(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(left.is_empty(), "left behind ({wait} ms): {left:?}");
+        }
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+    }
+
+    /// At start-up the hidden files of films made ready that a sudden end left behind go, if
+    /// older than a minute; one being made now, and anything not Skyshot's, stays.
+    #[test]
+    fn stale_films_made_ready_are_swept_away() {
+        let dir = folder("sweep");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        for (name, aged) in [(".Skyshot film 1-0.part", true), (".Skyshot film 2-0.part", false), (".other.part", true), ("Recording 1.mp4", true), (".Skyshot film 3-0.part.txt", true)] {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+        }
+        mf::sweep_parts(&dir, std::time::Duration::from_secs(60));
+        let left = names(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, [".Skyshot film 2-0.part", ".Skyshot film 3-0.part.txt", ".other.part", "Recording 1.mp4"]);
+    }
+
+    /// The CPU time this process has used so far.
+    fn cpu() -> std::time::Duration {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        unsafe {
+            let mut t = [zeroed::<FILETIME>(); 4];
+            GetProcessTimes(GetCurrentProcess(), &mut t[0], &mut t[1], &mut t[2], &mut t[3]);
+            let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+            std::time::Duration::from_nanos((ft(t[2]) + ft(t[3])) * 100)
+        }
+    }
+
+    /// Measuring, not a check (run alone, with `SKYSHOT_GIF_MEASURE=1` and `--nocapture`): how
+    /// many frames a second a GIF of made-up pictures gets at 1080p and 4K, and the CPU it costs.
+    #[test]
+    fn gif_speed_measured() {
+        if std::env::var("SKYSHOT_GIF_MEASURE").is_err() {
+            return;
+        }
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            for mode in ["window", "motion"] {
+                std::env::set_var("SKYSHOT_REC_FAKE", mode);
+                let path = std::env::temp_dir().join(format!("skyshot-gif-speed-{}.gif", std::process::id()));
+                let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+                let secs = 4.0;
+                let (t0, c0) = (Instant::now(), cpu());
+                std::thread::scope(|sc| {
+                    sc.spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+                        stop.store(true, Ordering::SeqCst);
+                    });
+                    gif_rec::record(0, 0, w, h, &path, &stop, &paused, &first).expect("recorded");
+                });
+                let (wall, used) = (t0.elapsed(), cpu() - c0);
+                let clip = crate::trim::gif_clip(&path).expect("it reads");
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let _ = std::fs::remove_file(&path);
+                println!(
+                    "{w}x{h} {mode}: {} frames in {:.2} s = {:.1} fps, CPU {:.2} cores, {:.1} MB, film {:.2} s",
+                    clip.keys.len(),
+                    secs,
+                    clip.keys.len() as f64 / secs,
+                    used.as_secs_f64() / wall.as_secs_f64(),
+                    size as f64 / 1e6,
+                    clip.len_ms as f64 / 1000.0
+                );
+            }
+        }
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+    }
 
     /// A recording whose writing fails halfway, as on a full disk (`mf::FAIL_AFTER`): the film
     /// is finished with what it had and plays, the note says the disk is full (not "Try a

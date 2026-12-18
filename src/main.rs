@@ -9,6 +9,7 @@
 
 mod config;
 mod draw;
+mod gifenc;
 mod glass;
 mod history;
 mod icon;

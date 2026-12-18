@@ -1352,6 +1352,8 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             crate::ui::settings::warm_text();
 
             update::start();
+            // (films made ready that a sudden end left behind, hidden in the recordings folder)
+            rec::sweep_parts_later();
             // Sharing between computers runs whenever this one is in a group.
             // (read now: a history that is not kept forgets the earlier run from this moment)
             crate::history::start();
