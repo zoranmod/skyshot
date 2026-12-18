@@ -1,5 +1,7 @@
-//! The panel behind the tray (menu bar) icon, in Skyfold's glass look: actions, switches,
-//! folders. Here is what is on it and how it is drawn; its window is the platform's.
+//! The panel behind the tray (menu bar) icon, in Skyfold's glass look: the actions, a line
+//! about the devices while this computer is in a group, and Settings and Quit. Everything else
+//! is in the Settings window (ui/settings.rs). Here is what is on it and how it is drawn; its
+//! window is the platform's.
 
 use crate::draw::*;
 use crate::text::{self, Font};
@@ -12,7 +14,6 @@ pub const M: f32 = 36.0; // room around the panel for its shadow
 pub const P: f32 = 12.0;
 pub const HEAD: f32 = 52.0;
 pub const ACT_H: f32 = 54.0;
-pub const TOG_H: f32 = 40.0;
 pub const FOOT_H: f32 = 52.0;
 pub const GAP: f32 = 10.0;
 
@@ -65,7 +66,7 @@ struct Motion {
     h: crate::ui::anim::Glide,
     on: crate::ui::anim::Glide,
     opened: std::time::Instant,
-    /// The buttons (Settings, Quit, the chips) and the rows: their hover and press (`Hot`).
+    /// The buttons (Settings, Quit) and the rows: their hover and press (`Hot`).
     hot: Hot<Item>,
 }
 
@@ -140,17 +141,12 @@ pub const TOGGLES: [&str; 6] = [
 ];
 /// Which of the switches is "Check for updates".
 pub const UPDATES: usize = 4;
-/// The Devices row under the folders (sharing between computers): both systems have the
-/// Devices window.
-pub const DEVICES_ROW: bool = true;
-/// The slim panel: only what Skyshot does (the actions), a line about the devices while this
-/// computer is in a group, and Settings and Quit. Everything else is in the Settings window
-/// (ui/settings.rs), which both systems have.
-pub const SLIM: bool = true;
 pub const FOLDERS: [(&str, Icon); 2] = [("Screenshots folder", Icon::Folder), ("Recordings folder", Icon::Video)];
-pub const FOLD_H: f32 = 48.0;
 pub const THEMES: [&str; 3] = ["Dark", "Light", "OLED"];
 
+/// What can be clicked: on the panel, an action, the Devices line, Settings and Quit; the rest
+/// are rows of the Settings window and the welcome (ui/settings.rs, ui/welcome.rs), whose clicks
+/// the platform's panel code carries out with the panel's (`flyout::click`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
     Act(usize),
@@ -165,9 +161,9 @@ pub enum Item {
     Theme(usize),
     /// The "Check now" chip on the "Check for updates" row: looks for a newer version at once.
     CheckNow,
-    /// The Devices row: opens the Devices window.
+    /// The panel's line about the devices: opens the Devices window.
     Devices,
-    /// Opens the Settings window (the slim panel).
+    /// Opens the Settings window.
     Settings,
     Install,
     Uninstall,
@@ -275,13 +271,8 @@ pub fn fit(path: &str, max: f32, s: f32) -> String {
     String::new()
 }
 
-/// The height of the slim panel's line about the devices.
-const SLIM_ROW: f32 = 38.0;
-
-/// How many rows the card under the switches has: the folders, and Devices where it is.
-fn rows_below() -> usize {
-    FOLDERS.len() + DEVICES_ROW as usize
-}
+/// The height of the panel's line about the devices.
+const DEVICES_H: f32 = 38.0;
 
 /// An action's row with a shortcut too long to stand beside its title: the chip has a line of
 /// its own under the description, and only that row is this high.
@@ -324,60 +315,19 @@ pub fn act_rows(keys: &[String], s: f32) -> Vec<ActRow> {
 }
 
 /// Every clickable row as (item, [x, y, w, h]) in panel coordinates, and the panel's height.
+/// (The shortcut chips are not among them: they only show the shortcut, which is changed in
+/// Settings.)
 pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
-    let mut v = Vec::new();
     let rows = act_rows(&key_labels(), s);
-    for (i, r) in rows.iter().enumerate() {
-        // (the chips first: they lie on their rows and must win the hit test)
-        v.push((Item::Key(i), r.chip));
-    }
-    for (i, r) in rows.iter().enumerate() {
-        v.push((Item::Act(i), [P, r.y, W - 2.0 * P, r.h]));
-    }
+    let mut v: Vec<(Item, [f32; 4])> = rows.iter().enumerate().map(|(i, r)| (Item::Act(i), [P, r.y, W - 2.0 * P, r.h])).collect();
     let mut y = P + HEAD + rows.iter().map(|r| r.h).sum::<f32>() + GAP;
-    if SLIM {
-        // (the shortcut chips only show the shortcut here: they are changed in Settings)
-        v.retain(|(i, _)| !matches!(i, Item::Key(_)));
-        if crate::sync::view().in_group {
-            v.push((Item::Devices, [P, y, W - 2.0 * P, SLIM_ROW]));
-            y += SLIM_ROW + GAP;
-        }
-        y += P - GAP;
-        v.push((Item::Quit, [W - P - 78.0, y + 10.0, 78.0, 32.0]));
-        v.push((Item::Settings, [W - P - 78.0 - 8.0 - 100.0, y + 10.0, 100.0, 32.0]));
-        return (v, y + FOOT_H);
+    if crate::sync::view().in_group {
+        v.push((Item::Devices, [P, y, W - 2.0 * P, DEVICES_H]));
+        y += DEVICES_H + GAP;
     }
-    // (the chip first: it lies on its row, left of the switch, and must win the hit test)
-    let cw = (text::measure("Check now", Font::Small, s).0 as f32 / s).max(text::measure("Checking", Font::Small, s).0 as f32 / s + 16.0) + 14.0;
-    v.push((Item::CheckNow, [W - P - 12.0 - 36.0 - 8.0 - cw, y + UPDATES as f32 * TOG_H + (TOG_H - 20.0) / 2.0, cw, 20.0]));
-    for i in 0..TOGGLES.len() {
-        v.push((Item::Toggle(i), [P, y + i as f32 * TOG_H, W - 2.0 * P, TOG_H]));
-    }
-    // (the theme row closes the settings card: Dark, Light, OLED side by side)
-    let ty = y + TOGGLES.len() as f32 * TOG_H;
-    for i in 0..THEMES.len() {
-        v.push((Item::Theme(i), [W - P - 12.0 - (THEMES.len() - i) as f32 * 56.0, ty + 7.0, 56.0, TOG_H - 14.0]));
-    }
-    y += (TOGGLES.len() + 1) as f32 * TOG_H + GAP;
-    for i in 0..FOLDERS.len() {
-        // (the button first: it lies on its row and must win the hit test)
-        v.push((Item::Change(i), [W - P - 10.0 - 68.0, y + i as f32 * FOLD_H + 11.0, 68.0, 26.0]));
-        v.push((Item::Folder(i), [P, y + i as f32 * FOLD_H, W - 2.0 * P, FOLD_H]));
-    }
-    if DEVICES_ROW {
-        v.push((Item::Devices, [P, y + FOLDERS.len() as f32 * FOLD_H, W - 2.0 * P, FOLD_H]));
-    }
-    y += rows_below() as f32 * FOLD_H + P;
+    y += P - GAP;
     v.push((Item::Quit, [W - P - 78.0, y + 10.0, 78.0, 32.0]));
-    // (a Mac app is dragged into Applications: there is nothing to install or remove)
-    // (nor for a portable copy: it stays where it is, and its folder is the user's own)
-    #[cfg(windows)]
-    if config::portable().is_some() {
-    } else if !crate::installed() {
-        v.push((Item::Install, [W - P - 78.0 - 8.0 - 88.0, y + 10.0, 88.0, 32.0]));
-    } else {
-        v.push((Item::Uninstall, [W - P - 78.0 - 8.0 - 100.0, y + 10.0, 100.0, 32.0]));
-    }
+    v.push((Item::Settings, [W - P - 78.0 - 8.0 - 100.0, y + 10.0, 100.0, 32.0]));
     (v, y + FOOT_H)
 }
 
@@ -453,7 +403,7 @@ fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, ph: f32, devices: bool,
         labels.push(("Skyshot", P + 52.0, P + 8.0, Font::Title, ink()));
         labels.push(("Screenshots and screen recording", P + 52.0, P + 29.0, Font::Small, muted()));
 
-        // Cards behind the three groups
+        // Cards behind the actions and behind the Devices line
         let card = |pm: &mut PixmapMut, y: f32, h: f32| {
             // Both bounds are rounded together so the fill and its one-pixel edge line up.
             let top = u(y).round();
@@ -463,29 +413,12 @@ fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, ph: f32, devices: bool,
         };
         let y_act = P + HEAD;
         let acts_h = rows.iter().map(|r| r.h).sum::<f32>();
-        let y_tog = y_act + acts_h + GAP;
-        let y_fold = y_tog + (TOGGLES.len() + 1) as f32 * TOG_H + GAP;
         card(&mut pm, y_act, acts_h);
         for r in rows.iter().skip(1) {
             fill_rect(&mut pm, u(P + 52.0), u(r.y).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
         }
-        if SLIM {
-            if devices {
-                card(&mut pm, y_tog, SLIM_ROW);
-            }
-        } else {
-            card(&mut pm, y_tog, (TOGGLES.len() + 1) as f32 * TOG_H);
-            card(&mut pm, y_fold, rows_below() as f32 * FOLD_H);
-            // The theme row: its label, and the track the three segments lie on.
-            let y_theme = y_tog + TOGGLES.len() as f32 * TOG_H;
-            labels.push(("Theme", P + 12.0, y_theme + (TOG_H - th(Font::Body)) / 2.0, Font::Body, soft()));
-            fill_rrect(&mut pm, u(W - P - 12.0 - THEMES.len() as f32 * 56.0 - 2.0), u(y_theme + 5.0), (THEMES.len() as f32 * 56.0 + 4.0) * s, (TOG_H - 10.0) * s, 8.0 * s, layer(), la(18));
-            for i in 1..=TOGGLES.len() {
-                fill_rect(&mut pm, u(P + 12.0), u(y_tog + i as f32 * TOG_H).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(16));
-            }
-            for i in 1..rows_below() {
-                fill_rect(&mut pm, u(P + 52.0), u(y_fold + i as f32 * FOLD_H).round(), (W - 2.0 * P - 52.0) * s, 1.0, layer(), la(16));
-            }
+        if devices {
+            card(&mut pm, y_act + acts_h + GAP, DEVICES_H);
         }
     }
     let o = M * s;
@@ -500,8 +433,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
     let (items, ph) = layout(s);
     let keys = key_labels();
     let rows = act_rows(&keys, s);
-    let on = toggles();
-    let devices = SLIM && items.iter().any(|(it, _)| *it == Item::Devices);
+    let devices = items.iter().any(|(it, _)| *it == Item::Devices);
     let key = chrome_key(lw, lh, s, ph, devices, &rows, bd);
     let cached = CHROME.with(|c| match c.borrow().as_ref() {
         Some((k, px)) if *k == key && px.len() == buf.len() => {
@@ -515,14 +447,10 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
         draw_chrome(buf, lw, lh, s, ph, devices, &rows, bd);
         CHROME.with(|c| *c.borrow_mut() = Some((key, buf.to_vec())));
     }
-    let path_w = W - 2.0 * P - 52.0 - 68.0 - 26.0;
-    let paths: Vec<String> = (0..FOLDERS.len()).map(|i| fit(&folder(i).to_string_lossy(), path_w, s)).collect();
-    // (when Skyshot last looked for a newer version: up to the "Check now" chip)
-    let chip = items.iter().find(|(it, _)| *it == Item::CheckNow).map(|(_, r)| r[0]).unwrap_or(W - P);
-    let update_fit = fit_end(&crate::update::status(), chip - 8.0 - (P + 12.0), Font::Small, s);
-    let devices_line = if DEVICES_ROW { fit_end(&crate::ui::devices::summary(&crate::sync::view()), path_w, Font::Small, s) } else { String::new() };
+    // (at most 150 units, right-aligned: it stays clear of the word "Devices" at its left)
+    let devices_line = fit_end(&crate::ui::devices::summary(&crate::sync::view()), 150.0, Font::Small, s);
     // An action's title and description stop 8 units short of its shortcut chip, however
-    // long the shortcut is (`act_rows`; the slim panel has no chip among its items, so the
+    // long the shortcut is (`act_rows`; the chips are not among the panel's items, so the
     // room used to be taken from the panel's edge and a long shortcut lay over the words).
     let act_text: Vec<(String, String)> = rows.iter().enumerate().map(|(i, r)| (fit_end(ACTS[i].0, r.words, Font::Strong, s), fit_end(ACTS[i].1, r.words, Font::Small, s))).collect();
     // Text is laid on afterwards: (text, x, y, font, colour), in design units.
@@ -533,31 +461,16 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
         let o = M * s;
         let u = |v: f32| o + v * s;
-        // A switch at the right of a row.
-        let switch = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, on: bool| {
-            let (sw, sh) = (36.0, 20.0);
-            let (sx, sy) = (x + w - 12.0 - sw, y + (h - sh) / 2.0);
-            if on {
-                fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
-                fill_circle(pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
-            } else {
-                fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
-                stroke_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
-                fill_circle(pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
-            }
-        };
-        if SLIM {
-            // (the shortcuts show as quiet chips: they are changed in Settings)
-            for (k, r) in keys.iter().zip(&rows) {
-                let [x, y, kw, kh] = r.chip;
-                fill_rrect(&mut pm, u(x), u(y), kw * s, kh * s, 5.0 * s, layer(), la(16));
-                labels.push((k.as_str(), x + 7.0, y + (kh - th(Font::Small)) / 2.0, Font::Small, muted()));
-            }
+        // (the shortcuts show as quiet chips: they are changed in Settings)
+        for (k, r) in keys.iter().zip(&rows) {
+            let [x, y, kw, kh] = r.chip;
+            fill_rrect(&mut pm, u(x), u(y), kw * s, kh * s, 5.0 * s, layer(), la(16));
+            labels.push((k.as_str(), x + 7.0, y + (kh - th(Font::Small)) / 2.0, Font::Small, muted()));
         }
 
         // The row under the mouse: a highlight that glides from row to row. And since when
         // the panel is open, while its rows are still arriving.
-        let row = items.iter().find(|(it, _)| hover == Some(*it) && matches!(it, Item::Act(_) | Item::Toggle(_) | Item::Folder(_) | Item::Devices)).map(|(_, r)| *r);
+        let row = items.iter().find(|(it, _)| hover == Some(*it) && matches!(it, Item::Act(_) | Item::Devices)).map(|(_, r)| *r);
         let (lit, since, hot_of) = MOTION.with(|m| match m.borrow_mut().as_mut() {
             Some(mo) if !crate::ui::anim::reduced() => {
                 mo.hot.track(hover);
@@ -607,63 +520,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     labels.push((title, x + 52.0, y + 9.0, Font::Strong, ink()));
                     labels.push((sub, x + 52.0, y + 29.0, Font::Small, if hot { muted_hot() } else { muted() }));
                 }
-                Item::Key(i) => {
-                    // The shortcut as a quiet chip; a click on it waits for new keys.
-                    let waiting = capturing() == Some(*i);
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(if waiting { 36 } else { 16 }));
-                    if !waiting {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, lit_of(*item), false, true, s);
-                    }
-                    if waiting {
-                        stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 1.0, ACCENT, 255);
-                    }
-                    labels.push((keys[*i].as_str(), x + 7.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting || hot { ink() } else { muted() }));
-                }
-                Item::Install => {
-                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, lit_of(*item), false, true, s);
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, 80);
-                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, 0x97c0ff, 90);
-                    let lw_ = tw("Install", Font::Small);
-                    let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
-                    draw_icon(&mut pm, Icon::Install, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, ink());
-                    labels.push(("Install", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
-                }
-                Item::Uninstall => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
-                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
-                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, lit_of(*item), true, true, s);
-                    let lw_ = tw("Uninstall", Font::Small);
-                    let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
-                    draw_icon(&mut pm, Icon::Trash, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, if hot { lit_ink(true) } else { muted() });
-                    labels.push(("Uninstall", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
-                }
-                Item::Theme(i) => {
-                    // The theme in use is a raised segment in the accent colour.
-                    let on = theme() as usize == *i;
-                    if on {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
-                    } else {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, lit_of(*item), false, true, s);
-                    }
-                    labels.push((THEMES[*i], x + (w - tw(THEMES[*i], Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { 0xffffff } else { soft() }));
-                }
-                Item::Toggle(i) if *i == UPDATES => {
-                    // Two lines: the switch's name, and when Skyshot last looked.
-                    labels.push((TOGGLES[*i], x + 12.0, y + 3.0, Font::Body, soft()));
-                    labels.push((update_fit.as_str(), x + 12.0, y + 21.0, Font::Small, if crate::update::checking() { tool_ink() } else { muted() }));
-                    switch(&mut pm, x, y, w, h, on[*i]);
-                }
-                Item::Toggle(i) => {
-                    labels.push((TOGGLES[*i], x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
-                    switch(&mut pm, x, y, w, h, on[*i]);
-                }
-                Item::Folder(i) => {
-                    let (title, icon) = FOLDERS[*i];
-                    draw_icon(&mut pm, icon, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
-                    labels.push((title, x + 52.0, y + 7.0, Font::Body, soft()));
-                    labels.push((paths[*i].as_str(), x + 52.0, y + 26.0, Font::Small, if hot { muted_hot() } else { muted() }));
-                }
-                Item::Devices if SLIM => {
+                Item::Devices => {
                     // One line: a dot (lit when another computer is connected) and how many.
                     let lit = crate::sync::view().peers.iter().any(|p| p.connected);
                     fill_circle(&mut pm, u(x + 18.0), u(y + h / 2.0), 3.5 * s, if lit { 0x34c759 } else { 0x8e8e93 }, 255);
@@ -680,38 +537,6 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     draw_icon(&mut pm, Icon::Gear, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, if hot { lit_ink(false) } else { muted() });
                     labels.push(("Settings", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
-                Item::Devices => {
-                    draw_icon(&mut pm, Icon::Monitor, u(x + 26.0), u(y + h / 2.0), 18.0 * s, muted());
-                    labels.push(("Devices", x + 52.0, y + 7.0, Font::Body, soft()));
-                    labels.push((devices_line.as_str(), x + 52.0, y + 26.0, Font::Small, if hot { muted_hot() } else { muted() }));
-                    // (a chip that says what a click does, as the folders' Change)
-                    let (bw, bx, by) = (68.0, x + w - 10.0 - 68.0, y + 11.0);
-                    fill_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, layer(), la(18));
-                    stroke_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, 1.0, layer(), la(22));
-                    hover_tile(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, lit_of(*item), false, true, s);
-                    labels.push(("Open", bx + (bw - tw("Open", Font::Small)) / 2.0, by + (26.0 - th(Font::Small)) / 2.0, Font::Small, ink()));
-                }
-                Item::CheckNow if crate::update::checking() => {
-                    // While it looks: a turning arc and "Checking".
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(16));
-                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-                    let a0 = (t % 900) as f32 / 900.0 * std::f32::consts::TAU;
-                    draw_spinner(&mut pm, u(x + 13.0), u(y + h / 2.0), 5.0 * s, a0, (1.6 * s).max(1.0), ACCENT);
-                    labels.push(("Checking", x + 23.0, y + (h - th(Font::Small)) / 2.0, Font::Small, muted()));
-                }
-                Item::CheckNow => {
-                    // A quiet chip, as the shortcuts': a click looks for a newer version now.
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(16));
-                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, lit_of(*item), false, true, s);
-                    let tx = x + (w - tw("Check now", Font::Small)) / 2.0;
-                    labels.push(("Check now", tx, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { ink() } else { muted() }));
-                }
-                Item::Change(_) => {
-                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(18));
-                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(22));
-                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, lit_of(*item), false, true, s);
-                    labels.push(("Change", x + (w - tw("Change", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
-                }
                 Item::Quit => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
@@ -721,6 +546,8 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     draw_icon(&mut pm, Icon::Power, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, if hot { lit_ink(true) } else { muted() });
                     labels.push(("Quit", cx + 22.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
+                // (the other items are rows of the Settings window, never on the panel)
+                _ => {}
             }
         }
     }
