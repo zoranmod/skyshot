@@ -97,6 +97,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-menu" => menu(path, s),
         "--selftest-note" => a_note(path, s),
         "--selftest-pill" => pill(path, s),
+        "--selftest-hand" => by_hand(path, s),
         "--selftest-setup" => setup(path, s),
         "--selftest-update" => update(path, s),
         "--selftest-devices" => devices(path, s),
@@ -166,8 +167,32 @@ fn overlay(path: &str, sc: f32) {
         save(path, w, h, frame);
         return;
     }
-    let mut ov = Overlay::new(shot, sc, false, None, Vec::new(), vec![screen], 0xff3b30, 5.0);
-    let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };
+    // (`SKYSHOT_SELFTEST_TWO=1`: two made-up displays side by side, the second smaller and
+    // lower, as one canvas of both (the Mac's capture of every screen at once, #8); the area
+    // taken across both)
+    let two = std::env::var_os("SKYSHOT_SELFTEST_TWO").is_some();
+    let (shot, monitors, w, h) = if two {
+        let (w2, h2) = ((1100.0 * sc) as i32, (700.0 * sc) as i32);
+        let off = (140.0 * sc) as i32;
+        let (cw, ch) = (w + w2, h.max(off + h2));
+        let mut px = vec![0u8; (cw * ch * 4) as usize];
+        for (x0, y0, ww, hh) in [(0, 0, w, h), (w, off, w2, h2)] {
+            let d = desktop(ww, hh, sc);
+            for y in 0..hh {
+                let dst = (((y + y0) * cw + x0) * 4) as usize;
+                px[dst..dst + (ww * 4) as usize].copy_from_slice(&d[(y * ww * 4) as usize..((y + 1) * ww * 4) as usize]);
+            }
+        }
+        (Shot { x: 0, y: 0, w: cw, h: ch, px }, vec![R { l: 0, t: 0, r: w, b: h }, R { l: w, t: off, r: w + w2, b: off + h2 }], cw, ch)
+    } else {
+        (shot, vec![screen], w, h)
+    };
+    let mut ov = Overlay::new(shot, sc, false, None, Vec::new(), monitors, 0xff3b30, 5.0);
+    let s = if two {
+        R { l: w * 3 / 10, t: h / 4, r: w * 7 / 10, b: h * 7 / 10 }
+    } else {
+        R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 }
+    };
     ov.sel = Some(s);
     let u = |v: f32| (v * sc) as i32;
     for (i, c) in COLORS.iter().enumerate() {
@@ -434,6 +459,31 @@ fn menu(path: &str, s: f32) {
         let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
         return;
     }
+    // (`SKYSHOT_SELFTEST_FRAME="w h"`, pixels: the panel in the middle of a made-up desktop of
+    // that size, for a picture of a given size)
+    if let Some((fw, fh)) = std::env::var("SKYSHOT_SELFTEST_FRAME").ok().and_then(|v| {
+        let n: Vec<i32> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        (n.len() == 2 && n[0] >= ww && n[1] >= wh).then(|| (n[0], n[1]))
+    }) {
+        let mut big = desktop(fw, fh, s);
+        let (ox, oy) = ((fw - ww) / 2, (fh - wh) / 2);
+        // (the glass of the panel made from what lies under it there)
+        let mut under = vec![0u8; (ww * wh * 4) as usize];
+        for y in 0..wh {
+            let src = (((y + oy) * fw + ox) * 4) as usize;
+            under[(y * ww * 4) as usize..((y + 1) * ww * 4) as usize].copy_from_slice(&big[src..src + (ww * 4) as usize]);
+        }
+        let bd = glass::backdrop(&under, ww as usize, wh as usize, m, m, pw, php);
+        let mut layer = vec![0u8; (ww * wh * 4) as usize];
+        panel::render(&mut layer, ww, wh, s, Some(panel::Item::Act(0)), bd.as_ref());
+        over(&mut under, &layer);
+        for y in 0..wh {
+            let dst = (((y + oy) * fw + ox) * 4) as usize;
+            big[dst..dst + (ww * 4) as usize].copy_from_slice(&under[(y * ww * 4) as usize..((y + 1) * ww * 4) as usize]);
+        }
+        save(path, fw, fh, big);
+        return;
+    }
     if std::env::var_os("SKYSHOT_SELFTEST_ALPHA").is_some() {
         save_alpha(path, ww, wh, &layer);
         return;
@@ -454,6 +504,154 @@ fn a_note(path: &str, s: f32) {
     note::render(&mut layer, ww, wh, s, title, &detail, bd.as_ref(), pw, ph, true);
     over(&mut base, &layer);
     save(path, ww, wh, base);
+}
+
+/// A made-up long page (an article: a title, lines of text, pictures), `w` pixels wide, its rows
+/// `from`..`from + h` (BGRA).
+fn long_page(w: usize, h: usize, from: usize, s: f32) -> Vec<u8> {
+    let mut px = vec![0u8; w * h * 4];
+    let u = |v: f32| (v * s) as usize;
+    for y in 0..h {
+        let py = y + from;
+        for x in 0..w {
+            let mut c = [250u8, 250, 250];
+            // (a band of blocks every 520 points: a title, then lines, then a picture)
+            let band = py % u(520.0);
+            let left = u(28.0);
+            if band < u(34.0) && band > u(12.0) && x >= left && x < left + (w - 2 * left) * 3 / 5 {
+                c = [40, 40, 46];
+            } else if band >= u(60.0) && band < u(300.0) {
+                let line = (band - u(60.0)) % u(22.0);
+                let n = (band - u(60.0)) / u(22.0) + py / u(520.0) * 7;
+                let len = (w - 2 * left) * (60 + (n * 37 % 40)) / 100;
+                if line < u(8.0) && x >= left && x < left + len {
+                    c = [176, 176, 184];
+                }
+            } else if band >= u(320.0) && band < u(490.0) && x >= left && x < w - left {
+                let k = (py / u(520.0)) % 3;
+                let t = (x - left) as f32 / (w - 2 * left) as f32;
+                c = match k {
+                    0 => [(255.0 * (0.35 + 0.4 * t)) as u8, 140, 60],
+                    1 => [90, (200.0 - 60.0 * t) as u8, 230],
+                    _ => [240, 200, (80.0 + 120.0 * t) as u8],
+                };
+            }
+            let i = (y * w + x) * 4;
+            px[i..i + 4].copy_from_slice(&[c[2], c[1], c[0], 255]);
+        }
+    }
+    px
+}
+
+/// Whole page by hand, as it looks partway down: a made-up desktop with a long made-up page
+/// in a window; the area on it with its frame; the Done / Cancel capsule under it; the live
+/// preview of what is joined so far beside it (`SKYSHOT_HAND_HOVER=done|cancel`: the pointer
+/// on that button).
+fn by_hand(path: &str, s: f32) {
+    use crate::ui::hand::{self, PillHover, Says};
+    let (dw, dh) = (1280.0f32, 800.0f32);
+    let (cw, ch) = ((dw * s) as i32, (dh * s) as i32);
+    let mut base = desktop(cw, ch, s);
+    let px = |v: f32| (v * s).round() as i32;
+    // The page's window, and the area chosen on it: the part under its title bar.
+    let (wx, wy, ww_, wh_) = (120.0f32, 70.0f32, 640.0f32, 640.0f32);
+    let (ax, ay, aw, ah) = (wx, wy + 40.0, ww_, wh_ - 40.0);
+    let scrolled = (2600.0 * s) as usize;
+    for y in px(wy)..px(wy + wh_) {
+        for x in px(wx)..px(wx + ww_) {
+            let i = ((y * cw + x) * 4) as usize;
+            base[i..i + 4].copy_from_slice(if y < px(wy + 40.0) { &[236, 236, 236, 255] } else { &[0, 0, 0, 0] });
+        }
+    }
+    for (i, col) in [[95u8, 87, 255], [46, 189, 254], [65, 200, 40]].iter().enumerate() {
+        let (cx, cy, r) = (wx + 18.0 + i as f32 * 20.0, wy + 20.0, 6.0);
+        for y in px(cy - r)..px(cy + r) {
+            for x in px(cx - r)..px(cx + r) {
+                let (dx, dy) = (x as f32 / s - cx, y as f32 / s - cy);
+                if dx * dx + dy * dy <= r * r {
+                    let j = ((y * cw + x) * 4) as usize;
+                    base[j..j + 4].copy_from_slice(&[col[0], col[1], col[2], 255]);
+                }
+            }
+        }
+    }
+    let page = long_page(px(aw) as usize, px(ah) as usize, scrolled, s);
+    for y in 0..px(ah) {
+        let dst = (((y + px(ay)) * cw + px(ax)) * 4) as usize;
+        let src = (y * px(aw) * 4) as usize;
+        base[dst..dst + (px(aw) * 4) as usize].copy_from_slice(&page[src..src + (px(aw) * 4) as usize]);
+    }
+    let mut layer = vec![0u8; (cw * ch * 4) as usize];
+    let put = |layer: &mut Vec<u8>, buf: &[u8], lw: i32, lh: i32, x: i32, y: i32| {
+        for row in 0..lh {
+            let (ty, ) = (y + row,);
+            if ty < 0 || ty >= ch {
+                continue;
+            }
+            for col in 0..lw {
+                let tx = x + col;
+                if tx < 0 || tx >= cw {
+                    continue;
+                }
+                let si = ((row * lw + col) * 4) as usize;
+                let di = ((ty * cw + tx) * 4) as usize;
+                let a = buf[si + 3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                for k in 0..4 {
+                    layer[di + k] = (buf[si + k] as u32 + layer[di + k] as u32 * (255 - a) / 255).min(255) as u8;
+                }
+            }
+        }
+    };
+    // The frame round the area.
+    let pad = 4.0;
+    let (flw, flh) = (px(aw + 2.0 * pad), px(ah + 2.0 * pad));
+    let mut fb = vec![0u8; (flw * flh * 4) as usize];
+    hand::render_frame(&mut fb, flw, flh, px(pad), px(aw), px(ah), s);
+    put(&mut layer, &fb, flw, flh, px(ax - pad), px(ay - pad));
+    // The capsule under it, saying how tall the page is so far.
+    let (pw, ph) = hand::size_interactive(s);
+    let (pw1, ph1) = hand::size_interactive(1.0);
+    let (cx, cy, _) = hand::place((ax as i32, ay as i32, (ax + aw) as i32, (ay + ah) as i32), (0, 24, dw as i32, dh as i32), pw1, ph1, false);
+    let hover = match std::env::var("SKYSHOT_HAND_HOVER").as_deref() {
+        Ok("done") => PillHover::Done,
+        Ok("cancel") => PillHover::Cancel,
+        _ => PillHover::None,
+    };
+    let mut pb = vec![0u8; (pw * ph * 4) as usize];
+    let joined = scrolled + px(ah) as usize;
+    hand::render_interactive(&mut pb, pw, ph, s, Says::Height(joined), hover);
+    put(&mut layer, &pb, pw, ph, px(cx as f32), px(cy as f32));
+    // The live preview beside it: the page joined so far, scaled to the preview's width.
+    let pv_w = hand::PREVIEW_W + 2.0 * hand::PREVIEW_M;
+    let pv_h = (ah + 2.0 * (hand::PREVIEW_M + hand::PREVIEW_PAD)).clamp(220.0, dh - 40.0);
+    let (pvx, pvy) = hand::place_preview((ax as i32, ay as i32, (ax + aw) as i32, (ay + ah) as i32), (0, 24, dw as i32, dh as i32), pv_w as i32, pv_h as i32);
+    let tw = ((hand::PREVIEW_W - 2.0 * hand::PREVIEW_PAD) * s).round() as usize;
+    let full_h = joined * tw / px(aw) as usize;
+    let max_h = ((pv_h - 2.0 * (hand::PREVIEW_M + hand::PREVIEW_PAD)) * s).round() as usize;
+    let shown_h = full_h.min(max_h);
+    // (the newest part of what is joined, at the preview's width)
+    let small = {
+        let big = long_page(px(aw) as usize, joined, 0, s);
+        let mut out = vec![0u8; tw * shown_h * 4];
+        for y in 0..shown_h {
+            let sy = ((y + full_h - shown_h) * px(aw) as usize / tw).min(joined - 1);
+            for x in 0..tw {
+                let sx = x * px(aw) as usize / tw;
+                let si = (sy * px(aw) as usize + sx) * 4;
+                out[(y * tw + x) * 4..(y * tw + x) * 4 + 4].copy_from_slice(&big[si..si + 4]);
+            }
+        }
+        out
+    };
+    let (plw, plh) = (px(pv_w), px(pv_h));
+    let mut vb = vec![0u8; (plw * plh * 4) as usize];
+    hand::render_preview_panel(&mut vb, plw, plh, s, Some((tw, shown_h, &small)), joined);
+    put(&mut layer, &vb, plw, plh, px(pvx as f32), px(pvy as f32));
+    over(&mut base, &layer);
+    save(path, cw, ch, base);
 }
 
 /// The control that shows while a recording runs.
