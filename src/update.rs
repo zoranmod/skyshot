@@ -104,7 +104,10 @@ pub fn news(body: &str, system: &str) -> Vec<Point> {
     for line in body.lines() {
         let t = line.trim();
         if !inside {
-            inside = t.starts_with("New in ") && t.ends_with(':');
+            // ("New in 2.5.0:", or as a Markdown heading, "## New in 2.6.0", as 2.6.0's notes
+            // were first written: its points were then never shown)
+            let h = t.trim_start_matches('#').trim();
+            inside = h.starts_with("New in ") && (h.ends_with(':') || h.len() < t.len());
             continue;
         }
         if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
@@ -354,6 +357,14 @@ mod tests {
         // a list that goes on and on is cut
         let long = format!("New in 9.0:\n\n{}", "- **A.** b\n".repeat(100));
         assert_eq!(news(&long, "Windows").len(), NEWS_POINTS);
+    }
+
+    /// The points under "New in" are found also when it is a Markdown heading without the colon.
+    #[test]
+    fn news_under_a_markdown_heading_are_found_too() {
+        let body = "Intro line.\n\n## New in 2.6.0\n\n- **Sound** in recordings.\n- Redact.\n\nThanks.";
+        assert_eq!(news(body, "Windows").len(), 2);
+        assert!(news("## Something else\n- not this", "Windows").is_empty());
     }
 
     #[test]
