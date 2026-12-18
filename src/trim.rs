@@ -172,9 +172,10 @@ pub fn gif_play(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::atomi
 
 /// Writes the frames of a GIF that begin in [start_ms, end_ms) into a new GIF, as they are:
 /// their data is copied, not read and made again, so not a pixel and not a colour changes.
-/// The first frame kept must cover the whole picture (every frame of a Skyshot recording
-/// does); otherwise nothing is written. False when it could not be done; then no file is
-/// left. A file that already has the name is somebody's: it is never written over or removed.
+/// Only a first frame that holds part of the picture (a Skyshot recording writes only what
+/// changed) is made again: the whole picture as it showed there, matched to a palette of its
+/// own. False when it could not be done; then no file is left. A file that already has the
+/// name is somebody's: it is never written over or removed.
 pub fn gif_cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
     let Ok(file) = std::fs::OpenOptions::new().write(true).create_new(true).open(to) else { return false };
     let done = (|| -> Option<()> {
@@ -195,9 +196,16 @@ pub fn gif_cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
                 break;
             }
             if kept == 0 && (f.left != 0 || f.top != 0 || f.width != w || f.height != h || f.transparent.is_some()) {
-                return None;
+                // (the picture as it shows there: this frame laid over those before it)
+                let img = gif_frame(from, begins)?;
+                let px = img.px.chunks_exact(4).map(|p| (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32).collect();
+                let (whole, _) = crate::gifenc::Maker::new(w as usize, h as usize).frame(px);
+                let mut whole = whole?;
+                whole.delay = f.delay;
+                e.write_frame(&whole).ok()?;
+            } else {
+                e.write_lzw_pre_encoded_frame(f).ok()?;
             }
-            e.write_lzw_pre_encoded_frame(f).ok()?;
             kept += 1;
         }
         if kept == 0 {
@@ -339,6 +347,38 @@ mod tests {
         assert_eq!(n, 2);
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         gif_play(&p, 0, 400, &stop, |_, _| panic!("played while stopped"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A recording's GIF holds whole pictures only now and then (each frame is what changed):
+    /// a cut beginning at a frame of part of the picture begins with the whole picture as it
+    /// showed there, and every frame after it shows as it did.
+    #[test]
+    fn a_cut_gif_that_begins_on_part_of_the_picture_shows_it_whole() {
+        let d = folder("cut-part");
+        let (p, out) = (d.join("a.gif"), d.join("a (trimmed).gif"));
+        let (w, h) = (96usize, 64usize);
+        let mut rec = crate::gifenc::Recorder::new(std::fs::File::create(&p).unwrap(), w as u16, h as u16).unwrap();
+        let mut pic = vec![0x20_40_80u32; w * h];
+        for k in 0..8usize {
+            // (a square moving over a still background: every frame after the first is a part)
+            for y in 10..30 {
+                for x in k * 8..k * 8 + 20 {
+                    pic[y * w + x] = [0xff_c0_00, 0x00_c0_ff][k % 2];
+                }
+            }
+            let mut q = rec.picture(true).unwrap();
+            q.copy_from_slice(&pic);
+            assert!(rec.push(q, std::time::Duration::from_millis(k as u64 * 200)));
+        }
+        rec.finish(std::time::Duration::from_millis(1_600)).unwrap();
+        assert!(gif_cut(&p, &out, 600, 1_400));
+        let c = gif_clip(&out).expect("the cut film reads");
+        assert_eq!(c.keys, [0, 200, 400, 600]);
+        for i in 0..4 {
+            let (a, b) = (gif_frame(&out, i * 200).unwrap(), gif_frame(&p, 600 + i * 200).unwrap());
+            assert!(a.px == b.px, "frame {i} differs");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -1004,7 +1004,8 @@ fn look_of(swap: f32, hot: [f32; 4], press: &crate::ui::anim::Press<Button>) -> 
     recpill::Look { swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)], sound_lit: [lit(2, Button::Sound(0)), lit(3, Button::Sound(1))], bars: [0.0; 2], t: 0.0 }
 }
 
-/// The GIF loop: about 12 frames a second, each with its own 256-colour palette.
+/// The GIF loop: about 12 frames a second. The screen is read here; the frames are made and
+/// written on the encoder's own threads (`gifenc`), each with only what changed.
 mod gif_rec {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
@@ -1019,8 +1020,7 @@ mod gif_rec {
             return None;
         }
         let file = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
-        let mut enc = gif::Encoder::new(file, w as u16, h as u16, &[]).ok()?;
-        enc.set_repeat(gif::Repeat::Infinite).ok()?;
+        let mut gif = crate::gifenc::Recorder::new(file, w as u16, h as u16)?;
         unsafe {
             let screen = gdi::GetDC(null_mut());
             let mem = gdi::CreateCompatibleDC(screen);
@@ -1033,58 +1033,73 @@ mod gif_rec {
             let mut bits: *mut c_void = null_mut();
             let dib = gdi::CreateDIBSection(mem, &bi, gdi::DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             let old = gdi::SelectObject(mem, dib);
-            let len = (w * h * 4) as usize;
+            let len = (w * h) as usize;
 
             let res = (|| -> Option<()> {
                 if dib.is_null() || bits.is_null() {
                     return None;
                 }
                 let step = Duration::from_millis(80);
-                let mut rgba = vec![0u8; len];
-                let mut prev = Instant::now();
+                let mut fake = crate::test_env("SKYSHOT_REC_FAKE").map(|v| Fake::new(w as usize, h as usize, v == "motion"));
+                let t0 = Instant::now();
+                // (the time spent paused, left out of the GIF's)
+                let mut held = Duration::ZERO;
+                // (when the last picture was taken: the GIF ends one step after it)
+                let mut last_at = None;
+                let end = |gif: crate::gifenc::Recorder<_>, last_at: Option<Duration>| -> Option<()> {
+                    let file: std::io::BufWriter<std::fs::File> = gif.finish(last_at.map_or(Duration::ZERO, |a| a + step))?;
+                    // (the end of the file written and on the disk, or it does not count)
+                    file.into_inner().ok()?.sync_all().ok()
+                };
                 loop {
                     // Paused: no frames, and the wait does not count towards the next one.
                     if paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                        let from = Instant::now();
                         std::thread::sleep(Duration::from_millis(30));
-                        prev = Instant::now();
+                        held += from.elapsed();
                         continue;
                     }
                     let last = stop.load(Ordering::SeqCst);
                     if last && paused.load(Ordering::SeqCst) {
                         // Stopped while paused: what is on the screen now was not meant to be
                         // recorded. The file ends with the frames it has.
-                        let file = enc.into_inner().ok()?.into_inner().ok()?;
-                        file.sync_all().ok()?;
-                        return Some(());
+                        return end(gif, last_at);
                     }
                     let tick = Instant::now();
+                    // (the frames before this one are still being made: the machine is behind,
+                    // and this moment is left out rather than waited for; the frame before
+                    // shows until the next, so the GIF keeps its time. The last is waited for)
+                    let Some(mut pic) = gif.picture(last) else {
+                        std::thread::sleep(step.saturating_sub(tick.elapsed()).max(Duration::from_millis(5)));
+                        continue;
+                    };
+                    let px = std::slice::from_raw_parts_mut(bits as *mut u32, len);
+                    if let Some(f) = &mut fake {
+                        f.draw(px);
                     // (a frame Windows did not give is left out, not written again as the last one)
-                    if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                    } else if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
                         if last {
-                            let file = enc.into_inner().ok()?.into_inner().ok()?;
-                            file.sync_all().ok()?;
-                            return Some(());
+                            return end(gif, last_at);
                         }
                         std::thread::sleep(step);
                         continue;
                     }
-                    crate::capture::draw_cursor(mem, x, y);
+                    if fake.is_none() {
+                        crate::capture::draw_cursor(mem, x, y);
+                    }
                     gdi::GdiFlush();
                     first.store(true, Ordering::SeqCst);
-                    let src = std::slice::from_raw_parts(bits as *const u8, len);
-                    for (d, s) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(src.chunks_exact(4)) {
-                        d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+                    // (GDI's fourth byte means nothing: cleared, so equal pixels compare equal)
+                    for (d, s) in pic.iter_mut().zip(px.iter()) {
+                        *d = s & 0x00ff_ffff;
                     }
-                    let mut frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba, 20);
-                    // Each frame is shown for as long as it really took to get to the next.
-                    frame.delay = ((tick - prev).as_millis() / 10).clamp(4, 100) as u16;
-                    prev = tick;
-                    enc.write_frame(&frame).ok()?;
+                    let at = tick.duration_since(t0).saturating_sub(held);
+                    if !gif.push(pic, at) {
+                        return None;
+                    }
+                    last_at = Some(at);
                     if last {
-                        // (the end of the file written and on the disk, or it does not count)
-                        let file = enc.into_inner().ok()?.into_inner().ok()?;
-                        file.sync_all().ok()?;
-                        return Some(());
+                        return end(gif, last_at);
                     }
                     let used = tick.elapsed();
                     if used < step {
@@ -1100,6 +1115,71 @@ mod gif_rec {
             gdi::DeleteDC(mem);
             gdi::ReleaseDC(null_mut(), screen);
             res
+        }
+    }
+
+    /// Tests and measuring (`SKYSHOT_REC_FAKE`): made-up pictures in place of the screen, so a
+    /// GIF can be recorded without reading the real one. A desktop-like picture (a gradient
+    /// with lines of "text" and a photo-like panel) with a window gliding over it; with
+    /// `SKYSHOT_REC_FAKE=motion` the whole picture slides on every frame, as a film playing
+    /// full screen does (the slowest case).
+    pub struct Fake {
+        w: usize,
+        h: usize,
+        bg: Vec<u32>,
+        k: usize,
+        motion: bool,
+    }
+
+    impl Fake {
+        pub fn new(w: usize, h: usize, motion: bool) -> Fake {
+            let mut bg = vec![0u32; w * h];
+            let mut seed = 0x1234_5678u32;
+            for y in 0..h {
+                for x in 0..w {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let (r, g, b) = if x > w / 2 && y > h / 2 {
+                        // (photo-like: smooth colour with grain)
+                        let n = (seed >> 27) as usize;
+                        ((x * 3 + n) % 256, (y * 2 + n) % 256, ((x + y) / 3 + n) % 256)
+                    } else if (y / 18) % 3 == 1 && x % 600 < 520 && (x * 7 + y * 13) % 5 < 2 {
+                        (25, 25, 32)
+                    } else {
+                        (230 - y * 40 / h, 235 - x * 30 / w, 245)
+                    };
+                    bg[y * w + x] = (r as u32) << 16 | (g as u32) << 8 | b as u32;
+                }
+            }
+            Fake { w, h, bg, k: 0, motion }
+        }
+
+        /// The next picture, as GDI gives it (B, G, R and a fourth byte).
+        pub fn draw(&mut self, px: &mut [u32]) {
+            let (w, h, k) = (self.w, self.h, self.k);
+            self.k += 1;
+            if self.motion {
+                let s = k * 7 % w;
+                for y in 0..h {
+                    let row = &self.bg[y * w..y * w + w];
+                    px[y * w..y * w + w - s].copy_from_slice(&row[s..]);
+                    px[y * w + w - s..y * w + w].copy_from_slice(&row[..s]);
+                }
+            } else {
+                px.copy_from_slice(&self.bg);
+            }
+            // (a window gliding, and the pointer beside it)
+            let (ww, wh) = (w / 4, h / 4);
+            let (wx, wy) = ((k * 13) % (w - ww), (k * 7) % (h - wh));
+            for y in wy..wy + wh {
+                for x in wx..wx + ww {
+                    px[y * w + x] = if y < wy + 30 { 0x30_3a_4a } else if (x - wx) % 40 < 30 && (y - wy) % 24 < 3 { 0x60_60_60 } else { 0xfa_fa_fa };
+                }
+            }
+            for y in 0..20.min(h - wy - wh) {
+                for x in 0..12.min(y + 1) {
+                    px[(wy + wh + y) * w + wx + ww / 2 + x] = if x == 0 || x == y { 0xff_ff_ff } else { 0 };
+                }
+            }
         }
     }
 }
@@ -1660,6 +1740,89 @@ mod tests {
     /// One made-up recording at a time: the switches they set (`SKYSHOT_REC_FAKE`) are the
     /// process's, and one recording without them would read the real screen and sound.
     static RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A GIF recorded from made-up pictures: about 12 frames a second, the first one whole and
+    /// the rest only what changed, its length the time recorded, and readable by the trimmer.
+    #[test]
+    fn a_gif_recording_keeps_its_frames_and_its_time() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        let path = std::env::temp_dir().join(format!("skyshot-gif-rec-{}.gif", std::process::id()));
+        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let made = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1_000));
+                stop.store(true, Ordering::SeqCst);
+            });
+            gif_rec::record(0, 0, 320, 240, &path, &stop, &paused, &first)
+        });
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        let clip = crate::trim::gif_clip(&path);
+        let mut d = gif::DecodeOptions::new().read_info(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut whole = Vec::new();
+        while let Some(f) = d.read_next_frame().unwrap() {
+            whole.push((f.left, f.top, f.width, f.height) == (0, 0, 320, 240));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(made.is_some() && first.load(Ordering::SeqCst));
+        let clip = clip.expect("it reads");
+        assert!(clip.keys.len() >= 10, "{} frames", clip.keys.len());
+        assert!((950..=1_250).contains(&clip.len_ms), "{} ms", clip.len_ms);
+        assert!(whole[0] && !whole[1..].iter().any(|&w| w), "{whole:?}");
+    }
+
+    /// The CPU time this process has used so far.
+    fn cpu() -> std::time::Duration {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        unsafe {
+            let mut t = [zeroed::<FILETIME>(); 4];
+            GetProcessTimes(GetCurrentProcess(), &mut t[0], &mut t[1], &mut t[2], &mut t[3]);
+            let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+            std::time::Duration::from_nanos((ft(t[2]) + ft(t[3])) * 100)
+        }
+    }
+
+    /// Measuring, not a check (run alone, with `SKYSHOT_GIF_MEASURE=1` and `--nocapture`): how
+    /// many frames a second a GIF of made-up pictures gets at 1080p and 4K, and the CPU it costs.
+    #[test]
+    fn gif_speed_measured() {
+        if std::env::var("SKYSHOT_GIF_MEASURE").is_err() {
+            return;
+        }
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            for mode in ["window", "motion"] {
+                std::env::set_var("SKYSHOT_REC_FAKE", mode);
+                let path = std::env::temp_dir().join(format!("skyshot-gif-speed-{}.gif", std::process::id()));
+                let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+                let secs = 4.0;
+                let (t0, c0) = (Instant::now(), cpu());
+                std::thread::scope(|sc| {
+                    sc.spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+                        stop.store(true, Ordering::SeqCst);
+                    });
+                    gif_rec::record(0, 0, w, h, &path, &stop, &paused, &first).expect("recorded");
+                });
+                let (wall, used) = (t0.elapsed(), cpu() - c0);
+                let clip = crate::trim::gif_clip(&path).expect("it reads");
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let _ = std::fs::remove_file(&path);
+                println!(
+                    "{w}x{h} {mode}: {} frames in {:.2} s = {:.1} fps, CPU {:.2} cores, {:.1} MB, film {:.2} s",
+                    clip.keys.len(),
+                    secs,
+                    clip.keys.len() as f64 / secs,
+                    used.as_secs_f64() / wall.as_secs_f64(),
+                    size as f64 / 1e6,
+                    clip.len_ms as f64 / 1000.0
+                );
+            }
+        }
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+    }
 
     /// A recording whose writing fails halfway, as on a full disk (`mf::FAIL_AFTER`): the film
     /// is finished with what it had and plays, the note says the disk is full (not "Try a
