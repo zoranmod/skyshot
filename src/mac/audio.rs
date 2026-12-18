@@ -44,6 +44,27 @@ pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
     at
 }
 
+/// How far after the moment it came a packet's own moment may lie (its end, seconds): a little,
+/// for the clocks' rounding. Later is impossible: it was heard before it came.
+pub const AHEAD_S: f64 = 0.05;
+/// How long before the moment it came a packet's own moment may lie (its start, seconds).
+pub const OLD_S: f64 = 0.5;
+
+/// A packet's moment on the host clock, `heard` as it says plus `shift`, where that is possible:
+/// it ended by `now` (when it came) and began no more than `OLD_S` before. As on Windows
+/// (win/audio.rs `PacketClock`, issue #10): some devices stamp every packet seconds in the
+/// future (or long past), and trusted, the whole track was moved by that, silent at the start
+/// or lost. An impossible moment sets `shift` so the packet ends as it came; the packets after
+/// keep their spacing by the same shift, until one is impossible again.
+pub fn sane_moment(shift: &mut f64, heard: f64, now: f64, dur: f64) -> f64 {
+    let h = heard + *shift;
+    if h + dur > now + AHEAD_S || h < now - dur - OLD_S {
+        *shift = now - dur - heard;
+        return now - dur;
+    }
+    h
+}
+
 /// The sound of a film still being made: two channels interleaved, from `start` (in samples
 /// on the film's timeline: what is before it is written) on.
 #[derive(Default)]
@@ -421,6 +442,28 @@ mod tests {
         assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-6), "a gap, or a part heard twice");
         // (a clock that started again, far back: that packet goes by its own moment)
         assert_eq!(join(&mut next, want - 2 * RATE as i64, 480), want - 2 * RATE as i64);
+    }
+
+    #[test]
+    fn impossible_moments_are_moved_to_when_the_packets_came_and_keep_their_spacing() {
+        // (as it should be: 20 ms packets, each come 30 ms after it began: kept as they say)
+        let mut shift = 0.0;
+        for k in 0..5 {
+            let at = 10.0 + k as f64 * 0.02;
+            assert_eq!(sane_moment(&mut shift, at, at + 0.03, 0.02), at);
+        }
+        assert_eq!(shift, 0.0);
+        // (stamped 4.171 s in the future, as Windows saw: moved to end as each came, spaced)
+        let mut shift = 0.0;
+        let first = sane_moment(&mut shift, 14.271, 10.12, 0.02);
+        assert!((first - 10.10).abs() < 1e-9);
+        for k in 1..5 {
+            let h = sane_moment(&mut shift, 14.271 + k as f64 * 0.02, 10.12 + k as f64 * 0.02 + 0.004 * (k % 2) as f64, 0.02);
+            assert!((h - (10.10 + k as f64 * 0.02)).abs() < 1e-9, "packet {k} at {h}");
+        }
+        // (stamped long ago: moved too)
+        let mut shift = 0.0;
+        assert!((sane_moment(&mut shift, 3.0, 10.0, 0.02) - 9.98).abs() < 1e-9);
     }
 
     #[test]
