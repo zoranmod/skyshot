@@ -1316,7 +1316,9 @@ mod mf {
         pub h: i32,
         /// Made with a sound stream (`wants_sound` when it was made).
         pub sound: bool,
-        /// The hidden file it writes into (`part_name`), renamed once the film is done.
+        /// The hidden file it writes into (`part_name`), renamed once the film is done. Only the
+        /// tests look at it: the recording thread keeps its own copy.
+        #[cfg_attr(not(test), allow(dead_code))]
         pub part: std::path::PathBuf,
         go: Option<std::sync::mpsc::Sender<Go>>,
         thread: Option<std::thread::JoinHandle<std::result::Result<(), Ended>>>,
