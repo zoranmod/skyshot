@@ -103,6 +103,37 @@ pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
     at
 }
 
+/// Whether the computer's sound is every app but Skyshot (`all_but_skyshot`) instead of what the
+/// default speakers play. Off since 2.6.1: the process loopback takes each app's sound on its
+/// way to *every* device, so on a PC where the same sound also goes a second way (a virtual
+/// cable, "Listen to this device", an app playing to two outputs) it came twice, some 20 to 30
+/// ms apart: an echo (GitHub issue #10, and on the owner's PC). What the speakers play is what
+/// the user hears, as OBS records it; Skyshot's own start sound is kept out by `hush_start`.
+pub const PROCESS_LOOPBACK: bool = false;
+
+/// The first part of a recording's computer sound that is kept quiet (frames): 0.4 s, where
+/// Skyshot's own start sound (or the countdown's last tick) plays, then a 20 ms fade in.
+pub const HUSH: i64 = RATE as i64 * 2 / 5;
+const HUSH_FADE: i64 = RATE as i64 / 50;
+
+/// Quiets the start of the computer's sound in `buf` (two channels, the film's frames from
+/// `from` on) while Skyshot's own sounds are on: nothing before `HUSH`, then fading in.
+pub fn hush_start(buf: &mut [f32], from: i64, sounds_on: bool) {
+    if !sounds_on || from >= HUSH + HUSH_FADE {
+        return;
+    }
+    for (f, frame) in buf.chunks_mut(CHANNELS).enumerate() {
+        let t = from + f as i64;
+        if t >= HUSH + HUSH_FADE {
+            break;
+        }
+        let g = if t < HUSH { 0.0 } else { (t - HUSH) as f32 / HUSH_FADE as f32 };
+        for v in frame {
+            *v *= g;
+        }
+    }
+}
+
 /// The mixed sound as the encoder takes it: 16-bit, clipped.
 pub fn to_i16(mix: &[f32]) -> Vec<i16> {
     mix.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16).collect()
@@ -376,8 +407,8 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::CLSCTX_ALL;
     let en = enumerator()?;
-    // (the computer's sound without Skyshot's own where Windows can, see `all_but_skyshot`)
-    let own_left_out = if src.which == SYSTEM { all_but_skyshot() } else { None };
+    // (the computer's sound: what the speakers play, see `PROCESS_LOOPBACK`)
+    let own_left_out = if src.which == SYSTEM && PROCESS_LOOPBACK { all_but_skyshot() } else { None };
     let event = own_left_out.as_ref().map(|_| windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())).filter(|e| !e.is_null());
     let mut device_name = if own_left_out.is_some() { "every app but Skyshot (process loopback)".to_string() } else { String::new() };
     let client: IAudioClient = match &own_left_out {
@@ -561,6 +592,31 @@ mod tests {
         // (a packet far from where the last ended, after a silence of loopback: its own moment)
         assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
         assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
+    }
+
+    /// The start of the computer's sound is quiet while Skyshot's own start sound plays, then
+    /// fades in; with Skyshot's sounds off, or past the start, nothing is touched.
+    #[test]
+    fn the_start_of_the_computers_sound_keeps_skyshots_own_chime_out() {
+        let n = (HUSH + HUSH_FADE + 100) as usize;
+        let mut a = vec![0.5f32; n * CHANNELS];
+        hush_start(&mut a, 0, true);
+        assert_eq!(a[0], 0.0);
+        assert_eq!(a[(HUSH as usize - 1) * CHANNELS], 0.0);
+        let mid = a[(HUSH + HUSH_FADE / 2) as usize * CHANNELS];
+        assert!(mid > 0.2 && mid < 0.3, "{mid}");
+        assert_eq!(a[(n - 1) * CHANNELS], 0.5);
+        let mut b = vec![0.5f32; 100 * CHANNELS];
+        hush_start(&mut b, 0, false);
+        hush_start(&mut b, HUSH + HUSH_FADE, true);
+        assert!(b.iter().all(|v| *v == 0.5));
+        // (in pieces, as the film is written: the same as at once)
+        let mut c = vec![0.5f32; n * CHANNELS];
+        let (head, tail) = c.split_at_mut(1000 * CHANNELS);
+        hush_start(head, 0, true);
+        hush_start(tail, 1000, true);
+        assert_eq!(c, a);
+        assert!(!PROCESS_LOOPBACK, "the echo of issue #10");
     }
 
     /// Packets handed over several at once, all with about the moment they were read: they follow

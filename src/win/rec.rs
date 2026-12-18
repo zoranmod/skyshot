@@ -1093,9 +1093,18 @@ mod mf {
             }
             let frames = (upto - self.written) as usize;
             let mut mix = vec![0.0f32; frames * CHANNELS];
+            let sounds_on = crate::config::get().sounds;
             for (which, q, _) in &mut self.pieces {
                 let gain = if crate::ui::recpill::SOUNDS.is_muted(*which) { 0.0 } else { 1.0 };
-                self.notes[*which].4 += place(q, self.written, &mut mix, gain);
+                // (each source on its own first: the computer's has Skyshot's start sound in it)
+                let mut own = vec![0.0f32; frames * CHANNELS];
+                self.notes[*which].4 += place(q, self.written, &mut own, gain);
+                if *which == super::super::audio::SYSTEM {
+                    super::super::audio::hush_start(&mut own, self.written, sounds_on);
+                }
+                for (m, o) in mix.iter_mut().zip(own) {
+                    *m += o;
+                }
             }
             let pcm = to_i16(&mix);
             let bytes = (pcm.len() * 2) as u32;
