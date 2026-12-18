@@ -1180,7 +1180,7 @@ pub fn hub_says() -> Vec<(String, String)> {
     for pad in backdrop::PADS {
         v.push(("Margin".into(), pad.into()));
     }
-    for b in [Btn::Delay, Btn::Record, Btn::Gif, Btn::Scroll, Btn::Backdrop] {
+    for b in [Btn::Delay, Btn::Record, Btn::Gif, Btn::Scroll, Btn::Backdrop, Btn::Ocr] {
         for chip in chips(b) {
             v.push(secs_words(b, chip));
         }
@@ -1210,7 +1210,12 @@ const COLOR_NAMES: [&str; 5] = ["Red", "Yellow", "Green", "Blue", "Black"];
 
 /// What the hub says of a seconds chip of the red command `cmd`.
 fn secs_words(cmd: Btn, chip: Btn) -> (String, String) {
+    // (Copy text's: the choice's own word, and how it differs from the other two)
+    let own = |helper: &str| (chip_face(chip, Some(cmd)).1, helper.to_string());
     let sub = match chip {
+        Btn::TextPick => return own("Pick words"),
+        Btn::TextAll => return own("As laid out"),
+        Btn::TextLine => return own("No breaks"),
         Btn::Back(k) => backdrop::NAMES[k.min(backdrop::KINDS - 1) as usize].to_string(),
         // (the margin says what it is now; a click takes the next)
         Btn::BackPad => return ("Margin".into(), backdrop::PADS[backdrop::Choice::last().pad as usize].into()),
@@ -1429,7 +1434,7 @@ impl Overlay {
         let rm = (c0 + c1) / 2.0;
         let mut v = Vec::new();
         for (b, a0, a1) in &o.segs {
-            let (_, word, size) = chip_face(*b, o.cmd);
+            let (_, word, size) = ring_face(*b, o.cmd);
             let word = if *b == Btn::BackPad { self.back_pad_word().to_string() } else { word };
             if word.is_empty() {
                 continue;
@@ -2369,7 +2374,7 @@ impl Overlay {
                     // with marks placed the first click only says so, and the ring stays.)
                     let warn = matches!(cmd, Btn::Scroll | Btn::Record | Btn::Gif) && !self.marks.is_empty() && self.warned != Some(cmd);
                     let a = self.click(b);
-                    if !warn && matches!(a, Action::Record | Action::Gif | Action::Scroll | Action::ScrollHand) {
+                    if !warn && matches!(a, Action::Record | Action::Gif | Action::Scroll | Action::ScrollHand | Action::Ocr) {
                         self.close_ring();
                     }
                     return a;
@@ -2729,6 +2734,12 @@ impl Overlay {
         r.ext_kept.set(reach);
         let m = (reach * self.ui()).ceil() as i32;
         Some(R { l: r.cx - m, t: r.cy - m, r: r.cx + m, b: r.cy + m })
+    }
+
+    /// For the tests: what the middle says now.
+    #[cfg(test)]
+    pub fn hub_now(&self) -> (String, String) {
+        self.ring.as_ref().map(|r| self.hub_words(r)).unwrap_or_default()
     }
 
     /// What the hub says now: a name and a line under it.
@@ -3398,13 +3409,13 @@ impl Overlay {
                 let (x, y) = place((a0 + a1) / 2.0, rm, l, false);
                 let s = (0.4 + 0.6 * pop(l)) * os;
                 match b {
-                    Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand => {
+                    Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::TextPick | Btn::TextAll | Btn::TextLine => {
                         // A chip: the command's own icon over "now" (a camera under Delay
                         // capture), or the stopwatch over its seconds, in red as the three
-                        // are. Under Whole page: each way's icon over its word, in the
-                        // ring's own ink.
+                        // are. Under Whole page and Copy text: each way's icon alone, in the
+                        // ring's own ink; the middle names it.
                         // ("Now" and Auto: the command's own icon alone; the middle names it)
-                        let (icon, word, size) = chip_face(*b, o.cmd);
+                        let (icon, word, size) = ring_face(*b, o.cmd);
                         let red = matches!(b, Btn::Now | Btn::Secs(_));
                         let al = (l * 3.2).min(1.0);
                         let rgb = if lit { lit_ink(red) } else if red { VIDEO } else { ink() };

@@ -2190,12 +2190,6 @@ fn ctrl_a_picks_every_word_ctrl_c_copies_and_esc_gives_the_words_up() {
     assert!(o.words.is_none() && o.sel == Some(SEL));
 }
 
-/// The middle of a button of the words' capsule.
-fn cap_spot(o: &Overlay, c: Cap) -> (i32, i32) {
-    let r = o.cap_layout().expect("the capsule").1.into_iter().find(|(k, _)| *k == c).unwrap().1;
-    ((r.l + r.r) / 2, (r.t + r.b) / 2)
-}
-
 /// Words on two lines, the first ending in a word cut by a hyphen.
 fn two_lines() -> Vec<crate::ui::words::Word> {
     let w = |x: f32, y: f32, t: &str| crate::ui::words::Word { x, y, w: 100.0, h: 24.0, text: t.to_string() };
@@ -2203,121 +2197,58 @@ fn two_lines() -> Vec<crate::ui::words::Word> {
 }
 
 #[test]
-fn the_capsule_shows_only_with_words_and_is_no_part_of_the_picture() {
-    let mut o = ov();
-    assert!(o.cap_layout().is_none());
-    let before = o.picture(false).unwrap().px;
-    o.set_words(words());
-    let (r, items) = o.cap_layout().unwrap();
-    assert_eq!(items.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [Cap::All, Cap::Line, Cap::Close]);
-    // (centred just under the selection, the buttons inside it, side by side)
-    assert!(r.t > SEL.b && r.t - SEL.b <= 12 && ((r.l + r.r) / 2 - (SEL.l + SEL.r) / 2).abs() <= 1);
-    assert!(items.windows(2).all(|p| p[0].1.r <= p[1].1.l) && items.iter().all(|(_, b)| b.l >= r.l && b.r <= r.r && b.t >= r.t && b.b <= r.b));
-    assert!(o.extent().is_some_and(|e| e.l <= r.l && e.t <= r.t && e.r >= r.r && e.b >= r.b));
-    frame(&o);
-    assert!(o.picture(false).unwrap().px == before, "what is copied or saved has no capsule");
-    o.key_down(Key::Esc, false, false);
-    assert!(o.cap_layout().is_none());
-}
-
-#[test]
-fn the_capsules_buttons_copy_all_one_line_and_give_the_words_up() {
+fn with_words_enter_copies_all_and_shift_enter_all_as_one_line() {
     let mut o = ov();
     o.set_words(two_lines());
-    let (x, y) = cap_spot(&o, Cap::All);
-    assert!(click(&mut o, x, y) == Action::TextPicked);
+    assert!(o.key_down(Key::Enter, false, false) == Action::TextPicked);
     assert_eq!(o.picked, "Skyshot copies para-\ngraphs whole");
-    let mut o = ov();
-    o.set_words(two_lines());
-    let (x, y) = cap_spot(&o, Cap::Line);
-    assert!(click(&mut o, x, y) == Action::TextPicked);
-    assert_eq!(o.picked, "Skyshot copies paragraphs whole");
-    // (Shift+Enter: the same)
     let mut o = ov();
     o.set_words(two_lines());
     assert!(o.key_down(Key::Enter, false, true) == Action::TextPicked);
     assert_eq!(o.picked, "Skyshot copies paragraphs whole");
-    // (Copy all copies all, also with some words picked, as Enter does)
+    // (Esc gives the words up; opened to copy text, it closes)
     let mut o = ov();
     o.set_words(two_lines());
-    ctrl(&mut o, b'A');
-    o.pick = Some((1, 1));
-    let (x, y) = cap_spot(&o, Cap::All);
-    assert!(click(&mut o, x, y) == Action::TextPicked);
-    assert_eq!(o.picked, "Skyshot copies para-\ngraphs whole");
-}
-
-#[test]
-fn the_capsules_x_does_what_esc_does() {
-    // a capture: the words go, the selection stays
-    let mut o = ov();
-    o.set_words(words());
-    let (x, y) = cap_spot(&o, Cap::Close);
-    assert!(click(&mut o, x, y) == Action::None);
-    assert!(o.words.is_none() && o.sel == Some(SEL) && o.picked.is_empty());
-    // opened to copy text: it closes, as Esc closes it
-    let mut o = ov();
-    o.text = true;
-    o.set_words(words());
-    let (x, y) = cap_spot(&o, Cap::Close);
-    assert!(click(&mut o, x, y) == Action::Close);
+    assert!(o.key_down(Key::Esc, false, false) == Action::None);
+    assert!(o.words.is_none() && o.sel == Some(SEL));
     let mut o = ov();
     o.text = true;
     o.set_words(words());
     assert!(o.key_down(Key::Esc, false, false) == Action::Close);
 }
 
+/// The words shown have nothing under the selection: the capsule with Copy all and One line
+/// that stood there is gone, its two now Copy text's own choices (`chips(Btn::Ocr)`).
 #[test]
-fn a_press_on_the_capsule_picks_no_word_and_counts_only_where_it_was_pressed() {
+fn the_words_have_no_capsule_under_them() {
     let mut o = ov();
-    o.set_words(words());
-    let (x, y) = cap_spot(&o, Cap::Line);
-    o.mouse_move(x, y);
-    assert!(o.cursor() == Cursor::Hand);
-    o.lbutton_down(x, y);
-    assert!(o.pick.is_none() && o.words.is_some() && o.sel == Some(SEL));
-    frame(&o);
-    // (let go on another button, or beside the capsule: nothing; the words stay)
-    let (ax, ay) = cap_spot(&o, Cap::All);
-    o.mouse_move(ax, ay);
-    assert!(o.lbutton_up(ax, ay) == Action::None);
-    assert!(o.words.is_some() && o.picked.is_empty() && o.sel == Some(SEL));
-    // (over the words the pointer is still the text cursor)
-    o.mouse_move(SEL.l + 200, SEL.t + 70);
-    assert!(o.cursor() == Cursor::IBeam);
+    o.set_words(two_lines());
+    let with = frame(&o);
+    let mut plain = ov();
+    plain.set_words(two_lines());
+    plain.words = None;
+    let without = frame(&plain);
+    // (outside the selection, its label and the toolbar, with its shadow: the dimmed picture
+    // alone, where the capsule stood under the selection and everywhere else)
+    let grow = |r: R| R { l: r.l - 40, t: r.t - 40, r: r.r + 40, b: r.b + 40 };
+    let mut away = vec![grow(SEL), grow(o.label_rect(SEL).0)];
+    away.extend([o.layout(), plain.layout()].into_iter().flatten().map(|b| grow(b.rect)));
+    let mut differ = 0;
+    for y in 0..SH {
+        for x in 0..SW {
+            let i = ((y * SW + x) * 4) as usize;
+            differ += (!away.iter().any(|r| r.has(x, y)) && with[i..i + 3] != without[i..i + 3]) as usize;
+        }
+    }
+    assert_eq!(differ, 0, "something is drawn beside the words");
 }
 
 #[test]
 fn a_drag_over_words_still_copies_them_as_it_is_let_go() {
     let mut o = ov();
     o.set_words(two_lines());
-    assert!(o.cap_layout().is_some());
     assert!(drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 400, SEL.t + 72)) == Action::TextPicked);
     assert_eq!(o.picked, "copies para-");
-}
-
-#[test]
-fn the_capsule_stays_on_the_screen_and_off_the_words() {
-    let words_of = |o: &Overlay, r: R| {
-        let (w, (ox, oy)) = o.words.as_ref().unwrap();
-        w.meets((r.l - ox) as f32, (r.t - oy) as f32, (r.r - ox) as f32, (r.b - oy) as f32, 0.0)
-    };
-    for scale in [1.0, 1.5, 2.0] {
-        // (at the screen's bottom edge, at its top, as wide as it, and the whole screen with
-        // words low in it)
-        let low = R { l: 300, t: SH - 220, r: 900, b: SH - 2 };
-        for s in [low, R { l: 300, t: 0, r: 900, b: 200 }, R { l: 0, t: 300, r: SW, b: SH }, SCREEN] {
-            let mut o = overlay_at(scale);
-            select(&mut o, s);
-            assert!(o.set_words(words()), "{s:?}");
-            let (r, items) = o.cap_layout().unwrap();
-            assert!(r.l >= 0 && r.t >= 0 && r.r <= SW && r.b <= SH, "on the screen at {scale}: {r:?} for {s:?}");
-            assert!(items.iter().all(|(_, b)| !words_of(&o, *b)), "off the words at {scale}: {r:?} for {s:?}");
-            let lr = o.label_rect(s).0;
-            assert!(r.r <= lr.l || lr.r <= r.l || r.b <= lr.t || lr.b <= r.t, "off the label at {scale} for {s:?}");
-            frame(&o);
-        }
-    }
 }
 
 #[test]
@@ -2327,7 +2258,7 @@ fn opened_to_copy_all_text_every_word_is_picked_at_once_with_none_shown() {
     assert!(o.layout().is_none());
     assert!(o.set_words(two_lines()));
     assert_eq!(o.picked, "Skyshot copies para-\ngraphs whole", "the same as Copy all");
-    assert!(o.words.is_none() && o.cap_layout().is_none() && o.pick.is_none());
+    assert!(o.words.is_none() && o.pick.is_none());
     // (nothing read: nothing to copy, the overlay stays)
     let mut o = ov();
     (o.text, o.all_text) = (true, true);
@@ -6952,6 +6883,141 @@ fn whole_page_opens_auto_and_by_hand_and_a_plain_click_scrolls_by_itself() {
     assert_eq!(click(&mut o, q.0, q.1), Action::ScrollHand);
 }
 
+/// How the words read come out after each of Copy text's three choices (and after `Action::Ocr`
+/// asked for by anything else): Select shows them to pick; Copy all and One line pick all of
+/// them at once, as laid out or as one line, and show none.
+fn read_as(o: &mut Overlay, b: Btn) {
+    let what = format!("{b:?}");
+    assert!(o.set_words(two_lines()), "{what}");
+    match b {
+        Btn::TextAll => assert!(o.words.is_none() && o.all_text && o.picked == "Skyshot copies para-\ngraphs whole", "{what}: {:?}", o.picked),
+        Btn::TextLine => assert!(o.words.is_none() && o.all_text && o.picked == "Skyshot copies paragraphs whole", "{what}: {:?}", o.picked),
+        _ => assert!(o.words.is_some() && !o.all_text && o.picked.is_empty(), "{what}: the words to pick"),
+    }
+}
+
+/// Pointing at Copy text opens its three choices, as Whole page opens its two: Select (what a
+/// plain click does, under Copy text, in Copy text's own icon), then Copy all and One line,
+/// each an icon and its word, on the toolbar's row and on both rings at 100 and 200 %. Copy
+/// all and One line read the text and copy all of it at once; a plain click on Copy text, the
+/// menu's row and Ctrl+T still show the words to pick, also after Copy all was chosen.
+#[test]
+fn copy_text_opens_select_copy_all_and_one_line() {
+    let three = [Btn::TextPick, Btn::TextAll, Btn::TextLine];
+    assert!(chipped(Btn::Ocr) && chips(Btn::Ocr) == three);
+    assert!(three.iter().all(|b| chip(*b) && text_chip(*b)));
+    assert!(chip_face(Btn::TextPick, Some(Btn::Ocr)) == (Icon::Ocr, "Select".to_string(), 15.0));
+    assert!(chip_face(Btn::TextAll, Some(Btn::Ocr)) == (Icon::Lines, "Copy all".to_string(), 15.0));
+    assert!(chip_face(Btn::TextLine, Some(Btn::Ocr)) == (Icon::OneLine, "One line".to_string(), 15.0));
+    // (their names under the pointer say how the two that copy at once differ)
+    assert_eq!(Btn::TextAll.tip(), "All the text, as it's laid out");
+    assert_eq!(Btn::TextLine.tip(), "All the text in one line, without line breaks");
+    assert!(!Btn::TextPick.tip().is_empty());
+    for scale in [1.0f32, 2.0] {
+        // The toolbar: the three are the row below it, Select under Copy text.
+        for (k, chip) in three.into_iter().enumerate() {
+            let mut o = overlay_at(scale);
+            select(&mut o, SEL);
+            let p = spot(&o, Btn::Ocr);
+            o.mouse_move(p.0, p.1);
+            o.mouse_move(p.0 + 1, p.1);
+            assert_eq!(o.row_cmd, Some(Btn::Ocr), "at {scale}");
+            let row = o.row_layout().expect("the row of Copy text");
+            assert_eq!(row.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), three);
+            let first = row.items[0].1;
+            assert!(((first.l + first.r) / 2 - p.0).abs() <= 2 * scale as i32, "Select stands under Copy text at {scale}");
+            assert!(row.items.windows(2).all(|w| w[0].1.r <= w[1].1.l), "side by side, in their order");
+            assert!(row.items.iter().all(|(_, r)| r.w() == first.w()), "as wide as each other");
+            // (each word fits its chip beside its icon)
+            for (b, r) in &row.items {
+                let (_, word, size) = chip_face(*b, Some(Btn::Ocr));
+                let tw = crate::text::measure(&word, crate::text::Font::Small, o.scale).0;
+                assert!((size * scale) as i32 + o.px(4.0) + tw + o.px(8.0) <= r.w(), "{b:?} at {scale}: {tw} in {}", r.w());
+            }
+            let q = spot(&o, chip);
+            o.mouse_move((p.0 + q.0) / 2, (p.1 + q.1) / 2);
+            assert_eq!(click(&mut o, q.0, q.1), Action::Ocr, "{chip:?} at {scale}");
+            read_as(&mut o, chip);
+            assert_eq!(k == 0, o.words.is_some());
+        }
+        // The rings: resting on Copy text opens the three, each asking for its own way.
+        for kind in [radial::Kind::One, radial::Kind::Two] {
+            let (c0, c1) = match kind {
+                radial::Kind::One => (97.0, 137.0),
+                radial::Kind::Two => (138.0, 182.0),
+            };
+            for chip in three {
+                let mut o = overlay_at(scale);
+                o.ring_kind = Some(kind);
+                select(&mut o, SEL);
+                let r = o.ring.as_ref().unwrap();
+                let own = r.act_angle(r.acts.iter().position(|b| *b == Btn::Ocr).unwrap());
+                let p = polar(&o, own + 5.0, 110.0);
+                glide_to(&mut o, p);
+                o.tick();
+                let opts = o.ring.as_ref().unwrap().opts.clone().expect("the three are open");
+                assert_eq!(opts.cmd, Some(Btn::Ocr), "{kind:?} at {scale}");
+                assert_eq!(opts.segs.iter().map(|s| s.0).collect::<Vec<_>>(), three);
+                let at = |k: usize| (opts.segs[k].1 + opts.segs[k].2) / 2.0;
+                match kind {
+                    radial::Kind::One => assert!((at(0) - (own + 5.0)).abs() < 1.5, "Select lies under the pointer"),
+                    radial::Kind::Two => assert!((at(0) - own).abs() < 0.01, "Select lies at the command"),
+                }
+                assert!(opts.segs.windows(2).all(|w| w[1].1 >= w[0].2 - 0.01), "then Copy all and One line, clockwise");
+                // (icons alone on a ring, as Whole page's: no word to run over the band where
+                // it lies slantwise; the middle names each)
+                assert!(o.chip_layout().is_empty(), "{kind:?} at {scale}: a word on the ring");
+                assert!(three.iter().all(|b| ring_face(*b, Some(Btn::Ocr)) == (chip_face(*b, Some(Btn::Ocr)).0, String::new(), 20.0)));
+                let k = three.iter().position(|b| *b == chip).unwrap();
+                let q = polar(&o, at(k), (c0 + c1) / 2.0);
+                glide_to(&mut o, q);
+                o.tick();
+                o.mouse_move(q.0, q.1);
+                assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(k)), "{kind:?} at {scale}");
+                let (name, helper) = o.hub_now();
+                assert_eq!(name, chip_face(chip, None).1, "{kind:?}: the middle names it");
+                assert!(!helper.is_empty());
+                frame(&o);
+                assert_eq!(click(&mut o, q.0, q.1), Action::Ocr, "{kind:?} {chip:?} at {scale}");
+                assert!(!o.ring_live(), "the ring goes as the text is read");
+                read_as(&mut o, chip);
+            }
+            // a plain click on Copy text: Select, as before
+            let mut o = overlay_at(scale);
+            o.ring_kind = Some(kind);
+            select(&mut o, SEL);
+            let p = act_at(&o, Btn::Ocr);
+            glide_to(&mut o, p);
+            assert_eq!(click(&mut o, p.0, p.1), Action::Ocr, "{kind:?}");
+            read_as(&mut o, Btn::TextPick);
+        }
+    }
+    // A plain click on Copy text, its row in the menu and Ctrl+T: Select, also right after Copy
+    // all or One line found nothing to read.
+    for after in [None, Some(Btn::TextAll), Some(Btn::TextLine)] {
+        let ways: [fn(&mut Overlay) -> Action; 3] = [|o| press(o, Btn::Ocr), |o| ctrl(o, b'T'), |o| o.menu_pick(Mi::Ocr)];
+        for way in ways {
+            let mut o = ov();
+            if let Some(chip) = after {
+                let p = spot(&o, Btn::Ocr);
+                o.mouse_move(p.0, p.1);
+                o.mouse_move(p.0 + 1, p.1);
+                assert_eq!(press(&mut o, chip), Action::Ocr);
+                assert!(!o.set_words(Vec::new()) && o.all_text);
+                o.mouse_move(5, 5);
+            }
+            assert_eq!(way(&mut o), Action::Ocr, "after {after:?}");
+            read_as(&mut o, Btn::TextPick);
+        }
+    }
+    // Opened by "Copy all text" (its shortcut, the panel, the Jump list): all of it at once,
+    // as it ever was.
+    let mut o = ov();
+    (o.text, o.all_text) = (true, true);
+    assert_eq!(o.ocr_as(Btn::TextPick), Action::Ocr);
+    assert!(o.all_text && !o.one_line, "opened to copy all text, it stays so");
+}
+
 // ---------------------------------------------------------------- one arc at a time
 
 /// The compact ring has one place for an arc of choices outside its commands, and the ring
@@ -9550,3 +9616,189 @@ fn scroll_explicit_auto_distinguishes_default_from_explicit_auto() {
     assert!(!o.scroll_explicit_auto);
 }
 
+
+/// Pictures of Copy text's three choices, to be looked at before they are polished (run alone:
+/// `SKYSHOT_PICS_DIR=folder cargo test --release copy_text_row_pictures -- --ignored`):
+/// the toolbar with its row open and Copy all pointed at, in every theme at 200 % and dark at
+/// 100 %; both rings with the three open, Copy text moved to the top, right, bottom and left of
+/// the ring (dark, 200 %), at the top in the light and OLED themes, and at the top at 100 %; and
+/// all of them on one sheet. Made-up screen only: a desktop and a page of text drawn here.
+#[test]
+#[ignore]
+fn copy_text_row_pictures() {
+    let Ok(dir) = std::env::var("SKYSHOT_PICS_DIR") else { return };
+    use crate::text::{draw as write, Font};
+    use crate::ui::anim::test_clock as set_film_time;
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = theme();
+    let mut t = 0u64;
+    let mut step = |o: &mut Overlay, to: Option<(i32, i32)>| {
+        t += 16_667;
+        set_film_time(Some(t));
+        if let Some(p) = to {
+            o.mouse_move(p.0, p.1);
+        }
+        o.tick();
+    };
+    // (a desktop, and on it a window with a page of text)
+    let screen = |sc: f32| {
+        let (w, h) = ((1600.0 * sc) as i32, (1000.0 * sc) as i32);
+        let mut px: Vec<u8> = (0..w * h).flat_map(|i| {
+            let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+            [(150.0 + 70.0 * x) as u8, (90.0 + 50.0 * y) as u8, (40.0 + 60.0 * (1.0 - y)) as u8, 255]
+        }).collect();
+        let win = R { l: (160.0 * sc) as i32, t: (90.0 * sc) as i32, r: (1440.0 * sc) as i32, b: (930.0 * sc) as i32 };
+        for y in win.t..win.b {
+            for x in win.l..win.r {
+                let i = ((y * w + x) * 4) as usize;
+                let top = y < win.t + (36.0 * sc) as i32;
+                px[i..i + 3].copy_from_slice(if top { &[236, 233, 230] } else { &[252, 251, 250] });
+            }
+        }
+        let lines = [
+            "Release notes",
+            "",
+            "Skyshot reads the text in any part of the screen: a dialog that",
+            "cannot be selected, a picture of a page, a video paused at the",
+            "right moment. Pick the words with the mouse, or copy all of it",
+            "at once, as the screen lays it out or joined into one line, with",
+            "no breaks where the screen happened to wrap a paragraph.",
+            "",
+            "Everything happens on this computer; nothing is sent anywhere.",
+        ];
+        for (k, l) in lines.iter().enumerate() {
+            let font = if k == 0 { Font::Title } else { Font::Body };
+            write(&mut px, w, h, win.l + (48.0 * sc) as i32, win.t + ((70.0 + 30.0 * k as f32) * sc) as i32, l, font, 0x202124, 255, sc);
+        }
+        Shot { x: 0, y: 0, w, h, px }
+    };
+    let new = |sc: f32| {
+        let shot = screen(sc);
+        let (w, h) = (shot.w, shot.h);
+        let mut o = Overlay::new(shot, sc, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+        o.animate = true;
+        o
+    };
+    let cut = |o: &Overlay, b: R| {
+        let mut f = vec![0u8; (o.shot.w * o.shot.h * 4) as usize];
+        o.compose(&mut f, o.bounds());
+        let full = Shot { x: 0, y: 0, w: o.shot.w, h: o.shot.h, px: f };
+        output::crop(&full, b.l, b.t, b.r, b.b, &[]).expect("a picture")
+    };
+    let grow = |r: R, m: i32| R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m };
+    let join = |a: R, b: R| R { l: a.l.min(b.l), t: a.t.min(b.t), r: a.r.max(b.r), b: a.b.max(b.b) };
+    let mut sheet: Vec<(String, output::Image)> = Vec::new();
+    let mut keep = |name: &str, img: output::Image| {
+        if let Some(d) = output::encode_png(&img) {
+            let _ = std::fs::write(format!("{dir}/{name}.png"), d);
+        }
+        sheet.push((name.to_string(), img));
+    };
+    set_film_time(Some(0));
+    // The toolbar: Copy text pointed at, its row open, then Copy all pointed at.
+    for (th, tn, sc) in [(0u8, "dark", 2.0f32), (1, "light", 2.0), (2, "oled", 2.0), (0, "dark", 1.0)] {
+        set_theme(th);
+        let mut o = new(sc);
+        select(&mut o, R { l: (300.0 * sc) as i32, t: (150.0 * sc) as i32, r: (1300.0 * sc) as i32, b: (560.0 * sc) as i32 });
+        for _ in 0..40 {
+            step(&mut o, None);
+        }
+        let p = spot(&o, Btn::Ocr);
+        for _ in 0..30 {
+            step(&mut o, Some(p));
+        }
+        let q = spot(&o, Btn::TextAll);
+        for k in 1..=6 {
+            step(&mut o, Some((p.0 + (q.0 - p.0) * k / 6, p.1 + (q.1 - p.1) * k / 6)));
+        }
+        for _ in 0..40 {
+            step(&mut o, None);
+        }
+        assert_eq!(o.row_cmd, Some(Btn::Ocr), "the row is open");
+        let mut b = join(o.layout().unwrap().rect, o.row_layout().unwrap().rect);
+        if let Some((_, r)) = o.bar_tip() {
+            b = join(b, r);
+        }
+        keep(&format!("toolbar-{tn}-{}x", sc as i32), cut(&o, grow(b, (28.0 * sc) as i32)));
+    }
+    // The rings: Copy text moved to each side of the ring in turn, its three open, Copy all
+    // pointed at.
+    for (kind, kn) in [(radial::Kind::One, "ring-with-tools"), (radial::Kind::Two, "compact-ring")] {
+        let mut shots: Vec<(u8, &str, f32, &str, f32)> = Vec::new();
+        for (side, frac) in [("top", 0.0f32), ("right", 0.25), ("bottom", 0.5), ("left", 0.75)] {
+            shots.push((0, "dark", 2.0, side, frac));
+        }
+        shots.push((1, "light", 2.0, "top", 0.0));
+        shots.push((2, "oled", 2.0, "top", 0.0));
+        shots.push((0, "dark", 1.0, "top", 0.0));
+        shots.push((0, "dark", 1.0, "bottom", 0.5));
+        for (th, tn, sc, side, frac) in shots {
+            set_theme(th);
+            let mut o = new(sc);
+            o.ring_kind = Some(kind);
+            // (the ring opens where the area ends: in the middle of the screen)
+            select(&mut o, R { l: (300.0 * sc) as i32, t: (150.0 * sc) as i32, r: (800.0 * sc) as i32, b: (500.0 * sc) as i32 });
+            {
+                let r = o.ring.as_mut().unwrap();
+                let n = r.acts.len();
+                let from = r.acts.iter().position(|b| *b == Btn::Ocr).unwrap();
+                let to = ((frac * n as f32).round() as usize) % n;
+                r.acts.swap(from, to);
+                r.forget_kept();
+            }
+            for _ in 0..40 {
+                step(&mut o, None);
+            }
+            let p = act_at_mid(&o, Btn::Ocr);
+            let from = o.mouse;
+            for k in 1..=6 {
+                step(&mut o, Some((from.0 + (p.0 - from.0) * k / 6, from.1 + (p.1 - from.1) * k / 6)));
+            }
+            for _ in 0..50 {
+                step(&mut o, None);
+            }
+            let opts = o.ring.as_ref().unwrap().opts.clone().expect("the three are open");
+            let seg = opts.segs.iter().find(|s| s.0 == Btn::TextAll).copied().unwrap();
+            let band = if kind == radial::Kind::One { 117.0 } else { 160.0 };
+            let q = polar(&o, (seg.1 + seg.2) / 2.0, band);
+            for k in 1..=6 {
+                step(&mut o, Some((p.0 + (q.0 - p.0) * k / 6, p.1 + (q.1 - p.1) * k / 6)));
+            }
+            for _ in 0..50 {
+                step(&mut o, None);
+            }
+            assert_eq!(o.chips_of(), Some(Btn::Ocr), "{kn} {side}: the three are open");
+            let b = grow(o.ring_extent().unwrap(), (20.0 * sc) as i32);
+            keep(&format!("{kn}-{tn}-{}x-{side}", sc as i32), cut(&o, b));
+        }
+    }
+    set_theme(before);
+    set_film_time(None);
+    // The sheet: every picture under its name, in rows.
+    let (gap, cap, most) = (40i32, 44i32, 3400i32);
+    let mut at = Vec::new();
+    let (mut x, mut y, mut row_h, mut wide) = (gap, gap, 0i32, 0i32);
+    for (_, img) in &sheet {
+        let (w, h) = (img.w as i32, img.h as i32);
+        if x > gap && x + w > most {
+            (x, y, row_h) = (gap, y + row_h + cap + gap, 0);
+        }
+        at.push((x, y));
+        x += w + gap;
+        row_h = row_h.max(h);
+        wide = wide.max(x);
+    }
+    let (sw, sh) = (wide, y + row_h + cap + gap);
+    let mut px: Vec<u8> = (0..sw * sh).flat_map(|_| [0x52u8, 0x4c, 0x48, 255]).collect();
+    for ((name, img), (x, y)) in sheet.iter().zip(&at) {
+        write(&mut px, sw, sh, *x, *y + 6, name, Font::Strong, 0xffffff, 255, 1.5);
+        for r in 0..img.h as i32 {
+            let a = (((y + cap + r) * sw + x) * 4) as usize;
+            let b = (r * img.w as i32 * 4) as usize;
+            px[a..a + img.w as usize * 4].copy_from_slice(&img.px[b..b + img.w as usize * 4]);
+        }
+    }
+    if let Some(d) = output::encode_png(&output::Image { w: sw as u32, h: sh as u32, px }) {
+        let _ = std::fs::write(format!("{dir}/contact-sheet.png"), d);
+    }
+}

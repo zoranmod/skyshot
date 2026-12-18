@@ -703,7 +703,8 @@ fn the_distance_to_a_stretch_is_to_its_nearest_point() {
 
 // ---------------------------------------------------------------- icons and small parts
 
-const ICONS: [Icon; 55] = [
+const ICONS: [Icon; 57] = [
+    Icon::Lines, Icon::OneLine,
     Icon::Speaker, Icon::SpeakerOff, Icon::Mic, Icon::MicOff,
     Icon::Backdrop, Icon::Margin,
     Icon::Wheel, Icon::Stopwatch, Icon::Camera,

@@ -1515,6 +1515,12 @@ pub enum Icon {
     Mic,
     /// The same, struck through.
     MicOff,
+    /// Three lines of text, the last one short: a paragraph as the screen lays it out (Copy
+    /// all, under Copy text).
+    Lines,
+    /// Three lines of text joining into one that runs on: the text as one line (One line, under
+    /// Copy text).
+    OneLine,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -2175,6 +2181,26 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
                 pb.move_to(10.0, 10.0 + dy);
                 pb.line_to(10.0 + (7.5f32 * 7.5 - dy * dy).sqrt(), 10.0 + dy);
             }
+        }
+        Icon::Lines => {
+            // (as wide as Copy and Save reach; the last line short, as a paragraph ends)
+            for (y, r) in [(5.5, 16.5), (10.0, 16.5), (14.5, 11.0)] {
+                pb.move_to(3.5, y);
+                pb.line_to(r, y);
+            }
+        }
+        Icon::OneLine => {
+            // (Copy all's three lines, the outer two bending in to the middle one, which runs on
+            // alone: the lines joined into one. No arrowhead: on the ring with tools the Arrow
+            // tool lies along the ring as a plain arrow to the right, and the two looked alike)
+            pb.move_to(3.5, 5.5);
+            pb.line_to(5.5, 5.5);
+            pb.cubic_to(8.3, 5.5, 8.7, 10.0, 11.5, 10.0);
+            pb.move_to(3.5, 14.5);
+            pb.line_to(5.5, 14.5);
+            pb.cubic_to(8.3, 14.5, 8.7, 10.0, 11.5, 10.0);
+            pb.move_to(3.5, 10.0);
+            pb.line_to(16.5, 10.0);
         }
         Icon::Tiles => {
             for (x, y) in [(3.5, 3.5), (11.0, 3.5), (3.5, 11.0), (11.0, 11.0)] {

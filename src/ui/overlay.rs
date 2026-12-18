@@ -196,6 +196,14 @@ pub enum Btn {
     Auto,
     /// The second: the user scrolls the page, and what passes is joined (ui/hand.rs).
     ByHand,
+    /// The first of Copy text's three choices: the words are shown, to be picked with the
+    /// mouse, as a plain click on Copy text does.
+    TextPick,
+    /// The second: every word, copied at once as the screen lays it out, line by line.
+    TextAll,
+    /// The third: every word, copied at once as one line (`Words::one_line`): a paragraph the
+    /// screen wrapped is pasted whole.
+    TextLine,
     /// Backdrop: puts the picture on a ground of its own, with rounded corners and a shadow
     /// (ui/backdrop.rs). A click puts it on with the choice used last, or takes it off again;
     /// pointed at, it opens its choices.
@@ -296,6 +304,9 @@ impl Btn {
             Btn::Secs(_) => "In 10 seconds",
             Btn::Auto => "Scroll automatically",
             Btn::ByHand => "Scroll by hand",
+            Btn::TextPick => "Select the words to copy",
+            Btn::TextAll => "All the text, as it's laid out",
+            Btn::TextLine => "All the text in one line, without line breaks",
             Btn::Backdrop => "Backdrop: a background, rounded corners and a shadow (Ctrl+B)",
             Btn::Back(k) => backdrop::NAMES[(*k).min(backdrop::KINDS - 1) as usize],
             Btn::BackPad => "Margin: small, medium or large",
@@ -425,9 +436,9 @@ pub fn trio(b: Btn) -> bool {
 }
 
 /// Whether a command opens choices when it is pointed at: the seconds of the three in red,
-/// and how Whole page is scrolled.
+/// how Whole page is scrolled, Backdrop's grounds, and what Copy text copies.
 pub fn chipped(b: Btn) -> bool {
-    (DELAYS && trio(b)) || (BY_HAND && AUTO_PAGE && b == Btn::Scroll) || (BACKDROPS && b == Btn::Backdrop)
+    (DELAYS && trio(b)) || (BY_HAND && AUTO_PAGE && b == Btn::Scroll) || (BACKDROPS && b == Btn::Backdrop) || (EXTRAS && b == Btn::Ocr)
 }
 
 /// The choices of such a command, in their order: the first is what a plain click does (but
@@ -435,6 +446,9 @@ pub fn chipped(b: Btn) -> bool {
 pub fn chips(cmd: Btn) -> Vec<Btn> {
     if cmd == Btn::Scroll {
         vec![Btn::Auto, Btn::ByHand]
+    } else if cmd == Btn::Ocr {
+        // (the two that copy at once differ only in the line breaks: they stand side by side)
+        vec![Btn::TextPick, Btn::TextAll, Btn::TextLine]
     } else if cmd == Btn::Backdrop {
         // (every ground, then the margin)
         backdrop::ORDER.iter().map(|k| Btn::Back(*k)).chain([Btn::BackPad]).collect()
@@ -465,7 +479,12 @@ pub const CHIP_LEAST: f32 = 0.74;
 
 /// Whether `b` is one of those choices.
 pub fn chip(b: Btn) -> bool {
-    matches!(b, Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::Back(_) | Btn::BackPad | Btn::Sound(_))
+    matches!(b, Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::Back(_) | Btn::BackPad | Btn::Sound(_)) || text_chip(b)
+}
+
+/// Whether `b` is one of Copy text's choices.
+pub fn text_chip(b: Btn) -> bool {
+    matches!(b, Btn::TextPick | Btn::TextAll | Btn::TextLine)
 }
 
 /// How wide a choice is on the ring, in units along its arc.
@@ -474,6 +493,8 @@ pub fn chip_units(b: Btn) -> f32 {
         Btn::Auto | Btn::ByHand => 50.0,
         Btn::Back(_) => 25.0,
         Btn::BackPad => 58.0,
+        // (on a ring Copy text's are icons alone, as Whole page's: `ring_face`)
+        Btn::TextPick | Btn::TextAll | Btn::TextLine => 50.0,
         Btn::Sound(_) => 32.0,
         _ => 36.0,
     }
@@ -498,6 +519,13 @@ pub fn chip_face(b: Btn, cmd: Option<Btn>) -> (Icon, String, f32) {
         ),
         // (a hand and no word, as Auto: its name shows under the pointer)
         Btn::ByHand => (Icon::Wheel, String::new(), 20.0),
+        // (Copy text's: each an icon and its word, for the two that copy at once differ only
+        // in the line breaks, and an icon alone could not say which keeps them; on a ring the
+        // middle names them, `ring_face`. Select wears Copy text's own icon, as Auto and "Now"
+        // wear their command's.)
+        Btn::TextPick => (Icon::Ocr, "Select".into(), 15.0),
+        Btn::TextAll => (Icon::Lines, "Copy all".into(), 15.0),
+        Btn::TextLine => (Icon::OneLine, "One line".into(), 15.0),
         // (the margin in use, or the one that would be: `backdrop::Choice::last`)
         Btn::BackPad => (Icon::Margin, backdrop::PADS[backdrop::Choice::last().pad as usize].to_string(), 15.0),
         // (on: the speaker with its waves, the microphone; off: struck through)
@@ -512,6 +540,18 @@ pub fn chip_face(b: Btn, cmd: Option<Btn>) -> (Icon, String, f32) {
             18.0,
         ),
         _ => (Icon::Scroll, String::new(), 20.0),
+    }
+}
+
+/// The face of a chip on a ring: as on the toolbar's row (`chip_face`), but Copy text's three
+/// are icons alone there, as Whole page's two are, and the ring's middle names each ("Copy
+/// all", "As laid out"). Upright under its word, "Copy all" and "One line" were wider than the
+/// band where it runs slantwise, at the ring's lower left and upper right, and ran over its
+/// edges; the toolbar's row has room for them beside their icons.
+pub fn ring_face(b: Btn, cmd: Option<Btn>) -> (Icon, String, f32) {
+    match chip_face(b, cmd) {
+        (icon, _, _) if text_chip(b) => (icon, String::new(), 20.0),
+        face => face,
     }
 }
 
@@ -959,9 +999,12 @@ pub struct Overlay {
     /// Opened to copy text: there is no toolbar, and as soon as an area is chosen (or moved,
     /// or resized) the text in it is read (`Action::Ocr`).
     pub text: bool,
-    /// Opened to copy all text (`ALLTEXT_NEXT`): as `text`, but the words read are not shown;
-    /// all of them are copied at once (`set_words`) and the overlay goes.
+    /// Opened to copy all text (`ALLTEXT_NEXT`), or Copy all or One line chosen under Copy
+    /// text: the words read are not shown; all of them are copied at once (`set_words`) and
+    /// the overlay goes.
     pub all_text: bool,
+    /// With `all_text`: as one line (One line under Copy text), not as the screen lays them out.
+    pub one_line: bool,
     /// Opened by a click on Skyshot's icon (in the tray, or the menu bar): where that click was,
     /// in the overlay's coordinates. A plain click on the same spot again, before anything was
     /// done, closes the overlay: the first click was a mistake.
@@ -978,9 +1021,6 @@ pub struct Overlay {
     /// While the mouse is down on the words: where it went down, and whether it has left
     /// that spot since.
     pick_from: Option<(i32, i32, bool)>,
-    /// The button of the words' capsule the mouse went down on (`cap_layout`): what it does
-    /// happens when the button is let go over that same button.
-    cap_down: Option<Cap>,
     /// The text that was picked.
     pub picked: String,
     /// Opened to record: the Record button is the main one and Enter starts recording.
@@ -1027,7 +1067,7 @@ pub struct Overlay {
     pub menu: Option<(i32, i32)>,
     /// What the last redraw covered and showed (see `refresh`).
     pub prev_ext: Option<R>,
-    pub prev_key: (Option<R>, Option<Btn>, Option<usize>, Option<Cap>),
+    pub prev_key: (Option<R>, Option<Btn>, Option<usize>),
     /// The placed mark that is selected: it shows handles, and colour and size apply to it.
     pub selected: Option<usize>,
     /// What a click asked for; it happens when the button is let go (see WM_LBUTTONUP).
@@ -1270,22 +1310,6 @@ pub fn cross_pixmap(scale: f32) -> Option<tiny_skia::Pixmap> {
     Some(pix)
 }
 
-/// A button of the capsule shown with the words read (issue #11): with a large area the
-/// mouse alone could copy only what a drag reached, and a paragraph came out in the lines the
-/// screen had wrapped it in.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Cap {
-    /// All the words, as Enter copies them.
-    All,
-    /// All the words as one line (Shift+Enter).
-    Line,
-    /// What Esc does.
-    Close,
-}
-
-/// The capsule's buttons with words, in their order; the × after them is a square.
-const CAP_WORDS: [(Cap, &str); 2] = [(Cap::All, "Copy all"), (Cap::Line, "One line")];
-
 /// The mouse pointer the overlay asks for.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cursor {
@@ -1417,7 +1441,7 @@ impl Overlay {
         FREE_NEXT.store(free, SeqCst);
         AFTER_NEXT.store(after, SeqCst);
         ALLTEXT_NEXT.store(all_text, SeqCst);
-        (o.text, o.free, o.after, o.all_text) = (false, false, 0, false);
+        (o.text, o.free, o.after, o.all_text, o.one_line) = (false, false, 0, false, false);
         o.bar_side = None;
         o.ring_kind = match menu {
             1 => Some(radial::Kind::One),
@@ -1478,11 +1502,11 @@ impl Overlay {
             // (copying all text reads the area as Copy text does)
             text: !video && (TEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst) | ALLTEXT_NEXT.load(std::sync::atomic::Ordering::SeqCst)),
             all_text: !video && ALLTEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
+            one_line: false,
             opened_at: None,
             words: None,
             pick: None,
             pick_from: None,
-            cap_down: None,
             picked: String::new(),
             video,
             sel,
@@ -1508,7 +1532,7 @@ impl Overlay {
             mouse: (-1, -1),
             menu: None,
             prev_ext: None,
-            prev_key: (None, None, None, None),
+            prev_key: (None, None, None),
             selected: None,
             pending: Action::None,
             warned: None,
@@ -1830,13 +1854,6 @@ impl Overlay {
             self.inval = Some(self.bounds());
         }
         self.mouse = (x, y);
-        // (a button of the words' capsule: pressed here, done when let go; it starts no pick
-        // of words, and the words stay though it may lie outside the selection)
-        if let Some(c) = self.cap_hit(x, y) {
-            self.cap_down = Some(c);
-            self.refresh();
-            return;
-        }
         // (the eyedropper: this click takes the colour under it and nothing else)
         if self.dropper_down(x, y) {
             self.refresh();
@@ -1969,9 +1986,9 @@ impl Overlay {
     }
 
     /// The words the system read in the selection (in pixels of the selection's picture).
-    /// False when there are none: the overlay stays as it is. Opened to copy all text, they
-    /// are not shown: all of them are `picked` at once, and the system copies them
-    /// (`Action::TextPicked`) when `all_text` is set.
+    /// False when there are none: the overlay stays as it is. Opened to copy all text (or with
+    /// Copy all or One line chosen), they are not shown: all of them are `picked` at once, and
+    /// the system copies them (`Action::TextPicked`) when `all_text` is set.
     pub fn set_words(&mut self, raw: Vec<crate::ui::words::Word>) -> bool {
         let Some(s) = self.sel else { return false };
         let words = crate::ui::words::Words::arrange(raw);
@@ -1979,7 +1996,7 @@ impl Overlay {
             return false;
         }
         if self.all_text {
-            self.picked = words.all();
+            self.picked = if self.one_line { words.one_line() } else { words.all() };
             return true;
         }
         self.words = Some((words, (s.l.max(0), s.t.max(0))));
@@ -2016,52 +2033,16 @@ impl Overlay {
         !self.picked.is_empty()
     }
 
-    /// The capsule shown with the words read, and its buttons: centred just under the
-    /// selection on its screen; with no room there above it, else inside its bottom edge (or
-    /// its top), wherever it covers no word and not the label. None with no words.
-    pub fn cap_layout(&self) -> Option<(R, Vec<(Cap, R)>)> {
-        let (s, (words, (ox, oy))) = (self.sel?, self.words.as_ref()?);
-        let (pad, bh) = (self.px(4.0), self.px(28.0));
-        let mut wide: Vec<(Cap, i32)> = CAP_WORDS.iter().map(|(c, t)| (*c, text::measure(t, Font::Small, self.scale).0 + 2 * self.px(12.0))).collect();
-        wide.push((Cap::Close, bh));
-        let (w, h) = (2 * pad + wide.iter().map(|(_, bw)| bw).sum::<i32>(), bh + 2 * pad);
-        let m = self.monitor_of(s);
-        let (gap, edge) = (self.px(10.0), self.px(8.0));
-        let x = ((s.l + s.r) / 2 - w / 2).min(m.r - w - edge).max(m.l + edge);
-        let at = |y: i32| R { l: x, t: y, r: x + w, b: y + h };
-        let label = self.label_rect(s).0;
-        let meets = |a: R, b: R| !(a.r <= b.l || b.r <= a.l || a.b <= b.t || b.b <= a.t);
-        let free = |r: R| r.t >= m.t + edge && r.b <= m.b - edge && !meets(r, label) && !words.meets((r.l - ox) as f32, (r.t - oy) as f32, (r.r - ox) as f32, (r.b - oy) as f32, 0.0);
-        let rect = [at(s.b + gap), at(s.t - gap - h), at(s.b - gap - h), at(s.t + gap)]
-            .into_iter()
-            .find(|r| free(*r))
-            .unwrap_or_else(|| at((s.b - gap - h).min(m.b - edge - h).max(m.t + edge)));
-        let mut bx = rect.l + pad;
-        let items = wide
-            .into_iter()
-            .map(|(c, bw)| {
-                bx += bw;
-                (c, R { l: bx - bw, t: rect.t + pad, r: bx, b: rect.t + pad + bh })
-            })
-            .collect();
-        Some((rect, items))
-    }
-
-    /// The capsule's button at a point (none while the menu is open over everything).
-    pub fn cap_hit(&self, x: i32, y: i32) -> Option<Cap> {
-        if self.menu.is_some() {
-            return None;
+    /// Copy text as `b` asks: Select reads the text and shows the words to pick; Copy all and
+    /// One line read it and copy all of it at once (`set_words`), as "Copy all text" does
+    /// (issue #11: with a large area a drag reached only some of it, and a paragraph came out
+    /// in the lines the screen had wrapped it in). Opened to copy text, it stays as it was
+    /// opened.
+    fn ocr_as(&mut self, b: Btn) -> Action {
+        if !self.text {
+            (self.all_text, self.one_line) = (b != Btn::TextPick, b == Btn::TextLine);
         }
-        self.cap_layout()?.1.into_iter().find(|(_, r)| r.has(x, y)).map(|(c, _)| c)
-    }
-
-    /// What a button of the capsule does: Copy all as Enter, × as Esc does here and now.
-    fn cap_action(&mut self, c: Cap) -> Action {
-        match c {
-            Cap::All => self.key_action(Key::Enter, false, false),
-            Cap::Line => self.copy_one_line(),
-            Cap::Close => self.key_action(Key::Esc, false, false),
-        }
+        Action::Ocr
     }
 
     /// All the words as one line (One line, Shift+Enter): the reader keeps the lines the
@@ -2167,14 +2148,6 @@ impl Overlay {
                 return self.quick_end(before, x, y);
             }
             None => {}
-        }
-        // (let go over the capsule's button it went down on: that button's doing; anywhere
-        // else, nothing, as with any button)
-        if let Some(c) = self.cap_down.take() {
-            self.mouse = (x, y);
-            self.refresh();
-            let a = if self.cap_hit(x, y) == Some(c) { self.cap_action(c) } else { Action::None };
-            return self.gate(a);
         }
         if self.pal_up() {
             self.mouse = (x, y);
@@ -2424,7 +2397,7 @@ impl Overlay {
         // With words read: Enter and the copy key copy all of them (a drag copies some as it
         // is let go); the select-all key shows them all picked (then Enter or the copy key, as
         // ever); Esc gives the words up (opened to copy text, it closes as always).
-        // (Shift+Enter: all of them as one line, as the capsule's One line)
+        // (Shift+Enter: all of them as one line, as Copy text's One line)
         if let Some(n) = self.words.as_ref().map(|(w, _)| w.list.len()) {
             if k == Key::Enter && shift && !cmd {
                 return self.copy_one_line();
@@ -2478,7 +2451,7 @@ impl Overlay {
         } else if letter(b'H') && crate::ui::private::FINDS {
             self.private_action()
         } else if letter(b'T') && EXTRAS {
-            Action::Ocr
+            self.ocr_as(Btn::TextPick)
         } else if letter(b'F') && EXTRAS {
             Action::Pin
         } else if (letter(b'D') || letter(b'R') || letter(b'L') || letter(b'G')) && !self.live_ok() {
@@ -3307,7 +3280,8 @@ impl Overlay {
                 let len = match b {
                     Btn::Now | Btn::Auto | Btn::ByHand | Btn::Sound(_) => bs,
                     Btn::Back(_) => cw,
-                    Btn::BackPad => least(82.0),
+                    // (an icon and a word, as wide as each other: three of a kind)
+                    Btn::BackPad | Btn::TextPick | Btn::TextAll | Btn::TextLine => least(82.0),
                     _ => least(52.0),
                 };
                 // (the margin stands apart from the grounds, the sound from the seconds)
@@ -3837,7 +3811,7 @@ impl Overlay {
             Mi::Print => return Action::Print,
             Mi::Private => return self.private_action(),
             Mi::Pdf => return Action::SavePdf,
-            Mi::Ocr => return Action::Ocr,
+            Mi::Ocr => return self.ocr_as(Btn::TextPick),
             Mi::Pin => return Action::Pin,
             Mi::Record => return Action::Record,
             Mi::Gif => return Action::Gif,
@@ -3878,10 +3852,6 @@ impl Overlay {
         if let Some((_, items)) = self.menu_layout() {
             let on = items.iter().any(|(m, r)| r.has(x, y) && self.menu_enabled(*m));
             return if on { Cursor::Hand } else { Cursor::Arrow };
-        }
-        // (the words' capsule is buttons, though it may lie inside the selection)
-        if self.pick_from.is_none() && (self.cap_down.is_some() || self.cap_hit(x, y).is_some()) {
-            return Cursor::Hand;
         }
         if self.words.is_some() && (self.pick_from.is_some() || self.sel.map(|s| s.has(x, y)).unwrap_or(false)) {
             return Cursor::IBeam;
@@ -4495,7 +4465,7 @@ impl Overlay {
             Btn::Print => return Action::Print,
             Btn::Private => return self.private_action(),
             Btn::Pdf => return Action::SavePdf,
-            Btn::Ocr => return Action::Ocr,
+            Btn::Ocr => return self.ocr_as(Btn::TextPick),
             Btn::Pin => return Action::Pin,
             Btn::Record => return Action::Record,
             Btn::Gif => return Action::Gif,
@@ -4527,6 +4497,13 @@ impl Overlay {
                     self.count_use(Btn::Scroll);
                     self.scroll_explicit_auto = b == Btn::Auto;
                     return if b == Btn::ByHand && BY_HAND { Action::ScrollHand } else { Action::Scroll };
+                }
+            }
+            // Copy text's three: the words to pick, or all of them copied at once.
+            Btn::TextPick | Btn::TextAll | Btn::TextLine => {
+                if self.chips_of() == Some(Btn::Ocr) {
+                    self.count_use(Btn::Ocr);
+                    return self.ocr_as(b);
                 }
             }
             // Backdrop: on with the choice used last, or off again; a ground picked from its
@@ -5204,10 +5181,10 @@ impl Overlay {
     }
 
     /// What decides the look while the mouse only moves: the lit window and the hovered items.
-    pub fn hover_key(&self) -> (Option<R>, Option<Btn>, Option<usize>, Option<Cap>) {
+    pub fn hover_key(&self) -> (Option<R>, Option<Btn>, Option<usize>) {
         let (x, y) = self.mouse;
         let item = self.menu_layout().and_then(|(_, items)| items.iter().position(|(_, r)| r.has(x, y)));
-        (self.hover_win(), if self.menu.is_none() { self.bar_hit(x, y).0 } else { None }, item, self.cap_hit(x, y))
+        (self.hover_win(), if self.menu.is_none() { self.bar_hit(x, y).0 } else { None }, item)
     }
 
     /// The part of the screen that everything drawn over the dimmed picture fits in.
@@ -5228,9 +5205,6 @@ impl Overlay {
             add(s, self.px(130.0)); // handles, and the size label beside it
             if self.words.is_some() {
                 add(self.label_rect(s).0, self.px(30.0)); // (a long label over a narrow selection)
-            }
-            if let Some((r, _)) = self.cap_layout() {
-                add(r, self.px(30.0)); // (the words' capsule, and its shadow)
             }
         } else if let Some(hv) = self.hover_win() {
             add(hv, self.px(6.0));
@@ -5399,39 +5373,6 @@ impl Overlay {
         labels.push(("C copies the colour".into(), gx, ty + line_h + self.px(2.0), Font::Small, muted()));
     }
 
-    /// The capsule shown with the words read (`cap_layout`): glass as the toolbar's, its
-    /// buttons lit as the toolbar's are under the pointer, × in red as Close is. The words go
-    /// into `labels`, written after the glass.
-    fn draw_cap(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>) {
-        let Some((r, items)) = self.cap_layout() else { return };
-        let sc = self.scale;
-        let (w, h) = (self.shot.w as usize, self.shot.h as usize);
-        let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
-        glass::panel(pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, r.h() as f32 / 2.0, sc, 160);
-        let (mx, my) = self.mouse;
-        let th = text::measure("Ag", Font::Small, sc).1;
-        for (c, br) in &items {
-            let danger = *c == Cap::Close;
-            // (pressed: the tile stays lit while the pointer is on it, a little sunk in)
-            let pressed = self.cap_down == Some(*c);
-            let lit = br.has(mx, my) && (pressed || (self.cap_down.is_none() && self.pick_from.is_none() && self.menu.is_none()));
-            let (x, y, bw, bh) = (br.l as f32 + 1.0, br.t as f32 + 1.0, br.w() as f32 - 2.0, br.h() as f32 - 2.0);
-            if lit {
-                let sink = if pressed { sc } else { 0.0 };
-                hover_tile(pm, x + sink, y + sink, bw - 2.0 * sink, bh - 2.0 * sink, (bh / 2.0 - sink).max(1.0), 1.0, danger, true, sc);
-            }
-            let (cx, cy) = ((br.l + br.r) as f32 / 2.0, (br.t + br.b) as f32 / 2.0);
-            if danger {
-                // (a hairline before it, as between the toolbar's groups)
-                fill_rect(pm, br.l as f32, br.t as f32 + 7.0 * sc, 1.0, br.h() as f32 - 14.0 * sc, layer(), la(26));
-                draw_icon(pm, Icon::Close, cx, cy, 16.0 * sc, if lit { lit_ink(true) } else { muted() });
-            } else if let Some((_, word)) = CAP_WORDS.iter().find(|(k, _)| k == c) {
-                let tw = text::measure(word, Font::Small, sc).0;
-                labels.push((word.to_string(), (cx - tw as f32 / 2.0).round() as i32, (cy - th as f32 / 2.0).round() as i32, Font::Small, if lit { lit_ink(false) } else { ink() }));
-            }
-        }
-    }
-
     fn draw_guides(&self, pm: &mut PixmapMut) {
         let (mx, my) = self.mouse;
         let (w, h) = (self.shot.w as f32, self.shot.h as f32);
@@ -5594,7 +5535,7 @@ impl Overlay {
                 }
                 draw_icon(pm, icon, cx, cy, isz, if lit { lit_ink(false) } else if on { fg } else { muted() });
             }
-            Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::BackPad => {
+            Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::BackPad | Btn::TextPick | Btn::TextAll | Btn::TextLine => {
                 // A chip. "Now" is the solid red dot of the rings, named only by its
                 // tooltip; the seconds are the stopwatch and their number; all in red as
                 // the three are. Under Whole page: its own icon alone for Auto, a wheel and
@@ -5977,9 +5918,6 @@ impl Overlay {
                 let th = text::measure(&txt, Font::Small, sc).1;
                 text::draw(pm.data_mut(), w as i32, h as i32, lr.l + self.px(if locked { 9.0 } else { 27.0 }), (lr.t + lr.b - th) / 2, &txt, Font::Small, ink(), 255, sc);
             }
-
-            // The words' capsule, over the selection's frame and label (and under the menu).
-            self.draw_cap(&mut pm, &mut labels);
 
             // The white flash over the area as a countdown's picture is taken.
             if let (Some(s), fl) = (self.sel, self.count_flash()) {
