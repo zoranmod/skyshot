@@ -229,6 +229,8 @@ pub mod names {
     pub const CLOSE: &str = "Close";
     pub const PRIVATE: &str = "Hide private";
     pub const OCR: &str = "Copy text";
+    /// Every word in an area copied at once, with no words to pick (issue #11).
+    pub const ALLTEXT: &str = "Copy all text";
     pub const PIN: &str = "Pin";
     pub const SCROLL: &str = "Whole page";
     pub const RECORD: &str = "Record video";
@@ -769,6 +771,11 @@ pub enum Action {
 /// system sets this, opens its overlay as for a capture, and clears it again.
 pub static TEXT_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The next overlay is opened to copy all text ("Copy all text" in the panel, its shortcut, or
+/// the Jump list): as for `TEXT_NEXT`, and every word read is copied at once, with none shown
+/// to pick (issue #11). The system sets this, opens its overlay, and clears it again.
+pub static ALLTEXT_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The next overlay is opened for a freeform area ("Freeform area" in the panel, or its
 /// shortcut): every new area is drawn around what is wanted, as with Alt (Option) held.
 pub static FREE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -952,6 +959,9 @@ pub struct Overlay {
     /// Opened to copy text: there is no toolbar, and as soon as an area is chosen (or moved,
     /// or resized) the text in it is read (`Action::Ocr`).
     pub text: bool,
+    /// Opened to copy all text (`ALLTEXT_NEXT`): as `text`, but the words read are not shown;
+    /// all of them are copied at once (`set_words`) and the overlay goes.
+    pub all_text: bool,
     /// Opened by a click on Skyshot's icon (in the tray, or the menu bar): where that click was,
     /// in the overlay's coordinates. A plain click on the same spot again, before anything was
     /// done, closes the overlay: the first click was a mistake.
@@ -968,6 +978,9 @@ pub struct Overlay {
     /// While the mouse is down on the words: where it went down, and whether it has left
     /// that spot since.
     pick_from: Option<(i32, i32, bool)>,
+    /// The button of the words' capsule the mouse went down on (`cap_layout`): what it does
+    /// happens when the button is let go over that same button.
+    cap_down: Option<Cap>,
     /// The text that was picked.
     pub picked: String,
     /// Opened to record: the Record button is the main one and Enter starts recording.
@@ -1014,7 +1027,7 @@ pub struct Overlay {
     pub menu: Option<(i32, i32)>,
     /// What the last redraw covered and showed (see `refresh`).
     pub prev_ext: Option<R>,
-    pub prev_key: (Option<R>, Option<Btn>, Option<usize>),
+    pub prev_key: (Option<R>, Option<Btn>, Option<usize>, Option<Cap>),
     /// The placed mark that is selected: it shows handles, and colour and size apply to it.
     pub selected: Option<usize>,
     /// What a click asked for; it happens when the button is let go (see WM_LBUTTONUP).
@@ -1257,6 +1270,22 @@ pub fn cross_pixmap(scale: f32) -> Option<tiny_skia::Pixmap> {
     Some(pix)
 }
 
+/// A button of the capsule shown with the words read (issue #11): with a large area the
+/// mouse alone could copy only what a drag reached, and a paragraph came out in the lines the
+/// screen had wrapped it in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Cap {
+    /// All the words, as Enter copies them.
+    All,
+    /// All the words as one line (Shift+Enter).
+    Line,
+    /// What Esc does.
+    Close,
+}
+
+/// The capsule's buttons with words, in their order; the × after them is a square.
+const CAP_WORDS: [(Cap, &str); 2] = [(Cap::All, "Copy all"), (Cap::Line, "One line")];
+
 /// The mouse pointer the overlay asks for.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cursor {
@@ -1377,7 +1406,7 @@ impl Overlay {
     pub fn preview(shot: Shot, scale: f32, sel: R, at: (i32, i32), menu: u8, look: radial::Look, animate: bool) -> Overlay {
         use std::sync::atomic::Ordering::SeqCst;
         // ("Copy text" or "Freeform area" may be waiting for the capture that opens next)
-        let (text, free, after) = (TEXT_NEXT.load(SeqCst), FREE_NEXT.load(SeqCst), AFTER_NEXT.load(SeqCst));
+        let (text, free, after, all_text) = (TEXT_NEXT.load(SeqCst), FREE_NEXT.load(SeqCst), AFTER_NEXT.load(SeqCst), ALLTEXT_NEXT.load(SeqCst));
         // (a ring is moved in from the edges of its screen with room for what may open on it;
         // the small picture is a piece of a screen, not a whole one, so the ring stays where it
         // is put. The toolbar keeps to the picture, as it keeps to a screen.)
@@ -1387,7 +1416,8 @@ impl Overlay {
         TEXT_NEXT.store(text, SeqCst);
         FREE_NEXT.store(free, SeqCst);
         AFTER_NEXT.store(after, SeqCst);
-        (o.text, o.free, o.after) = (false, false, 0);
+        ALLTEXT_NEXT.store(all_text, SeqCst);
+        (o.text, o.free, o.after, o.all_text) = (false, false, 0, false);
         o.bar_side = None;
         o.ring_kind = match menu {
             1 => Some(radial::Kind::One),
@@ -1445,11 +1475,14 @@ impl Overlay {
         Overlay {
             shot,
             scale,
-            text: !video && TEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
+            // (copying all text reads the area as Copy text does)
+            text: !video && (TEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst) | ALLTEXT_NEXT.load(std::sync::atomic::Ordering::SeqCst)),
+            all_text: !video && ALLTEXT_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
             opened_at: None,
             words: None,
             pick: None,
             pick_from: None,
+            cap_down: None,
             picked: String::new(),
             video,
             sel,
@@ -1475,7 +1508,7 @@ impl Overlay {
             mouse: (-1, -1),
             menu: None,
             prev_ext: None,
-            prev_key: (None, None, None),
+            prev_key: (None, None, None, None),
             selected: None,
             pending: Action::None,
             warned: None,
@@ -1797,6 +1830,13 @@ impl Overlay {
             self.inval = Some(self.bounds());
         }
         self.mouse = (x, y);
+        // (a button of the words' capsule: pressed here, done when let go; it starts no pick
+        // of words, and the words stay though it may lie outside the selection)
+        if let Some(c) = self.cap_hit(x, y) {
+            self.cap_down = Some(c);
+            self.refresh();
+            return;
+        }
         // (the eyedropper: this click takes the colour under it and nothing else)
         if self.dropper_down(x, y) {
             self.refresh();
@@ -1929,12 +1969,18 @@ impl Overlay {
     }
 
     /// The words the system read in the selection (in pixels of the selection's picture).
-    /// False when there are none: the overlay stays as it is.
+    /// False when there are none: the overlay stays as it is. Opened to copy all text, they
+    /// are not shown: all of them are `picked` at once, and the system copies them
+    /// (`Action::TextPicked`) when `all_text` is set.
     pub fn set_words(&mut self, raw: Vec<crate::ui::words::Word>) -> bool {
         let Some(s) = self.sel else { return false };
         let words = crate::ui::words::Words::arrange(raw);
         if words.is_empty() {
             return false;
+        }
+        if self.all_text {
+            self.picked = words.all();
+            return true;
         }
         self.words = Some((words, (s.l.max(0), s.t.max(0))));
         self.pick = None;
@@ -1968,6 +2014,65 @@ impl Overlay {
             _ => return false,
         }
         !self.picked.is_empty()
+    }
+
+    /// The capsule shown with the words read, and its buttons: centred just under the
+    /// selection on its screen; with no room there above it, else inside its bottom edge (or
+    /// its top), wherever it covers no word and not the label. None with no words.
+    pub fn cap_layout(&self) -> Option<(R, Vec<(Cap, R)>)> {
+        let (s, (words, (ox, oy))) = (self.sel?, self.words.as_ref()?);
+        let (pad, bh) = (self.px(4.0), self.px(28.0));
+        let mut wide: Vec<(Cap, i32)> = CAP_WORDS.iter().map(|(c, t)| (*c, text::measure(t, Font::Small, self.scale).0 + 2 * self.px(12.0))).collect();
+        wide.push((Cap::Close, bh));
+        let (w, h) = (2 * pad + wide.iter().map(|(_, bw)| bw).sum::<i32>(), bh + 2 * pad);
+        let m = self.monitor_of(s);
+        let (gap, edge) = (self.px(10.0), self.px(8.0));
+        let x = ((s.l + s.r) / 2 - w / 2).min(m.r - w - edge).max(m.l + edge);
+        let at = |y: i32| R { l: x, t: y, r: x + w, b: y + h };
+        let label = self.label_rect(s).0;
+        let meets = |a: R, b: R| !(a.r <= b.l || b.r <= a.l || a.b <= b.t || b.b <= a.t);
+        let free = |r: R| r.t >= m.t + edge && r.b <= m.b - edge && !meets(r, label) && !words.meets((r.l - ox) as f32, (r.t - oy) as f32, (r.r - ox) as f32, (r.b - oy) as f32, 0.0);
+        let rect = [at(s.b + gap), at(s.t - gap - h), at(s.b - gap - h), at(s.t + gap)]
+            .into_iter()
+            .find(|r| free(*r))
+            .unwrap_or_else(|| at((s.b - gap - h).min(m.b - edge - h).max(m.t + edge)));
+        let mut bx = rect.l + pad;
+        let items = wide
+            .into_iter()
+            .map(|(c, bw)| {
+                bx += bw;
+                (c, R { l: bx - bw, t: rect.t + pad, r: bx, b: rect.t + pad + bh })
+            })
+            .collect();
+        Some((rect, items))
+    }
+
+    /// The capsule's button at a point (none while the menu is open over everything).
+    pub fn cap_hit(&self, x: i32, y: i32) -> Option<Cap> {
+        if self.menu.is_some() {
+            return None;
+        }
+        self.cap_layout()?.1.into_iter().find(|(_, r)| r.has(x, y)).map(|(c, _)| c)
+    }
+
+    /// What a button of the capsule does: Copy all as Enter, × as Esc does here and now.
+    fn cap_action(&mut self, c: Cap) -> Action {
+        match c {
+            Cap::All => self.key_action(Key::Enter, false, false),
+            Cap::Line => self.copy_one_line(),
+            Cap::Close => self.key_action(Key::Esc, false, false),
+        }
+    }
+
+    /// All the words as one line (One line, Shift+Enter): the reader keeps the lines the
+    /// screen wrapped a paragraph in, which are in the way where it is pasted.
+    fn copy_one_line(&mut self) -> Action {
+        self.picked = self.words.as_ref().map(|(w, _)| w.one_line()).unwrap_or_default();
+        if self.picked.is_empty() {
+            Action::None
+        } else {
+            Action::TextPicked
+        }
     }
 
     /// Scrolling capture and recordings take the screen afresh and keep none of the marks: a
@@ -2062,6 +2167,14 @@ impl Overlay {
                 return self.quick_end(before, x, y);
             }
             None => {}
+        }
+        // (let go over the capsule's button it went down on: that button's doing; anywhere
+        // else, nothing, as with any button)
+        if let Some(c) = self.cap_down.take() {
+            self.mouse = (x, y);
+            self.refresh();
+            let a = if self.cap_hit(x, y) == Some(c) { self.cap_action(c) } else { Action::None };
+            return self.gate(a);
         }
         if self.pal_up() {
             self.mouse = (x, y);
@@ -2311,7 +2424,11 @@ impl Overlay {
         // With words read: Enter and the copy key copy all of them (a drag copies some as it
         // is let go); the select-all key shows them all picked (then Enter or the copy key, as
         // ever); Esc gives the words up (opened to copy text, it closes as always).
+        // (Shift+Enter: all of them as one line, as the capsule's One line)
         if let Some(n) = self.words.as_ref().map(|(w, _)| w.list.len()) {
+            if k == Key::Enter && shift && !cmd {
+                return self.copy_one_line();
+            }
             if k == Key::Enter || letter(b'C') {
                 self.pick = None;
                 return if self.take_picked() { Action::TextPicked } else { Action::None };
@@ -3762,6 +3879,10 @@ impl Overlay {
             let on = items.iter().any(|(m, r)| r.has(x, y) && self.menu_enabled(*m));
             return if on { Cursor::Hand } else { Cursor::Arrow };
         }
+        // (the words' capsule is buttons, though it may lie inside the selection)
+        if self.pick_from.is_none() && (self.cap_down.is_some() || self.cap_hit(x, y).is_some()) {
+            return Cursor::Hand;
+        }
         if self.words.is_some() && (self.pick_from.is_some() || self.sel.map(|s| s.has(x, y)).unwrap_or(false)) {
             return Cursor::IBeam;
         }
@@ -5083,10 +5204,10 @@ impl Overlay {
     }
 
     /// What decides the look while the mouse only moves: the lit window and the hovered items.
-    pub fn hover_key(&self) -> (Option<R>, Option<Btn>, Option<usize>) {
+    pub fn hover_key(&self) -> (Option<R>, Option<Btn>, Option<usize>, Option<Cap>) {
         let (x, y) = self.mouse;
         let item = self.menu_layout().and_then(|(_, items)| items.iter().position(|(_, r)| r.has(x, y)));
-        (self.hover_win(), if self.menu.is_none() { self.bar_hit(x, y).0 } else { None }, item)
+        (self.hover_win(), if self.menu.is_none() { self.bar_hit(x, y).0 } else { None }, item, self.cap_hit(x, y))
     }
 
     /// The part of the screen that everything drawn over the dimmed picture fits in.
@@ -5107,6 +5228,9 @@ impl Overlay {
             add(s, self.px(130.0)); // handles, and the size label beside it
             if self.words.is_some() {
                 add(self.label_rect(s).0, self.px(30.0)); // (a long label over a narrow selection)
+            }
+            if let Some((r, _)) = self.cap_layout() {
+                add(r, self.px(30.0)); // (the words' capsule, and its shadow)
             }
         } else if let Some(hv) = self.hover_win() {
             add(hv, self.px(6.0));
@@ -5273,6 +5397,39 @@ impl Overlay {
         stroke_rrect(pm, (hx - self.px(6.0) - sw) as f32, (ty + (line_h - sw) / 2) as f32, sw as f32, sw as f32, 3.0 * sc, 1.0, 0xffffff, 90);
         labels.push((hex, hx, ty, Font::Small, ink()));
         labels.push(("C copies the colour".into(), gx, ty + line_h + self.px(2.0), Font::Small, muted()));
+    }
+
+    /// The capsule shown with the words read (`cap_layout`): glass as the toolbar's, its
+    /// buttons lit as the toolbar's are under the pointer, × in red as Close is. The words go
+    /// into `labels`, written after the glass.
+    fn draw_cap(&self, pm: &mut PixmapMut, labels: &mut Vec<(String, i32, i32, Font, u32)>) {
+        let Some((r, items)) = self.cap_layout() else { return };
+        let sc = self.scale;
+        let (w, h) = (self.shot.w as usize, self.shot.h as usize);
+        let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
+        glass::panel(pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, r.h() as f32 / 2.0, sc, 160);
+        let (mx, my) = self.mouse;
+        let th = text::measure("Ag", Font::Small, sc).1;
+        for (c, br) in &items {
+            let danger = *c == Cap::Close;
+            // (pressed: the tile stays lit while the pointer is on it, a little sunk in)
+            let pressed = self.cap_down == Some(*c);
+            let lit = br.has(mx, my) && (pressed || (self.cap_down.is_none() && self.pick_from.is_none() && self.menu.is_none()));
+            let (x, y, bw, bh) = (br.l as f32 + 1.0, br.t as f32 + 1.0, br.w() as f32 - 2.0, br.h() as f32 - 2.0);
+            if lit {
+                let sink = if pressed { sc } else { 0.0 };
+                hover_tile(pm, x + sink, y + sink, bw - 2.0 * sink, bh - 2.0 * sink, (bh / 2.0 - sink).max(1.0), 1.0, danger, true, sc);
+            }
+            let (cx, cy) = ((br.l + br.r) as f32 / 2.0, (br.t + br.b) as f32 / 2.0);
+            if danger {
+                // (a hairline before it, as between the toolbar's groups)
+                fill_rect(pm, br.l as f32, br.t as f32 + 7.0 * sc, 1.0, br.h() as f32 - 14.0 * sc, layer(), la(26));
+                draw_icon(pm, Icon::Close, cx, cy, 16.0 * sc, if lit { lit_ink(true) } else { muted() });
+            } else if let Some((_, word)) = CAP_WORDS.iter().find(|(k, _)| k == c) {
+                let tw = text::measure(word, Font::Small, sc).0;
+                labels.push((word.to_string(), (cx - tw as f32 / 2.0).round() as i32, (cy - th as f32 / 2.0).round() as i32, Font::Small, if lit { lit_ink(false) } else { ink() }));
+            }
+        }
     }
 
     fn draw_guides(&self, pm: &mut PixmapMut) {
@@ -5820,6 +5977,9 @@ impl Overlay {
                 let th = text::measure(&txt, Font::Small, sc).1;
                 text::draw(pm.data_mut(), w as i32, h as i32, lr.l + self.px(if locked { 9.0 } else { 27.0 }), (lr.t + lr.b - th) / 2, &txt, Font::Small, ink(), 255, sc);
             }
+
+            // The words' capsule, over the selection's frame and label (and under the menu).
+            self.draw_cap(&mut pm, &mut labels);
 
             // The white flash over the area as a countdown's picture is taken.
             if let (Some(s), fl) = (self.sel, self.count_flash()) {

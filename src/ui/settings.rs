@@ -24,7 +24,9 @@ pub const W: f32 = 700.0;
 // (the same on both systems again since the folders, the kind of file and the file names
 // went to the Files tab: the test `the_options_for_every_kind_stay_in_their_places` keeps H
 // within 12 of the tallest tab)
-pub const H: f32 = 632.0;
+// (656 since Copy all text has a row of its own: the Shortcuts tab's keys of an open capture
+// ran into the window's bottom edge at 632)
+pub const H: f32 = 656.0;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 /// The part at the top by which the window is moved (the × excepted).

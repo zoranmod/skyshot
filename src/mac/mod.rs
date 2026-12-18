@@ -820,6 +820,7 @@ fn hotkey(id: u32) {
     match (id as usize).wrapping_sub(1) {
         ACT_HISTORY => history::toggle(),
         ACT_TEXT => overlay::open_text(),
+        ACT_ALLTEXT => overlay::open_alltext(),
         ACT_FREE => overlay::open_free(),
         ACT_AREA => overlay::open(false),
         ACT_VIDEO => overlay::open(true),

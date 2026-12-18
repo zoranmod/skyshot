@@ -2190,6 +2190,151 @@ fn ctrl_a_picks_every_word_ctrl_c_copies_and_esc_gives_the_words_up() {
     assert!(o.words.is_none() && o.sel == Some(SEL));
 }
 
+/// The middle of a button of the words' capsule.
+fn cap_spot(o: &Overlay, c: Cap) -> (i32, i32) {
+    let r = o.cap_layout().expect("the capsule").1.into_iter().find(|(k, _)| *k == c).unwrap().1;
+    ((r.l + r.r) / 2, (r.t + r.b) / 2)
+}
+
+/// Words on two lines, the first ending in a word cut by a hyphen.
+fn two_lines() -> Vec<crate::ui::words::Word> {
+    let w = |x: f32, y: f32, t: &str| crate::ui::words::Word { x, y, w: 100.0, h: 24.0, text: t.to_string() };
+    vec![w(40.0, 60.0, "Skyshot"), w(160.0, 60.0, "copies"), w(280.0, 60.0, "para-"), w(40.0, 100.0, "graphs"), w(160.0, 100.0, "whole")]
+}
+
+#[test]
+fn the_capsule_shows_only_with_words_and_is_no_part_of_the_picture() {
+    let mut o = ov();
+    assert!(o.cap_layout().is_none());
+    let before = o.picture(false).unwrap().px;
+    o.set_words(words());
+    let (r, items) = o.cap_layout().unwrap();
+    assert_eq!(items.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [Cap::All, Cap::Line, Cap::Close]);
+    // (centred just under the selection, the buttons inside it, side by side)
+    assert!(r.t > SEL.b && r.t - SEL.b <= 12 && ((r.l + r.r) / 2 - (SEL.l + SEL.r) / 2).abs() <= 1);
+    assert!(items.windows(2).all(|p| p[0].1.r <= p[1].1.l) && items.iter().all(|(_, b)| b.l >= r.l && b.r <= r.r && b.t >= r.t && b.b <= r.b));
+    assert!(o.extent().is_some_and(|e| e.l <= r.l && e.t <= r.t && e.r >= r.r && e.b >= r.b));
+    frame(&o);
+    assert!(o.picture(false).unwrap().px == before, "what is copied or saved has no capsule");
+    o.key_down(Key::Esc, false, false);
+    assert!(o.cap_layout().is_none());
+}
+
+#[test]
+fn the_capsules_buttons_copy_all_one_line_and_give_the_words_up() {
+    let mut o = ov();
+    o.set_words(two_lines());
+    let (x, y) = cap_spot(&o, Cap::All);
+    assert!(click(&mut o, x, y) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot copies para-\ngraphs whole");
+    let mut o = ov();
+    o.set_words(two_lines());
+    let (x, y) = cap_spot(&o, Cap::Line);
+    assert!(click(&mut o, x, y) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot copies paragraphs whole");
+    // (Shift+Enter: the same)
+    let mut o = ov();
+    o.set_words(two_lines());
+    assert!(o.key_down(Key::Enter, false, true) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot copies paragraphs whole");
+    // (Copy all copies all, also with some words picked, as Enter does)
+    let mut o = ov();
+    o.set_words(two_lines());
+    ctrl(&mut o, b'A');
+    o.pick = Some((1, 1));
+    let (x, y) = cap_spot(&o, Cap::All);
+    assert!(click(&mut o, x, y) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot copies para-\ngraphs whole");
+}
+
+#[test]
+fn the_capsules_x_does_what_esc_does() {
+    // a capture: the words go, the selection stays
+    let mut o = ov();
+    o.set_words(words());
+    let (x, y) = cap_spot(&o, Cap::Close);
+    assert!(click(&mut o, x, y) == Action::None);
+    assert!(o.words.is_none() && o.sel == Some(SEL) && o.picked.is_empty());
+    // opened to copy text: it closes, as Esc closes it
+    let mut o = ov();
+    o.text = true;
+    o.set_words(words());
+    let (x, y) = cap_spot(&o, Cap::Close);
+    assert!(click(&mut o, x, y) == Action::Close);
+    let mut o = ov();
+    o.text = true;
+    o.set_words(words());
+    assert!(o.key_down(Key::Esc, false, false) == Action::Close);
+}
+
+#[test]
+fn a_press_on_the_capsule_picks_no_word_and_counts_only_where_it_was_pressed() {
+    let mut o = ov();
+    o.set_words(words());
+    let (x, y) = cap_spot(&o, Cap::Line);
+    o.mouse_move(x, y);
+    assert!(o.cursor() == Cursor::Hand);
+    o.lbutton_down(x, y);
+    assert!(o.pick.is_none() && o.words.is_some() && o.sel == Some(SEL));
+    frame(&o);
+    // (let go on another button, or beside the capsule: nothing; the words stay)
+    let (ax, ay) = cap_spot(&o, Cap::All);
+    o.mouse_move(ax, ay);
+    assert!(o.lbutton_up(ax, ay) == Action::None);
+    assert!(o.words.is_some() && o.picked.is_empty() && o.sel == Some(SEL));
+    // (over the words the pointer is still the text cursor)
+    o.mouse_move(SEL.l + 200, SEL.t + 70);
+    assert!(o.cursor() == Cursor::IBeam);
+}
+
+#[test]
+fn a_drag_over_words_still_copies_them_as_it_is_let_go() {
+    let mut o = ov();
+    o.set_words(two_lines());
+    assert!(o.cap_layout().is_some());
+    assert!(drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 400, SEL.t + 72)) == Action::TextPicked);
+    assert_eq!(o.picked, "copies para-");
+}
+
+#[test]
+fn the_capsule_stays_on_the_screen_and_off_the_words() {
+    let words_of = |o: &Overlay, r: R| {
+        let (w, (ox, oy)) = o.words.as_ref().unwrap();
+        w.meets((r.l - ox) as f32, (r.t - oy) as f32, (r.r - ox) as f32, (r.b - oy) as f32, 0.0)
+    };
+    for scale in [1.0, 1.5, 2.0] {
+        // (at the screen's bottom edge, at its top, as wide as it, and the whole screen with
+        // words low in it)
+        let low = R { l: 300, t: SH - 220, r: 900, b: SH - 2 };
+        for s in [low, R { l: 300, t: 0, r: 900, b: 200 }, R { l: 0, t: 300, r: SW, b: SH }, SCREEN] {
+            let mut o = overlay_at(scale);
+            select(&mut o, s);
+            assert!(o.set_words(words()), "{s:?}");
+            let (r, items) = o.cap_layout().unwrap();
+            assert!(r.l >= 0 && r.t >= 0 && r.r <= SW && r.b <= SH, "on the screen at {scale}: {r:?} for {s:?}");
+            assert!(items.iter().all(|(_, b)| !words_of(&o, *b)), "off the words at {scale}: {r:?} for {s:?}");
+            let lr = o.label_rect(s).0;
+            assert!(r.r <= lr.l || lr.r <= r.l || r.b <= lr.t || lr.b <= r.t, "off the label at {scale} for {s:?}");
+            frame(&o);
+        }
+    }
+}
+
+#[test]
+fn opened_to_copy_all_text_every_word_is_picked_at_once_with_none_shown() {
+    let mut o = ov();
+    (o.text, o.all_text) = (true, true);
+    assert!(o.layout().is_none());
+    assert!(o.set_words(two_lines()));
+    assert_eq!(o.picked, "Skyshot copies para-\ngraphs whole", "the same as Copy all");
+    assert!(o.words.is_none() && o.cap_layout().is_none() && o.pick.is_none());
+    // (nothing read: nothing to copy, the overlay stays)
+    let mut o = ov();
+    (o.text, o.all_text) = (true, true);
+    assert!(!o.set_words(Vec::new()));
+    assert!(o.picked.is_empty());
+}
+
 // ---------------------------------------------------------------- motion
 
 /// What holds only for a moment (something is still on its way just after it was started) is
@@ -9404,3 +9549,4 @@ fn scroll_explicit_auto_distinguishes_default_from_explicit_auto() {
     assert_eq!(click(&mut o, q.0, q.1), Action::ScrollHand);
     assert!(!o.scroll_explicit_auto);
 }
+

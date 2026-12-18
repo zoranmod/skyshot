@@ -1017,6 +1017,14 @@ pub fn open_text() {
     crate::ui::overlay::TEXT_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Opens the overlay to copy all text: an area is chosen, and every word in it is copied at
+/// once, with none shown to pick (issue #11).
+pub fn open_alltext() {
+    crate::ui::overlay::ALLTEXT_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(false);
+    crate::ui::overlay::ALLTEXT_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Opens the overlay for a task of the Jump list that does one thing once the area is chosen
 /// (`AFTER_GIF`: a GIF, opened as for video; `AFTER_PAGE`: a whole page).
 pub fn open_after(after: u8) {
@@ -1647,8 +1655,11 @@ fn perform(hwnd: HWND, act: Action) {
             }
             match crate::ocr::read(img) {
                 crate::ocr::Read::Words(words) => {
-                    let shown = OV.with(|o| o.borrow_mut().as_mut().map(|h| h.ov.set_words(words)).unwrap_or(false));
-                    if shown {
+                    let (shown, all) = OV.with(|o| o.borrow_mut().as_mut().map(|h| (h.ov.set_words(words), h.ov.all_text)).unwrap_or((false, false)));
+                    // (opened to copy all text: copied at once, as Copy all copies it)
+                    if shown && all {
+                        perform(hwnd, Action::TextPicked);
+                    } else if shown {
                         unsafe {
                             InvalidateRect(hwnd, null_mut(), 0);
                         }

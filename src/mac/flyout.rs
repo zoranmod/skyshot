@@ -214,6 +214,7 @@ pub fn click(item: Item) {
                 ACT_AREA => super::overlay::open(false),
                 ACT_FULL => crate::full_save(),
                 ACT_TEXT => super::overlay::open_text(),
+                ACT_ALLTEXT => super::overlay::open_alltext(),
                 ACT_FREE => super::overlay::open_free(),
                 _ => super::overlay::open(true),
             });

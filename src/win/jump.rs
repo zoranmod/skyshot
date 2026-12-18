@@ -1,9 +1,9 @@
 //! The Jump list: the tasks shown when Skyshot is right-clicked in the taskbar or the Start
-//! menu (Capture, Record video, Record GIF, Copy text, Whole page). Each starts skyshot.exe
+//! menu (Capture, Record video, Record GIF, Copy text, Copy all text, Whole page). Each starts skyshot.exe
 //! with `--do <task>`; a Skyshot that already runs is handed the task (as a shortcut would
 //! press it), otherwise this one starts as usual and then does it.
 
-use crate::ui::panel::{ACT_AREA, ACT_TEXT, ACT_VIDEO};
+use crate::ui::panel::{ACT_ALLTEXT, ACT_AREA, ACT_TEXT, ACT_VIDEO};
 
 /// The ids past the panel's actions that the tray window hears as WM_HOTKEY (less one), for
 /// tasks that have no shortcut of their own.
@@ -11,11 +11,12 @@ pub const DO_GIF: usize = 100;
 pub const DO_PAGE: usize = 101;
 
 /// The tasks, in the order of the list: the word after `--do`, and what the list shows.
-pub const TASKS: [(&str, &str); 5] = [
+pub const TASKS: [(&str, &str); 6] = [
     ("capture", "Capture"),
     ("video", "Record video"),
     ("gif", "Record GIF"),
     ("text", "Copy text"),
+    ("alltext", crate::ui::overlay::names::ALLTEXT),
     ("page", "Whole page"),
 ];
 
@@ -27,6 +28,7 @@ pub fn task(word: &str) -> Option<usize> {
         "video" => Some(ACT_VIDEO),
         "gif" => Some(DO_GIF),
         "text" => Some(ACT_TEXT),
+        "alltext" => Some(ACT_ALLTEXT),
         "page" => Some(DO_PAGE),
         _ => None,
     }
@@ -93,7 +95,8 @@ mod tests {
     #[test]
     fn every_task_of_the_list_is_understood() {
         let ids: Vec<_> = TASKS.iter().map(|(w, _)| task(w).expect(w)).collect();
-        assert_eq!(ids, vec![ACT_AREA, ACT_VIDEO, DO_GIF, ACT_TEXT, DO_PAGE]);
+        assert_eq!(ids, vec![ACT_AREA, ACT_VIDEO, DO_GIF, ACT_TEXT, ACT_ALLTEXT, DO_PAGE]);
+        assert_eq!(task("alltext"), Some(crate::ui::panel::ACT_ALLTEXT));
         // (each one different, and none taken by a shortcut's id)
         let mut d = ids.clone();
         d.sort();
@@ -112,6 +115,6 @@ mod tests {
     #[test]
     fn the_names_are_the_app_s_own() {
         let names: Vec<_> = TASKS.iter().map(|(_, n)| *n).collect();
-        assert_eq!(names, ["Capture", "Record video", "Record GIF", "Copy text", "Whole page"]);
+        assert_eq!(names, ["Capture", "Record video", "Record GIF", "Copy text", "Copy all text", "Whole page"]);
     }
 }

@@ -16,12 +16,13 @@ pub const TOG_H: f32 = 40.0;
 pub const FOOT_H: f32 = 52.0;
 pub const GAP: f32 = 10.0;
 
-pub const ACTS: [(&str, &str, Icon, u32); 6] = [
+pub const ACTS: [(&str, &str, Icon, u32); 7] = [
     ("Capture area", "Select, mark up, copy or save", Icon::Area, 0x7dacff),
     (crate::ui::overlay::names::FULL, "Saved straight to your folder", Icon::Monitor, 0xb6a3ff),
     ("Freeform area", "Any shape you draw", Icon::Lasso, 0xd99cf5),
     (crate::ui::overlay::names::RECORD, "Select an area to record", Icon::Video, 0xf6809e),
     (crate::ui::overlay::names::OCR, "From an area you select", Icon::Ocr, 0xf2c078),
+    (crate::ui::overlay::names::ALLTEXT, "Every word in an area, at once", Icon::Text, 0xf5a97f),
     ("Clipboard history", "Text and pictures you copied", Icon::Copy, 0x7fd9a4),
 ];
 
@@ -32,9 +33,11 @@ pub const ACT_FULL: usize = 1;
 pub const ACT_FREE: usize = 2;
 pub const ACT_VIDEO: usize = 3;
 pub const ACT_TEXT: usize = 4;
-pub const ACT_HISTORY: usize = 5;
-pub const ACT_REPEAT: usize = 6;
-pub const ACT_WINDOW: usize = 7;
+/// "Copy all text": an area's words copied at once, with none to pick (issue #11).
+pub const ACT_ALLTEXT: usize = 5;
+pub const ACT_HISTORY: usize = 6;
+pub const ACT_REPEAT: usize = 7;
+pub const ACT_WINDOW: usize = 8;
 
 /// The actions that have a shortcut and no row in the panel (it stays short): Settings >
 /// Shortcuts lists them after `ACTS`, and their shortcuts follow those of `ACTS` in
@@ -755,7 +758,7 @@ mod tests {
 
     #[test]
     fn a_shortcut_chip_never_meets_its_rows_words() {
-        let keys: Vec<String> = ["PrtSc", "Shift+PrtSc", "Ctrl+Shift+Alt+Win+PrtSc", "Ctrl+PrtSc", "Ctrl+Shift+PrtSc", "Ctrl+Shift+Alt+Win+Scroll Lock"].iter().map(|k| k.to_string()).collect();
+        let keys: Vec<String> = ["PrtSc", "Shift+PrtSc", "Ctrl+Shift+Alt+Win+PrtSc", "Ctrl+PrtSc", "Ctrl+Shift+PrtSc", "None", "Ctrl+Shift+Alt+Win+Scroll Lock"].iter().map(|k| k.to_string()).collect();
         for s in [1.0f32, 1.25, 1.5, 2.0] {
             let wide = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
             let line = text::measure("Ag", Font::Small, s).1 as f32 / s;
@@ -787,7 +790,7 @@ mod tests {
                 }
             }
             // only the two long ones grew
-            assert_eq!(rows.iter().map(|r| r.h).collect::<Vec<_>>(), [ACT_H, ACT_H, ACT_TALL, ACT_H, ACT_H, ACT_TALL], "at {s}");
+            assert_eq!(rows.iter().map(|r| r.h).collect::<Vec<_>>(), [ACT_H, ACT_H, ACT_TALL, ACT_H, ACT_H, ACT_H, ACT_TALL], "at {s}");
         }
         // with the shortcuts a fresh Skyshot has, every title and description is whole
         let fresh: Vec<String> = config::default_hotkeys().iter().map(|h| crate::hotkey_name(*h)).collect();
@@ -797,7 +800,7 @@ mod tests {
             }
         }
         // with the shortcuts a fresh Skyshot has, no row grows
-        let fresh: Vec<String> = ["PrtSc", "Shift+PrtSc", "Alt+PrtSc", "Ctrl+PrtSc", "Ctrl+Shift+T", "Ctrl+Shift+V"].iter().map(|k| k.to_string()).collect();
+        let fresh: Vec<String> = ["PrtSc", "Shift+PrtSc", "Alt+PrtSc", "Ctrl+PrtSc", "Ctrl+Shift+T", "None", "Ctrl+Shift+V"].iter().map(|k| k.to_string()).collect();
         assert!(act_rows(&fresh, 1.0).iter().all(|r| r.h == ACT_H));
     }
 

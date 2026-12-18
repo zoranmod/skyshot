@@ -88,6 +88,30 @@ impl Words {
         }
     }
 
+    /// Everything, as one line: the reader breaks a paragraph wherever the screen wrapped it,
+    /// and pasted somewhere else those breaks are in the way. Lines are joined with a space;
+    /// a word cut by a hyphen at a line's end ("para-" "graph") is made whole again, the
+    /// hyphen taken out, as other text readers do.
+    pub fn one_line(&self) -> String {
+        let mut out = String::new();
+        for line in self.all().lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if Self::cut_word(&out, line) {
+                out.pop();
+            } else if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(line);
+        }
+        out
+    }
+
+    /// Whether `next` goes on a word that `before` cut at its end: a letter and a hyphen there
+    /// (not a dash standing alone), and a small letter to go on with.
+    fn cut_word(before: &str, next: &str) -> bool {
+        let mut back = before.chars().rev();
+        back.next() == Some('-') && back.next().is_some_and(char::is_alphabetic) && next.chars().next().is_some_and(char::is_lowercase)
+    }
+
     /// Whether any word meets the rectangle from (l, t) to (r, b) (with a little room around
     /// each word): what a drag from one corner to the other went over.
     pub fn meets(&self, l: f32, t: f32, r: f32, b: f32, room: f32) -> bool {
@@ -135,5 +159,23 @@ mod tests {
         // far to the right of the first line: its last word; below everything: the last line
         assert_eq!(words.nearest(500.0, 15.0), Some(1));
         assert_eq!(words.nearest(0.0, 400.0), Some(2));
+        assert_eq!(words.one_line(), "Meeting moved cargo build --release");
+    }
+
+    #[test]
+    fn one_line_joins_lines_and_words_cut_by_a_hyphen() {
+        // a word cut at a line's end is whole again, its hyphen taken out; a dash alone, or a
+        // capital after the hyphen, keeps both
+        let words = Words::arrange(vec![
+            w(10.0, 10.0, 60.0, "Screen-"),
+            w(10.0, 40.0, 60.0, "shots"),
+            w(80.0, 40.0, 30.0, "-"),
+            w(10.0, 70.0, 60.0, "fast,"),
+            w(80.0, 70.0, 60.0, "Bosnia-"),
+            w(10.0, 100.0, 60.0, "Herzegovina"),
+        ]);
+        assert_eq!(words.all(), "Screen-\nshots -\nfast, Bosnia-\nHerzegovina");
+        assert_eq!(words.one_line(), "Screenshots - fast, Bosnia- Herzegovina");
+        assert_eq!(Words::arrange(Vec::new()).one_line(), "");
     }
 }

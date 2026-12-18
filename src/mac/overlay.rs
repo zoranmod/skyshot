@@ -245,6 +245,14 @@ pub fn open_text() {
     crate::ui::overlay::TEXT_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Opens the overlay to copy all text: an area is chosen, and every word in it is copied at
+/// once, with none shown to pick (issue #11).
+pub fn open_alltext() {
+    crate::ui::overlay::ALLTEXT_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(false);
+    crate::ui::overlay::ALLTEXT_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn open(video: bool) {
     open_with(video, None);
 }
@@ -1628,14 +1636,17 @@ fn ocr_wait(gen: u64) {
         // The words found are shown on the picture, to be picked with the mouse; Copy (or
         // Enter) copies them (`Action::TextPicked`).
         super::ocr::Read::Words(words) => {
-            let shown = OV.with(|o| {
-                let Ok(mut g) = o.try_borrow_mut() else { return false };
-                let Some(h) = g.as_mut() else { return false };
+            let (shown, all) = OV.with(|o| {
+                let Ok(mut g) = o.try_borrow_mut() else { return (false, false) };
+                let Some(h) = g.as_mut() else { return (false, false) };
                 let ok = h.ov.set_words(words);
                 h.invalidate();
-                ok
+                (ok, h.ov.all_text)
             });
-            if !shown {
+            // (opened to copy all text: copied at once, as Copy all copies it)
+            if shown && all {
+                copy_picked();
+            } else if !shown {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("No text found", "Nothing in the selection could be read as text.");
             }

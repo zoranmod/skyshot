@@ -96,6 +96,9 @@ pub struct Config {
     pub history_hotkey: Hotkey,
     /// The shortcut of "Copy text" (the text in an area of the screen, to the clipboard).
     pub text_hotkey: Hotkey,
+    /// The shortcut of "Copy all text" (every word in an area, copied at once, with no words
+    /// to pick). None at first, and in files written before it.
+    pub alltext_hotkey: Hotkey,
     /// The shortcut of "Freeform area" (an area drawn by hand around what is wanted).
     pub free_hotkey: Hotkey,
     /// "Repeat last area": the area chosen last time is taken again at once, and copied.
@@ -391,7 +394,7 @@ pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 1, vk: 0x2C };
 pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 13 };
 
 /// How many shortcuts there are.
-pub const HOTKEYS: usize = 8;
+pub const HOTKEYS: usize = 9;
 
 /// How many single-key annotation tool shortcuts there are (Arrow, Line, Rectangle, Ellipse, Pen,
 /// Highlighter, Text, Step, Blur, Spotlight, Eyedropper, Select, Deselect).
@@ -454,17 +457,18 @@ pub fn tool_shortcut_label(key: u8) -> String {
 }
 
 /// All the shortcuts: first those of the panel's actions, in their order (capture area, full
-/// screen, freeform area, record video, copy text, clipboard history: `ui::panel::ACT_*`),
+/// screen, freeform area, record video, copy text, copy all text, clipboard history:
+/// `ui::panel::ACT_*`),
 /// then repeat last area and active window. (The settings keep each under its own name, so
 /// the order can change.)
 pub fn hotkeys() -> [Hotkey; HOTKEYS] {
     let c = get();
-    [c.hotkeys[0], c.hotkeys[1], c.free_hotkey, c.hotkeys[2], c.text_hotkey, c.history_hotkey, c.repeat_hotkey, c.window_hotkey]
+    [c.hotkeys[0], c.hotkeys[1], c.free_hotkey, c.hotkeys[2], c.text_hotkey, c.alltext_hotkey, c.history_hotkey, c.repeat_hotkey, c.window_hotkey]
 }
 
 /// The shortcuts a fresh Skyshot has, in the order of `hotkeys`.
 pub fn default_hotkeys() -> [Hotkey; HOTKEYS] {
-    [DEFAULT_HOTKEYS[0], DEFAULT_HOTKEYS[1], DEFAULT_FREE_HOTKEY, DEFAULT_HOTKEYS[2], DEFAULT_TEXT_HOTKEY, DEFAULT_HISTORY_HOTKEY, DEFAULT_REPEAT_HOTKEY, DEFAULT_WINDOW_HOTKEY]
+    [DEFAULT_HOTKEYS[0], DEFAULT_HOTKEYS[1], DEFAULT_FREE_HOTKEY, DEFAULT_HOTKEYS[2], DEFAULT_TEXT_HOTKEY, Hotkey::NONE, DEFAULT_HISTORY_HOTKEY, DEFAULT_REPEAT_HOTKEY, DEFAULT_WINDOW_HOTKEY]
 }
 
 /// Sets every shortcut to the one a fresh Skyshot has ("Reset to defaults").
@@ -481,8 +485,9 @@ pub fn set_hotkey(i: usize, h: Hotkey) {
         2 => c.free_hotkey = h,
         3 => c.hotkeys[2] = h,
         4 => c.text_hotkey = h,
-        5 => c.history_hotkey = h,
-        6 => c.repeat_hotkey = h,
+        5 => c.alltext_hotkey = h,
+        6 => c.history_hotkey = h,
+        7 => c.repeat_hotkey = h,
         _ => c.window_hotkey = h,
     });
 }
@@ -519,6 +524,8 @@ impl Default for Config {
             hotkeys: DEFAULT_HOTKEYS,
             history_hotkey: DEFAULT_HISTORY_HOTKEY,
             text_hotkey: DEFAULT_TEXT_HOTKEY,
+            // (none at first: a shortcut of its own is chosen in Settings by whoever wants it)
+            alltext_hotkey: Hotkey::NONE,
             free_hotkey: DEFAULT_FREE_HOTKEY,
             repeat_hotkey: DEFAULT_REPEAT_HOTKEY,
             window_hotkey: DEFAULT_WINDOW_HOTKEY,
@@ -1530,7 +1537,9 @@ mod hotkey_tests {
     fn every_shortcut_has_a_default_and_no_two_are_the_same() {
         let d = default_hotkeys();
         assert_eq!(d.len(), HOTKEYS);
-        for (i, a) in d.iter().enumerate() {
+        // (but "Copy all text", which has none until one is chosen)
+        assert!(d[crate::ui::panel::ACT_ALLTEXT] == Hotkey::NONE);
+        for (i, a) in d.iter().enumerate().filter(|(i, _)| *i != crate::ui::panel::ACT_ALLTEXT) {
             assert!(a.vk != 0);
             for b in d.iter().skip(i + 1) {
                 assert!(a != b, "two shortcuts are the same keys");
@@ -1554,6 +1563,10 @@ mod hotkey_tests {
         assert!(c.repeat_hotkey == DEFAULT_REPEAT_HOTKEY);
         assert!(c.window_hotkey == DEFAULT_WINDOW_HOTKEY);
         assert!(c.free_hotkey == DEFAULT_FREE_HOTKEY);
+        // ("Copy all text" came later still: none)
+        assert!(c.alltext_hotkey == Hotkey::NONE);
+        let c = read("{\"text_hotkey\":{\"mods\":6,\"vk\":44}}");
+        assert!(c.alltext_hotkey == Hotkey::NONE);
     }
 
     #[test]

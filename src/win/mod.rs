@@ -770,6 +770,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match (wp as i32 - 1) as usize {
                 ACT_HISTORY => open_history(),
                 ACT_TEXT => overlay::open_text(),
+                ACT_ALLTEXT => overlay::open_alltext(),
                 ACT_FREE => overlay::open_free(),
                 ACT_REPEAT => quick::repeat(),
                 ACT_WINDOW => quick::window(),
