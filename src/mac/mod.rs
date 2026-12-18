@@ -1,5 +1,6 @@
 //! Skyshot on a Mac: the menu bar icon, the global hotkeys, and what they start.
 
+pub mod audio;
 pub mod backdrop;
 pub mod byhand;
 pub mod capture;
@@ -25,6 +26,10 @@ pub mod print;
 pub mod secret;
 pub mod settings;
 pub mod setside;
+pub mod fade;
+pub mod perf;
+pub mod signal;
+pub mod soundtest;
 pub mod welcome;
 pub mod wholetest;
 pub mod selftest;
@@ -49,7 +54,42 @@ use surface::{Ev, Kind};
 
 /// "⌥⇧4": a shortcut as the Mac writes it. (`mods` holds Carbon's modifier flags, `vk` a
 /// virtual key code.)
+/// Now on this computer's clock: year, month, day, hour, minute, second (for file names).
+pub fn local_now() -> [u32; 6] {
+    #[repr(C)]
+    struct Tm {
+        sec: i32,
+        min: i32,
+        hour: i32,
+        mday: i32,
+        mon: i32,
+        year: i32,
+        wday: i32,
+        yday: i32,
+        isdst: i32,
+        gmtoff: i64,
+        zone: *const i8,
+    }
+    extern "C" {
+        fn time(t: *mut i64) -> i64;
+        fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
+    }
+    unsafe {
+        let mut now = 0i64;
+        time(&mut now);
+        let mut tm: Tm = std::mem::zeroed();
+        if localtime_r(&now, &mut tm).is_null() {
+            return [1970, 1, 1, 0, 0, 0];
+        }
+        [(tm.year + 1900) as u32, (tm.mon + 1) as u32, tm.mday as u32, tm.hour as u32, tm.min as u32, tm.sec as u32]
+    }
+}
+
 pub fn hotkey_name(h: config::Hotkey) -> String {
+    // (a cleared shortcut: no key)
+    if h.is_none() {
+        return crate::ui::panel::NO_KEY.to_string();
+    }
     let mut s = String::new();
     for (bit, name) in [(0x1000, "⌃"), (0x0800, "⌥"), (0x0200, "⇧"), (0x0100, "⌘")] {
         if h.mods & bit != 0 {
@@ -98,7 +138,7 @@ pub fn test_env(name: &str) -> Option<String> {
 }
 
 /// The timers Skyshot runs: the fade of a note, the clock of a recording.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Timer {
     Note,
     Rec,
@@ -133,6 +173,13 @@ pub enum Timer {
     Hand,
     /// The recording control's frames on its way in from a countdown and on its way out.
     RecFrame,
+    /// The frames of the sign that something was done: the chip near the corner, the signs on
+    /// pinned pictures (signal.rs).
+    Signal,
+    /// The frames of windows on their short way out (fade.rs).
+    Fade,
+    /// The frames of the short list to pick from while something in it moves (pick.rs).
+    PickFrame,
 }
 
 /// The frames counted by `Timer::Probe`.
@@ -179,6 +226,21 @@ define_class!(
         #[unsafe(method(recFrame:))]
         fn rec_frame(&self, _t: Option<&AnyObject>) {
             rec::frame();
+        }
+
+        #[unsafe(method(signalFrame:))]
+        fn signal_frame(&self, _t: Option<&AnyObject>) {
+            signal::frame();
+        }
+
+        #[unsafe(method(fadeFrame:))]
+        fn fade_frame(&self, _t: Option<&AnyObject>) {
+            fade::frame();
+        }
+
+        #[unsafe(method(pickFrame:))]
+        fn pick_frame(&self, _t: Option<&AnyObject>) {
+            pick::frame();
         }
 
         #[unsafe(method(handFrame:))]
@@ -375,17 +437,6 @@ pub fn update_done(ok: bool) {
 
 /// Lets go of the single-instance lock, so that the new version can start while this one is
 /// still on its way out.
-/// Asks macOS for Accessibility (for scrolling capture): it puts Skyshot on that settings
-/// page's list, and the first time it shows its own question.
-pub fn ask_accessibility() {
-    unsafe {
-        let key = kAXTrustedCheckOptionPrompt as *const AnyObject;
-        let yes: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: true];
-        let opts: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionaryWithObject: &*yes, forKey: key];
-        AXIsProcessTrustedWithOptions(Retained::as_ptr(&opts) as Ref);
-    }
-}
-
 /// Starts `app` as the copy that carries on (after an update, or a restart for a permission),
 /// and leaves once macOS has taken the request. If it would not start it, this copy stays,
 /// keeps being the one that runs, and says so: false then.
@@ -504,7 +555,7 @@ fn target() -> Option<Retained<Target>> {
 /// Sends an event of a window to the part of Skyshot the window belongs to.
 pub fn dispatch(kind: Kind, ev: Ev) {
     match kind {
-        Kind::Overlay => overlay::event(ev),
+        Kind::Overlay(i) => overlay::event(i, ev),
         Kind::Panel => flyout::event(ev),
         Kind::Note => toast::event(ev),
         Kind::Pill | Kind::Frame => rec::event(kind, ev),
@@ -521,9 +572,10 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Trim => trim::event(ev),
         Kind::Pick => pick::event(ev),
         Kind::Print => print::event(ev),
-        Kind::Hand => byhand::event(ev),
+        Kind::Hand | Kind::HandFrame | Kind::HandPreview => byhand::event(kind, ev),
         Kind::TestPage => wholetest::event(ev),
         Kind::Count(i) => overlay::count_event(i, ev),
+        Kind::Signal => signal::event(ev),
     }
 }
 
@@ -564,6 +616,9 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Probe => sel!(probeTick:),
         Timer::Hand => sel!(handFrame:),
         Timer::RecFrame => sel!(recFrame:),
+        Timer::Signal => sel!(signalFrame:),
+        Timer::Fade => sel!(fadeFrame:),
+        Timer::PickFrame => sel!(pickFrame:),
     };
     // Frames (a timer of a frame's length or less) come with the screen's own refresh, as
     // often as it shows a new picture: 120 times a second on a ProMotion screen, 60 on most
@@ -646,6 +701,11 @@ pub fn test_frame_rate(secs: f64) {
 }
 
 /// For the tests: whether that timer runs.
+/// For the idle test: the timers running now.
+pub fn timers_running() -> Vec<String> {
+    TIMERS.with(|m| m.borrow().keys().map(|t| format!("{t:?}")).collect())
+}
+
 pub fn timer_on(which: Timer) -> bool {
     TIMERS.with(|m| m.borrow().contains_key(&which))
 }
@@ -693,12 +753,14 @@ pub fn full_save() {
     };
     output::PNG_SCALE.store((screen.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
-    let Some(path) = output::target(false, "Screenshot", "png", 0) else {
+    // (packed first: the format in Settings decides the file's kind)
+    let (ext, data) = output::encode_for_file_at(&img, false, (screen.scale * 100.0).round() as u32);
+    let Some(path) = output::target(false, "Screenshot", ext, 0) else {
         log("full screen: no place to save (cancelled)");
         return;
     };
     log(&format!("full screen: saving to {}", path.display()));
-    let ok = output::encode_png_at(&img, (screen.scale * 100.0).round() as u32).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+    let ok = data.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
@@ -711,9 +773,43 @@ pub fn full_save() {
     }
 }
 
+const HOTKEY_SCROLL_ESC: u32 = 100;
+
+thread_local! {
+    static SCROLL_ESC_HK: Cell<Ref> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Registers a temporary permission-free Carbon `Esc` hotkey while scrolling capture runs.
+pub fn register_scroll_esc() {
+    unregister_scroll_esc();
+    let mut out: Ref = std::ptr::null();
+    let id = EventHotKeyID { signature: u32::from_be_bytes(*b"Skys"), id: HOTKEY_SCROLL_ESC };
+    let err = unsafe { RegisterEventHotKey(53, 0, id, GetApplicationEventTarget(), 0, &mut out) };
+    if err == 0 && !out.is_null() {
+        SCROLL_ESC_HK.with(|cell| cell.set(out));
+    }
+}
+
+/// Unregisters the temporary Carbon `Esc` hotkey used during scrolling capture.
+pub fn unregister_scroll_esc() {
+    let hk = SCROLL_ESC_HK.with(|cell| cell.replace(std::ptr::null()));
+    if !hk.is_null() {
+        unsafe {
+            UnregisterEventHotKey(hk);
+        }
+    }
+}
+
 /// One of the global shortcuts was pressed: its id is its place in `config::hotkeys` plus one
 /// (`ui::panel::ACT_*`).
 fn hotkey(id: u32) {
+    if id == HOTKEY_SCROLL_ESC {
+        scroll::request_stop();
+        byhand::cancel_from_key();
+        return;
+    }
+    // (the program in front now names what is captured, for "App + date": as on Windows)
+    note_front_app();
     // While recording, any of the hotkeys stops it.
     if rec::active() {
         rec::stop();
@@ -749,7 +845,8 @@ extern "C" fn hotkey_handler(_next: Ref, event: Ref, _user: *mut c_void) -> i32 
 pub fn register_hotkeys() -> bool {
     unregister_hotkeys();
     let mut ok = true;
-    for (i, h) in config::hotkeys().iter().enumerate() {
+    // (a cleared shortcut takes no key, and is no failure)
+    for (i, h) in config::hotkeys().iter().enumerate().filter(|(_, h)| !h.is_none()) {
         let mut out: Ref = std::ptr::null();
         let id = EventHotKeyID { signature: u32::from_be_bytes(*b"Skys"), id: i as u32 + 1 };
         let err = unsafe { RegisterEventHotKey(h.vk, h.mods, id, GetApplicationEventTarget(), 0, &mut out) };
@@ -876,7 +973,7 @@ fn icon_clicked(right: bool) {
     }
     // (open when the button went down: this click closes it, however long it was held)
     if flyout::is_open() || open_at_press {
-        flyout::close();
+        flyout::dismiss();
         return;
     }
     if flyout::just_closed() {
@@ -1019,7 +1116,27 @@ extern "C" fn pinch_tapped(_proxy: Ref, kind: u32, ev: Ref, _user: *mut c_void) 
 }
 
 /// Opens the panel under the menu bar icon.
+/// Notes the program in front (its own name, as the Dock shows it) for file names by app
+/// (output::note_app). Skyshot itself in front leaves the last one noted.
+fn note_front_app() {
+    unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+        let Some(app) = app else { return };
+        let pid: i32 = msg_send![&*app, processIdentifier];
+        if pid == std::process::id() as i32 {
+            return;
+        }
+        let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
+        if let Some(n) = name {
+            output::note_app(&n.to_string());
+        }
+    }
+}
+
 fn open_panel() {
+    // (opened from the menu bar: the program in front is still the one being worked in)
+    note_front_app();
     // Under the icon: the middle of its button, and the bottom edge of the menu bar.
     let at = STATUS.with(|s| {
         let s = s.borrow();
@@ -1090,6 +1207,11 @@ pub fn run() {
         welcome::access_probe();
         return;
     }
+    // (the reader of the history's pictures, in a process of its own: ocr.rs `helper_main`)
+    if std::env::args().nth(1).as_deref() == Some(ocr::HELPER_ARG) {
+        ocr::helper_main();
+        return;
+    }
     // (first of all: even a test render of the panel asks sharing for its view, and sharing
     // keeps the name it sees first)
     name_this_mac();
@@ -1155,6 +1277,12 @@ pub fn start_in_place() {
     add_status_item();
     let keys_ok = register_hotkeys();
     settings::sync_motion();
+    // (the Mac App Store build: the folders picked before are opened again)
+    #[cfg(feature = "appstore")]
+    {
+        let (ok, all) = files::restore_access();
+        log(&format!("store build: folders opened again {ok} of {all}"));
+    }
     log(&format!("started; hotkeys registered: {keys_ok}; screen access: {}", capture::allowed()));
     if !keys_ok {
         later(0.5, || notify("A shortcut is taken", "Open Settings → Shortcuts to choose a new shortcut."));
@@ -1202,6 +1330,8 @@ pub fn start_in_place() {
 }
 
 /// The switches for trying a build without anyone at the mouse (see each one).
+// (the Mac App Store build leaves out the one test that needed it to be unsafe)
+#[cfg_attr(feature = "appstore", allow(unused_unsafe))]
 fn tests(args: &[String]) {
     unsafe {
         // `SKYSHOT_DEVICES_TEST=add|join|open` with `SKYSHOT_DEVICES_SHOTS=folder`: the
@@ -1231,6 +1361,8 @@ fn tests(args: &[String]) {
         }
         // `SKYSHOT_SCROLL_TEST=Safari SKYSHOT_SCROLL_TITLE=words`: a scrolling capture of that
         // app's window with those words in its title (the test's own page, nobody else's).
+        // (not in the Mac App Store build: it has no Auto, and no scroller to drive)
+        #[cfg(not(feature = "appstore"))]
         if let Some(owner) = test_env("SKYSHOT_SCROLL_TEST").ok_or(()).ok() {
             later(1.0, move || {
                 let title = test_env("SKYSHOT_SCROLL_TITLE").ok_or(()).unwrap_or_default();
@@ -1262,6 +1394,10 @@ fn tests(args: &[String]) {
             // (`SKYSHOT_SAVE_TEST=rec` tries the film only)
             let all = test_env("SKYSHOT_SAVE_TEST").ok_or(()).map(|v| v != "rec").unwrap_or(true);
             later(1.0, move || {
+                // (`SKYSHOT_SAVE_TEST=app`: as from a hotkey, the program in front names the files)
+                if test_env("SKYSHOT_SAVE_TEST").as_deref() == Some("app") {
+                    note_front_app();
+                }
                 if all {
                     full_save();
                     log("save test: full screen done");
@@ -1328,6 +1464,19 @@ fn tests(args: &[String]) {
         // `SKYSHOT_RCLICK_TEST=1` (with no kept area): the overlay opens and is right-clicked
         // before an area is chosen (it closes, as Esc); then it opens again and the eyedropper
         // is taken out (its pointer is made and asked for); the log says each.
+        // `SKYSHOT_LOGIN_TEST=1`: starting at login switched on and off again (SMAppService);
+        // the log says its status before, between and after (0 not registered, 1 enabled, 2
+        // waiting for the user's approval in Login Items). For trying the sandboxed build.
+        if test_env("SKYSHOT_LOGIN_TEST").is_some() {
+            later(0.5, || {
+                log(&format!("login test: before {}", login_status()));
+                set_autostart(true);
+                log(&format!("login test: switched on: {}", login_status()));
+                set_autostart(false);
+                log(&format!("login test: switched off again: {}", login_status()));
+                later(0.5, quit);
+            });
+        }
         // `SKYSHOT_SOUND_TEST=1`: every sound played silently through NSSound, as the sound
         // thread plays it; the log says for each whether it was taken and playing, and its length.
         if test_env("SKYSHOT_SOUND_TEST").is_some() {
@@ -1480,6 +1629,80 @@ fn tests(args: &[String]) {
                 log(&format!("settings keys: nothing changed by it {}", config::get().guides == c.guides && config::get().capture_menu == c.capture_menu));
             });
             later(2.5, quit);
+        }
+        // `SKYSHOT_TYPES_TEST=1`: where the history would paste (history.rs `types_test`).
+        if test_env("SKYSHOT_TYPES_TEST").is_some() {
+            later(0.5, history::types_test);
+        }
+        // `SKYSHOT_SOAK_TEST=rounds`, `SKYSHOT_IDLE_TEST=seconds`: perf.rs.
+        if test_env("SKYSHOT_SOAK_TEST").is_some() {
+            later(1.5, perf::soak);
+        }
+        if test_env("SKYSHOT_IDLE_TEST").is_some() {
+            later(0.5, perf::idle);
+        }
+        if test_env("SKYSHOT_SC_COMPARE").is_some() {
+            later(1.5, capture::compare_test);
+        }
+        // `SKYSHOT_VISION_TEST=1`: pictures read as the history reads them (ocr.rs).
+        if test_env("SKYSHOT_VISION_TEST").is_some() {
+            later(0.5, ocr::vision_test);
+        }
+        // `SKYSHOT_WEIGHT_TEST=1`: the work of a day, briefly, then Skyshot stays at rest to be
+        // measured from outside (threads, memory): a whole screen saved, an area's text read
+        // (Copy text), pictures put in the history and read for its search (Vision), a short
+        // recording. The log says when each is done ("weight test: ..."); it quits after 120 s.
+        if test_env("SKYSHOT_WEIGHT_TEST").is_some() {
+            let say = |s: &str| log(&format!("weight test: {s}"));
+            later(1.0, move || {
+                crate::full_save();
+                say("a whole screen saved");
+            });
+            later(3.0, move || {
+                overlay::open(false);
+                overlay::test_select(&std::env::temp_dir().join("skyshot-weight-crop.png"));
+                overlay::test_ocr();
+                say("an area's text asked for");
+            });
+            later(9.0, move || {
+                overlay::close_for_test();
+                for i in 0..4u32 {
+                    let img = crate::output::Image { w: 800, h: 500, px: (0..800 * 500).flat_map(|p| [((p + i) % 251) as u8, 90, 200, 255]).collect() };
+                    if let Some(png) = crate::output::encode_png(&img) {
+                        crate::history::add_image(&img, &png, None);
+                    }
+                }
+                crate::history::add("weight test words", None);
+                history::open();
+                say("pictures in the history, to be read");
+            });
+            later(14.0, move || {
+                history::test_close();
+                if let Some(s) = capture::screens().first().copied() {
+                    rec::start(s.x + 200.0, s.y + 200.0, 480.0, 300.0, s.scale, false);
+                }
+                say("recording");
+            });
+            later(18.0, move || {
+                rec::stop();
+                say("recording stopped");
+            });
+            later(22.0, move || {
+                thumb::close();
+                say("workload done: at rest from now");
+            });
+            later(120.0, quit);
+        }
+        // `SKYSHOT_SIGN_TEST=1`: the sign that something was done, at each place (signal.rs).
+        if test_env("SKYSHOT_SIGN_TEST").is_some() {
+            later(0.3, signal::test_drive);
+        }
+        // `SKYSHOT_SOUND_SYNC_TEST=1`: the sound of a recording against its picture (soundtest.rs).
+        if test_env("SKYSHOT_SOUND_SYNC_TEST").is_some() {
+            later(0.5, soundtest::run);
+        }
+        if test_env("SKYSHOT_NOTICE_TEST").is_some() {
+            later(0.5, signal::notice_test);
         }
         // `SKYSHOT_SIDE_DRAG_TEST=1`: Settings dragged with its preview out (setside.rs).
         if test_env("SKYSHOT_SIDE_DRAG_TEST").is_some() {
@@ -2097,6 +2320,44 @@ fn tests(args: &[String]) {
                 later(0.6, || log(&format!("settings glide: back on General {:?}", settings::test_height())));
             });
         }
+        // `SKYSHOT_ISSUE6_TEST=folder`: a shortcut cleared with Backspace (it says "None" and
+        // takes no key), the history turned off in Settings > General, and the history asked
+        // for while off and empty (a note, no window); pictures of both tabs into the folder.
+        if let Some(dir) = test_env("SKYSHOT_ISSUE6_TEST") {
+            use crate::ui::panel::Item as PItem;
+            use crate::ui::settings::Item as SItem;
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            later(1.0, || settings::open(Some(crate::ui::settings::KEYS_TAB)));
+            later(2.0, || {
+                settings::test_click(SItem::P(PItem::Key(1)));
+                log(&format!("issue 6: waiting for keys: {:?}", crate::ui::panel::capturing()));
+            });
+            let d = dir.clone();
+            later(2.6, move || {
+                settings::test_key(51, false, false);
+                let h = config::hotkeys()[1];
+                log(&format!("issue 6: after Backspace: none {}, named {:?}, still waiting {:?}, others {:?}", h.is_none(), hotkey_name(h), crate::ui::panel::capturing(), config::hotkeys().iter().map(|h| hotkey_name(*h)).collect::<Vec<_>>()));
+                log(&format!("issue 6: registering all again: {}", register_hotkeys()));
+            });
+            later(3.2, move || snap_to(&d, "keys.png"));
+            let d = dir.clone();
+            later(3.6, move || {
+                settings::test_click(SItem::Tab(0));
+            });
+            later(4.6, move || {
+                let before = config::get().history_on;
+                settings::test_click(SItem::HistoryOn);
+                log(&format!("issue 6: keep a clipboard history {before} -> {}", config::get().history_on));
+            });
+            later(5.3, move || snap_to(&d, "general.png"));
+            later(5.6, || {
+                settings::test_click(SItem::Close);
+                history::open();
+                log(&format!("issue 6: history asked for while off and empty: window open {}", history::is_open()));
+            });
+            later(6.7, quit);
+        }
         // `SKYSHOT_SETTINGS_TEST=1`: opens the panel, its Settings button, goes to Capture,
         // turns the guide lines over, and closes (pictures are taken from outside).
         if test_env("SKYSHOT_SETTINGS_TEST").is_some() {
@@ -2225,4 +2486,20 @@ fn live_test(dir: std::path::PathBuf) {
         }
         quit();
     });
+}
+
+#[cfg(test)]
+mod clock_tests {
+    /// The clock file names are made from reads struct tm as macOS lays it out on this machine:
+    /// the same day and minute as the `date` command.
+    #[test]
+    fn local_now_is_the_clock_date_shows() {
+        let out = std::process::Command::new("date").arg("+%Y %m %d %H %M").output().unwrap();
+        let want: Vec<u32> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let got = super::local_now();
+        // (a minute may turn between the two reads)
+        assert_eq!(&got[..3], &want[..3], "{got:?} against {want:?}");
+        assert!(got[3] * 60 + got[4] >= want[3] * 60 + want[4] && got[3] * 60 + got[4] <= want[3] * 60 + want[4] + 1, "{got:?} against {want:?}");
+        assert!(got[5] < 61);
+    }
 }

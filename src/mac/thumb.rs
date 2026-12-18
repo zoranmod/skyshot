@@ -18,12 +18,14 @@ use crate::ui::note;
 use crate::ui::thumb::{self, Item, Kind as Card, View, EDGE, H, M, W};
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
 struct Thumb {
     surface: Surface,
-    img: Image,
+    /// (shared with whatever else holds this picture: the pasteboard's history, a pin)
+    img: Arc<Image>,
     /// A freeform area: its outside is see-through, on the card and wherever it goes from it.
     clear: bool,
     /// Pixels to the point of the screen the picture was taken on.
@@ -57,6 +59,19 @@ struct Thumb {
     fly: Option<Fly>,
     /// How much of the card has grown in (0 to 1; 1 once it is there).
     grown: f32,
+    /// The sign of what was just done (ui/signal.rs): a pulse on that button, or with None on
+    /// the whole card, and since when.
+    pulse: Option<(Option<Item>, Instant)>,
+    /// A picture that came from another computer: "From <its name>" on it (`show_from`)...
+    from: Option<String>,
+    /// ...and it slides in from the screen's right edge: since when, and from how far to the
+    /// right of its place (points).
+    slide_in: Option<(Instant, f32)>,
+    /// How lit its buttons are, eased (a hover in and out, a button held down: ui/pin.rs
+    /// `Lit`), and whether that was still on its way at the last drawing. As on Windows
+    /// (win/thumb.rs).
+    lit: crate::ui::pin::Lit<Item>,
+    easing: bool,
 }
 
 /// Where the pointer is (points); a test puts it somewhere of its own instead.
@@ -73,17 +88,17 @@ thread_local! {
 
 /// Shows the card for a picture taken at `k` pixels to the point; `label` says what was done
 /// with it ("Copied", "Saved"). A card already there gives way.
-pub fn show(img: Image, k: f64, label: &str) {
+pub fn show(img: impl Into<Arc<Image>>, k: f64, label: &str) {
     show_of(img, k, label, Card::Shot, None, false);
 }
 
 /// The same for a freeform area, whose outside stays see-through.
-pub fn show_clear(img: Image, k: f64, label: &str) {
+pub fn show_clear(img: impl Into<Arc<Image>>, k: f64, label: &str) {
     show_of(img, k, label, Card::Shot, None, true);
 }
 
 /// The card of a screenshot saved as a PDF at `path`.
-pub fn show_pdf(img: Image, k: f64, path: &Path) {
+pub fn show_pdf(img: impl Into<Arc<Image>>, k: f64, path: &Path) {
     show_of(img, k, "Saved as PDF", Card::Pdf, Some(path.to_path_buf()), false);
 }
 
@@ -100,13 +115,15 @@ pub fn show_film(label: &str, path: &Path) {
     }
 }
 
-fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, clear: bool) {
+fn show_of(img: impl Into<Arc<Image>>, k: f64, label: &str, card: Card, file: Option<PathBuf>, clear: bool) {
+    let img: Arc<Image> = img.into();
     let made = Instant::now();
     super::settings::sync_motion();
     close();
     super::toast::close();
     // (said just before, for this card only)
     let from = fly::take_from();
+    let preview_from = fly::take_preview_from();
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let s = screen.scale as f32;
@@ -128,10 +145,28 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
     // (it lands where the card's window really is: macOS puts it on whole points, which may
     // not be where it was asked to be)
     let [wx, wy, _, _] = fly::frame_of(&surface);
-    let path = fly::flight_of(from, (img.w, img.h), (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced());
-    let flying = path.and_then(|p| Fly::new(p, thumb::Sprite::new(full, small.width(), clear), screen.scale));
+    let (path, sprite_src) = if let Some(pfrom) = preview_from {
+        let p = fly::flight_direct(pfrom, (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced());
+        let src = if full.height() as f32 > full.width() as f32 * 1.6 {
+            let aspect = (pfrom[3] / pfrom[2].max(1.0)) as f32;
+            let ch = ((full.width() as f32 * aspect).round() as u32).clamp(1, full.height());
+            let mut sub = Pixmap::new(full.width(), ch);
+            if let Some(sub_pm) = sub.as_mut() {
+                let bytes = (full.width() * ch * 4) as usize;
+                sub_pm.data_mut().copy_from_slice(&full.data()[..bytes]);
+            }
+            sub.unwrap_or(full)
+        } else {
+            full
+        };
+        (p, src)
+    } else {
+        // (a large area sets off from the pointer: `fly::flight_of`)
+        (fly::flight_of(from, (img.w, img.h), (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced(), Some((mx, my))), full)
+    };
+    let flying = path.and_then(|p| Fly::new(p, thumb::Sprite::new(sprite_src, small.width(), clear), screen.scale));
     let grown = if flying.is_some() { 0.0 } else { 1.0 };
-    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false, enter: None, fly: flying, grown };
+    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false, enter: None, fly: flying, grown, pulse: None, from: None, slide_in: None, lit: crate::ui::pin::Lit::still(true, None), easing: false };
     t.render();
     t.surface.set_alpha(0);
     t.surface.show(false);
@@ -154,6 +189,31 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
     super::start_timer(super::Timer::Thumb, 1.0 / 60.0);
 }
 
+/// The card of a screenshot that came from another computer of the group and is on the
+/// pasteboard now: it slides in from the screen's right edge, says where it is from, and
+/// pulses once it is in. (With less motion it is simply there.) As on Windows.
+pub fn show_from(img: impl Into<Arc<Image>>, from: &str) {
+    // (it flies from nowhere: a capture made a moment ago is not where it comes from)
+    let _ = fly::take_from();
+    show(img, 2.0, "Received");
+    THUMB.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(t) = g.as_mut() else { return };
+        t.from = Some(thumb::from_words(from));
+        // (from just past the edge of its screen: its window's left side on that edge)
+        let screen = capture::screen_at(t.x + 1.0, t.y + 1.0);
+        let dist = screen.map(|s| (s.x + s.w - (t.x - M as f64)).max(0.0) as f32).unwrap_or(0.0);
+        t.slide_in = (!anim::reduced()).then(|| (anim::now(), dist));
+        t.render();
+    });
+}
+
+/// For the live test: the card's pulse (on which button, how long since), what it says it is
+/// from, and whether it is still sliding in.
+pub fn test_sign() -> Option<(Option<(Option<Item>, f32)>, Option<String>, bool)> {
+    THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.pulse.map(|(o, at)| (o, anim::since(at).as_secs_f32())), t.from.clone(), t.slide_in.is_some()))))
+}
+
 pub fn is_open() -> bool {
     THUMB.with(|c| c.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }
@@ -165,16 +225,36 @@ pub fn close() {
     }
 }
 
+/// The user closed the card with its X: it takes no clicks from now on and fades from as it
+/// shows now to nothing in 110 ms (fade.rs `fade_out`, as Windows' win/fade.rs: taken away
+/// before any screenshot, at once with less motion), as an idle card fades and a swiped one
+/// slides away (audit C03). A card that is replaced, or goes for anything else, still goes at
+/// once (`close`).
+fn close_by_user() {
+    let Some(mut t) = THUMB.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
+    super::stop_timer(super::Timer::Thumb);
+    // (a picture still flying in goes with its card)
+    t.fly = None;
+    super::fade::fade_out(t.surface);
+}
+
 impl Thumb {
     fn render(&mut self) {
         let (lw, lh) = (self.surface.w, self.surface.h);
-        thumb::draw_of(&mut self.surface.buf, lw, lh, self.s, &self.view, self.card, self.bd.as_ref(), &self.small);
+        self.easing = self.lit.step(true, self.view.hover);
+        thumb::draw_lit(&mut self.surface.buf, lw, lh, self.s, &self.view, self.card, self.bd.as_ref(), &self.small, &self.lit);
         // (on its way in, only what has grown in around the picture so far)
         if self.grown < 1.0 {
             let (x, y) = thumb::slot(self.small.width(), self.small.height(), self.s);
             let feather = 12.0 * self.s;
             let r = thumb::reveal(self.grown, lw, lh, [x as f32, y as f32, self.small.width() as f32, self.small.height() as f32], feather);
             thumb::mask(&mut self.surface.buf, lw, lh, r, feather);
+        }
+        if let Some(words) = &self.from {
+            thumb::draw_from(&mut self.surface.buf, lw, lh, self.s, words);
+        }
+        if let Some((on, at)) = self.pulse {
+            thumb::draw_signal(&mut self.surface.buf, lw, lh, self.s, self.card, on, anim::since(at).as_secs_f32());
         }
         self.surface.invalidate(None);
     }
@@ -227,6 +307,15 @@ impl Thumb {
         self.surface.resize(self.x - m + dx as f64, self.y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m);
     }
 
+    /// A button held down is let go of without a click (a swipe, a drag, the pointer gone): it
+    /// eases back.
+    fn let_go(&mut self) {
+        if self.lit.press.held().is_some() {
+            self.lit.press.release();
+            self.render();
+        }
+    }
+
     /// Shown fully again, for the whole time (after a click, or while the pointer is over it).
     fn hold(&mut self) {
         if self.start.elapsed().as_millis() > note::FADE_IN {
@@ -264,9 +353,38 @@ pub fn tick() {
         if t.pointer_over() || t.press.is_some() {
             t.hold();
         }
+        // (a card from another computer slides in from the screen's edge, and pulses once in)
+        let mut slid = 1.0;
+        if let Some((at, dist)) = t.slide_in {
+            let ms = anim::since(at).as_secs_f32() * 1000.0;
+            match thumb::slide_at(ms, dist, anim::reduced()) {
+                Some(d) => {
+                    t.slide(d);
+                    slid = thumb::slide_alpha(ms);
+                    t.hold();
+                }
+                None => {
+                    t.slide_in = None;
+                    t.slide(0.0);
+                    if super::signal::may_show() {
+                        t.pulse = Some((None, anim::now()));
+                    }
+                }
+            }
+        }
+        // (the frames of the pulse; once over, drawn without it)
+        if let Some((_, at)) = t.pulse {
+            if anim::since(at).as_secs_f32() >= crate::ui::signal::PULSE_S || anim::reduced() {
+                t.pulse = None;
+            }
+            t.render();
+        } else if t.easing {
+            // (a button's hover or press still easing)
+            t.render();
+        }
         match note::alpha_at(t.start.elapsed().as_millis(), thumb::hold_ms(t.card)) {
             Some(a) => {
-                t.surface.set_alpha((a as f32 * thumb::swipe_alpha(t.dx)).round() as u8);
+                t.surface.set_alpha((a as f32 * thumb::swipe_alpha(t.dx) * slid).round() as u8);
                 false
             }
             None => true,
@@ -295,9 +413,15 @@ pub fn event(ev: Ev) {
                     return None;
                 }
                 let (mx, my) = pointer();
-                t.press = Some((mx, my, t.item_at(x, y) == Some(Item::Picture)));
+                let on = t.item_at(x, y);
+                t.press = Some((mx, my, on == Some(Item::Picture)));
                 t.gesture = None;
                 t.track = (Instant::now(), 0.0, 0.0);
+                // (a button held down shows it at once, firmer than its hover)
+                if let Some(b) = on.filter(|i| *i != Item::Picture) {
+                    t.lit.press.down(Some(b));
+                    t.render();
+                }
                 None
             }
             Ev::MouseMove(x, y) => {
@@ -309,6 +433,14 @@ pub fn event(ev: Ev) {
                     let (dx, dy) = ((mx - px) as f32, (my - py) as f32);
                     if t.gesture.is_none() {
                         t.gesture = thumb::gesture(dx, dy, on_picture);
+                        // (no click any more: a button held down eases back; a swipe takes
+                        // the hover off the card, as on Windows)
+                        if t.gesture.is_some() {
+                            t.let_go();
+                        }
+                        if t.gesture == Some(thumb::Gesture::Swipe) && t.view.hover.take().is_some() {
+                            t.render();
+                        }
                     }
                     match t.gesture {
                         Some(thumb::Gesture::Swipe) => {
@@ -335,13 +467,21 @@ pub fn event(ev: Ev) {
                 None
             }
             Ev::Exited => {
-                if t.view.hover.take().is_some() {
+                if t.lit.press.held().is_some() {
+                    t.lit.press.release();
+                    t.view.hover = None;
+                    t.render();
+                } else if t.view.hover.take().is_some() {
                     t.render();
                 }
                 None
             }
             Ev::MouseUp(x, y) => {
                 t.press = None;
+                if t.lit.press.held().is_some() {
+                    t.lit.press.release();
+                    t.render();
+                }
                 // (let go after a swipe: it goes when far or fast enough, else back; never a click)
                 if t.gesture.take() == Some(thumb::Gesture::Swipe) {
                     let (at, before, now) = t.track;
@@ -449,7 +589,7 @@ pub fn test_drag_file() -> Option<PathBuf> {
 fn perform(item: Item) {
     let (card, file) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.card, t.file.clone()))).unwrap_or((Card::Shot, None));
     match item {
-        Item::Close => close(),
+        Item::Close => close_by_user(),
         // (a recording's picture trims it, as its Trim button does)
         Item::Picture | Item::Trim if card == Card::Film => {
             close();
@@ -468,8 +608,10 @@ fn perform(item: Item) {
         Item::MarkUp => {}
         Item::Print => {
             // (the card goes; Skyshot's print window opens on the picture)
-            let Some(img) = THUMB.with(|c| c.borrow().as_ref().map(|t| if t.clear { output::on_white(&t.img) } else { t.img.clone() })) else { return };
+            let Some((img, clear)) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.img.clone(), t.clear))) else { return };
             close();
+            // (the card is gone: its picture is taken as it is, copied only if still shared)
+            let img = if clear { output::on_white(&img) } else { Arc::unwrap_or_clone(img) };
             if !super::print::open(img) {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The print window could not be opened.");
@@ -498,7 +640,10 @@ fn perform(item: Item) {
             if super::pin::count() >= crate::ui::pin::MAX {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
-            } else if !super::pin::open_with(img, x, y, k, clear) {
+            } else if super::pin::open_with(Arc::unwrap_or_clone(img), x, y, k, clear) {
+                // (the card is gone: the picture it became says so)
+                super::pin::sign_newest("Pinned", true, true);
+            } else {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be pinned.");
             }
@@ -516,11 +661,13 @@ fn perform(item: Item) {
             } else {
                 // (as any save: into the folder chosen in Settings, or where the save dialog
                 // says when "Ask where to save each file" is on; cancelled there, nothing)
-                let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-                let ok = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+                // (packed first: the format in Settings decides the file's kind)
+                let (ext, data) = output::encode_for_file_at(&img, clear, (k * 100.0).round() as u32);
+                let Some(path) = output::target(false, "Screenshot", ext, 0) else { return };
+                let ok = data.map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+                // (the capture was counted when it was taken: saving it again from its card is
+                // no new one, as on Windows)
                 if ok {
-                    crate::config::count(crate::config::Counted::Shot);
-                    crate::sound::play(crate::sound::Sound::Shutter);
                     "Saved"
                 } else {
                     if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -529,15 +676,25 @@ fn perform(item: Item) {
                     "Could not save"
                 }
             };
-            THUMB.with(|c| {
-                if let Some(t) = c.borrow_mut().as_mut() {
-                    t.view.label = said.into();
-                    // (what was done shows, until the pointer moves)
-                    t.view.hover = None;
-                    t.hold();
-                    t.render();
+            // (done: that button pulses and the quiet click is heard, as on Windows'
+            // `said_on`)
+            let done = matches!(said, "Copied" | "Saved");
+            let shown = THUMB.with(|c| {
+                let mut g = c.borrow_mut();
+                let Some(t) = g.as_mut() else { return false };
+                t.view.label = said.into();
+                // (what was done shows, until the pointer moves)
+                t.view.hover = None;
+                t.hold();
+                if done && super::signal::may_show() {
+                    t.pulse = Some((Some(item), anim::now()));
                 }
+                t.render();
+                true
             });
+            if shown && done {
+                crate::sound::play(crate::sound::Sound::TextCopied);
+            }
         }
     }
 }
@@ -555,7 +712,7 @@ fn mark_up() -> Result<(), super::markup::Refused> {
         // (a picture still flying in goes; the card is all there for when it is back)
         t.arrived();
         t.hidden = true;
-        Some(std::mem::replace(&mut t.img, Image { w: 0, h: 0, px: Vec::new() }))
+        Some(Arc::unwrap_or_clone(std::mem::replace(&mut t.img, Arc::new(Image { w: 0, h: 0, px: Vec::new() }))))
     });
     let Some(img) = img else { return Err(Refused::Empty) };
     let began = Instant::now();
@@ -570,7 +727,7 @@ fn mark_up() -> Result<(), super::markup::Refused> {
         THUMB.with(|c| {
             if let Some(t) = c.borrow_mut().as_mut() {
                 if img.w > 0 && img.h > 0 {
-                    t.img = img;
+                    t.img = Arc::new(img);
                 }
                 t.hidden = false;
                 // (the time it was away is not counted from what it had left)
@@ -705,5 +862,5 @@ pub fn test_arrival() -> Option<(bool, bool, f32, f64)> {
 
 /// For the tests: the picture the card shows.
 pub fn test_image() -> Option<Image> {
-    THUMB.with(|c| c.borrow().as_ref().map(|t| t.img.clone()))
+    THUMB.with(|c| c.borrow().as_ref().map(|t| (*t.img).clone()))
 }

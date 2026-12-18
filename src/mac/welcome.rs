@@ -6,9 +6,9 @@
 //! A permission given in System Settings may count only once Skyshot starts again. To tell
 //! that apart, a fresh copy of Skyshot is asked (`--access-probe`): what it sees is what a
 //! restart would see.
+#![cfg_attr(feature = "appstore", allow(unused_imports))]
 
 use super::capture;
-use super::ffi::*;
 use super::flyout;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
 use crate::config;
@@ -58,7 +58,20 @@ static PROBING: AtomicBool = AtomicBool::new(false);
 
 /// What this running copy sees of each permission.
 fn here() -> [bool; 3] {
-    [capture::allowed(), unsafe { AXIsProcessTrusted() }, super::clip::access() == super::clip::Access::Allowed]
+    [
+        capture::allowed(),
+        super::clip::access() == super::clip::Access::Allowed,
+        mic_status() == 3,
+    ]
+}
+
+/// What macOS says of the microphone for Skyshot: 0 not asked yet, 1 restricted, 2 denied,
+/// 3 allowed.
+fn mic_status() -> isize {
+    unsafe {
+        let media = objc2_foundation::NSString::from_str("soun");
+        objc2::msg_send![objc2::class!(AVCaptureDevice), authorizationStatusForMediaType: &*media]
+    }
 }
 
 /// The permissions as the step shows them: given and counting, given but waiting for a
@@ -66,7 +79,8 @@ fn here() -> [bool; 3] {
 fn access_now() -> [Access; 3] {
     let h = here();
     let p = PROBED.load(Ordering::SeqCst);
-    let fresh = [p & 1 != 0, h[1], p & 2 != 0];
+    // (the microphone counts at once: no restart, no probe)
+    let fresh = [p & 1 != 0, p & 2 != 0, false];
     std::array::from_fn(|i| {
         if h[i] {
             Access::Granted
@@ -131,7 +145,7 @@ pub fn access_probe() {
     if h[0] {
         out.push_str("screen ");
     }
-    if h[2] {
+    if h[1] {
         out.push_str("paste ");
     }
     println!("{}", out.trim());
@@ -147,12 +161,12 @@ impl Win {
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
             moving |= anim::approach(k, t, dt, 0.14);
         }
-        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, 0.09);
-        moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
+        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, anim::HOVER_IN);
+        moving |= anim::approach(&mut self.shown, 1.0, dt, anim::ARRIVE_S);
         moving |= anim::approach(&mut self.cross, 1.0, dt, 0.22);
         moving |= anim::approach(&mut self.view.dot, self.view.page as f32, dt, 0.2);
         // (a check mark pops when its permission is given; it goes at once when taken away)
-        for i in 0..3 {
+        for i in 0..2 {
             if self.view.access[i] == Access::Needs {
                 self.view.pop[i] = 0.0;
             } else {
@@ -182,8 +196,8 @@ impl Win {
         unsafe {
             let _: () = msg_send![&*self.surface.win, setAlphaValue: anim::ease_out(self.shown) as f64];
         }
-        // (it rises 10 points into place as it fades in, as on Windows)
-        let rise = (1.0 - anim::ease_out(self.shown) as f64) * 10.0;
+        // (it rises `anim::RISE` points into place as it fades in, as on Windows)
+        let rise = ((1.0 - anim::ease_out(self.shown)) * anim::RISE) as f64;
         if (rise - self.risen).abs() > 0.01 {
             self.surface.shift(0.0, rise - self.risen);
             self.risen = rise;
@@ -287,7 +301,7 @@ pub fn open(page: usize) {
     view.page = page.min(pages().len() - 1);
     view.dot = view.page as f32;
     view.access = access_now();
-    for i in 0..3 {
+    for i in 0..2 {
         view.pop[i] = if view.access[i] == Access::Needs { 0.0 } else { 1.0 };
     }
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
@@ -308,7 +322,8 @@ pub fn close() {
     super::stop_timer(super::Timer::Welcome);
     super::stop_timer(super::Timer::WelcomeFrame);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        w.surface.close();
+        // (its short way out: fade.rs)
+        super::fade::fade_out(w.surface);
     }
 }
 
@@ -453,15 +468,17 @@ fn perform(act: Act) {
 /// Puts Skyshot on the list of that permission's page (macOS lists an app only once it has
 /// asked), and opens the page.
 fn open_access(i: usize) {
-    let page = match i {
-        0 => {
+    let page = match crate::ui::welcome::ACCESS.get(i).map(|a| a.0) {
+        Some("Screen Recording") => {
             capture::ask();
             "Privacy_ScreenCapture"
         }
-        1 => {
-            super::ask_accessibility();
-            "Privacy_Accessibility"
+        // (never asked yet: macOS's own question comes, and nothing else is opened)
+        Some("Microphone") if mic_status() == 0 => {
+            super::audio::ask_microphone();
+            return;
         }
+        Some("Microphone") => "Privacy_Microphone",
         _ => "Privacy_Pasteboard",
     };
     let _ = std::process::Command::new("/usr/bin/open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{page}")).spawn();
@@ -545,7 +562,7 @@ pub fn event(ev: Ev) {
                 Act::None
             }
             Ev::MouseUp(x, y) => match w.item_at(x, y) {
-                Some(Item::Close) => Act::Close,
+                Some(Item::Close) | Some(Item::SkipAll) => Act::Close,
                 Some(Item::Next) => w.step(1),
                 // (Skip goes on without the warning)
                 Some(Item::Skip) => {
@@ -602,7 +619,7 @@ pub fn test_click(item: Item) {
         let mut g = c.borrow_mut();
         let w = g.as_mut()?;
         Some(match item {
-            Item::Close => Act::Close,
+            Item::Close | Item::SkipAll => Act::Close,
             Item::Next => w.step(1),
             Item::Back => w.step(-1),
             i => Act::Do(i),

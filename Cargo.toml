@@ -1,16 +1,27 @@
 [package]
 name = "skyshot"
-version = "2.5.0"
+version = "2.6.0"
 edition = "2021"
 description = "Fast screenshots and screen recording"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/zoranmod/skyshot"
+
+[features]
+# The Mac App Store build (mac/bundle-appstore.sh, docs/MAC-APP-STORE.md): sandboxed, without
+# the updater, Whole page's Auto and the history's click to paste. Never on for Windows nor
+# for the GitHub build.
+appstore = []
+# The measuring test of Windows (`--selftest-repeat`, src/win/repeat.rs): every action repeated
+# many times, then Skyshot at rest, weighed. Only for measuring builds
+# (`cargo build --release --features measure`): an ordinary Skyshot does not carry it.
+measure = []
 
 [dependencies]
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 png = "0.18"
 miniz_oxide = "0.9"
 gif = "0.13"
+jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 spake2 = "0.4"
@@ -22,7 +33,11 @@ getrandom = "0.2"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
-features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "System_UserProfile"]
+features = ["implement", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_Media_Audio", "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "System_UserProfile"]
+
+[target.'cfg(windows)'.dependencies.windows-core]
+# (the `implement` macro of `windows` names it: a COM object of Skyshot's own, see win/audio.rs)
+version = "0.58"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"

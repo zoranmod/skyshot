@@ -26,6 +26,8 @@ impl Pick {
         let (lw, lh) = (self.surface.w, self.surface.h);
         pick::draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
+        // (frames while the tile glides or fades, or a press eases back)
+        frames();
     }
 
     fn row_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -38,8 +40,45 @@ pub fn is_open() -> bool {
 }
 
 pub fn close() {
+    close_with(false);
+}
+
+/// Closed by the user, with a pick or without one (Esc, a click elsewhere): its short way out
+/// (fade.rs, W09, as on Windows). Nothing waits for it: what was picked is done at once.
+fn cancel() {
+    close_with(true);
+}
+
+fn close_with(fade: bool) {
     if let Some(p) = PICK.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        p.surface.close();
+        super::stop_timer(super::Timer::PickFrame);
+        pick::closed();
+        if fade {
+            super::fade::fade_out(p.surface);
+        } else {
+            p.surface.close();
+        }
+    }
+}
+
+/// Asks for frames while something in the list moves (`pick::animating`): `Timer::PickFrame`.
+fn frames() {
+    if pick::animating() && !super::timer_on(super::Timer::PickFrame) {
+        super::start_timer(super::Timer::PickFrame, 0.015);
+    }
+}
+
+/// One frame of what moves in the list (`Timer::PickFrame`, at the screen's refresh); the
+/// frames stop once nothing does, or the list is gone.
+pub fn frame() {
+    let open = PICK.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return true };
+        let Some(p) = g.as_mut() else { return false };
+        p.render();
+        true
+    });
+    if !open || !pick::animating() {
+        super::stop_timer(super::Timer::PickFrame);
     }
 }
 
@@ -62,6 +101,8 @@ pub fn open(title: &str, rows: &[String], marks: &[bool], then: impl FnOnce(usiz
         .and_then(|(bw, bh, px)| crate::glass::backdrop(&px, bw as usize, bh as usize, 0, 0, (w as f32 * s) as i32, (h as f32 * s) as i32));
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Pick, x - m, y - m, w + 2.0 * m, h + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    // (its tile glides from row to row, a row held down shows so)
+    pick::opened();
     let mut p = Pick { surface, view, s, bd, then: Some(Box::new(then)) };
     p.render();
     PICK.with(|c| *c.borrow_mut() = Some(p));
@@ -75,7 +116,7 @@ pub fn open(title: &str, rows: &[String], marks: &[bool], then: impl FnOnce(usiz
 /// The row is picked: the list goes, then what was asked for is done.
 fn pick_row(i: usize) {
     let then = PICK.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().and_then(|p| p.then.take())));
-    close();
+    cancel();
     if let Some(f) = then {
         f(i);
     }
@@ -103,15 +144,32 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
+            // (the pointer left: a row held down is given up, the tile fades, and Enter picks
+            // nothing until an arrow key lights a row)
             Ev::Exited => {
-                if p.view.hover.take().is_some() {
-                    p.render();
-                }
+                pick::release();
+                p.view.hover = None;
+                p.render();
                 Act::None
             }
             // (a click on its shadow's room is a click elsewhere too)
             Ev::MouseDown(x, y) if p.row_at(x, y).is_none() => Act::Close,
-            Ev::MouseUp(x, y) => p.row_at(x, y).map(Act::Pick).unwrap_or(Act::None),
+            // A row held down shows so at once; it is picked when let go, as before.
+            Ev::MouseDown(x, y) => {
+                pick::press(p.row_at(x, y));
+                p.render();
+                Act::None
+            }
+            Ev::MouseUp(x, y) => {
+                pick::release();
+                match p.row_at(x, y) {
+                    Some(i) => Act::Pick(i),
+                    None => {
+                        p.render();
+                        Act::None
+                    }
+                }
+            }
             Ev::Key(k) => match k.code {
                 // Escape
                 53 => Act::Close,
@@ -132,7 +190,7 @@ pub fn event(ev: Ev) {
     });
     match act {
         Act::None => {}
-        Act::Close => close(),
+        Act::Close => cancel(),
         Act::Pick(i) => pick_row(i),
     }
 }

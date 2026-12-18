@@ -57,6 +57,19 @@ struct Pin {
     send: bool,
     /// The computers it was sent to be pinned on (as `sync::pin_targets` names them).
     sent: Vec<String>,
+    /// The sign of what was just done (ui/signal.rs: the picture pulses, a chip with the word
+    /// on it), and since when; with the drawing under it, which each of its frames starts from
+    /// (a large picture is slow to draw again). As on Windows (win/pin.rs).
+    sign: Option<(&'static str, Instant)>,
+    base: Option<Vec<u8>>,
+    /// How lit the buttons are, eased (ui/pin.rs `Lit`: they fade in and out with the pointer,
+    /// a hover eases in and out, a button held down is firmer at once), and the parts of the
+    /// drawing under them as they were before the buttons were drawn (`pin::tools_rects`), with
+    /// the buffer's and the picture's size then, for their frames (`tools_frame`). As on
+    /// Windows (win/pin.rs).
+    lit: pin::Lit<Item>,
+    bare: Vec<([i32; 4], Vec<u8>)>,
+    drawn: (i32, i32, i32, i32),
 }
 
 enum Act {
@@ -83,6 +96,17 @@ thread_local! {
     static NEXT: Cell<u32> = const { Cell::new(1) };
     /// A pinch heard but not shown yet: the pin and how much larger, all its steps together.
     static PINCHED: Cell<Option<(u32, f64)>> = const { Cell::new(None) };
+    /// The frames of the signs and the buttons are being drawn now (`sign_frames`, on the
+    /// timer itself): no need to ask for it again.
+    static IN_FRAMES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Asks for frames (`Timer::Signal`, which `sign_frames` serves) while a pin's buttons are still
+/// on their way (`moving`).
+fn want_frames(moving: bool) {
+    if moving && !IN_FRAMES.with(|f| f.get()) {
+        super::start_timer(super::Timer::Signal, 1.0 / 60.0);
+    }
 }
 
 impl Pin {
@@ -126,6 +150,9 @@ impl Pin {
             let v = View { pm: &self.pm, zoom: self.zoom, over: false, hover: None, send: self.send };
             let (bw, bh) = (self.surface.w, self.surface.h);
             pin::draw_with(&mut self.surface.buf, bw, bh, self.k as f32, pw, ph, &v, self.clear);
+            // (they come back with the proper drawing, as they were: no fading in then)
+            self.lit = pin::Lit::still(self.over, self.hover);
+            self.bare.clear();
         }
         let (mx, my) = pointer();
         let (fx, fy) = ((mx - self.x) * self.k / pw as f64, (my - self.y) * self.k / ph as f64);
@@ -178,17 +205,126 @@ impl Pin {
         (M * self.k as f32).round() as i32
     }
 
-    /// Draws the picture and puts the window where it stands, at its size.
-    fn show(&mut self) {
+    /// Draws the picture and puts the window where it stands, at its size. True while its
+    /// buttons are still on their way (frames are asked for then).
+    fn show(&mut self) -> bool {
         let (pw, ph) = self.size();
         let m = self.m();
         let (lw, lh) = (pw + 2 * m, ph + 2 * m);
         let k = self.k;
         self.surface.resize(self.x - m as f64 / k, self.y - m as f64 / k, lw as f64 / k, lh as f64 / k);
+        let moving = self.lit.step(self.over, self.hover);
         let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
         let (bw, bh) = (self.surface.w, self.surface.h);
-        pin::draw_with(&mut self.surface.buf, bw, bh, k as f32, pw, ph, &v, self.clear);
+        pin::draw_bare(&mut self.surface.buf, bw, bh, k as f32, pw, ph, &v, self.clear);
+        // (what lies under the buttons is kept: their frames start from it)
+        self.bare = pin::tools_rects(bw, bh, k as f32, pw, ph, self.send).into_iter().map(|r| (r, pin::part_of(&self.surface.buf, bw, r))).collect();
+        self.drawn = (bw, bh, pw, ph);
+        pin::draw_tools(&mut self.surface.buf, bw, bh, k as f32, pw, ph, &v, &self.lit);
+        want_frames(moving);
+        // (the sign over it: the drawing is kept, for its next frames to start from)
+        self.base = None;
+        if let Some((word, at)) = self.sign {
+            self.base = Some(self.surface.buf.clone());
+            pin::draw_signal(&mut self.surface.buf, bw, bh, k as f32, pw, ph, word, crate::ui::anim::since(at).as_secs_f32());
+        }
         self.surface.invalidate(None);
+        moving
+    }
+
+    /// A frame of the buttons alone (they fade in or out, a hover or a press eases): only the
+    /// parts of the drawing they lie in are drawn again, from what lay under them, and shown;
+    /// the picture is not drawn again. (Under a sign its kept drawing is changed, which the
+    /// sign's next frame shows.) True while they are still on their way. As win/pin.rs.
+    fn tools_frame(&mut self) -> bool {
+        let moving = self.lit.step(self.over, self.hover);
+        // (while a zoom goes on, its stretched drawing shows: the proper one comes after it)
+        if self.surface.is_stretched() {
+            return moving;
+        }
+        let (pw, ph) = self.size();
+        let (bw, bh, k) = (self.surface.w, self.surface.h, self.k as f32);
+        // (nothing kept to start from, or the buttons are not where they were: drawn whole)
+        let same = self.drawn == (bw, bh, pw, ph) && self.bare.iter().map(|(r, _)| *r).eq(pin::tools_rects(bw, bh, k, pw, ph, self.send));
+        if self.bare.is_empty() || !same {
+            return self.show();
+        }
+        let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
+        let signed = self.base.as_ref().is_some_and(|b| b.len() == self.surface.buf.len());
+        let buf: &mut [u8] = match self.base.as_mut() {
+            Some(b) if signed => b,
+            _ => &mut self.surface.buf,
+        };
+        for (r, part) in &self.bare {
+            pin::put_part(buf, bw, *r, part);
+        }
+        pin::draw_tools(buf, bw, bh, k, pw, ph, &v, &self.lit);
+        if !signed {
+            // (only the rows of the buttons and the grip are shown again)
+            let (top, bottom) = self.bare.iter().fold((bh, 0), |(t, b), (r, _)| (t.min(r[1]), b.max(r[3])));
+            self.surface.invalidate(Some((0, top, bw, bottom)));
+        }
+        moving
+    }
+
+    /// Stops the fade between whole and resting where it stands now (the way out goes on from
+    /// there: fade.rs).
+    fn hold_alpha(&self) {
+        unsafe {
+            let now: f64 = msg_send![&*self.surface.win, alphaValue];
+            let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
+            let ctx: Retained<AnyObject> = msg_send![class!(NSAnimationContext), currentContext];
+            let _: () = msg_send![&*ctx, setDuration: 0.0f64];
+            let anim: Retained<AnyObject> = msg_send![&*self.surface.win, animator];
+            let _: () = msg_send![&*anim, setAlphaValue: now];
+            let _: () = msg_send![class!(NSAnimationContext), endGrouping];
+            let _: () = msg_send![&*self.surface.win, setAlphaValue: now];
+        }
+        self.fading_to.set(None);
+    }
+
+    /// Shows the sign of what was just done (`word`: "Copied", "Pinned") on the picture.
+    fn sign(&mut self, word: &'static str) {
+        // (no pulse with less motion: its word is by the pointer, where it is said)
+        if crate::ui::anim::reduced() {
+            return;
+        }
+        self.sign = Some((word, crate::ui::anim::now()));
+        self.show();
+        super::start_timer(super::Timer::Signal, 1.0 / 60.0);
+    }
+
+    /// A frame of the sign: the drawing under it, and the sign as it is now; once over, the
+    /// drawing alone. True while it goes on.
+    fn sign_frame(&mut self) -> bool {
+        let Some((word, at)) = self.sign else { return false };
+        let t = crate::ui::anim::since(at).as_secs_f32();
+        // (the picture only pulses: over with the pulse)
+        let over = t >= crate::ui::signal::PULSE_S;
+        if over {
+            self.sign = None;
+        }
+        // (while a zoom goes on, its stretched drawing shows: the proper one comes after it)
+        if self.surface.is_stretched() {
+            return !over;
+        }
+        let (pw, ph) = self.size();
+        let (bw, bh, k) = (self.surface.w, self.surface.h, self.k as f32);
+        match self.base.as_ref().filter(|b| b.len() == self.surface.buf.len()) {
+            Some(base) => {
+                self.surface.buf.copy_from_slice(base);
+                if over {
+                    self.base = None;
+                } else {
+                    pin::draw_signal(&mut self.surface.buf, bw, bh, k, pw, ph, word, t);
+                }
+                self.surface.invalidate(None);
+            }
+            None => {
+                self.show();
+            }
+        }
+        !over
     }
 
     /// Only puts the window where the picture stands, as it is drawn: while it is dragged the
@@ -311,6 +447,84 @@ pub fn at(x: f64, y: f64) -> Option<u32> {
 /// (main thread) Pins a picture (pixels of the screen it was taken on, `k` to the point) with
 /// its top-left corner at (x, y) in points. False when it could not be (too many are pinned
 /// already, or no window could be made).
+/// Does `f` with the pin `id`, when it is there and free.
+fn with_pin(id: u32, f: impl FnOnce(&mut Pin)) {
+    PINS.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if let Some(x) = p.iter_mut().find(|x| x.id == id) {
+                f(x);
+            }
+        }
+    });
+}
+
+/// The picture pinned last shows the sign of what was done (`word`: "Pinned"): it pulses; its
+/// word by the pointer (`by_pointer`), with the quiet click (`click`). One confirmation for a
+/// new pin from anywhere, as on Windows: from the card (by the pointer, with the click), from
+/// the capture (by the pointer, the shutter its one sound), from another computer (only the
+/// pulse, its note says the rest).
+pub fn sign_newest(word: &'static str, by_pointer: bool, click: bool) {
+    if click {
+        crate::sound::play(crate::sound::Sound::TextCopied);
+    }
+    if !super::signal::may_show() {
+        return;
+    }
+    PINS.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if let Some(x) = p.last_mut() {
+                x.sign(word);
+            }
+        }
+    });
+    if by_pointer {
+        super::signal::chip_by_pointer(word);
+    }
+}
+
+/// The frames of the signs on pinned pictures and of their buttons while those fade in or out,
+/// or a hover or a press eases (signal.rs `frame`, on `Timer::Signal`); true while one goes on.
+pub fn sign_frames() -> bool {
+    IN_FRAMES.with(|f| f.set(true));
+    let any = PINS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return true };
+        let mut any = false;
+        for x in p.iter_mut() {
+            // (the buttons first: under a sign they change its kept drawing, which its frame shows)
+            if x.lit.busy() {
+                any |= x.tools_frame();
+            }
+            any |= x.sign_frame();
+        }
+        any
+    });
+    IN_FRAMES.with(|f| f.set(false));
+    any
+}
+
+/// (before the screen is taken) Every sign on a pinned picture goes at once: it is never in a
+/// screenshot. True when there was one.
+pub fn hush() -> bool {
+    PINS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return false };
+        let mut any = false;
+        for x in p.iter_mut().filter(|x| x.sign.is_some()) {
+            x.sign = None;
+            x.show();
+            unsafe {
+                let _: () = msg_send![&*x.surface.win, display];
+            }
+            any = true;
+        }
+        any
+    })
+}
+
+/// For the live test: the sign on the pinned picture made last (its word), if one shows.
+pub fn test_sign() -> Option<&'static str> {
+    PINS.with(|p| p.try_borrow().ok().and_then(|p| p.last().and_then(|x| x.sign.map(|s| s.0))))
+}
+
 pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
     open_with(img, x, y, k, false)
 }
@@ -340,7 +554,7 @@ pub fn open_with(img: Image, x: f64, y: f64, k: f64, clear: bool) -> bool {
     let (w, h) = (img.w as f64 * zoom as f64 / k, img.h as f64 * zoom as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0) };
+    let mut p = Pin { id, surface, img, pm, zoom, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0), sign: None, base: None, lit: pin::Lit::still(false, None), bare: Vec::new(), drawn: (0, 0, 0, 0) };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
@@ -450,6 +664,8 @@ pub fn arrived(_ptr: usize) {
         }
         super::log(&format!("pin: a picture of {} x {} px came from {name} to be pinned", img.w, img.h));
         if open_with(img, x, y, k, clear) {
+            // (it pulses once there; the note says where it came from)
+            sign_newest("Pinned", false, false);
             crate::notify(&format!("Pinned from {name}"), "");
         } else {
             crate::notify("Skyshot", &format!("A picture came from {name} to be pinned, but too many are pinned here already."));
@@ -466,6 +682,21 @@ fn close(id: u32) {
     if let Some(p) = gone {
         p.surface.close();
     }
+}
+
+/// The user closed the pin (its X, a double click, the middle button): it takes no clicks from
+/// now on and fades from as it shows now to nothing in 110 ms (fade.rs `fade_out`, as Windows'
+/// win/fade.rs: never in a screenshot, taken away before one); at once with less motion (audit
+/// P08). Mark up and the tests still close it at once (`close`).
+fn close_by_user(id: u32) {
+    let gone = PINS.with(|p| {
+        let mut p = p.try_borrow_mut().ok()?;
+        let i = p.iter().position(|x| x.id == id)?;
+        Some(p.remove(i))
+    });
+    let Some(p) = gone else { return };
+    p.hold_alpha();
+    super::fade::fade_out(p.surface);
 }
 
 /// Mark up from a pin: it steps aside (out of the screen the overlay is opened over), the
@@ -498,7 +729,7 @@ fn perform(id: u32, act: Act) {
     let clear = PINS.with(|p| p.try_borrow().ok().and_then(|p| p.iter().find(|x| x.id == id).map(|x| x.clear))).unwrap_or(false);
     match act {
         Act::None => {}
-        Act::Close => close(id),
+        Act::Close => close_by_user(id),
         Act::MarkUp => {
             if let Err(why) = mark_up(id) {
                 crate::notify("Skyshot", why.words());
@@ -541,8 +772,12 @@ fn perform(id: u32, act: Act) {
             let Some((img, k)) = copy() else { return };
             let copied = if clear { super::overlay::copy_clear(&img, k) } else { super::overlay::copy_out(img, k) };
             if copied {
-                if config::get().toasts {
-                    crate::notify("Copied to the clipboard", "");
+                // (said on the picture itself: it pulses, "Copied" on it, and the quiet click)
+                crate::sound::play(crate::sound::Sound::TextCopied);
+                if super::signal::may_show() {
+                    with_pin(id, |p| p.sign("Copied"));
+                    // (the word beside the pointer: the picture itself only pulses)
+                    super::signal::chip_by_pointer("Copied");
                 }
             } else {
                 crate::sound::play(crate::sound::Sound::Error);
@@ -551,8 +786,10 @@ fn perform(id: u32, act: Act) {
         }
         Act::Save => {
             let Some((img, k)) = copy() else { return };
-            let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
-            let ok = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+            // (packed first: the format in Settings decides the file's kind)
+            let (ext, data) = output::encode_for_file_at(&img, clear, (k * 100.0).round() as u32);
+            let Some(path) = output::target(false, "Screenshot", ext, 0) else { return };
+            let ok = data.map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
             if !ok {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);
@@ -563,6 +800,11 @@ fn perform(id: u32, act: Act) {
             }
             config::count(config::Counted::Shot);
             crate::sound::play(crate::sound::Sound::Shutter);
+            // (the picture pulses and "Saved" shows by the pointer; the note of the file stays)
+            if super::signal::may_show() {
+                with_pin(id, |p| p.sign("Saved"));
+                super::signal::chip_by_pointer("Saved");
+            }
             if config::get().toasts {
                 crate::notify("Screenshot saved", &path.to_string_lossy());
             }
@@ -624,9 +866,13 @@ pub fn event(id: u32, ev: Ev) {
                     p.fade(if over { 1.0 } else { pin::REST });
                 }
                 if over != p.over || hover != p.hover {
+                    let came = over != p.over;
                     p.over = over;
                     p.hover = hover;
-                    p.show();
+                    // (onto the picture or off it: drawn whole, its hairline lit or not; from
+                    // button to button only the buttons are drawn again, as their hover eases)
+                    let moving = if came { p.show() } else { p.tools_frame() };
+                    want_frames(moving);
                 }
                 Act::None
             }
@@ -641,6 +887,7 @@ pub fn event(id: u32, ev: Ev) {
                     p.over = false;
                     p.hover = None;
                     p.press = None;
+                    p.lit.press.release();
                     p.show();
                 }
                 Act::None
@@ -650,6 +897,12 @@ pub fn event(id: u32, ev: Ev) {
                     return Act::None;
                 }
                 p.press = p.item_at(cx, cy);
+                // (a button held down shows it at once: firmer than its hover)
+                if p.press.is_some() {
+                    p.lit.press.down(p.press);
+                    let moving = p.tools_frame();
+                    want_frames(moving);
+                }
                 if let (None, Some(corner)) = (p.press, p.corner_at(cx, cy)) {
                     let (pw, ph) = p.size();
                     let (w, h) = (pw as f64 / p.k, ph as f64 / p.k);
@@ -694,6 +947,11 @@ pub fn event(id: u32, ev: Ev) {
                     let twice = p.last_up.map(|(t, x, y)| t.elapsed().as_millis() < 450 && (x - cx).abs() < 8 && (y - cy).abs() < 8).unwrap_or(false);
                     p.last_up = Some((Instant::now(), cx, cy));
                     return if twice { Act::Close } else { Act::None };
+                }
+                if p.lit.press.held().is_some() {
+                    p.lit.press.release();
+                    let moving = p.tools_frame();
+                    want_frames(moving);
                 }
                 match p.press.take().filter(|it| p.item_at(cx, cy) == Some(*it)) {
                     Some(Item::Copy) => Act::Copy,

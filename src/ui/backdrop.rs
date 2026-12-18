@@ -30,12 +30,16 @@ pub const BACKDROPS: bool = cfg!(any(windows, target_os = "macos"));
 /// Settings window.
 pub const WIN_SHADOW: bool = cfg!(any(windows, target_os = "macos"));
 
-/// How many grounds there are: the gradients, then the plain one, then none.
-pub const KINDS: u8 = 8;
+/// How many grounds there are: the gradients, then the plain one, then none, then the picture
+/// itself blurred (last of the numbers, which the settings keep; first in the choices).
+pub const KINDS: u8 = 9;
 pub const PLAIN: u8 = 6;
 pub const CLEAR: u8 = 7;
+pub const BLURRED: u8 = 8;
 /// What each ground is called (its tooltip, and the ring's middle).
-pub const NAMES: [&str; KINDS as usize] = ["Sky", "Dusk", "Sand", "Mint", "Graphite", "Rose", "Plain", "Transparent"];
+pub const NAMES: [&str; KINDS as usize] = ["Sky", "Dusk", "Sand", "Mint", "Graphite", "Rose", "Plain", "Transparent", "Blurred"];
+/// The grounds in the order the choices show them: the picture blurred first.
+pub const ORDER: [u8; KINDS as usize] = [BLURRED, 0, 1, 2, 3, 4, 5, PLAIN, CLEAR];
 /// The three margins.
 pub const PADS: [&str; 3] = ["Small", "Medium", "Large"];
 
@@ -65,6 +69,8 @@ pub enum Fill {
     Clear,
     /// Nothing, as the overlay shows it: light squares, `0` pixels each.
     Checker(u32),
+    /// The picture itself, made to cover the ground and blurred far (asked for by amymor).
+    Picture,
 }
 
 /// The ground of a kind, in the light theme or a dark one (only the plain one differs).
@@ -77,6 +83,7 @@ pub fn fill_of(kind: u8, light: bool) -> Fill {
         4 => Fill::Grad(0x4b5261, 0x23272f),
         5 => Fill::Grad(0xf8bfcd, 0xe6839f),
         PLAIN => Fill::Flat(if light { 0xf2f4f7 } else { 0x1e2128 }),
+        BLURRED => Fill::Picture,
         _ => Fill::Clear,
     }
 }
@@ -260,12 +267,92 @@ fn blur(a: &mut [u8], w: usize, h: usize, r: usize) -> Option<()> {
 
 const BAYER: [[u16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
+/// The picture as a ground of gw x gh: made to cover it (as large as it takes, its middle in
+/// the middle), then blurred far by taking it down to a few dozen cells a side, softened, and
+/// brought up again smoothly, a little darker so that the picture on it stands out.
+fn blurred_cover(img: &Image, gw: usize, gh: usize, px: &mut [u8]) {
+    let (w, h) = (img.w as f32, img.h as f32);
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    // (the cells: about one for every 32 pixels of the ground, at least 2 a side)
+    let (cw, ch) = ((gw / 32).clamp(2, 96), (gh / 32).clamp(2, 96));
+    let k = (gw as f32 / w).max(gh as f32 / h);
+    let (ox, oy) = ((gw as f32 - w * k) / 2.0, (gh as f32 - h * k) / 2.0);
+    let mut cells = vec![[0f32; 3]; cw * ch];
+    for cy in 0..ch {
+        for cx in 0..cw {
+            // (a few samples over the part of the picture this cell covers)
+            let mut sum = [0f32; 3];
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let gx = (cx as f32 + (sx as f32 + 0.5) / 4.0) * gw as f32 / cw as f32;
+                    let gy = (cy as f32 + (sy as f32 + 0.5) / 4.0) * gh as f32 / ch as f32;
+                    let x = (((gx - ox) / k) as i64).clamp(0, img.w as i64 - 1) as usize;
+                    let y = (((gy - oy) / k) as i64).clamp(0, img.h as i64 - 1) as usize;
+                    let q = &img.px[(y * img.w as usize + x) * 4..];
+                    for c in 0..3 {
+                        sum[c] += q[c] as f32;
+                    }
+                }
+            }
+            cells[cy * cw + cx] = sum.map(|v| v / 16.0);
+        }
+    }
+    // (softened twice: each cell with its neighbours)
+    for _ in 0..2 {
+        let prev = cells.clone();
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let mut sum = [0f32; 3];
+                let mut n = 0.0;
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let (x, y) = (cx as i32 + dx, cy as i32 + dy);
+                        if x >= 0 && y >= 0 && (x as usize) < cw && (y as usize) < ch {
+                            let c = prev[y as usize * cw + x as usize];
+                            for i in 0..3 {
+                                sum[i] += c[i];
+                            }
+                            n += 1.0;
+                        }
+                    }
+                }
+                cells[cy * cw + cx] = sum.map(|v| v / n);
+            }
+        }
+    }
+    // Up again, smoothly between the cells' middles, a little darker, with the same fine
+    // pattern as the gradients (no bands).
+    const DARKER: f32 = 0.86;
+    for y in 0..gh {
+        let fy = ((y as f32 + 0.5) * ch as f32 / gh as f32 - 0.5).clamp(0.0, (ch - 1) as f32);
+        let (y0, ty) = (fy.floor() as usize, fy.fract());
+        let y1 = (y0 + 1).min(ch - 1);
+        let bay = BAYER[y & 3];
+        for x in 0..gw {
+            let fx = ((x as f32 + 0.5) * cw as f32 / gw as f32 - 0.5).clamp(0.0, (cw - 1) as f32);
+            let (x0, tx) = (fx.floor() as usize, fx.fract());
+            let x1 = (x0 + 1).min(cw - 1);
+            let q = &mut px[(y * gw + x) * 4..(y * gw + x) * 4 + 4];
+            for c in 0..3 {
+                let top = cells[y0 * cw + x0][c] * (1.0 - tx) + cells[y0 * cw + x1][c] * tx;
+                let bot = cells[y1 * cw + x0][c] * (1.0 - tx) + cells[y1 * cw + x1][c] * tx;
+                let v = (top * (1.0 - ty) + bot * ty) * DARKER;
+                q[c] = ((v * 16.0 + bay[x & 3] as f32) / 16.0).clamp(0.0, 255.0) as u8;
+            }
+            q[3] = 255;
+        }
+    }
+}
+
 /// The ground for a picture of w x h, with the picture's shadow on it and the picture itself
 /// not yet: (w + 2 pad) x (h + 2 pad). `mask` is the picture's own shape (a freeform area's
 /// alpha, w x h); without it the picture is the whole rounded rectangle, and what it will
 /// cover is left unshaded. None, before anything is taken, when it would not fit the budget
 /// (`fits`), and when the memory is not there.
-pub fn ground(w: u32, h: u32, mask: Option<&[u8]>, s: &Spec, fill: Fill) -> Option<Image> {
+/// `src`: the picture, for `Fill::Picture` (without it, a plain dark ground).
+pub fn ground(w: u32, h: u32, mask: Option<&[u8]>, s: &Spec, fill: Fill, src: Option<&Image>) -> Option<Image> {
     if !fits(w, h, s, mask.is_some()) {
         return None;
     }
@@ -307,6 +394,13 @@ pub fn ground(w: u32, h: u32, mask: Option<&[u8]>, s: &Spec, fill: Fill) -> Opti
                 }
             }
         }
+        Fill::Picture => match src {
+            Some(img) => blurred_cover(img, gw, gh, &mut px),
+            None => {
+                let c = bgr(0x1e2128);
+                px.chunks_exact_mut(4).for_each(|q| q.copy_from_slice(&c));
+            }
+        },
         Fill::Clear => {}
     }
     let clear = fill == Fill::Clear;
@@ -439,7 +533,7 @@ pub fn frame(img: &Image, shaped: bool, s: &Spec, fill: Fill) -> Option<Image> {
         return None;
     }
     let mask = shaped.then(|| alpha_of(img));
-    let mut out = ground(img.w, img.h, mask.as_deref(), s, fill)?;
+    let mut out = ground(img.w, img.h, mask.as_deref(), s, fill, Some(img))?;
     put(&mut out, img, s, shaped);
     Some(out)
 }
@@ -537,6 +631,15 @@ pub fn swatch(pm: &mut PixmapMut, cx: f32, cy: f32, size: f32, kind: u8, alpha: 
             }
         }
         Fill::Flat(c) => fill_rrect(pm, x, y, size, size, r, c, a),
+        Fill::Picture => {
+            // (a picture blurred: soft colours that run into each other, with a frosted veil)
+            let stops = vec![tiny_skia::GradientStop::new(0.0, col(0xf5a97f)), tiny_skia::GradientStop::new(0.5, col(0xc98be6)), tiny_skia::GradientStop::new(1.0, col(0x6fb2f2))];
+            if let Some(shader) = tiny_skia::LinearGradient::new((x, y + size).into(), (x + size, y).into(), stops, tiny_skia::SpreadMode::Pad, tiny_skia::Transform::identity()) {
+                let p = tiny_skia::Paint { shader, anti_alias: true, ..Default::default() };
+                pm.fill_path(&path, &p, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+            }
+            fill_circle(pm, x + size * 0.36, y + size * 0.4, size * 0.22, 0xffffff, (60.0 * alpha.clamp(0.0, 1.0)) as u8);
+        }
         _ => {
             // (none: four squares, light and grey, as see-through is shown everywhere)
             fill_rrect(pm, x, y, size, size, r, 0xf6f7f9, a);
@@ -719,7 +822,9 @@ impl Overlay {
             }
             (self.row_cmd, self.cmd_sticky, self.cmd_dwell) = (Some(Btn::Backdrop), true, None);
         }
-        self.chips_focus(self.backdrop.map(|c| c.kind).unwrap_or(Choice::last().kind) as usize);
+        // (the keys on the ground in use, where it stands among the choices: `ORDER`)
+        let kind = self.backdrop.map(|c| c.kind).unwrap_or(Choice::last().kind);
+        self.chips_focus(ORDER.iter().position(|k| *k == kind).unwrap_or(0));
     }
 
     /// The part of the selection that is a picture (kept to the screen), and the size of what
@@ -811,6 +916,10 @@ impl Overlay {
         let (s, w, h) = self.back_area()?;
         let mut hs = std::collections::hash_map::DefaultHasher::new();
         (c.kind, c.pad, w, h, theme(), (self.back_scale() * 100.0) as i32).hash(&mut hs);
+        // (the picture blurred: also where the area is, which is what it shows)
+        if c.kind == BLURRED {
+            (s.l, s.t).hash(&mut hs);
+        }
         if let Some(pts) = &self.shape {
             for (x, y) in pts {
                 (x.to_bits(), y.to_bits()).hash(&mut hs);
@@ -832,7 +941,9 @@ impl Overlay {
                 // (the shape of a freeform area; a see-through picture marked up again has its
                 // own alpha for one)
                 let mask = self.outline().and_then(|pts| outline_cover(&pts, -(s.l as f32), -(s.t as f32), w, h)).or_else(|| self.laid_alpha());
-                Kept { key, img: ground(w, h, mask.as_deref(), &sp, fill)?, spec: sp, mask }
+                // (the picture blurred under it: the picture itself, without the marks)
+                let src = if fill == Fill::Picture { self.picture_bare(false) } else { None };
+                Kept { key, img: ground(w, h, mask.as_deref(), &sp, fill, src.as_ref())?, spec: sp, mask }
             }
             View::Whole(r) => {
                 // (made at the size the picture is seen, not at the size it goes out: a long
@@ -986,7 +1097,7 @@ mod tests {
         let img = pic(800, 600);
         let s = spec(1, 800, 600, 1.0);
         let p = s.pad;
-        let plain = ground(800, 600, None, &s, fill_of(0, false)).unwrap();
+        let plain = ground(800, 600, None, &s, fill_of(0, false), None).unwrap();
         let out = frame(&img, false, &s, fill_of(0, false)).unwrap();
         // (solid everywhere on a gradient)
         assert!(out.px.chunks_exact(4).all(|q| q[3] == 255));
@@ -1121,28 +1232,32 @@ mod tests {
         drag(&mut o, SEL);
         assert!(o.layout().unwrap().items.iter().any(|(b, _)| *b == Btn::Backdrop));
         assert_eq!(o.key_down(Key::Letter(b'B'), true, false), Action::None);
-        assert_eq!((o.row_cmd, o.chip_focus), (Some(Btn::Backdrop), Some(0)));
+        // (the keys on the ground used last, where it stands among the choices)
+        let f0 = ORDER.iter().position(|k| *k == Choice::last().kind).unwrap();
+        assert_eq!((o.row_cmd, o.chip_focus), (Some(Btn::Backdrop), Some(f0)));
         o.tick();
         let row = o.row_layout().expect("the row of choices");
         assert_eq!(row.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), all);
         o.key_down(Key::Right, false, false);
         o.key_down(Key::Right, false, false);
-        assert_eq!(o.chip_focus, Some(2));
+        assert_eq!(o.chip_focus, Some(f0 + 2));
         o.key_down(Key::Left, false, false);
         assert_eq!(o.key_down(Key::Enter, false, false), Action::None);
-        assert_eq!(o.backdrop.map(|c| c.kind), Some(1));
+        // (the second choice: the grounds go in their `ORDER`, the picture blurred first)
+        assert_eq!(o.backdrop.map(|c| c.kind), Some(ORDER[f0 + 1]));
         assert_eq!(o.row_cmd, Some(Btn::Backdrop), "the choices stay for the next one");
         // (Left from the first goes round to the margin; Enter there takes the next margin)
-        o.key_down(Key::Left, false, false);
-        o.key_down(Key::Left, false, false);
+        for _ in 0..f0 + 2 {
+            o.key_down(Key::Left, false, false);
+        }
         assert_eq!(o.chip_focus, Some(KINDS as usize));
         o.key_down(Key::Enter, false, false);
-        assert_eq!(o.backdrop, Some(Choice { kind: 1, pad: 2 }));
+        assert_eq!(o.backdrop, Some(Choice { kind: ORDER[f0 + 1], pad: 2 }));
         assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
         assert_eq!((o.row_cmd, o.sel.is_some()), (None, true));
         // (opened again, the keys are on the ground in use)
         o.key_down(Key::Letter(b'B'), true, false);
-        assert_eq!(o.chip_focus, Some(1));
+        assert_eq!(o.chip_focus, Some(f0 + 1));
         // The rings: Backdrop stands right before the three in red, opens its arc, and a
         // click on it keeps the ring.
         for kind in [radial::Kind::One, radial::Kind::Two] {
@@ -1198,7 +1313,7 @@ mod tests {
             }
             assert!(same > 600 * 400 - 400);
             // (and the mark that reaches the corner is cut by the rounding, as the picture is)
-            let ground = ground(600, 400, None, &spec(pad, 600, 400, 1.0), fill_of(1, false)).unwrap();
+            let ground = ground(600, 400, None, &spec(pad, 600, 400, 1.0), fill_of(1, false), None).unwrap();
             assert_eq!(at(&out, p, p), at(&ground, p, p));
             // (what is read, the text of the area, never wears it)
             assert!(o.picture(false).unwrap().px == plain.px);
@@ -1536,3 +1651,4 @@ mod tests {
         }
     }
 }
+

@@ -70,21 +70,14 @@ impl Win {
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
             moving |= anim::approach(k, t, dt, 0.14);
         }
-        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, 0.09);
-        moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
-        moving |= anim::approach(&mut self.cross, 1.0, dt, 0.18);
-        self.view.slide = 10.0 * (1.0 - anim::ease_out(self.cross));
-        // The panel glides to the tab's own height (fast at first, settling at the end); the
-        // window keeps the highest tab's height, the rest of it see-through.
-        let want = crate::ui::settings::tab_height(&self.view, self.s);
-        if self.view.height <= 0.0 || anim::reduced() {
-            self.view.height = want;
-        } else if (self.view.height - want).abs() > 0.5 {
-            self.view.height += (want - self.view.height) * (dt * 16.0).min(1.0);
-            moving = true;
-        } else {
-            self.view.height = want;
-        }
+        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, anim::HOVER_IN);
+        moving |= anim::approach(&mut self.shown, 1.0, dt, anim::ARRIVE_S);
+        moving |= anim::approach(&mut self.cross, 1.0, dt, anim::SWAP_S);
+        self.view.slide = anim::RISE * (1.0 - anim::ease_out(self.cross));
+        // The panel glides to the tab's own height on the clock (fast at first, settling at
+        // the end), in step with the rows that open with it; the window keeps the highest
+        // tab's height, the rest of it see-through.
+        moving |= crate::ui::settings::glide_height(&mut self.view, self.s);
         moving |= crate::update::checking();
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
@@ -100,8 +93,8 @@ impl Win {
         unsafe {
             let _: () = msg_send![&*self.surface.win, setAlphaValue: anim::ease_out(self.shown) as f64];
         }
-        // (it rises 10 points into place as it fades in, as on Windows)
-        let rise = (1.0 - anim::ease_out(self.shown) as f64) * 10.0;
+        // (it rises `anim::RISE` points into place as it fades in, as on Windows)
+        let rise = ((1.0 - anim::ease_out(self.shown)) * anim::RISE) as f64;
         if (rise - self.risen).abs() > 0.01 {
             self.surface.shift(0.0, rise - self.risen);
             self.risen = rise;
@@ -147,6 +140,7 @@ impl Win {
         if tab == self.view.tab {
             return;
         }
+        crate::ui::settings::end_tool_capture();
         // (what Tab had reached belongs to the tab that goes)
         self.view.focus = None;
         // (the picture as it is now stays under the new tab while that comes in)
@@ -194,6 +188,7 @@ pub fn open(tab: Option<usize>) {
         return;
     }
     anim::set_reduced(reduce_motion());
+    let t0 = Instant::now();
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let (vx, vy, vw, vh) = screen.visible;
@@ -204,6 +199,7 @@ pub fn open(tab: Option<usize>) {
         .then(|| capture::capture_points(x, y, W as f64, H as f64))
         .flatten()
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
+    let t_glass = t0.elapsed();
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Settings, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
@@ -212,9 +208,17 @@ pub fn open(tab: Option<usize>) {
     let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, risen: 0.0, old: None, cross: 1.0, ticking: false, own_moving: false, side_moving: false, side: None, drag: None, sliding: false };
     w.render();
     w.surface.show(true);
+    let t_shown = t0.elapsed();
     // (the live preview, when it opens on Appearance: put beside it now that it is on screen)
     w.render_side();
     WIN.with(|c| *c.borrow_mut() = Some(w));
+    // `SKYSHOT_BENCH=file` appends how long opening took.
+    if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
+        use std::io::Write;
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = writeln!(out, "settings tab {tab}: glass {:.1} ms, shown {:.1} ms, with the preview {:.1} ms", t_glass.as_secs_f64() * 1000.0, t_shown.as_secs_f64() * 1000.0, t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
     // (a slow look at what may change outside: the devices, the switches)
     super::start_timer(super::Timer::Settings, 0.5);
 }
@@ -230,9 +234,12 @@ pub fn close() {
         if capturing().is_some() {
             flyout::end_capture();
         }
-        // (the preview's window first, while the one it is a child of is still there)
-        w.side = None;
-        w.surface.close();
+        // (the preview's window first, while the one it is a child of is still there; both
+        // go their short way out: fade.rs)
+        if let Some(side) = w.side.take() {
+            setside::leave(side);
+        }
+        super::fade::fade_out(w.surface);
         // (nothing plays any more, and nothing is kept for the next window)
         crate::ui::settings::closed();
     }
@@ -300,12 +307,17 @@ enum Act {
     Do(Item),
     SetKey(config::Hotkey),
     CancelKey,
+    SetToolKey(u8),
+    CancelToolKey,
 }
 
 fn perform(act: Act) {
     match act {
         Act::None => {}
-        Act::Close => close(),
+        Act::Close => {
+            crate::ui::settings::end_tool_capture();
+            close();
+        }
         Act::Tab(t) => WIN.with(|c| {
             if let Some(w) = c.borrow_mut().as_mut() {
                 w.go(t);
@@ -319,6 +331,14 @@ fn perform(act: Act) {
             flyout::end_capture();
             refresh();
         }
+        Act::SetToolKey(k) => {
+            crate::ui::settings::set_captured_tool_key(k);
+            refresh();
+        }
+        Act::CancelToolKey => {
+            crate::ui::settings::end_tool_capture();
+            refresh();
+        }
         Act::Do(item) => {
             match item {
                 // (a folder picker is an ordinary window: this one steps down under it meanwhile)
@@ -330,10 +350,37 @@ fn perform(act: Act) {
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
+                Item::MarkShadow => {}
+                Item::ShadowLvl(i) => crate::ui::settings::pick_mark_shadow(i),
+                Item::RecSound(i) => {
+                    crate::ui::settings::toggle_rec_sound(i);
+                    // (the microphone just turned on: macOS asks for it now, not in the middle of
+                    // the first recording)
+                    if i == 1 && config::get().rec_mic {
+                        super::audio::ask_microphone();
+                    }
+                }
+                Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
+                Item::SaveQ => crate::ui::settings::next_quality(),
+                Item::SaveRow | Item::NameRow => {}
+                Item::NameFmt(i) => crate::ui::settings::pick_file_names(i),
                 Item::Sharper => crate::ui::settings::toggle_sharper(),
                 Item::Sounds => crate::ui::settings::toggle_sounds(),
                 // (Windows only: never offered on a Mac)
                 Item::DesktopMenu => {}
+                Item::KeysSub(sub) => {
+                    flyout::end_capture();
+                    crate::ui::settings::set_keys_sub(sub);
+                }
+                Item::ToolKey(i) => {
+                    flyout::end_capture();
+                    crate::ui::settings::start_tool_capture(i);
+                }
+                Item::ResetToolKeys => {
+                    flyout::end_capture();
+                    crate::ui::settings::end_tool_capture();
+                    config::reset_tool_shortcuts();
+                }
                 Item::ResetKeys => {
                     flyout::end_capture();
                     // (all four together: if another app holds one of the defaults, the ones
@@ -363,6 +410,7 @@ fn perform(act: Act) {
                     crate::sync::take_pins(config::get().share_pins);
                 }
                 Item::OpenDevices => super::devices::open(),
+                Item::HistoryOn => crate::ui::settings::toggle_history_on(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad | Item::Preset(_) => crate::ui::settings::pick_menu(item),
                 Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),
@@ -412,6 +460,8 @@ pub fn event(ev: Ev) {
                 if w.surface.rescale(k) {
                     w.s = k as f32;
                     w.bd = w.surface.glass_behind(M as f64, W as f64, H as f64);
+                    // (as on Windows: the panel takes its tab's height at once at the new scale)
+                    w.view.height = 0.0;
                     w.old = None;
                     w.render();
                     w.render_side();
@@ -486,11 +536,33 @@ pub fn event(ev: Ev) {
                 Some(i) => Act::Do(i),
                 None => Act::None,
             },
+            // Waiting for an annotation tool shortcut: Esc cancels, Backspace/Delete clears,
+            // unmodified A-Z or Space sets the shortcut.
+            Ev::Key(k) if crate::ui::settings::capturing_tool().is_some() => {
+                if k.code == 53 {
+                    Act::CancelToolKey
+                } else if k.code == 51 || k.code == 117 {
+                    Act::SetToolKey(0)
+                } else if k.code == 49 && !(k.cmd || k.ctrl || k.opt) {
+                    Act::SetToolKey(b' ')
+                } else if !(k.cmd || k.ctrl || k.opt) {
+                    let b = k.plain.as_bytes().first().copied().filter(|c| k.plain.len() == 1 && c.is_ascii_alphabetic());
+                    match b {
+                        Some(ch) => Act::SetToolKey(ch.to_ascii_uppercase()),
+                        None => Act::None,
+                    }
+                } else {
+                    Act::None
+                }
+            }
             // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
             // held.
             Ev::Key(k) if capturing().is_some() => {
                 if k.code == 53 && !(k.cmd || k.ctrl || k.opt || k.shift) {
                     Act::CancelKey
+                } else if matches!(k.code, 51 | 117) && !(k.cmd || k.ctrl || k.opt || k.shift) {
+                    // (Backspace or Delete: the shortcut is cleared and takes no key)
+                    Act::SetKey(config::Hotkey::NONE)
                 } else {
                     Act::SetKey(config::Hotkey { mods: flyout::carbon_mods(&k), vk: k.code as u32 })
                 }

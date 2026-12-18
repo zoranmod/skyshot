@@ -21,6 +21,9 @@ pub const W: f32 = 700.0;
 /// The tallest the window is (its own window is this tall; a shorter tab leaves the rest
 /// see-through, and the panel glides to each tab's own height: `tab_height`). The Appearance
 /// tab with a ring chosen and something see-through needs all of it.
+// (the same on both systems again since the folders, the kind of file and the file names
+// went to the Files tab: the test `the_options_for_every_kind_stay_in_their_places` keeps H
+// within 12 of the tallest tab)
 pub const H: f32 = 632.0;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
@@ -31,6 +34,12 @@ const P: f32 = 20.0;
 const SIDE: f32 = 172.0;
 const TOP: f32 = 64.0;
 const ROW: f32 = 42.0;
+/// How far a row's hover highlight stays from the row's top and bottom (design units).
+pub(crate) const ROW_PAD: f32 = 2.0;
+/// Where the two lines of a row with a title and a line under it begin, from the row's top:
+/// both lie inside the hover highlight at every scale (`two_line_rows_fit_their_highlight`).
+pub(crate) const TITLE_Y: f32 = 4.0;
+pub(crate) const SUB_Y: f32 = 22.0;
 const FOLD: f32 = 50.0;
 const GAP: f32 = 12.0;
 
@@ -38,13 +47,13 @@ const GAP: f32 = 12.0;
 /// reach `pick_menu`, and the window must draw again for every frame while `animating()` says
 /// so, for the pictures that play). Where it does not yet, there is no Presets tab.
 pub const PRESETS_HERE: bool = cfg!(any(windows, target_os = "macos"));
-const N_TABS: usize = if PRESETS_HERE { 7 } else { 6 };
+const N_TABS: usize = if PRESETS_HERE { 8 } else { 7 };
 pub const TABS: [(&str, Icon); N_TABS] = {
-    let all = [("General", Icon::Gear), ("Capture", Icon::Area), ("Presets", Icon::Tiles), ("Appearance", Icon::Look), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
+    let all = [("General", Icon::Gear), ("Capture", Icon::Area), ("Files", Icon::Folder), ("Presets", Icon::Tiles), ("Appearance", Icon::Look), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
     let mut out = [("", Icon::Gear); N_TABS];
     let (mut i, mut k) = (0, 0);
     while i < all.len() {
-        if PRESETS_HERE || i != 2 {
+        if PRESETS_HERE || i != 3 {
             out[k] = all[i];
             k += 1;
         }
@@ -52,10 +61,13 @@ pub const TABS: [(&str, Icon); N_TABS] = {
     }
     out
 };
+/// Where pictures and recordings go and how their files are made (17 Dec 2026: Capture had
+/// grown too tall for a small screen).
+pub const FILES_TAB: usize = 2;
 /// The tab of the three presets (no tab is this one where there are no presets).
-pub const PRESETS_TAB: usize = if PRESETS_HERE { 2 } else { usize::MAX };
+pub const PRESETS_TAB: usize = if PRESETS_HERE { 3 } else { usize::MAX };
 /// The tab of how the menu and Skyshot look, every option to set by hand.
-pub const LOOK_TAB: usize = if PRESETS_HERE { 3 } else { 2 };
+pub const LOOK_TAB: usize = if PRESETS_HERE { 4 } else { 3 };
 pub const KEYS_TAB: usize = LOOK_TAB + 1;
 pub const DEVICES_TAB: usize = LOOK_TAB + 2;
 pub const ABOUT_TAB: usize = LOOK_TAB + 3;
@@ -87,7 +99,21 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the menu on the Appearance tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 20;
+pub const SWITCHES: usize = 23;
+/// What the switch of shadows on marks says.
+pub const MARK_SHADOW_TEXT: (&str, &str) = ("Shadow on marks", "Marks stand out on a busy picture");
+/// "Computer sound" and "Microphone" for recordings, on the Capture tab.
+pub const REC_SOUND_SW: usize = 21;
+pub const REC_MIC_SW: usize = 22;
+/// Whether this system records sound (Windows: win/audio.rs; the Mac: mac/audio.rs).
+pub const REC_SOUND: bool = cfg!(any(windows, target_os = "macos"));
+/// The two rows of sound in recordings: what they say.
+pub const REC_SOUND_TEXT: [(&str, &str); 2] = [
+    ("Computer sound in recordings", "What this computer plays: videos, calls, music. GIFs have no sound"),
+    ("Microphone in recordings", "Your voice, from the default microphone"),
+];
+/// "Keep a clipboard history", on the General tab.
+pub const HISTORY_ON: usize = 20;
 /// "Shadow on clicked windows", on the Capture tab.
 pub const WIN_SHADOW_SW: usize = 17;
 /// What that switch says.
@@ -104,7 +130,7 @@ pub const SOUNDS_SW: usize = 18;
 pub const SOUNDS: (&str, &str) = ("Sounds", "When a picture is taken, a countdown ticks and a recording starts or stops");
 /// How many rows of switches the Capture tab's first card has before the desktop's entry:
 /// guide lines and the panel's three, and the window's shadow where this system gives one.
-pub const CAPTURE_ROWS: f32 = if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 } + if SHARPER { 1.0 } else { 0.0 };
+pub const CAPTURE_ROWS: f32 = if crate::ui::overlay::backdrop::WIN_SHADOW { 6.0 } else { 5.0 } + if SHARPER { 1.0 } else { 0.0 };
 /// "Graduated sizes", the last of them.
 pub const GRAD_SW: usize = 16;
 /// What that switch says.
@@ -112,7 +138,8 @@ pub const GRAD: (&str, &str) = ("Graduated sizes", "The commands are largest; to
 pub const LINKS: [(&str, &str); 4] = [
     ("GitHub page", "https://github.com/zoranmod/skyshot"),
     ("Release notes", "https://github.com/zoranmod/skyshot/releases"),
-    ("Licence", "https://github.com/zoranmod/skyshot/blob/main/LICENSE"),
+    // (the README's Licence section: the GPL, and the credits the libraries ask for)
+    ("Licence", "https://github.com/zoranmod/skyshot#licence"),
     ("Send feedback", "https://github.com/zoranmod/skyshot/discussions"),
 ];
 /// Which of `LINKS` is "Send feedback": it has a row of its own on the About tab, over the
@@ -134,6 +161,12 @@ pub enum Item {
     Guides,
     /// "Reset to defaults" under the shortcuts.
     ResetKeys,
+    /// Sub-tab selector under Shortcuts (0 Global, 1 Annotation).
+    KeysSub(u8),
+    /// An editable single-key annotation tool shortcut chip (`0..config::TOOL_SHORTCUTS`).
+    ToolKey(usize),
+    /// "Reset to defaults" under the annotation tool shortcuts.
+    ResetToolKeys,
     /// Opens the Devices window.
     OpenDevices,
     /// One of `LINKS`.
@@ -147,6 +180,7 @@ pub enum Item {
     /// "Show pictures pinned from my other computers" on the Devices tab.
     SharePins,
     /// "Keep the clipboard history after a restart".
+    HistoryOn,
     HistoryKeep,
     /// The slider for how many entries the clipboard history keeps (its track).
     HistoryMax,
@@ -178,15 +212,79 @@ pub enum Item {
     DesktopMenu,
     /// "Shadow on clicked windows" on the Capture tab (`config.window_shadow`).
     WinShadow,
+    /// "Shadow on marks": the row, and its strengths (0 off to 3 strong).
+    MarkShadow,
+    ShadowLvl(u8),
+    /// Sound in recordings: 0 the computer's, 1 the microphone.
+    RecSound(u8),
+    /// "Save screenshots as": the row, its three kinds (0 PNG, 1 JPEG, 2 Auto) and the JPEG
+    /// quality, which takes the next of `QUALITIES` at a click.
+    SaveRow,
+    SaveFmt(u8),
+    SaveQ,
+    /// "File names": the row and its three ways (0 numbered, 1 the date, 2 the app and the date).
+    NameRow,
+    NameFmt(u8),
     /// "Sounds" on the General tab (`config.sounds`).
     Sounds,
     /// "Sharper text recognition" on the Capture tab (`config.sharper_ocr`).
     Sharper,
 }
 
+/// Whether this system saves as JPEG too (the Mac's saving comes with its own host).
+pub const SAVE_FORMATS: bool = cfg!(any(windows, target_os = "macos"));
+/// The kinds a screenshot is saved as, and the JPEG qualities offered.
+pub const SAVE_KINDS: [&str; 3] = ["PNG", "JPEG", "Auto"];
+pub const QUALITIES: [u8; 4] = [95, 90, 80, 70];
+/// What the row says under its name, for each kind.
+pub const SAVE_SUBS: [&str; 3] = ["Sharp, larger files", "Smaller files; fine text may blur", "JPEG for photos, PNG for the rest"];
+
+/// The three ways a saved file is named, and how wide each chip is.
+pub const NAME_KINDS: [&str; 3] = ["Number", "Date", "App + date"];
+const NAME_CHIPS: [f32; 3] = [66.0, 56.0, 88.0];
+
+/// A way to name saved files is picked.
+pub fn pick_file_names(i: u8) {
+    crate::config::update(|c| c.file_names = i.min(2));
+}
+
+/// A kind to save screenshots as is picked.
+pub fn pick_save_format(i: u8) {
+    crate::config::update(|c| c.save_format = i.min(2));
+}
+
+/// The JPEG quality chip is clicked: the next of `QUALITIES`, round.
+pub fn next_quality() {
+    crate::config::update(|c| {
+        let at = QUALITIES.iter().position(|q| *q == c.jpeg_quality).unwrap_or(1);
+        c.jpeg_quality = QUALITIES[(at + 1) % QUALITIES.len()];
+    });
+}
+
+/// A switch of sound in recordings is clicked (0 the computer's, 1 the microphone).
+pub fn toggle_rec_sound(i: u8) {
+    crate::config::update(|c| {
+        if i == 0 {
+            c.rec_sound = !c.rec_sound;
+        } else {
+            c.rec_mic = !c.rec_mic;
+        }
+    });
+}
+
 /// The switch of the window's shadow is clicked.
 pub fn toggle_win_shadow() {
     crate::config::update(|c| c.window_shadow = !c.window_shadow);
+}
+
+/// The strengths of the shadow on marks, and how wide each chip is.
+pub const SHADOW_KINDS: [&str; 4] = ["Off", "Soft", "Medium", "Strong"];
+const SHADOW_CHIPS: [f32; 4] = [46.0, 52.0, 64.0, 60.0];
+
+/// A strength of the shadow on marks is picked (0 none to 3 strong).
+pub fn pick_mark_shadow(i: u8) {
+    crate::config::update(|c| c.mark_shadow = i.min(3));
+    crate::draw::MARK_SHADOW.store(i.min(3), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The switch of the sharper text recognition is clicked.
@@ -241,6 +339,10 @@ pub const DESKTOP_SUB: [&str; 2] = ["Desktop and folder backgrounds", "Show more
 /// The second line of the desktop switch as it is written at scaling `s`: both halves on one
 /// line when they fit beside the switch (12 units before it), else one under the other; and
 /// the height the row takes for it.
+/// How much each further line under the desktop entry's title adds to its row (and lies under
+/// the line before).
+const DESKTOP_LINE: f32 = 18.0;
+
 pub fn desktop_lines(s: f32) -> (Vec<String>, f32) {
     let one = format!("{} · {}", DESKTOP_SUB[0], DESKTOP_SUB[1]);
     // (the row's own 12 at the left, the switch with 12 on both its sides at the right)
@@ -250,7 +352,7 @@ pub fn desktop_lines(s: f32) -> (Vec<String>, f32) {
     if crate::config::portable().is_some() {
         lines.insert(0, THIS_PC.to_string());
     }
-    let h = ROW + 18.0 * (lines.len() - 1) as f32;
+    let h = ROW + DESKTOP_LINE * (lines.len() - 1) as f32;
     (lines, h)
 }
 
@@ -408,6 +510,10 @@ thread_local! {
     static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
     /// How many rows of the window the last `draw` drew again (all of them: its height).
     static DREW: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// Active sub-tab on `KEYS_TAB`: 0 = Global, 1 = Annotation.
+    static KEYS_SUB: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Which annotation tool shortcut chip (`0..config::TOOL_SHORTCUTS`) is currently waiting for a key.
+    static CAPTURING_TOOL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// `warm` has more to make.
     static WARM_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether frames that draw nothing make things ahead (`warm`): in the tests only those
@@ -426,6 +532,37 @@ thread_local! {
     static REVEAL: std::cell::RefCell<Option<Reveal>> = const { std::cell::RefCell::new(None) };
     /// For a test or a test render: this far open, whatever the settings.
     static REVEAL_FORCED: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+    /// What the pointer last left, fading out as the new one fades in (D01), and the tab it
+    /// was on (what is left on another tab is not drawn on this one).
+    static LEFT: std::cell::RefCell<(crate::ui::anim::Leave<Item>, usize)> = const { std::cell::RefCell::new((crate::ui::anim::Leave::new(), 0)) };
+    /// The height the panel glides to and from (D03).
+    static HEIGHT: std::cell::Cell<Option<Glide>> = const { std::cell::Cell::new(None) };
+}
+
+/// How lit `item` is: the hover's own amount when the pointer is on it; while the pointer has
+/// just left it, as much as it still has of its way out (`anim::HOVER_OUT`).
+fn hot_of(v: &View, item: Item) -> f32 {
+    if v.hover == Some(item) {
+        v.hover_a
+    } else {
+        LEFT.with(|l| l.borrow().0.of(item))
+    }
+}
+
+/// The height the panel is drawn at for this frame (D03): it glides to the tab's own height on
+/// the clock, over `REVEAL_TIME` as the rows that open with it, from wherever it is (a tab
+/// changed again on the way turns it round there). At once the first time, and with less
+/// motion. While options of the Appearance tab open or shut it follows them as they go (they
+/// glide on the same clock already). Sets `v.height`; true while it is still on its way.
+pub fn glide_height(v: &mut View, s: f32) -> bool {
+    let want = tab_height(v, s);
+    let revealing = REVEAL.with(|r| r.borrow().as_ref().is_some_and(|r| r.far.busy() || r.ring.busy()));
+    let anim = v.height > 0.0 && !crate::ui::anim::reduced() && !revealing;
+    let mut g = HEIGHT.with(|h| h.get()).filter(|_| anim).unwrap_or_else(|| Glide::at(want));
+    g.go(want, REVEAL_TIME, anim);
+    v.height = g.val();
+    HEIGHT.with(|h| h.set(Some(g)));
+    g.busy()
 }
 
 /// How long such options take to open or shut (s).
@@ -458,12 +595,15 @@ pub fn reveal_force(at: Option<(f32, f32)>) {
 /// True while something of the window itself moves by its own clock (options opening or
 /// shutting, a preset's picture playing): the window draws again for every frame.
 pub fn animating() -> bool {
-    REVEAL.with(|r| r.borrow().as_ref().map(|r| r.far.busy() || r.ring.busy()).unwrap_or(false)) || crate::ui::preview::presets_moving()
+    LEFT.with(|l| l.borrow().0.busy()) || REVEAL.with(|r| r.borrow().as_ref().map(|r| r.far.busy() || r.ring.busy()).unwrap_or(false)) || crate::ui::preview::presets_moving()
 }
 
 /// The settings window was closed: nothing plays, and nothing is remembered for the next one.
 pub fn closed() {
+    CAPTURING_TOOL.with(|c| c.set(None));
     REVEAL.with(|r| *r.borrow_mut() = None);
+    LEFT.with(|l| l.borrow_mut().0.clear());
+    HEIGHT.with(|h| h.set(None));
     GLASS.with(|g| *g.borrow_mut() = Vec::new());
     WARMED.with(|w| w.borrow_mut().clear());
     SCRATCH.with(|t| *t.borrow_mut() = Vec::new());
@@ -505,8 +645,72 @@ static SLIDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// How far the slider's knob stays from the ends of its track (design units).
 const SLIDER_PAD: f32 = 9.0;
 /// A row of the Shortcuts tab's list, and a row of the fixed keys under it.
-const KEY_ROW: f32 = 40.0;
-const FIXED_ROW: f32 = 22.0;
+const KEY_ROW: f32 = 38.0;
+const FIXED_ROW: f32 = 19.0;
+const KEYS_SUB_H: f32 = 28.0;
+const KEYS_BODY: f32 = TOP + KEYS_SUB_H + 6.0;
+const TOOL_KEY_ROW: f32 = 42.0;
+const KEYS_SUBS: [&str; 2] = ["Global", "Annotation"];
+
+/// Annotation tools shown in Settings > Shortcuts > Annotation (order matches `config::tool_shortcuts`).
+pub const TOOL_SHORTCUT_ROWS: [(&str, Icon); crate::config::TOOL_SHORTCUTS] = [
+    ("Arrow", Icon::Arrow),
+    ("Line", Icon::Line),
+    ("Rectangle", Icon::Rect),
+    ("Ellipse", Icon::Ellipse),
+    ("Pen", Icon::Pen),
+    ("Highlighter", Icon::Marker),
+    ("Text", Icon::Text),
+    ("Step", Icon::Step),
+    ("Redact", Icon::Blur),
+    ("Spotlight", Icon::Spot),
+    ("Eyedropper", Icon::Dropper),
+    ("Select / Move", Icon::Move),
+    ("Deselect tool", Icon::Close),
+];
+
+/// Active sub-tab on Shortcuts (`0` = Global, `1` = Annotation).
+pub fn keys_sub() -> u8 {
+    KEYS_SUB.with(|s| s.get())
+}
+
+/// Switches the Shortcuts sub-tab (`0` = Global, `1` = Annotation) and cancels tool key capture.
+pub fn set_keys_sub(sub: u8) {
+    CAPTURING_TOOL.with(|c| c.set(None));
+    KEYS_SUB.with(|s| s.set(sub.min(1)));
+}
+
+/// Annotation tool shortcut index waiting for a key, if any.
+pub fn capturing_tool() -> Option<usize> {
+    CAPTURING_TOOL.with(|c| c.get())
+}
+
+/// Starts or toggles key capture for annotation tool shortcut `i`.
+pub fn start_tool_capture(i: usize) {
+    if i >= crate::config::TOOL_SHORTCUTS {
+        return;
+    }
+    CAPTURING_TOOL.with(|c| {
+        if c.get() == Some(i) {
+            c.set(None);
+        } else {
+            c.set(Some(i));
+        }
+    });
+}
+
+/// Cancels any active annotation tool key capture.
+pub fn end_tool_capture() {
+    CAPTURING_TOOL.with(|c| c.set(None));
+}
+
+/// Saves a captured annotation tool key (`0` clears, `' '` or `A..=Z` binds) for the waiting slot.
+pub fn set_captured_tool_key(key: u8) -> bool {
+    let Some(i) = capturing_tool() else { return false };
+    crate::config::set_tool_shortcut(i, key);
+    CAPTURING_TOOL.with(|c| c.set(None));
+    true
+}
 
 /// The About tab: how high its head and its three cards are, and where the cards begin.
 const ABOUT_HEAD: f32 = 96.0;
@@ -541,7 +745,7 @@ pub fn stats_tiles(st: &crate::config::Stats) -> Vec<(String, &'static str)> {
 fn fixed_keys() -> [f32; 2] {
     let n = panel::shortcut_acts().count() as f32;
     let rows = crate::ui::overlay::capture_keys().len().div_ceil(3) as f32;
-    [TOP + n * KEY_ROW + GAP + 28.0 + 30.0, rows * FIXED_ROW + 16.0]
+    [KEYS_BODY + n * KEY_ROW + GAP + 28.0 + 22.0, rows * FIXED_ROW + 14.0]
 }
 
 /// The column of the `i`th of `n` keys of an open capture, in a card `cw` wide: how wide it is
@@ -758,6 +962,17 @@ pub fn end_slide() {
 }
 
 /// The switch "Keep the clipboard history after a restart" is clicked.
+/// "Keep a clipboard history" is clicked. Turned off, nothing new enters the history; what it
+/// holds stays until it is cleared, and a note says so.
+pub fn toggle_history_on() {
+    crate::config::update(|c| c.history_on = !c.history_on);
+    crate::history::settings_changed();
+    #[cfg(not(test))]
+    if !crate::config::get().history_on {
+        crate::notify("Clipboard history is off", "Nothing new is kept. What it holds stays until you clear it in the history.");
+    }
+}
+
 pub fn toggle_history_keep() {
     crate::config::update(|c| c.history_keep = !c.history_keep);
     crate::history::settings_changed();
@@ -842,7 +1057,7 @@ pub fn switches() -> [bool; SWITCHES] {
     let desk = crate::desktop_menu_on();
     #[cfg(not(windows))]
     let desk = c.desktop_menu;
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr, c.history_on, c.rec_sound, c.rec_mic]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -967,11 +1182,12 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             it.push((Item::P(PItem::Toggle(5)), [cx, TOP, cw, ROW]));
             it.push((Item::P(PItem::Toggle(1)), [cx, TOP + ROW, cw, ROW]));
             it.push((Item::Sounds, [cx, TOP + 2.0 * ROW, cw, ROW]));
-            // The clipboard history: kept or not, and how many entries.
+            // The clipboard history: kept at all, kept after a restart, and how many entries.
             let y = TOP + 3.0 * ROW + GAP;
-            cards.push([y, 2.0 * ROW]);
-            it.push((Item::HistoryKeep, [cx, y, cw, ROW]));
-            it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + ROW, 190.0, ROW]));
+            cards.push([y, 3.0 * ROW]);
+            it.push((Item::HistoryOn, [cx, y, cw, ROW]));
+            it.push((Item::HistoryKeep, [cx, y + ROW, cw, ROW]));
+            it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + 2.0 * ROW, 190.0, ROW]));
         }
         1 => {
             // (with the desktop's right-click entry on offer, one row more)
@@ -985,6 +1201,13 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             if crate::ui::overlay::backdrop::WIN_SHADOW {
                 it.push((Item::WinShadow, [cx, TOP + 4.0 * ROW, cw, ROW]));
             }
+            let sy = TOP + (if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 }) * ROW;
+            let mut sx = cx + cw - 12.0 - SHADOW_CHIPS.iter().sum::<f32>();
+            for (i, w) in SHADOW_CHIPS.iter().enumerate() {
+                it.push((Item::ShadowLvl(i as u8), [sx, sy + (ROW - 26.0) / 2.0, *w, 26.0]));
+                sx += w;
+            }
+            it.push((Item::MarkShadow, [cx, sy, cw, ROW]));
             if SHARPER {
                 it.push((Item::Sharper, [cx, TOP + (CAPTURE_ROWS - 1.0) * ROW, cw, ROW]));
             }
@@ -992,11 +1215,44 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
                 it.push((Item::DesktopMenu, [cx, TOP + CAPTURE_ROWS * ROW, cw, desk]));
             }
             let y = TOP + CAPTURE_ROWS * ROW + desk + GAP;
-            cards.push([y, 2.0 * FOLD]);
+            // Sound in recordings: the computer's and the microphone's.
+            if REC_SOUND {
+                cards.push([y, 2.0 * ROW]);
+                for i in 0..2u8 {
+                    it.push((Item::RecSound(i), [cx, y + i as f32 * ROW, cw, ROW]));
+                }
+            }
+        }
+        FILES_TAB => {
+            // The folders, then how screenshots are saved and how files are named.
+            let y = TOP;
+            cards.push([y, 2.0 * FOLD + if SAVE_FORMATS { ROW } else { 0.0 } + ROW]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
                 it.push((Item::P(PItem::Folder(i)), [cx, y + i as f32 * FOLD, cw, FOLD]));
             }
+            // How screenshots are saved: the kinds, and (when JPEG can be had) its quality.
+            if SAVE_FORMATS {
+                let ry = y + 2.0 * FOLD;
+                let mut x = cx + cw - 12.0 - 3.0 * 56.0;
+                for i in 0..3u8 {
+                    it.push((Item::SaveFmt(i), [x + i as f32 * 56.0, ry + (ROW - 26.0) / 2.0, 56.0, 26.0]));
+                }
+                if crate::config::get().save_format != 0 {
+                    x -= 8.0 + 92.0;
+                    it.push((Item::SaveQ, [x, ry + (ROW - 26.0) / 2.0, 92.0, 26.0]));
+                }
+                it.push((Item::SaveRow, [cx, ry, cw, ROW]));
+            }
+            // How a saved file is named: numbered, by the date, or by the app and the date.
+            let ry = y + 2.0 * FOLD + if SAVE_FORMATS { ROW } else { 0.0 };
+            let x = cx + cw - 12.0 - NAME_CHIPS.iter().sum::<f32>();
+            let mut at = x;
+            for (i, w) in NAME_CHIPS.iter().enumerate() {
+                it.push((Item::NameFmt(i as u8), [at, ry + (ROW - 26.0) / 2.0, *w, 26.0]));
+                at += w;
+            }
+            it.push((Item::NameRow, [cx, ry, cw, ROW]));
         }
         PRESETS_TAB => {
             // The three presets, side by side: each a picture of its menu over its words.
@@ -1015,17 +1271,38 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             it = parts.into_iter().filter(|(i, _)| group_of(*i).map(|g| groups[g].open > 0.5).unwrap_or(true)).collect();
         }
         KEYS_TAB => {
-            let n = panel::shortcut_acts().count() as f32;
-            cards.push([TOP, n * KEY_ROW]);
-            for (i, k) in panel::key_labels().iter().enumerate() {
-                let c = chip(k) + 4.0;
-                it.push((Item::P(PItem::Key(i)), [cx + cw - 12.0 - c, TOP + i as f32 * KEY_ROW + (KEY_ROW - 24.0) / 2.0, c, 24.0]));
+            it.push((Item::KeysSub(0), [cx + 2.0, TOP + 2.0, 102.0, KEYS_SUB_H - 4.0]));
+            it.push((Item::KeysSub(1), [cx + 104.0, TOP + 2.0, 102.0, KEYS_SUB_H - 4.0]));
+            if keys_sub() == 0 {
+                let n = panel::shortcut_acts().count() as f32;
+                cards.push([KEYS_BODY, n * KEY_ROW]);
+                for (i, k) in panel::key_labels().iter().enumerate() {
+                    let c = chip(k) + 4.0;
+                    it.push((Item::P(PItem::Key(i)), [cx + cw - 12.0 - c, KEYS_BODY + i as f32 * KEY_ROW + (KEY_ROW - 24.0) / 2.0, c, 24.0]));
+                }
+                let c = chip("Reset to defaults") + 8.0;
+                it.push((Item::ResetKeys, [cx + cw - c, KEYS_BODY + n * KEY_ROW + GAP, c, 28.0]));
+                // (under them: the keys that work while a capture is open, which do not change)
+                let [y, h] = fixed_keys();
+                cards.push([y, h]);
+            } else {
+                let rows = crate::config::TOOL_SHORTCUTS.div_ceil(2) as f32;
+                let col_w = cw / 2.0;
+                cards.push([KEYS_BODY, rows * TOOL_KEY_ROW]);
+                let tool_keys = crate::config::tool_shortcuts();
+                let waiting = capturing_tool();
+                for i in 0..crate::config::TOOL_SHORTCUTS {
+                    let col = (i % 2) as f32;
+                    let row = (i / 2) as f32;
+                    let cell_x = cx + col * col_w;
+                    let cell_y = KEYS_BODY + row * TOOL_KEY_ROW;
+                    let lbl = if waiting == Some(i) { "Press key…".to_string() } else { crate::config::tool_shortcut_label(tool_keys[i]) };
+                    let c = (chip(&lbl) + 4.0).max(40.0);
+                    it.push((Item::ToolKey(i), [cell_x + col_w - 10.0 - c, cell_y + (TOOL_KEY_ROW - 24.0) / 2.0, c, 24.0]));
+                }
+                let c = chip("Reset to defaults") + 8.0;
+                it.push((Item::ResetToolKeys, [cx + cw - c, KEYS_BODY + rows * TOOL_KEY_ROW + GAP, c, 28.0]));
             }
-            let c = chip("Reset to defaults") + 8.0;
-            it.push((Item::ResetKeys, [cx + cw - c, TOP + n * KEY_ROW + GAP, c, 28.0]));
-            // (under them: the keys that work while a capture is open, which do not change)
-            let [y, h] = fixed_keys();
-            cards.push([y, h]);
         }
         DEVICES_TAB => {
             let n = crate::sync::view();
@@ -1048,9 +1325,12 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             let [up, net, done] = about_cards();
             cards.push([up, ABOUT_UP]);
             if crate::ui::store_copy() {
-                // (from the Store: no switch; the chip opens Skyshot's Store page)
-                let c = chip("Open Store") + 16.0;
-                it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
+                // (from the Store: no switch; the chip opens Skyshot's Store page. The Mac App
+                // Store build has none until Skyshot has its App Store id)
+                if cfg!(windows) {
+                    let c = chip("Open Store") + 16.0;
+                    it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
+                }
             } else {
                 let c = chip("Check now").max(chip("Checking") + 16.0);
                 it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - 36.0 - 10.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
@@ -1562,6 +1842,14 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     if v.tab != PRESETS_TAB {
         crate::ui::preview::presets_rest();
     }
+    LEFT.with(|l| {
+        let (left, tab) = &mut *l.borrow_mut();
+        if *tab != v.tab {
+            left.clear();
+            *tab = v.tab;
+        }
+        left.track(v.hover, v.hover_a);
+    });
     let (cards, its) = build(v, s);
     let mut lays: Vec<Lay> = Vec::new();
     let ops = if v.tab != LOOK_TAB {
@@ -1789,14 +2077,14 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
         pm.push(Op::Ground(hh), 0.0, lh as f32);
         labels.push(("Skyshot".into(), 56.0, 16.0, Font::Title, ink()));
         labels.push(("Settings".into(), 56.0, 35.0, Font::Small, muted()));
-        labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, hh - 30.0, Font::Small, faint()));
+        labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, hh - 30.0, Font::Small, quiet()));
         for (i, (name, icon)) in TABS.iter().enumerate() {
             let [x, y, w, h] = [12.0, TOP + i as f32 * 40.0, SIDE - 24.0, 36.0];
             let chosen = v.tab == i;
             if chosen {
                 fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT_FILL, 255);
-            } else if v.hover == Some(Item::Tab(i)) {
-                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, v.hover_a, false, true, s);
+            } else {
+                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, hot_of(v, Item::Tab(i)), false, true, s);
             }
             draw_icon(&mut pm, *icon, u(x + 20.0), u(y + h / 2.0), 17.0 * s, if chosen { 0xffffff } else { muted() });
             labels.push(((*name).into(), x + 40.0, y + (h - th(Font::Body)) / 2.0, Font::Body, if chosen { 0xffffff } else { soft() }));
@@ -1804,10 +2092,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
 
         // The tab's title and the ×.
         big.push((TABS[v.tab.min(TABS.len() - 1)].0.into(), cx + dx, 20.0, 20.0, ink()));
-        if v.hover == Some(Item::Close) {
-            hover_tile(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, v.hover_a, true, true, s);
-        }
-        draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), 14.0 * s, if v.hover == Some(Item::Close) { lit_ink(true) } else { muted() });
+        hover_tile(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, hot_of(v, Item::Close), true, true, s);
+        draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(v.hover == Some(Item::Close)));
 
         // Cards, and a hairline over every row but a card's first.
         for [y, h] in &cards {
@@ -1861,29 +2147,52 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
             }
         }
         if v.tab == KEYS_TAB && chrome {
-            for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
-                let y = TOP + i as f32 * KEY_ROW;
-                line(&mut pm, y);
-                // (the pastels are for dark glass: on the light theme, the same hues darker)
-                let tint = tinted(*tint);
-                fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 28.0) / 2.0), 28.0 * s, 28.0 * s, 7.0 * s, tint, 46);
-                draw_icon(&mut pm, *icon, u(cx + dx + 26.0), u(y + KEY_ROW / 2.0), 16.0 * s, tint);
-                labels.push(((*title).into(), cx + dx + 50.0, y + 3.0, Font::Body, soft()));
-                labels.push(((*sub).into(), cx + dx + 50.0, y + 21.0, Font::Small, muted()));
-            }
-            let y = TOP + panel::shortcut_acts().count() as f32 * KEY_ROW + GAP;
-            labels.push(("Click a shortcut, then press the new keys".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
-            // The keys of an open capture: what each does, then its keys, three across.
-            let [fy, _] = fixed_keys();
-            labels.push(("In a capture".into(), cx + dx + 2.0, fy - 20.0, Font::Small, faint()));
-            let all = crate::ui::overlay::capture_keys();
-            for (i, (name, k)) in all.iter().copied().enumerate() {
-                let (col, x) = fixed_col(i, all.len(), cw);
-                let (x, y) = (cx + dx + 12.0 + x, fy + 8.0 + (i / 3) as f32 * FIXED_ROW);
-                let k = crate::ui::keys(k);
-                let kw = tw(&k, Font::Small);
-                labels.push((crate::ui::panel::fit_end(name, col - kw - 22.0, Font::Small, s), x, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, muted()));
-                labels.push((k, x + col - 14.0 - kw, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, soft()));
+            fill_rrect(&mut pm, u(cx + dx), u(TOP), 208.0 * s, KEYS_SUB_H * s, 8.0 * s, layer(), la(18));
+            stroke_rrect(&mut pm, u(cx + dx), u(TOP), 208.0 * s, KEYS_SUB_H * s, 8.0 * s, 1.0, layer(), la(20));
+            if keys_sub() == 0 {
+                for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
+                    let y = KEYS_BODY + i as f32 * KEY_ROW;
+                    line(&mut pm, y);
+                    // (the pastels are for dark glass: on the light theme, the same hues darker)
+                    let tint = tinted(*tint);
+                    fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 26.0) / 2.0), 26.0 * s, 26.0 * s, 6.0 * s, tint, 46);
+                    draw_icon(&mut pm, *icon, u(cx + dx + 25.0), u(y + KEY_ROW / 2.0), 15.0 * s, tint);
+                    labels.push(((*title).into(), cx + dx + 48.0, y + 3.0, Font::Body, soft()));
+                    labels.push(((*sub).into(), cx + dx + 48.0, y + 20.0, Font::Small, muted()));
+                }
+                let y = KEYS_BODY + panel::shortcut_acts().count() as f32 * KEY_ROW + GAP;
+                labels.push(("Click a shortcut, then press the new keys (Backspace clears it)".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
+                // The keys of an open capture: what each does, then its keys, three across.
+                let [fy, _] = fixed_keys();
+                labels.push(("In a capture".into(), cx + dx + 2.0, fy - 16.0, Font::Small, faint()));
+                let all = crate::ui::overlay::capture_keys();
+                for (i, (name, k)) in all.iter().copied().enumerate() {
+                    let (col, x) = fixed_col(i, all.len(), cw);
+                    let (x, y) = (cx + dx + 12.0 + x, fy + 7.0 + (i / 3) as f32 * FIXED_ROW);
+                    let k = crate::ui::keys(k);
+                    let kw = tw(&k, Font::Small);
+                    labels.push((crate::ui::panel::fit_end(name, col - kw - 22.0, Font::Small, s), x, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, muted()));
+                    labels.push((k, x + col - 14.0 - kw, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, soft()));
+                }
+            } else {
+                let rows = crate::config::TOOL_SHORTCUTS.div_ceil(2);
+                let col_w = cw / 2.0;
+                for r in 1..rows {
+                    line(&mut pm, KEYS_BODY + r as f32 * TOOL_KEY_ROW);
+                }
+                fill_rect(&mut pm, u(cx + dx + col_w).round(), u(KEYS_BODY + 8.0), 1.0, (rows as f32 * TOOL_KEY_ROW - 16.0) * s, layer(), la(16));
+                for (i, (name, icon)) in TOOL_SHORTCUT_ROWS.iter().enumerate() {
+                    let cell_x = cx + dx + (i % 2) as f32 * col_w;
+                    let cell_y = KEYS_BODY + (i / 2) as f32 * TOOL_KEY_ROW;
+                    // (the tool's icon as on the toolbar, in one ink, on a neutral tile as large as
+                    // the commands' tiles of the Global tab: the two tabs keep one rhythm, and no
+                    // colour says what the tools do not have)
+                    fill_rrect(&mut pm, u(cell_x + 12.0), u(cell_y + (TOOL_KEY_ROW - 26.0) / 2.0), 26.0 * s, 26.0 * s, 6.0 * s, layer(), la(26));
+                    draw_icon(&mut pm, *icon, u(cell_x + 25.0), u(cell_y + TOOL_KEY_ROW / 2.0), 15.0 * s, soft());
+                    labels.push(((*name).into(), cell_x + 48.0, cell_y + (TOOL_KEY_ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
+                }
+                let y = KEYS_BODY + rows as f32 * TOOL_KEY_ROW + GAP;
+                labels.push(("Click a tool, press A–Z, Space, or Backspace".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
             }
         }
         if v.tab == DEVICES_TAB && chrome {
@@ -1920,7 +2229,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
             let [up, net, done] = about_cards();
             if crate::ui::store_copy() {
                 labels.push(("Updates".into(), cx + dx + 12.0, up + 6.0, Font::Body, soft()));
-                labels.push(("The Microsoft Store keeps Skyshot up to date".into(), cx + dx + 12.0, up + 25.0, Font::Small, muted()));
+                let by = if cfg!(windows) { "The Microsoft Store keeps Skyshot up to date" } else { "Updated by the App Store" };
+                labels.push((by.into(), cx + dx + 12.0, up + 25.0, Font::Small, muted()));
             }
             draw_icon(&mut pm, Icon::Info, u(cx + dx + 24.0), u(net + 22.0), 16.0 * s, muted());
             labels.push(("On the network".into(), cx + dx + 44.0, net + 10.0, Font::Body, soft()));
@@ -1959,22 +2269,22 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
         }
         for (item, [x, y, w, h]) in &its {
             let (x, y, w, h) = (*x + dx, *y, *w, *h);
-            let hot = if v.hover == Some(*item) { v.hover_a } else { 0.0 };
+            let hot = hot_of(v, *item);
             let row_light = |pm: &mut Rec| {
-                hover_tile(pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
+                hover_tile(pm, u(x + 4.0), u(y + ROW_PAD), (w - 8.0) * s, (h - 2.0 * ROW_PAD) * s, 7.0 * s, hot, false, false, s);
             };
             match item {
                 Item::P(PItem::Toggle(i)) => {
                     line(&mut pm, y);
                     row_light(&mut pm);
                     if *i == UPDATES {
-                        labels.push((TOGGLES[*i].into(), x + 12.0, y + 6.0, Font::Body, soft()));
+                        labels.push((TOGGLES[*i].into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
                         let room = its.iter().find(|(it, _)| *it == Item::P(PItem::CheckNow)).map(|(_, r)| r[0] + dx - 8.0 - (x + 12.0)).unwrap_or(w);
-                        labels.push((fit_end(&crate::update::status(), room, Font::Small, s), x + 12.0, y + 25.0, Font::Small, if crate::update::checking() { ACCENT } else { muted() }));
+                        labels.push((fit_end(&crate::update::status(), room, Font::Small, s), x + 12.0, y + SUB_Y, Font::Small, if crate::update::checking() { tool_ink() } else { muted() }));
                     } else if *i == AUTOSTART && crate::config::portable().is_some() {
                         // (a portable copy: the one thing here that is not kept in its folder)
-                        labels.push((TOGGLES[*i].into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                        labels.push((THIS_PC.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                        labels.push((TOGGLES[*i].into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                        labels.push((THIS_PC.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     } else {
                         labels.push((TOGGLES[*i].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     }
@@ -1993,7 +2303,13 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     fill_rect(&mut pm, u(mid) - 0.5 * s, u(cy + 6.0), 1.0 * s, 4.0 * s, layer(), la(70));
                     fill_circle(&mut pm, u(at), u(cy), (7.0 + 1.5 * hot) * s, 0xffffff, 255);
                 }
+                Item::HistoryOn => {
+                    row_light(&mut pm);
+                    labels.push(("Keep a clipboard history".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    switch(&mut pm, x, y, w, h, v.knobs[HISTORY_ON]);
+                }
                 Item::HistoryKeep => {
+                    line(&mut pm, y);
                     row_light(&mut pm);
                     labels.push(("Keep the clipboard history after a restart".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[HISTORY_KEEP]);
@@ -2029,8 +2345,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                         Item::SharePictures => ("Share copied screenshots", "Screenshots you copy go to the others too", v.knobs[SHARE_PICTURES]),
                         _ => ("Show pictures pinned from my other computers", "They can pin a picture on this screen", v.knobs[SHARE_PINS]),
                     };
-                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((sub.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, k);
                 }
                 Item::Guides => {
@@ -2039,11 +2355,77 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     labels.push(("Guide lines and a magnifier while selecting".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[GUIDES]);
                 }
+                Item::SaveRow => {
+                    line(&mut pm, y);
+                    let k = crate::config::get().save_format.min(2) as usize;
+                    labels.push(("Save screenshots as".into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((SAVE_SUBS[k].into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
+                    fill_rrect(&mut pm, u(x + w - 12.0 - 3.0 * 56.0 - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (3.0 * 56.0 + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
+                }
+                Item::NameRow => {
+                    line(&mut pm, y);
+                    labels.push(("File names".into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    // (an example, of a screenshot taken now)
+                    let ex = format!("{}.png", crate::output::name_now(crate::config::get().file_names, "Screenshot", &crate::output::example_app()));
+                    labels.push((ex, x + 12.0, y + SUB_Y, Font::Small, muted()));
+                    let wide = NAME_CHIPS.iter().sum::<f32>();
+                    fill_rrect(&mut pm, u(x + w - 12.0 - wide - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (wide + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
+                }
+                Item::NameFmt(i) => {
+                    let chosen = crate::config::get().file_names.min(2) == *i;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
+                    }
+                    let name = NAME_KINDS[*i as usize];
+                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
+                Item::SaveFmt(i) => {
+                    let chosen = crate::config::get().save_format.min(2) == *i;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
+                    }
+                    let name = SAVE_KINDS[*i as usize];
+                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
+                Item::SaveQ => {
+                    button(&mut pm, x, y, w, h, hot);
+                    let t = format!("Quality {} %", crate::config::get().jpeg_quality);
+                    labels.push((t.clone(), x + (w - tw(&t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                }
+                Item::RecSound(i) => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    let (title, sub) = REC_SOUND_TEXT[*i as usize];
+                    labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
+                    switch(&mut pm, x, y, w, h, v.knobs[if *i == 0 { REC_SOUND_SW } else { REC_MIC_SW }]);
+                }
+                Item::MarkShadow => {
+                    line(&mut pm, y);
+                    labels.push((MARK_SHADOW_TEXT.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((MARK_SHADOW_TEXT.1.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
+                    let wide = SHADOW_CHIPS.iter().sum::<f32>();
+                    fill_rrect(&mut pm, u(x + w - 12.0 - wide - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (wide + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
+                }
+                Item::ShadowLvl(i) => {
+                    let chosen = crate::config::get().mark_shadow.min(3) == *i;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
+                    }
+                    let name = SHADOW_KINDS[*i as usize];
+                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
                 Item::WinShadow => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push((WIN_SHADOW.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((WIN_SHADOW.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    labels.push((WIN_SHADOW.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((WIN_SHADOW.1.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[WIN_SHADOW_SW]);
                 }
                 Item::Sharper => {
@@ -2055,31 +2437,31 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     let missing = v.knobs[SHARPER_SW] > 0.5 && !crate::win::oneocr::found();
                     #[cfg(any(not(windows), test))]
                     let missing = false;
-                    labels.push((SHARPER_TEXT.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((if missing { SHARPER_TEXT.2 } else { SHARPER_TEXT.1 }.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    labels.push((SHARPER_TEXT.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((if missing { SHARPER_TEXT.2 } else { SHARPER_TEXT.1 }.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[SHARPER_SW]);
                 }
                 Item::Sounds => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push((SOUNDS.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((SOUNDS.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    labels.push((SOUNDS.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((SOUNDS.1.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[SOUNDS_SW]);
                 }
                 Item::DesktopMenu => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push((DESKTOP_TITLE.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    labels.push((DESKTOP_TITLE.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
                     for (k, l) in desktop_lines(s).0.into_iter().enumerate() {
-                        labels.push((l, x + 12.0, y + 24.0 + k as f32 * 16.0, Font::Small, muted()));
+                        labels.push((l, x + 12.0, y + SUB_Y + k as f32 * DESKTOP_LINE, Font::Small, muted()));
                     }
                     switch(&mut pm, x, y, w, h, v.knobs[DESKTOP_SW]);
                 }
                 Item::Grad => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push((GRAD.0.into(), x + 12.0, y + 4.0, Font::Body, soft()));
-                    labels.push((GRAD.1.into(), x + 12.0, y + 22.0, Font::Small, muted()));
+                    labels.push((GRAD.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((GRAD.1.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[GRAD_SW]);
                 }
                 Item::Preset(i) => {
@@ -2149,8 +2531,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     let (title, sub) = MENU_SWITCHES[*i as usize];
                     // (the favourite: what it does with the menu chosen)
                     let sub = if *i == 2 { FAV_SUBS[(crate::config::get().capture_menu != 0) as usize] } else { sub };
-                    labels.push((title.into(), x + 12.0, y + 4.0, Font::Body, soft()));
-                    labels.push((sub.into(), x + 12.0, y + 22.0, Font::Small, muted()));
+                    labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[MENU_SW + *i as usize]);
                 }
                 Item::P(PItem::Theme(i)) => {
@@ -2185,26 +2567,45 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     button(&mut pm, x, y, w, h, hot);
                     labels.push(("Change".into(), x + (w - tw("Change", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
+                Item::KeysSub(sub) => {
+                    let chosen = keys_sub() == *sub;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
+                    }
+                    let name = KEYS_SUBS[(*sub as usize).min(1)];
+                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
+                Item::ToolKey(i) => {
+                    let waiting = capturing_tool() == Some(*i);
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT_FILL } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(24));
+                    let lbl = if waiting { "Press key…".to_string() } else { crate::config::tool_shortcut_label(crate::config::tool_shortcuts()[*i]) };
+                    labels.push((lbl.clone(), x + (w - tw(&lbl, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else { ink() }));
+                }
                 Item::P(PItem::Key(i)) => {
                     let waiting = panel::capturing() == Some(*i);
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT_FILL } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(24));
                     let k = keys[*i].as_str();
-                    labels.push((k.into(), x + (w - tw(k, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else { ink() }));
+                    // (a cleared one says "None", quieter)
+                    let none = !waiting && k == panel::NO_KEY;
+                    labels.push((k.into(), x + (w - tw(k, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else if none { muted() } else { ink() }));
                 }
                 Item::Link(i) if *i == FEEDBACK => {
                     // (a row as the switches' rows: what it is, where it leads, and the mark
                     // of a link that opens in the browser)
                     row_light(&mut pm);
                     draw_icon(&mut pm, Icon::Callout, u(x + 24.0), u(y + h / 2.0), 16.0 * s, muted());
-                    labels.push((LINKS[FEEDBACK].0.into(), x + 44.0, y + 5.0, Font::Body, soft()));
-                    labels.push((FEEDBACK_SUB.into(), x + 44.0, y + 24.0, Font::Small, muted()));
+                    labels.push((LINKS[FEEDBACK].0.into(), x + 44.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((FEEDBACK_SUB.into(), x + 44.0, y + SUB_Y, Font::Small, muted()));
                     draw_icon_turned(&mut pm, Icon::Arrow, u(x + w - 24.0), u(y + h / 2.0), 14.0 * s, if hot > 0.5 { ink() } else { muted() }, 0.0);
                 }
-                Item::ResetKeys | Item::Link(_) | Item::Welcome | Item::P(PItem::Install) | Item::P(PItem::Uninstall) => {
+                Item::ResetKeys | Item::ResetToolKeys | Item::Link(_) | Item::Welcome | Item::P(PItem::Install) | Item::P(PItem::Uninstall) => {
                     button(&mut pm, x, y, w, h, hot);
                     let label = match item {
-                        Item::ResetKeys => "Reset to defaults",
+                        Item::ResetKeys | Item::ResetToolKeys => "Reset to defaults",
                         Item::Link(i) => LINKS[*i].0,
                         Item::Welcome => "Show welcome",
                         Item::P(PItem::Install) => "Install",
@@ -2255,6 +2656,76 @@ mod tests {
         View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None }
     }
 
+    /// The highlight the pointer leaves fades out over 120 ms as the next one fades in (D01);
+    /// what was left on another tab is not drawn on this one; with less motion it goes at once.
+    #[test]
+    fn the_highlight_the_pointer_leaves_fades_out() {
+        crate::ui::anim::test_clock(Some(20_000_000));
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let on = View { hover: Some(Item::Close), hover_a: 1.0, ..view(0) };
+        draw(&mut buf, lw, lh, s, &on, None);
+        assert!(!animating());
+        let off = View { hover: Some(Item::Tab(1)), hover_a: 0.0, ..view(0) };
+        draw(&mut buf, lw, lh, s, &off, None);
+        assert!((hot_of(&off, Item::Close) - 1.0).abs() < 1e-3, "the × is still lit as it is left");
+        assert!(animating(), "frames while it fades");
+        crate::ui::anim::test_clock(Some(20_060_000));
+        assert!((hot_of(&off, Item::Close) - 0.5).abs() < 0.01);
+        crate::ui::anim::test_clock(Some(20_130_000));
+        assert_eq!(hot_of(&off, Item::Close), 0.0);
+        assert!(!animating());
+        // (another tab: nothing of the one before is left lit)
+        draw(&mut buf, lw, lh, s, &on, None);
+        draw(&mut buf, lw, lh, s, &view(1), None);
+        assert_eq!(hot_of(&view(1), Item::Close), 0.0);
+        // (less motion: gone at once)
+        crate::ui::anim::test_reduced(Some(true));
+        draw(&mut buf, lw, lh, s, &on, None);
+        draw(&mut buf, lw, lh, s, &view(0), None);
+        assert_eq!(hot_of(&view(0), Item::Close), 0.0);
+        crate::ui::anim::test_reduced(None);
+        crate::ui::anim::test_clock(None);
+        closed();
+    }
+
+    /// The panel's height glides to the tab's own on the clock over 200 ms, whatever the
+    /// frames (D03): at once the first time and with less motion; a tab changed back on the
+    /// way turns it round where it is, without a jump.
+    #[test]
+    fn the_height_glides_on_the_clock_and_turns_round_where_it_is() {
+        let s = 1.0;
+        let (a, b) = (0..TABS.len()).flat_map(|i| (0..TABS.len()).map(move |j| (i, j))).find(|(i, j)| (tab_height(&view(*i), s) - tab_height(&view(*j), s)).abs() > 40.0).expect("two tabs of other heights");
+        let (ha, hb) = (tab_height(&view(a), s), tab_height(&view(b), s));
+        crate::ui::anim::test_clock(Some(30_000_000));
+        let mut v = view(a);
+        assert!(!glide_height(&mut v, s));
+        assert_eq!(v.height, ha, "at once the first time");
+        v.tab = b;
+        assert!(glide_height(&mut v, s));
+        assert_eq!(v.height, ha, "it starts where it was");
+        crate::ui::anim::test_clock(Some(30_100_000));
+        glide_height(&mut v, s);
+        let mid = v.height;
+        assert!((mid - ha) * (hb - ha) > 0.0 && (mid - hb).abs() > 0.5, "on its way at 100 ms: {mid} between {ha} and {hb}");
+        // (back to the first tab: from where it is, the same moment)
+        v.tab = a;
+        assert!(glide_height(&mut v, s));
+        assert!((v.height - mid).abs() < 0.01, "no jump when it turns round");
+        crate::ui::anim::test_clock(Some(30_310_000));
+        assert!(!glide_height(&mut v, s));
+        assert_eq!(v.height, ha);
+        // (less motion: at the tab's height at once)
+        crate::ui::anim::test_reduced(Some(true));
+        v.tab = b;
+        assert!(!glide_height(&mut v, s));
+        assert_eq!(v.height, hb);
+        crate::ui::anim::test_reduced(None);
+        crate::ui::anim::test_clock(None);
+        closed();
+    }
+
     /// Runs `f` with the settings as `set` makes them (one such test at a time), and puts
     /// them back.
     fn with(set: impl Fn(&mut crate::config::Config), f: impl FnOnce()) {
@@ -2275,10 +2746,10 @@ mod tests {
     fn the_tabs_are_presets_and_appearance_and_there_is_no_menu_tab() {
         let names = TABS.map(|t| t.0);
         if PRESETS_HERE {
-            assert_eq!(names[..], ["General", "Capture", "Presets", "Appearance", "Shortcuts", "Devices", "About"][..]);
-            assert_eq!((PRESETS_TAB, LOOK_TAB), (2, 3));
+            assert_eq!(names[..], ["General", "Capture", "Files", "Presets", "Appearance", "Shortcuts", "Devices", "About"][..]);
+            assert_eq!((FILES_TAB, PRESETS_TAB, LOOK_TAB), (2, 3, 4));
         } else {
-            assert_eq!(names[..], ["General", "Capture", "Appearance", "Shortcuts", "Devices", "About"]);
+            assert_eq!(names[..], ["General", "Capture", "Files", "Appearance", "Shortcuts", "Devices", "About"]);
             assert!(PRESETS_TAB >= TABS.len());
         }
         assert!(!names.contains(&"Menu"));
@@ -2289,6 +2760,8 @@ mod tests {
     /// Nothing the Settings had before the tabs were rearranged is lost: every option of the
     /// old Appearance tab and of the old Capture tab is on the Capture tab or, with a ring
     /// chosen and something see-through, on the Appearance tab. (The countdown was on Capture.)
+    // (the Mac App Store build has no Auto and no updater: tested for it below)
+    #[cfg(not(feature = "appstore"))]
     #[test]
     fn no_option_of_the_old_settings_is_lost() {
         with(
@@ -2309,7 +2782,10 @@ mod tests {
                     assert!(has(LOOK_TAB, i), "{i:?} is gone from the Appearance tab");
                 }
                 let mut old_capture = vec![Item::Guides, Item::P(PItem::Toggle(0)), Item::P(PItem::Toggle(2)), Item::P(PItem::Toggle(3))];
-                old_capture.extend((0..2).flat_map(|i| [Item::P(PItem::Folder(i)), Item::P(PItem::Change(i))]));
+                // (the folders went to the Files tab, 17 Dec 2026)
+                for i in (0..2).flat_map(|i| [Item::P(PItem::Folder(i)), Item::P(PItem::Change(i))]) {
+                    assert!(has(FILES_TAB, i), "{i:?} is gone from the Files tab");
+                }
                 if offers_desktop_menu() {
                     old_capture.push(Item::DesktopMenu);
                 }
@@ -2399,7 +2875,15 @@ mod tests {
         // (the tab at its fullest is within the window, and nothing scrolls)
         let foot = cards.iter().map(|c| c[0] + c[1]).fold(0.0f32, f32::max);
         assert!(foot + 26.0 <= H, "{foot}");
-        assert!((H - (foot + 26.0)).abs() < 12.0, "the window is as high as its tallest tab needs: {foot}");
+        // (the window is as high as its tallest tab needs: this one at its fullest, or another)
+        let tallest = (0..TABS.len())
+            .map(|tab| {
+                let v = View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+                let (cards, its) = build(&v, 1.0);
+                cards.iter().map(|c| c[0] + c[1]).chain(its.iter().map(|(_, r)| r[1] + r[3])).fold(0.0f32, f32::max)
+            })
+            .fold(foot, f32::max);
+        assert!(tallest + 26.0 <= H && (H - (tallest + 26.0)).abs() < 12.0, "the window is as high as its tallest tab needs: {tallest}");
     }
 
     /// A group opens with a short slide: its card grows from its top, its parts can be pointed
@@ -2904,6 +3388,46 @@ mod tests {
         crate::config::update(|c| c.sharper_ocr = before);
     }
 
+    /// A row with a title and a line under it: both lines, with the tails of p and g and the
+    /// commas, inside the row's hover highlight at every scale (the highlight cut through the
+    /// line under "Sounds", 17 Dec 2026); the title clear of the line under it.
+    #[test]
+    fn two_line_rows_fit_their_highlight() {
+        for s in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            let th = |f: Font| text::measure("Agp,", f, s).1 as f32 / s;
+            assert!(TITLE_Y >= ROW_PAD, "{s}");
+            assert!(SUB_Y + th(Font::Small) <= ROW - ROW_PAD, "scale {s}: the second line ends at {} in a highlight that ends at {}", SUB_Y + th(Font::Small), ROW - ROW_PAD);
+            assert!(TITLE_Y + th(Font::Body) <= SUB_Y + 1.0, "scale {s}: the title runs into the line under it");
+            // (the desktop entry's row grows a line at a time, and its last line still fits)
+            for n in 1..=3 {
+                let h = ROW + DESKTOP_LINE * (n - 1) as f32;
+                assert!(SUB_Y + DESKTOP_LINE * (n - 1) as f32 + th(Font::Small) <= h - ROW_PAD, "scale {s}, {n} lines");
+            }
+        }
+    }
+
+    /// The line under "Save screenshots as" ends before the Quality button (or the kinds, for
+    /// PNG), whichever kind is chosen, with the system's own font at every scale.
+    #[test]
+    fn the_save_row_says_its_line_beside_its_buttons() {
+        if !SAVE_FORMATS {
+            return;
+        }
+        let was = crate::config::get().save_format;
+        let v = View { tab: FILES_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        for k in 0..3u8 {
+            crate::config::update(|c| c.save_format = k);
+            let its = items(&v, 1.0);
+            let row = its.iter().find(|(i, _)| *i == Item::SaveRow).expect("the row").1;
+            let first = its.iter().filter(|(i, _)| matches!(i, Item::SaveQ | Item::SaveFmt(_))).map(|(_, r)| r[0]).fold(f32::MAX, f32::min);
+            for s in [1.0f32, 1.25, 1.5, 2.0, 2.5, 3.0] {
+                let wide = text::measure(SAVE_SUBS[k as usize], Font::Small, s).0 as f32 / s;
+                assert!(row[0] + 12.0 + wide + 6.0 <= first, "kind {k}, scale {s}: the line ends at {} and the buttons begin at {first}", row[0] + 12.0 + wide);
+            }
+        }
+        crate::config::update(|c| c.save_format = was);
+    }
+
     #[test]
     fn the_general_tab_has_the_history_rows() {
         let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
@@ -2961,6 +3485,21 @@ mod tests {
         crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = None);
     }
 
+    /// The Mac App Store build has no updater: About has no Updates switch and no Check now
+    /// (nor a chip for the store page, until Skyshot has its App Store id), and says the App
+    /// Store updates it.
+    #[cfg(feature = "appstore")]
+    #[test]
+    fn the_store_build_has_no_updater_on_the_about_tab() {
+        assert!(crate::ui::store_copy());
+        let v = View { tab: ABOUT_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let (_, its) = build(&v, 1.0);
+        assert!(!its.iter().any(|(i, _)| *i == Item::P(PItem::Toggle(UPDATES))), "no Updates switch");
+        assert!(!its.iter().any(|(i, _)| *i == Item::P(PItem::CheckNow)), "no Check now");
+    }
+
+    // (the Mac App Store build has no updater: tested for it above)
+    #[cfg(not(feature = "appstore"))]
     #[test]
     fn checking_for_updates_is_on_the_about_tab_and_everything_there_is_inside() {
         let v = View { tab: ABOUT_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
@@ -3061,6 +3600,7 @@ mod tests {
 
     #[test]
     fn the_shortcuts_tab_lists_every_shortcut_inside_the_window() {
+        set_keys_sub(0);
         let v = View { tab: KEYS_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let its = items(&v, 1.0);
         let keys: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::P(PItem::Key(_)))).map(|(_, r)| *r).collect();
@@ -3072,6 +3612,20 @@ mod tests {
         }
         // (the reset button is under the last row)
         assert!(keys.iter().all(|r| r[1] + r[3] <= reset[1]));
+
+        // Switch to Annotation sub-tab and verify all 13 tool shortcut chips fit inside the window.
+        set_keys_sub(1);
+        assert!(tab_height(&v, 1.0) <= H);
+        let a_its = items(&v, 1.0);
+        assert!(a_its.iter().any(|(i, _)| *i == Item::KeysSub(0)) && a_its.iter().any(|(i, _)| *i == Item::KeysSub(1)));
+        let tool_keys: Vec<[f32; 4]> = a_its.iter().filter(|(i, _)| matches!(i, Item::ToolKey(_))).map(|(_, r)| *r).collect();
+        assert_eq!(tool_keys.len(), crate::config::TOOL_SHORTCUTS);
+        let a_reset = a_its.iter().find(|(i, _)| *i == Item::ResetToolKeys).expect("annotation reset button").1;
+        for r in tool_keys.iter().chain(std::iter::once(&a_reset)) {
+            assert!(r[1] >= TOP - 0.5 && r[1] + r[3] <= H - 8.0, "{r:?}");
+        }
+        assert!(tool_keys.iter().all(|r| r[1] + r[3] <= a_reset[1]));
+        set_keys_sub(0);
     }
 
     /// Tab reaches the two sliders, and Left, Right, Home and End move the one reached: the
@@ -3114,6 +3668,9 @@ mod tests {
     /// setting changed), and only the rows that changed are drawn again.
     #[test]
     fn a_frame_drawn_over_the_one_before_is_the_frame_drawn_whole() {
+        // (the clock of this thread stands still: a highlight the pointer left fades by it, and
+        // the two drawings compared must be of the same moment)
+        crate::ui::anim::test_clock(Some(50_000_000));
         for s in [1.0f32, 2.0] {
             // (one test at a time changes the settings; `with` takes the same lock itself)
             let one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3237,6 +3794,7 @@ mod tests {
             assert!(small > 40, "only {small} of the highlights were drawn as a strip of the window");
         }
         closed();
+        crate::ui::anim::test_clock(None);
     }
 
     /// What frames at rest make ahead (the presets' pictures, the other tabs' text, the other
@@ -3704,3 +4262,4 @@ mod tests {
     }
 
 }
+

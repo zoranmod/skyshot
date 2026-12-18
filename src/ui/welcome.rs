@@ -28,6 +28,7 @@ pub const M: f32 = 24.0;
 pub const HEAD: f32 = 28.0;
 const P: f32 = 24.0;
 const ROW: f32 = 42.0;
+use crate::ui::settings::{ROW_PAD, SUB_Y, TITLE_Y};
 /// The footer's buttons.
 const FOOT_Y: f32 = H - 54.0;
 const BTN_H: f32 = 32.0;
@@ -57,6 +58,8 @@ pub enum Page {
     /// "How should the menu look?": the toolbar, one ring or two, and their look.
     Menu,
     Extras,
+    /// "In a capture": the tools and their single keys, and the sound of a recording.
+    Tools,
     Ready,
 }
 
@@ -64,18 +67,22 @@ pub enum Page {
 /// give.
 pub fn pages() -> &'static [Page] {
     if cfg!(target_os = "macos") {
-        &[Page::Hello, Page::Yours, Page::Access, Page::Menu, Page::Extras, Page::Ready]
+        &[Page::Hello, Page::Yours, Page::Access, Page::Menu, Page::Extras, Page::Tools, Page::Ready]
     } else {
-        &[Page::Hello, Page::Yours, Page::Menu, Page::Extras, Page::Ready]
+        &[Page::Hello, Page::Yours, Page::Menu, Page::Extras, Page::Tools, Page::Ready]
     }
 }
 
 /// The permission rows (Mac): name, what it is for, whether Skyshot works without it.
-pub const ACCESS: [(&str, &str, bool); 3] = [
+pub const ACCESS: &[(&str, &str, bool)] = &[
     ("Screen Recording", "Needed: without it nothing can be captured", true),
-    ("Accessibility", "For Whole page captures", false),
     ("Paste from Other Apps", "For sharing what you copy with your computers", false),
+    ("Microphone", "For your voice in recordings, when you turn it on", false),
 ];
+/// Each permission's icon and tint, on the Permissions step.
+const ACCESS_LOOK: [(Icon, u32); 3] = [(Icon::Monitor, 0x0a84ff), (Icon::Copy, 0x30d158), (Icon::Mic, 0xf6809e)];
+/// The height of a permission's row.
+const AROW: f32 = 76.0;
 
 /// How a permission stands.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -90,6 +97,8 @@ pub enum Access {
 pub enum Item {
     /// The × at the top right: closes the welcome, as skipping everything would.
     Close,
+    /// "Skip setup" on the first step: the same, said in words for whoever would rather not.
+    SkipAll,
     Back,
     /// Goes on without this step (only on steps that may be skipped).
     Skip,
@@ -161,14 +170,34 @@ impl View {
         self.page + 1 >= pages().len()
     }
 
-    /// True while this step's illustration still moves (the window then asks for frames).
+    /// True while this step's illustration still moves, or a highlight the pointer left still
+    /// fades (the window then asks for frames).
     pub fn moving(&self) -> bool {
+        if LEFT.with(|l| l.borrow().0.busy()) {
+            return true;
+        }
         match self.current() {
             Page::Hello => self.time < 1.6,
             Page::Extras | Page::Ready => true,
             Page::Menu => preview::moving(),
             _ => false,
         }
+    }
+}
+
+thread_local! {
+    /// What the pointer last left, fading out while the new one fades in (D02), and the step
+    /// it was on (what was left on another step is not drawn on this one).
+    static LEFT: std::cell::RefCell<(crate::ui::anim::Leave<Item>, usize)> = const { std::cell::RefCell::new((crate::ui::anim::Leave::new(), 0)) };
+}
+
+/// How lit `item` is: the hover's own amount under the pointer; just left, what it still has
+/// of its way out (`anim::HOVER_OUT`).
+fn hot_in(v: &View, item: Item) -> f32 {
+    if v.hover == Some(item) {
+        v.hover_a
+    } else {
+        LEFT.with(|l| l.borrow().0.of(item))
     }
 }
 
@@ -293,6 +322,7 @@ pub fn key(v: &mut View, s: f32, k: Key) -> Press {
         }
         Key::Enter | Key::Space => match v.focus.filter(|f| focusable(v, s).contains(f)) {
             Some(Item::Next) | Some(Item::Skip) => Press::Step(1),
+            Some(Item::SkipAll) => Press::Close,
             Some(Item::Back) => Press::Step(-1),
             Some(item) => Press::Do(item),
             None if k == Key::Enter => Press::Step(1),
@@ -302,6 +332,23 @@ pub fn key(v: &mut View, s: f32, k: Key) -> Press {
 }
 
 const NEXT_W: f32 = 92.0;
+/// The first step's way out: every setting stays as it is, all of them in Settings later.
+pub const SKIP_ALL: &str = "Skip setup";
+/// The "In a capture" step: a tool, what it does, its tint, and the tool and way whose single
+/// key it shows (`Tool::shortcut`, so a key changed in Settings shows here as it is).
+const TOOLS: [(&str, &str, Icon, u32, crate::ui::overlay::Tool, u8); 8] = {
+    use crate::ui::overlay::Tool;
+    [
+        ("Arrow", "Point at something", Icon::Arrow, 0x7dacff, Tool::Arrow, 0),
+        ("Rectangle", "And other shapes", Icon::Rect, 0xb6a3ff, Tool::Shape, 0),
+        ("Text", "Click, then type", Icon::Text, 0xd99cf5, Tool::Text, 0),
+        ("Pen", "Draw by hand", Icon::Pen, 0x7fd9a4, Tool::Pen, 0),
+        ("Step", "1, 2, 3 where you click", Icon::Step, 0xf2c078, Tool::Step, 0),
+        ("Redact", "Blur, pixels or a cover", Icon::Blur, 0xf6809e, Tool::Hide, 0),
+        ("Highlighter", "Mark a line of text", Icon::Marker, 0xffd866, Tool::Pen, 1),
+        ("Spotlight", "Dim everything else", Icon::Spot, 0x6fd3e0, Tool::Focus, 0),
+    ]
+};
 const SMALL_W: f32 = 68.0;
 
 /// Every clickable part as (item, [x, y, w, h]) in design units.
@@ -318,6 +365,10 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
     if v.page > 0 {
         x -= 8.0 + SMALL_W;
         out.push((Item::Back, [x, FOOT_Y, SMALL_W, BTN_H]));
+    } else {
+        let w = chip(SKIP_ALL) + 12.0;
+        x -= 8.0 + w;
+        out.push((Item::SkipAll, [x, FOOT_Y, w, BTN_H]));
     }
     let cw = W - 2.0 * P;
     match page {
@@ -334,8 +385,8 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
             out.push((Item::P(PItem::Change(0)), [P + cw - 12.0 - 72.0, 266.0 + 12.0, 72.0, 26.0]));
         }
         Page::Access => {
-            for (i, a) in v.access.iter().enumerate() {
-                let y = 92.0 + i as f32 * 62.0;
+            for (i, a) in v.access.iter().enumerate().take(ACCESS.len()) {
+                let y = 92.0 + i as f32 * AROW + (AROW - 62.0) / 2.0;
                 match a {
                     Access::Needs => {
                         let w = chip("Open System Settings") + 8.0;
@@ -374,7 +425,7 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
                 out.push((Item::Guides, [P, 190.0, cw, ROW]));
             }
         }
-        Page::Ready => {}
+        Page::Tools | Page::Ready => {}
     }
     out
 }
@@ -424,6 +475,14 @@ fn theme_preview(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, s: f32, the
 /// room for its shadow). `bd` is the blurred screen behind it.
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
     buf.fill(0);
+    LEFT.with(|l| {
+        let (left, page) = &mut *l.borrow_mut();
+        if *page != v.page {
+            left.clear();
+            *page = v.page;
+        }
+        left.track(v.hover, v.hover_a);
+    });
     let its = items(v, s);
     let page = v.current();
     // (the small pictures of the menu step are kept only while that step shows)
@@ -447,10 +506,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let bottom = u(H).round();
         glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 16.0 * s, s, 132);
 
-        if v.hover == Some(Item::Close) {
-            hover_tile(&mut pm, u(W - 16.0 - 28.0), u(12.0), 28.0 * s, 28.0 * s, 7.0 * s, v.hover_a, true, true, s);
-        }
-        draw_icon(&mut pm, Icon::Close, u(W - 16.0 - 14.0), u(26.0), 14.0 * s, if v.hover == Some(Item::Close) { lit_ink(true) } else { muted() });
+        hover_tile(&mut pm, u(W - 16.0 - 28.0), u(12.0), 28.0 * s, 28.0 * s, 7.0 * s, hot_in(v, Item::Close), true, true, s);
+        draw_icon(&mut pm, Icon::Close, u(W - 16.0 - 14.0), u(26.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(v.hover == Some(Item::Close)));
 
         let card = |pm: &mut PixmapMut, y: f32, h: f32| {
             let top = u(y).round();
@@ -481,7 +538,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 fill_rrect(pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, (FILL_LIT as f32 * hot) as u8);
             }
         };
-        let hot_of = |item: Item| if v.hover == Some(item) { v.hover_a } else { 0.0 };
+        let hot_of = |item: Item| hot_in(v, item);
         let rect_of = |item: Item| its.iter().find(|(i, _)| *i == item).map(|(_, r)| [r[0] + dx, r[1], r[2], r[3]]);
 
         // The step's title and line (the first and the last step are centred pictures).
@@ -490,6 +547,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             Page::Access => Some(("Permissions", "macOS asks before an app may see the screen. Grant them in System Settings.")),
             Page::Menu => Some(("How should the menu look?", "It shows once an area is chosen. You can change it later in Settings > Appearance.")),
             Page::Extras => Some(("Extras", "Optional. Skip, and they stay as they are.")),
+            Page::Tools => Some(("In a capture", "Choose an area, then pick a tool or press its key.")),
             _ => None,
         };
         if let Some((title, sub)) = head {
@@ -530,12 +588,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 card(&mut pm, 92.0, ROW);
                 if let Some([x, y, w, h]) = rect_of(Item::P(PItem::Toggle(5))) {
                     let hot = hot_of(Item::P(PItem::Toggle(5)));
-                    hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
+                    hover_tile(&mut pm, u(x + 4.0), u(y + ROW_PAD), (w - 8.0) * s, (h - 2.0 * ROW_PAD) * s, 7.0 * s, hot, false, false, s);
                     if crate::config::portable().is_some() {
                         // (a portable copy: off until it is switched on, and it says that this
                         // is kept on this PC, not in its folder)
-                        labels.push((TOGGLES[5].into(), x + 12.0, y + 5.0, Font::Body, soft(), 255));
-                        labels.push((crate::ui::settings::THIS_PC.into(), x + 12.0, y + 24.0, Font::Small, muted(), 255));
+                        labels.push((TOGGLES[5].into(), x + 12.0, y + TITLE_Y, Font::Body, soft(), 255));
+                        labels.push((crate::ui::settings::THIS_PC.into(), x + 12.0, y + SUB_Y, Font::Small, muted(), 255));
                     } else {
                         labels.push((TOGGLES[5].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft(), 255));
                     }
@@ -567,14 +625,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
             }
             Page::Access => {
-                card(&mut pm, 92.0, 3.0 * 62.0);
+                // Each permission with its icon, as the tools are shown (the step has room for
+                // all three: the screen, the pasteboard, the microphone)
+                card(&mut pm, 92.0, ACCESS.len() as f32 * AROW);
                 for (i, (name, what, _)) in ACCESS.iter().enumerate() {
-                    let y = 92.0 + i as f32 * 62.0;
+                    let row = 92.0 + i as f32 * AROW;
                     if i > 0 {
-                        line(&mut pm, y);
+                        line(&mut pm, row);
                     }
-                    labels.push(((*name).into(), P + dx + 14.0, y + 12.0, Font::Body, soft(), 255));
-                    labels.push(((*what).into(), P + dx + 14.0, y + 33.0, Font::Small, muted(), 255));
+                    let (icon, tint) = ACCESS_LOOK[i.min(ACCESS_LOOK.len() - 1)];
+                    let tint = tinted(tint);
+                    fill_rrect(&mut pm, u(P + dx + 14.0), u(row + (AROW - 34.0) / 2.0), 34.0 * s, 34.0 * s, 8.0 * s, tint, 46);
+                    draw_icon(&mut pm, icon, u(P + dx + 31.0), u(row + AROW / 2.0), 18.0 * s, tint);
+                    // (the rest of the row as it was, in the middle of its taller row)
+                    let y = row + (AROW - 62.0) / 2.0;
+                    labels.push(((*name).into(), P + dx + 60.0, y + 12.0, Font::Body, soft(), 255));
+                    labels.push(((*what).into(), P + dx + 60.0, y + 33.0, Font::Small, muted(), 255));
                     match v.access[i] {
                         Access::Granted => {
                             // (the green check pops: from 60 %, a little past, and back)
@@ -601,7 +667,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                 }
                 if v.warn {
-                    labels.push(("Skyshot cannot capture without Screen Recording. Press Next again to go on anyway.".into(), P + dx + 2.0, 92.0 + 3.0 * 62.0 + 12.0, Font::Small, 0xff9f0a, 255));
+                    labels.push(("Skyshot cannot capture without Screen Recording. Press Next again to go on anyway.".into(), P + dx + 2.0, 92.0 + ACCESS.len() as f32 * AROW + 12.0, Font::Small, 0xff9f0a, 255));
                 }
             }
             Page::Menu => {
@@ -657,10 +723,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 if let Some([x, y, w, h]) = rect_of(Item::Fav) {
                     line(&mut pm, y);
-                    hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot_of(Item::Fav), false, false, s);
+                    hover_tile(&mut pm, u(x + 4.0), u(y + ROW_PAD), (w - 8.0) * s, (h - 2.0 * ROW_PAD) * s, 7.0 * s, hot_of(Item::Fav), false, false, s);
                     let (title, sub) = MENU_SWITCHES[2];
-                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, soft(), 255));
-                    labels.push((sub.into(), x + 12.0, y + 24.0, Font::Small, muted(), 255));
+                    labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft(), 255));
+                    labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted(), 255));
                     switch(&mut pm, x, y, w, h, v.knobs[3]);
                 }
             }
@@ -689,12 +755,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let Some([x, y, w, h]) = rect_of(item) else { continue };
                     line(&mut pm, y);
                     let hot = hot_of(item);
-                    hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
+                    hover_tile(&mut pm, u(x + 4.0), u(y + ROW_PAD), (w - 8.0) * s, (h - 2.0 * ROW_PAD) * s, 7.0 * s, hot, false, false, s);
                     if sub.is_empty() {
                         labels.push((title.into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft(), 255));
                     } else {
-                        labels.push((title.into(), x + 12.0, y + 6.0, Font::Body, soft(), 255));
-                        labels.push((sub.into(), x + 12.0, y + 25.0, Font::Small, muted(), 255));
+                        labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft(), 255));
+                        labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted(), 255));
                     }
                     switch(&mut pm, x, y, w, h, k);
                 }
@@ -736,6 +802,38 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     st.width = 1.0;
                     pm.stroke_path(&p, &paint(0x000000, 200), &st, Transform::identity(), None);
                 }
+            }
+            Page::Tools => {
+                // The tools two across, each with its key; under them, a recording's sound.
+                let (top, row) = (92.0, 44.0);
+                let half = cw / 2.0;
+                card(&mut pm, top, 4.0 * row);
+                for r in 1..4 {
+                    line(&mut pm, top + r as f32 * row);
+                }
+                fill_rect(&mut pm, u(P + dx + half).round(), u(top + 8.0), 1.0, (4.0 * row - 16.0) * s, layer(), la(16));
+                for (i, (name, what, icon, tint, tool, var)) in TOOLS.iter().enumerate() {
+                    let (x, y) = (P + dx + (i % 2) as f32 * half, top + (i / 2) as f32 * row);
+                    let tint = tinted(*tint);
+                    fill_rrect(&mut pm, u(x + 12.0), u(y + 8.0), 28.0 * s, 28.0 * s, 7.0 * s, tint, 46);
+                    draw_icon(&mut pm, *icon, u(x + 26.0), u(y + 22.0), 16.0 * s, tint);
+                    labels.push(((*name).into(), x + 50.0, y + 5.0, Font::Body, soft(), 255));
+                    labels.push(((*what).into(), x + 50.0, y + 23.0, Font::Small, muted(), 255));
+                    if let Some(k) = tool.shortcut(*var) {
+                        let kw = tw(&k, Font::Small) + 16.0;
+                        let (kx, ky) = (x + half - 12.0 - kw, y + 11.0);
+                        fill_rrect(&mut pm, u(kx), u(ky), kw * s, 22.0 * s, 6.0 * s, layer(), la(18));
+                        stroke_rrect(&mut pm, u(kx), u(ky), kw * s, 22.0 * s, 6.0 * s, 1.0, layer(), la(24));
+                        labels.push((k, kx + 8.0, ky + (22.0 - th(Font::Small)) / 2.0, Font::Small, ink(), 255));
+                    }
+                }
+                let y = top + 4.0 * row + 12.0;
+                card(&mut pm, y, 50.0);
+                let tint = tinted(0xf6809e);
+                fill_rrect(&mut pm, u(P + dx + 12.0), u(y + 11.0), 28.0 * s, 28.0 * s, 7.0 * s, tint, 46);
+                draw_icon(&mut pm, Icon::Speaker, u(P + dx + 26.0), u(y + 25.0), 16.0 * s, tint);
+                labels.push(("Sound in recordings".into(), P + dx + 50.0, y + 8.0, Font::Body, soft(), 255));
+                labels.push(("Turn on the computer's sound and the microphone beside Record's seconds".into(), P + dx + 50.0, y + 26.0, Font::Small, muted(), 255));
             }
             Page::Ready => {
                 // A piece of the taskbar (the menu bar on a Mac) with Skyshot's icon, which
@@ -823,6 +921,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     button(&mut pm, *x, *y, *w, *h, hot);
                     "Back"
                 }
+                Item::SkipAll => {
+                    button(&mut pm, *x, *y, *w, *h, hot);
+                    SKIP_ALL
+                }
                 _ => continue,
             };
             labels.push((label.into(), x + (w - tw(label, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if *item == Item::Next { 0xffffff } else { ink() }, 255));
@@ -862,6 +964,36 @@ mod tests {
         let (px, py) = (((M + x) * s).round() as i32, ((M + y) * s).round() as i32);
         let i = ((py * lw + px) * 4) as usize;
         [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    /// Moving off Next, Skip, Back or the ×, its highlight fades out over 120 ms rather than
+    /// in one frame (D02), and the window asks for frames meanwhile; a new step starts clean.
+    #[test]
+    fn a_footer_button_the_pointer_leaves_fades_out() {
+        crate::ui::anim::test_clock(Some(40_000_000));
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let mut v = View::new();
+        v.time = 100.0;
+        v.hover = Some(Item::Next);
+        draw(&mut buf, lw, lh, s, &v, None);
+        v.hover = None;
+        draw(&mut buf, lw, lh, s, &v, None);
+        assert!((hot_in(&v, Item::Next) - 1.0).abs() < 1e-3);
+        assert!(v.moving(), "frames while it fades");
+        crate::ui::anim::test_clock(Some(40_060_000));
+        assert!((hot_in(&v, Item::Next) - 0.5).abs() < 0.01);
+        crate::ui::anim::test_clock(Some(40_130_000));
+        assert_eq!(hot_in(&v, Item::Next), 0.0);
+        // (Next taken: the step after it shows nothing of the button left lit)
+        v.hover = Some(Item::Next);
+        draw(&mut buf, lw, lh, s, &v, None);
+        v.hover = None;
+        v.page += 1;
+        draw(&mut buf, lw, lh, s, &v, None);
+        assert_eq!(hot_in(&v, Item::Next), 0.0);
+        crate::ui::anim::test_clock(None);
     }
 
     const ACCENT_PX: [u8; 4] = [0xff, 0x90, 0x4a, 0xff];

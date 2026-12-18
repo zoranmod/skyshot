@@ -140,13 +140,25 @@ pub fn end_capture() {
     }
 }
 
+/// Closes the panel at once: a row was clicked, and what it asked for follows (a capture
+/// must not wait for it, nor find it on the screen).
 pub fn close() {
+    close_with(false);
+}
+
+/// The panel is dismissed (Esc, or a click beside it): it fades out over 110 ms, taking no
+/// clicks (win/fade.rs); never in a capture that follows.
+fn dismiss() {
+    close_with(true);
+}
+
+fn close_with(fade: bool) {
     end_capture();
     panel::closed();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        unsafe {
-            DestroyWindow(f.hwnd);
-        }
+        unsafe { KillTimer(f.hwnd, T_MOVE) };
+        let a = if fade { f.fade.alpha_now() } else { 0 };
+        super::fade::fade_out(f.hwnd, f.layer, f.x, f.y, a);
     }
 }
 
@@ -212,7 +224,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if msg == WM_ACTIVATE && is_open() {
                         LOST.with(|c| c.set(Some(std::time::Instant::now())));
                     }
-                    close()
+                    dismiss()
                 }
                 Act::Click(item) => click(item),
                 Act::SetKey(h) => set_key(h),
@@ -373,6 +385,8 @@ impl Flyout {
                 }
                 WM_MOUSELEAVE => {
                     self.tracking = false;
+                    // (a button held down while the pointer left: given up, it eases back)
+                    panel::release();
                     if self.hover.is_some() {
                         self.hover = None;
                         self.render();
@@ -384,8 +398,19 @@ impl Flyout {
                     SetCursor(LoadCursorW(null_mut(), id));
                     Some(Act::None)
                 }
+                // A row or button held down shows so at once (it acts when let go, as before).
+                WM_LBUTTONDOWN => {
+                    let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                    panel::press(self.item_at(mx, my));
+                    self.render();
+                    Some(Act::None)
+                }
                 WM_LBUTTONUP | WM_RBUTTONUP => {
                     let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                    if msg == WM_LBUTTONUP {
+                        panel::release();
+                        self.render();
+                    }
                     // The window is larger than the panel, by the room for its shadow, and
                     // that room lies over the tray icon the panel was opened from: a click
                     // there never reaches the icon. It is a click beside the panel, and
@@ -410,6 +435,9 @@ impl Flyout {
                         Some(Act::None)
                     } else if vk == VK_ESCAPE as u32 {
                         Some(Act::CancelKey)
+                    } else if vk == VK_BACK as u32 || vk == VK_DELETE as u32 {
+                        // (Backspace or Delete: the shortcut is cleared and takes no key)
+                        Some(Act::SetKey(config::Hotkey::NONE))
                     } else {
                         let down = |k: u16| GetKeyState(k as i32) < 0;
                         let mut mods = 0;

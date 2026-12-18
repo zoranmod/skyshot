@@ -87,13 +87,28 @@ pub fn end_capture() {
 }
 
 pub fn close() {
+    close_with(false);
+}
+
+/// Closed by the user (Esc, a click beside it, the menu bar icon again): it goes its short way
+/// out (fade.rs). A row's command closes it at once instead (`close`): a capture must neither
+/// wait for it nor find it.
+pub fn dismiss() {
+    close_with(true);
+}
+
+fn close_with(fade: bool) {
     end_capture();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         panel::closed();
         if !crate::update::checking() {
             super::stop_timer(super::Timer::Panel);
         }
-        f.surface.close();
+        if fade {
+            super::fade::fade_out(f.surface);
+        } else {
+            f.surface.close();
+        }
         unsafe {
             if let Some(app) = &f.before {
                 let _: bool = msg_send![&**app, activateWithOptions: 0usize];
@@ -163,11 +178,11 @@ pub fn event(ev: Ev) {
         Err(_) => None,
     });
     match act {
-        Some(Act::Close) => close(),
+        Some(Act::Close) => dismiss(),
         // (the keyboard went elsewhere, as it does when the menu bar icon is pressed: that
         // press must not open it again; any other close leaves the icon free)
         Some(Act::Lost) => {
-            close();
+            dismiss();
             CLOSED.with(|c| c.set(Some(Instant::now())));
         }
         Some(Act::Click(item)) => click(item),
@@ -278,6 +293,8 @@ impl Flyout {
                 Act::None
             }
             Ev::Exited => {
+                // (a button held down while the pointer left: given up, it eases back)
+                panel::release();
                 if self.hover.is_some() {
                     self.hover = None;
                     self.render();
@@ -287,12 +304,25 @@ impl Flyout {
             // (the window is larger than the panel by the room of its shadow, which reaches up
             // over the menu bar and its icon: a click there is meant for the icon, and closes)
             Ev::MouseDown(x, y) | Ev::RightUp(x, y) if !self.on_panel(x, y) => Act::Close,
-            Ev::MouseUp(x, y) => panel::item_at(self.scale, x, y).map(Act::Click).unwrap_or(Act::None),
+            // A row or button held down shows so at once (it acts when let go, as before).
+            Ev::MouseDown(x, y) => {
+                panel::press(panel::item_at(self.scale, x, y));
+                self.render();
+                Act::None
+            }
+            Ev::MouseUp(x, y) => {
+                panel::release();
+                self.render();
+                panel::item_at(self.scale, x, y).map(Act::Click).unwrap_or(Act::None)
+            }
             // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
             // held.
             Ev::Key(k) if capturing().is_some() => {
                 if k.code == 53 && !(k.cmd || k.ctrl || k.opt || k.shift) {
                     Act::CancelKey
+                } else if matches!(k.code, 51 | 117) && !(k.cmd || k.ctrl || k.opt || k.shift) {
+                    // (Backspace or Delete: the shortcut is cleared and takes no key)
+                    Act::SetKey(config::Hotkey::NONE)
                 } else {
                     Act::SetKey(config::Hotkey { mods: carbon_mods(&k), vk: k.code as u32 })
                 }

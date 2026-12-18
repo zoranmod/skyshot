@@ -18,7 +18,7 @@ use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use std::time::Instant;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -45,7 +45,14 @@ struct Win {
     y: i32,
     view: View,
     tracking: bool,
+    /// Since when the administrator's part runs: its bar starts at the same place each time.
+    working: Instant,
+    /// Its arrival: it fades in and rises a little, as the update window does (win/fade.rs).
+    fade: super::fade::Fade,
 }
+
+/// The timer of the switch's knob and the outcome's check (`ui::setup::animating`).
+const T_MOVE: usize = 2;
 
 thread_local! {
     static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
@@ -62,7 +69,16 @@ impl Win {
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), &setup::program_dir().to_string_lossy());
         if !self.hwnd.is_null() {
-            self.layer.present(self.hwnd, self.x, self.y, 255);
+            let (a, dy) = self.fade.step(self.hwnd, self.s);
+            self.layer.present(self.hwnd, self.x, self.y + dy, a);
+            // (frames while the switch's knob slides or the outcome's check pops)
+            unsafe {
+                if crate::ui::setup::animating() {
+                    SetTimer(self.hwnd, T_MOVE, 15, None);
+                } else {
+                    KillTimer(self.hwnd, T_MOVE);
+                }
+            }
         }
     }
 
@@ -88,10 +104,12 @@ impl Win {
 fn start_work(w: &mut Win) {
     w.view.page = Page::Working;
     w.view.hover = None;
+    w.working = Instant::now();
     w.render();
     let hwnd = w.hwnd as isize;
-    unsafe {
-        SetTimer(w.hwnd, 1, 30, None);
+    // (frames for the travelling bar; with less motion it stands still: none)
+    if !crate::ui::anim::reduced() {
+        unsafe { SetTimer(w.hwnd, 1, 30, None) };
     }
     std::thread::spawn(move || {
         let code = match setup::install_admin() {
@@ -178,7 +196,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(false)
             }
             WM_TIMER => {
-                w.view.phase = (GetTickCount() % 1600) as f32 / 1600.0;
+                if wp == 1 {
+                    w.view.phase = (w.working.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                }
                 w.render();
                 Some(false)
             }
@@ -206,7 +226,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if w.view.page == Page::Done {
                     OUTCOME.with(|o| *o.borrow_mut() = Some(Outcome::Installed { autostart: w.view.autostart }));
                 }
-                DestroyWindow(w.hwnd);
+                // (it fades out over 110 ms from where it is, taking no clicks, as every
+                // window the user closes and as the Mac's installer: win/fade.rs; the loop
+                // below runs until it is gone)
+                KillTimer(w.hwnd, 1);
+                KillTimer(w.hwnd, T_MOVE);
+                let a = w.fade.alpha_now();
+                super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, a);
             }
             0
         }
@@ -263,7 +289,8 @@ pub fn run(mode: Mode, autostart: bool, now: bool) -> Outcome {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return Outcome::Cancelled };
         let update = setup::program_dir().join("skyshot.exe").exists();
         let view = View { mode, page: Page::Ask, update, autostart, hover: None, phase: 0.0 };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false };
+        crate::ui::setup::closed();
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, working: Instant::now(), fade: super::fade::Fade::new() };
         w.render();
         OUTCOME.with(|o| *o.borrow_mut() = None);
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -278,7 +305,8 @@ pub fn run(mode: Mode, autostart: bool, now: bool) -> Outcome {
         }
 
         let mut msg: MSG = zeroed();
-        while WIN.with(|c| c.borrow().is_some()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        // (and on while the closed window fades out)
+        while (WIN.with(|c| c.borrow().is_some()) || super::fade::lingering()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

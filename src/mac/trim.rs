@@ -252,7 +252,24 @@ fn mp4_play(film: &Film, start: u64, end: u64, stop: &AtomicBool, mut each: impl
         if !ok {
             return;
         }
-        let t0 = std::time::Instant::now();
+        // The film's sound, from the start handle, begun with the pictures' clock (as on
+        // Windows: win/film.rs `play_sound`); stopped with them.
+        let sound = sound_from(&a, start);
+        // (the pictures' clock begins where the sound really is: a player takes a moment to
+        // be heard after it is told to play)
+        let mut t0 = std::time::Instant::now();
+        if let Some(p) = &sound {
+            let begun = std::time::Instant::now();
+            while begun.elapsed() < std::time::Duration::from_millis(600) {
+                let now: CMTime = msg_send![&**p, currentTime];
+                let at = now.value * 1000 / now.timescale.max(1) as i64;
+                if at > start as i64 + 2 {
+                    t0 = std::time::Instant::now() - std::time::Duration::from_millis((at - start as i64) as u64);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
         while !stop.load(Ordering::SeqCst) {
             let sb: *mut CMSampleBuffer = msg_send![&*out, copyNextSampleBuffer];
             if sb.is_null() {
@@ -289,8 +306,42 @@ fn mp4_play(film: &Film, start: u64, end: u64, stop: &AtomicBool, mut each: impl
                 break;
             }
         }
+        // (the last picture is up: the sound runs on to the end handle, unless stopped)
+        if let Some(p) = &sound {
+            let left = std::time::Duration::from_millis(end.saturating_sub(start)).saturating_sub(t0.elapsed());
+            let until = std::time::Instant::now() + left;
+            while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _: () = msg_send![&**p, pause];
+            if super::test_mode() {
+                let now: CMTime = msg_send![&**p, currentTime];
+                let rate: f32 = msg_send![&**p, rate];
+                super::log(&format!("trim: the sound played from {start} ms and stopped at {} ms (rate now {rate}); the handles {start} to {end} ms", now.value * 1000 / now.timescale.max(1) as i64));
+            }
+        }
         let _: () = msg_send![&*reader, cancelReading];
     }
+}
+
+/// A player of the film's sound, set exactly at `start` (ms) and playing; None for a film with
+/// no sound, or when it could not be set there within a second.
+unsafe fn sound_from(a: &AnyObject, start: u64) -> Option<Retained<AnyObject>> {
+    let tracks: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![a, tracksWithMediaType: &*NSString::from_str("soun")];
+    tracks.iter().next()?;
+    let item: Retained<AnyObject> = msg_send![class!(AVPlayerItem), playerItemWithAsset: a];
+    let player: Retained<AnyObject> = msg_send![class!(AVPlayer), playerWithPlayerItem: &*item];
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let done = block2::RcBlock::new(move |finished: objc2::runtime::Bool| {
+        let _ = tx.send(finished.as_bool());
+    });
+    let zero = CMTime { value: 0, timescale: 1, flags: 1, epoch: 0 };
+    let _: () = msg_send![&*player, seekToTime: CMTime::millis(start as i64), toleranceBefore: zero, toleranceAfter: zero, completionHandler: &*done];
+    if !rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(false) {
+        return None;
+    }
+    let _: () = msg_send![&*player, playImmediatelyAtRate: 1.0f32];
+    Some(player)
 }
 
 /// What is known of the film being trimmed.
@@ -349,6 +400,9 @@ struct Win {
     stop: Option<Arc<AtomicBool>>,
     frame: Arc<Mutex<Option<(u64, Image)>>>,
     played: Arc<AtomicBool>,
+    /// The window's timer runs at the screen's rate while a button's light fades or eases
+    /// back from a press (`View::animating`), at its own slower one otherwise.
+    lit_frames: bool,
 }
 
 thread_local! {
@@ -374,7 +428,9 @@ pub fn open(path: &Path) {
     super::log(&format!("trim: {} opened, {} ms, {} x {}, {} places to cut", path.display(), clip.len_ms, clip.w, clip.h, clip.keys.len()));
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // (an MP4 may end after any of its pictures; only its beginning needs a key frame)
-    let view = if gif { View::new(&name, clip) } else { View::new(&name, clip).with_ends(&frames.iter().map(|t| ms_of(*t)).collect::<Vec<_>>()) };
+    let mut view = if gif { View::new(&name, clip) } else { View::new(&name, clip).with_ends(&frames.iter().map(|t| ms_of(*t)).collect::<Vec<_>>()) };
+    // (this window gives frames while a button's light changes)
+    view.animate = true;
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let s = screen.scale as f32;
@@ -388,7 +444,7 @@ pub fn open(path: &Path) {
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Trim, x - m, y - m, w + 2.0 * m, h + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let film = Film { path: path.to_path_buf(), gif, times, frames, len };
-    let mut win = Win { surface, view, film, s, bd, pic: None, x, y, moving: None, reading: Arc::new(AtomicBool::new(false)), asked: None, read: Arc::new(Mutex::new(None)), saving: None, stop: None, frame: Arc::new(Mutex::new(None)), played: Arc::new(AtomicBool::new(false)) };
+    let mut win = Win { surface, view, film, s, bd, pic: None, x, y, moving: None, reading: Arc::new(AtomicBool::new(false)), asked: None, read: Arc::new(Mutex::new(None)), saving: None, stop: None, frame: Arc::new(Mutex::new(None)), played: Arc::new(AtomicBool::new(false)), lit_frames: false };
     win.render();
     WIN.with(|c| *c.borrow_mut() = Some(win));
     WIN.with(|c| {
@@ -403,7 +459,8 @@ pub fn close() {
     if let Some(mut w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         w.stop_playing();
         super::stop_timer(super::Timer::Trim);
-        w.surface.close();
+        // (its short way out: fade.rs)
+        super::fade::fade_out(w.surface);
     }
 }
 
@@ -456,6 +513,13 @@ impl Win {
         let (lw, lh) = (self.surface.w, self.surface.h);
         ui::draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), self.pic.as_ref().map(|(_, p)| p));
         self.surface.invalidate(None);
+        // (frames while a button's light fades or eases back from a press: the window's own
+        // timer, at the screen's rate for as long as that lasts)
+        let lit = self.view.animating();
+        if lit != self.lit_frames {
+            super::start_timer(super::Timer::Trim, if lit { 1.0 / 60.0 } else { 1.0 / 30.0 });
+            self.lit_frames = lit;
+        }
     }
 
     /// A point of the window (pixels of its buffer) in design units from its top left.
@@ -533,6 +597,10 @@ pub fn tick() {
     let after = WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return After::None };
         let Some(w) = g.as_mut() else { return After::None };
+        // A button's light on its way.
+        if w.lit_frames {
+            w.render();
+        }
         // The film playing: its newest picture, and its end.
         if w.view.playing.is_some() {
             let f = w.frame.lock().ok().and_then(|mut f| f.take());
@@ -607,11 +675,18 @@ pub fn event(ev: Ev) {
                             w.render();
                         }
                     }
-                    _ if w.view.on_title(dx, dy) => {
+                    Some(it) => {
+                        // (held down: its tile is firmer at once, until it is let go)
+                        if it != Item::Save || w.view.state != State::Saving {
+                            w.view.lit.press(Some(it));
+                            w.render();
+                        }
+                    }
+                    None if w.view.on_title(dx, dy) => {
                         let (mx, my) = capture::mouse();
                         w.moving = Some((mx, my, w.x, w.y));
                     }
-                    _ => {}
+                    None => {}
                 }
                 Act::None
             }
@@ -641,7 +716,10 @@ pub fn event(ev: Ev) {
                 Act::None
             }
             Ev::Exited => {
-                if w.view.drag.is_none() && w.view.hover.take().is_some() {
+                // (a press the pointer took away is given up)
+                let held = w.view.lit.down_any();
+                w.view.lit.release();
+                if (w.view.drag.is_none() && w.view.hover.take().is_some()) || held {
                     w.render();
                 }
                 Act::None
@@ -653,6 +731,10 @@ pub fn event(ev: Ev) {
                     return Act::None;
                 }
                 let (dx, dy) = w.at(x, y);
+                if w.view.lit.down_any() {
+                    w.view.lit.release();
+                    w.render();
+                }
                 match w.view.item_at(dx, dy) {
                     Some(Item::Close | Item::Cancel) if w.view.state != State::Saving => Act::Close,
                     Some(Item::Play) => {

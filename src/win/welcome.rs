@@ -69,8 +69,8 @@ impl Win {
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
             moving |= anim::approach(k, t, dt, 0.14);
         }
-        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, 0.09);
-        moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
+        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, anim::HOVER_IN);
+        moving |= anim::approach(&mut self.shown, 1.0, dt, anim::ARRIVE_S);
         moving |= anim::approach(&mut self.cross, 1.0, dt, 0.22);
         moving |= anim::approach(&mut self.view.dot, self.view.page as f32, dt, 0.2);
         self.view.slide = self.dir * 24.0 * (1.0 - anim::ease_out(self.cross));
@@ -95,7 +95,7 @@ impl Win {
         }
         // (it rises a little as it fades in)
         let a = anim::ease_out(self.shown);
-        let rise = ((1.0 - a) * 10.0 * self.s) as i32;
+        let rise = ((1.0 - a) * anim::RISE * self.s) as i32;
         self.layer.present(self.hwnd, self.x, self.y + rise, (a * 255.0) as u8);
         unsafe {
             if moving && !self.ticking {
@@ -233,8 +233,10 @@ pub fn close() {
             KillTimer(w.hwnd, T_FRAME);
             KillTimer(w.hwnd, T_WATCH);
             KillTimer(w.hwnd, T_TRY);
-            DestroyWindow(w.hwnd);
         }
+        // (it fades out over 110 ms, taking no clicks: win/fade.rs)
+        let a = (anim::ease_out(w.shown) * 255.0) as u8;
+        super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, a);
     }
 }
 
@@ -379,7 +381,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_LBUTTONUP => Some(match w.item_at(mx, my) {
-                Some(Item::Close) => Act::Close,
+                Some(Item::Close) | Some(Item::SkipAll) => Act::Close,
                 Some(Item::Next) | Some(Item::Skip) => step(w, 1),
                 Some(Item::Back) => step(w, -1),
                 Some(i) => Act::Do(i),

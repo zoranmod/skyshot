@@ -6,7 +6,7 @@ use crate::draw::*;
 use crate::glass;
 use crate::output::Shot;
 use crate::text::{self, Font};
-use crate::ui::anim::Glide;
+use crate::ui::anim::{Glide, HOVER_IN, HOVER_OUT};
 use tiny_skia::PixmapMut;
 
 
@@ -85,7 +85,7 @@ impl Tool {
             Tool::Shape => 6,
             Tool::Text => 3,
             Tool::Step => 1,
-            Tool::Hide => 3,
+            Tool::Hide => 4,
             _ => 2,
         }
     }
@@ -99,26 +99,51 @@ impl Tool {
     pub fn var(self, v: u8) -> (Icon, &'static str) {
         match (self, v) {
             (Tool::Arrow, 1) => (Icon::Double, "Two-way"),
-            (Tool::Arrow, 2) => (Icon::Line, "Line"),
-            (Tool::Arrow, _) | (Tool::None, _) => (Icon::Arrow, "Arrow"),
-            (Tool::Shape, 1) => (Icon::Ellipse, "Ellipse"),
+            (Tool::Arrow, 2) => (Icon::Line, "Line (L)"),
+            (Tool::Arrow, _) | (Tool::None, _) => (Icon::Arrow, "Arrow (A)"),
+            (Tool::Shape, 1) => (Icon::Ellipse, "Ellipse (O)"),
             (Tool::Shape, 2) => (Icon::Filled, "Filled box"),
             (Tool::Shape, 3) => (Icon::Triangle, "Triangle"),
             (Tool::Shape, 4) => (Icon::Star, "Star"),
             (Tool::Shape, 5) => (Icon::Check, "Check mark"),
-            (Tool::Shape, _) => (Icon::Rect, "Rectangle"),
-            (Tool::Pen, 1) => (Icon::Marker, "Highlighter"),
-            (Tool::Pen, _) => (Icon::Pen, "Pen"),
-            (Tool::Text, 1) => (Icon::Callout, "Callout (click, then type)"),
-            (Tool::Text, 2) => (Icon::Label, "Text label (click, then type)"),
-            (Tool::Text, _) => (Icon::Text, "Text (click, then type)"),
-            (Tool::Step, _) => (Icon::Step, "Step: click to place 1, 2, 3..."),
-            (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area"),
-            (Tool::Hide, 2) => (Icon::Lasso, "Blur a shape you draw"),
-            (Tool::Hide, _) => (Icon::Blur, "Blur an area"),
+            (Tool::Shape, _) => (Icon::Rect, "Rectangle (R)"),
+            (Tool::Pen, 1) => (Icon::Marker, "Highlighter (M)"),
+            (Tool::Pen, _) => (Icon::Pen, "Pen (P)"),
+            (Tool::Text, 1) => (Icon::Callout, "Callout (T): click, then type"),
+            (Tool::Text, 2) => (Icon::Label, "Text label (T): click, then type"),
+            (Tool::Text, _) => (Icon::Text, "Text (T): click, then type"),
+            (Tool::Step, _) => (Icon::Step, "Step (N): click to place 1, 2, 3..."),
+            (Tool::Hide, 1) => (Icon::Pixel, "Redact: pixelate an area (B)"),
+            (Tool::Hide, 2) => (Icon::Lasso, "Redact: blur a shape you draw (B)"),
+            (Tool::Hide, 3) => (Icon::Filled, "Redact: cover with a solid box, nothing under it kept (B)"),
+            (Tool::Hide, _) => (Icon::Blur, "Redact: blur an area (B)"),
             (Tool::Focus, 1) => (Icon::Lens, "Magnifier: drag over a detail to show it larger"),
-            (Tool::Focus, _) => (Icon::Spot, "Spotlight: dims everything else"),
+            (Tool::Focus, _) => (Icon::Spot, "Spotlight (H): dims everything else"),
         }
+    }
+
+    /// Index into `config::tool_shortcuts()` for this tool variant, if bindable.
+    pub fn shortcut_slot(self, v: u8) -> Option<usize> {
+        Some(match (self, v) {
+            (Tool::Arrow, 0) => 0,
+            (Tool::Arrow, 2) => 1,
+            (Tool::Shape, 0) => 2,
+            (Tool::Shape, 1) => 3,
+            (Tool::Pen, 0) => 4,
+            (Tool::Pen, 1) => 5,
+            (Tool::Text, _) => 6,
+            (Tool::Step, _) => 7,
+            (Tool::Hide, _) => 8,
+            (Tool::Focus, 0) => 9,
+            _ => return None,
+        })
+    }
+
+    /// Configured single-key shortcut label for this tool variant.
+    pub fn shortcut(self, v: u8) -> Option<String> {
+        let idx = self.shortcut_slot(v)?;
+        let key = crate::config::tool_shortcuts()[idx];
+        (key != 0).then(|| crate::config::tool_shortcut_label(key))
     }
 
     /// What of its row applies to what it draws: 1 the colours, 2 the size (for hiding: how
@@ -179,6 +204,10 @@ pub enum Btn {
     Back(u8),
     /// The margin of the backdrop: each click takes the next of small, medium and large.
     BackPad,
+    /// After Record's seconds: the computer's sound (0) and the microphone (1) in the recording,
+    /// each turned on or off by a click (the same as the switches in Settings > Capture). They
+    /// light blue, never red: they start nothing.
+    Sound(u8),
     /// Opens the palette with more colours.
     Palette,
     /// On a screen too small for the whole toolbar: opens the list of the commands that have
@@ -268,6 +297,8 @@ impl Btn {
             Btn::Backdrop => "Backdrop: a background, rounded corners and a shadow (Ctrl+B)",
             Btn::Back(k) => backdrop::NAMES[(*k).min(backdrop::KINDS - 1) as usize],
             Btn::BackPad => "Margin: small, medium or large",
+            Btn::Sound(0) => "Computer sound in the recording: click to turn it on or off",
+            Btn::Sound(_) => "Microphone in the recording: click to turn it on or off",
             Btn::Palette => "More colours",
             Btn::More => "More commands",
             Btn::Close => "Close (Esc)",
@@ -302,6 +333,11 @@ pub struct Row {
 const POP: f32 = 0.24;
 const FADE: f32 = 0.16;
 const MENU_IN: f32 = 0.2;
+/// A menu put away with nothing taken (a click beside it, Esc, the capture cancelled) fades as
+/// it stood over this, as the palette does (`colors::GONE`).
+const MENU_OUT: f32 = 0.12;
+/// How many removed marks fade at once (more removed within `FADE` drop the oldest's fading).
+const DYING_MAX: usize = 4;
 /// How long a cancelled capture takes to leave the screen (`Overlay::leave`), in seconds:
 /// shorter than its coming.
 pub const LEAVE: f32 = 0.28;
@@ -374,6 +410,10 @@ pub const DELAYS: bool = cfg!(any(windows, target_os = "macos"));
 /// is left out of what is captured and never takes the keyboard, and see the click, Enter and
 /// Esc that end it. Where it cannot yet, Whole page has no choices and scrolls by itself.
 pub const BY_HAND: bool = cfg!(any(windows, target_os = "macos"));
+/// Whole page scrolled for the user (Auto). Not in the Mac App Store build: scrolling for the
+/// user needs Accessibility, which a sandboxed app cannot have; there Whole page is By hand
+/// only, and the menu offers no Auto it cannot do.
+pub const AUTO_PAGE: bool = !cfg!(feature = "appstore");
 
 pub use backdrop::BACKDROPS;
 
@@ -385,7 +425,7 @@ pub fn trio(b: Btn) -> bool {
 /// Whether a command opens choices when it is pointed at: the seconds of the three in red,
 /// and how Whole page is scrolled.
 pub fn chipped(b: Btn) -> bool {
-    (DELAYS && trio(b)) || (BY_HAND && b == Btn::Scroll) || (BACKDROPS && b == Btn::Backdrop)
+    (DELAYS && trio(b)) || (BY_HAND && AUTO_PAGE && b == Btn::Scroll) || (BACKDROPS && b == Btn::Backdrop)
 }
 
 /// The choices of such a command, in their order: the first is what a plain click does (but
@@ -395,9 +435,24 @@ pub fn chips(cmd: Btn) -> Vec<Btn> {
         vec![Btn::Auto, Btn::ByHand]
     } else if cmd == Btn::Backdrop {
         // (every ground, then the margin)
-        (0..backdrop::KINDS).map(Btn::Back).chain([Btn::BackPad]).collect()
+        backdrop::ORDER.iter().map(|k| Btn::Back(*k)).chain([Btn::BackPad]).collect()
     } else {
-        std::iter::once(Btn::Now).chain(count::SECS.iter().map(|s| Btn::Secs(*s))).collect()
+        let mut v: Vec<Btn> = std::iter::once(Btn::Now).chain(count::SECS.iter().map(|s| Btn::Secs(*s))).collect();
+        // (Record's sound after its seconds: a GIF has none, and Delay capture takes a picture)
+        if cmd == Btn::Record && crate::ui::settings::REC_SOUND {
+            v.extend([Btn::Sound(0), Btn::Sound(1)]);
+        }
+        v
+    }
+}
+
+/// Whether a sound of the recording is on (`Btn::Sound`): 0 the computer's, 1 the microphone.
+pub fn sound_on(i: u8) -> bool {
+    let c = crate::config::get();
+    if i == 0 {
+        c.rec_sound
+    } else {
+        c.rec_mic
     }
 }
 
@@ -408,7 +463,7 @@ pub const CHIP_LEAST: f32 = 0.74;
 
 /// Whether `b` is one of those choices.
 pub fn chip(b: Btn) -> bool {
-    matches!(b, Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::Back(_) | Btn::BackPad)
+    matches!(b, Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::Back(_) | Btn::BackPad | Btn::Sound(_))
 }
 
 /// How wide a choice is on the ring, in units along its arc.
@@ -417,6 +472,7 @@ pub fn chip_units(b: Btn) -> f32 {
         Btn::Auto | Btn::ByHand => 50.0,
         Btn::Back(_) => 25.0,
         Btn::BackPad => 58.0,
+        Btn::Sound(_) => 32.0,
         _ => 36.0,
     }
 }
@@ -442,6 +498,17 @@ pub fn chip_face(b: Btn, cmd: Option<Btn>) -> (Icon, String, f32) {
         Btn::ByHand => (Icon::Wheel, String::new(), 20.0),
         // (the margin in use, or the one that would be: `backdrop::Choice::last`)
         Btn::BackPad => (Icon::Margin, backdrop::PADS[backdrop::Choice::last().pad as usize].to_string(), 15.0),
+        // (on: the speaker with its waves, the microphone; off: struck through)
+        Btn::Sound(i) => (
+            match (i, sound_on(i)) {
+                (0, true) => Icon::Speaker,
+                (0, false) => Icon::SpeakerOff,
+                (_, true) => Icon::Mic,
+                _ => Icon::MicOff,
+            },
+            String::new(),
+            18.0,
+        ),
         _ => (Icon::Scroll, String::new(), 20.0),
     }
 }
@@ -706,6 +773,15 @@ pub static TEXT_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// shortcut): every new area is drawn around what is wanted, as with Alt (Option) held.
 pub static FREE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What the next overlay does once its area is chosen, for the tasks of the Windows Jump list
+/// ("Record GIF", "Whole page"): `AFTER_GIF` or `AFTER_PAGE`, 0 for nothing. The system sets
+/// this, opens its overlay as for a capture, and clears it again.
+pub static AFTER_NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `AFTER_NEXT`: a GIF is recorded of the area (the overlay is opened as for video).
+pub const AFTER_GIF: u8 = 1;
+/// `AFTER_NEXT`: the area is taken as a whole page, by scrolling.
+pub const AFTER_PAGE: u8 = 2;
+
 /// Points of a freeform outline closer than this (in pixels) to the one before are left out.
 const LASSO_STEP: f32 = 1.5;
 /// How near (in units) the pointer has to be to the line of a freeform area to pull it.
@@ -881,17 +957,17 @@ pub struct Overlay {
     /// done, closes the overlay: the first click was a mistake.
     pub opened_at: Option<(i32, i32)>,
     /// The words read in the selection, and where the selection's picture began when they
-    /// were read. While they are there, the mouse picks words inside the selection: a drag
-    /// from one word to another takes everything between them, as in a document, and a click
-    /// takes one word. What is picked stays picked, to be put right: a drag that starts on its
-    /// first or last word moves that end. The small toolbar's Copy, Enter or Ctrl+C copy it
-    /// (`Action::TextPicked`); with nothing picked they copy all of it.
+    /// were read. While they are there, there is no toolbar and no ring: the mouse picks words
+    /// inside the selection, a drag from one word to another takes everything between them,
+    /// as in a document, and letting go copies them at once (`Action::TextPicked`). A plain
+    /// click, or a drag over no word, does nothing. Enter (or Ctrl+C) copies all of them,
+    /// Esc closes.
     pub words: Option<(crate::ui::words::Words, (i32, i32))>,
     /// The words picked: where the pick began and where it reaches (in either order).
     pub pick: Option<(usize, usize)>,
-    /// While the mouse is down on the words: where it went down, whether it has left that
-    /// spot since, and whether it took hold of an end of what was picked already.
-    pick_from: Option<(i32, i32, bool, bool)>,
+    /// While the mouse is down on the words: where it went down, and whether it has left
+    /// that spot since.
+    pick_from: Option<(i32, i32, bool)>,
     /// The text that was picked.
     pub picked: String,
     /// Opened to record: the Record button is the main one and Enter starts recording.
@@ -903,6 +979,8 @@ pub struct Overlay {
     pub shape: Option<Vec<(f32, f32)>>,
     /// Opened for a freeform area (`FREE_NEXT`): every new area is drawn by hand.
     pub free: bool,
+    /// What happens once the area is chosen (`AFTER_NEXT`): 0, `AFTER_GIF` or `AFTER_PAGE`.
+    pub after: u8,
     /// Alt is held (Option on a Mac): a new area is drawn by hand. Each system's window sets
     /// this before it passes a press of the left button on.
     pub alt: bool,
@@ -1003,13 +1081,17 @@ pub struct Overlay {
     /// The marks as they were before each change (a mark drawn, moved, reshaped, restyled,
     /// edited, deleted): undo goes back through these, one change at a time.
     history: Vec<Vec<Mark>>,
-    /// The mark that was just drawn (it settles into its form), and the one that was just
-    /// removed (it fades).
+    /// The mark that was just drawn (it settles into its form), and those that were just
+    /// removed (each fades its whole way, also when another goes right after it: at most
+    /// `DYING_MAX`, the oldest dropped first).
     born: Option<(usize, std::time::Instant)>,
-    dying: Option<(Mark, std::time::Instant)>,
+    dying: Vec<(Mark, std::time::Instant)>,
     /// Since when the right-click menu is open, and the highlight that follows the mouse
     /// down its rows.
     menu_since: Option<std::time::Instant>,
+    /// The menu put away with nothing taken, fading as it stood (`MENU_OUT`): since when,
+    /// where it stood, whether it was the list under "More", and its columns.
+    menu_gone: Option<(std::time::Instant, (i32, i32), bool, i32)>,
     menu_hl: Glide,
     menu_hl_on: Glide,
     /// The open menu is the list under the toolbar's "More" (only the commands that have no
@@ -1135,6 +1217,10 @@ pub struct Overlay {
     /// The capture was cancelled and is leaving the screen (`leave`): since when, and the
     /// point along the toolbar it draws back to.
     leaving: Option<(std::time::Instant, f32)>,
+    /// True only when the user explicitly clicked `Auto` under `Whole page`; default
+    /// `Whole page` / `Cmd+L` leaves this false so macOS can use `By hand` without
+    /// triggering System & App Protection Override prompts.
+    pub scroll_explicit_auto: bool,
 }
 
 impl Drop for Overlay {
@@ -1197,9 +1283,50 @@ pub enum Key {
     Up,
     Down,
     Delete,
+    Space,
     /// A letter key, in upper case (for the shortcuts with Ctrl, or Cmd on a Mac).
     Letter(u8),
     Other,
+}
+
+enum ToolShortcut {
+    Select(Tool, Option<u8>),
+    Dropper,
+    Deselect,
+}
+
+fn tool_shortcut(k: Key) -> Option<ToolShortcut> {
+    let ch = match k {
+        Key::Letter(b) => b.to_ascii_uppercase(),
+        Key::Space => b' ',
+        _ => return None,
+    };
+    let idx = crate::config::tool_shortcuts().iter().position(|&b| b == ch)?;
+    Some(match idx {
+        0 => ToolShortcut::Select(Tool::Arrow, Some(0)),
+        1 => ToolShortcut::Select(Tool::Arrow, Some(2)),
+        2 => ToolShortcut::Select(Tool::Shape, Some(0)),
+        3 => ToolShortcut::Select(Tool::Shape, Some(1)),
+        4 => ToolShortcut::Select(Tool::Pen, Some(0)),
+        5 => ToolShortcut::Select(Tool::Pen, Some(1)),
+        6 => ToolShortcut::Select(Tool::Text, None),
+        7 => ToolShortcut::Select(Tool::Step, Some(0)),
+        8 => ToolShortcut::Select(Tool::Hide, None),
+        9 => ToolShortcut::Select(Tool::Focus, Some(0)),
+        10 => ToolShortcut::Dropper,
+        11 | 12 => ToolShortcut::Deselect,
+        _ => return None,
+    })
+}
+
+fn format_tool_tip(tool: Tool, v: u8, base: &str) -> String {
+    let Some(slot) = tool.shortcut_slot(v) else { return base.into() };
+    let def = format!(" ({})", crate::config::tool_shortcut_label(crate::config::DEFAULT_TOOL_SHORTCUTS[slot]));
+    let repl = match tool.shortcut(v) {
+        Some(k) => format!(" ({k})"),
+        None => String::new(),
+    };
+    base.replacen(&def, &repl, 1)
 }
 
 
@@ -1250,7 +1377,7 @@ impl Overlay {
     pub fn preview(shot: Shot, scale: f32, sel: R, at: (i32, i32), menu: u8, look: radial::Look, animate: bool) -> Overlay {
         use std::sync::atomic::Ordering::SeqCst;
         // ("Copy text" or "Freeform area" may be waiting for the capture that opens next)
-        let (text, free) = (TEXT_NEXT.load(SeqCst), FREE_NEXT.load(SeqCst));
+        let (text, free, after) = (TEXT_NEXT.load(SeqCst), FREE_NEXT.load(SeqCst), AFTER_NEXT.load(SeqCst));
         // (a ring is moved in from the edges of its screen with room for what may open on it;
         // the small picture is a piece of a screen, not a whole one, so the ring stays where it
         // is put. The toolbar keeps to the picture, as it keeps to a screen.)
@@ -1259,7 +1386,8 @@ impl Overlay {
         let mut o = Overlay::bare(shot, scale, false, Some(sel), Vec::new(), vec![screen], COLORS[0], 5.0);
         TEXT_NEXT.store(text, SeqCst);
         FREE_NEXT.store(free, SeqCst);
-        (o.text, o.free) = (false, false);
+        AFTER_NEXT.store(after, SeqCst);
+        (o.text, o.free, o.after) = (false, false, 0);
         o.bar_side = None;
         o.ring_kind = match menu {
             1 => Some(radial::Kind::One),
@@ -1300,7 +1428,20 @@ impl Overlay {
         self.layout_target().and_then(|bar| bar.items.iter().find(|(x, _)| *x == b).map(|(_, r)| ((r.l + r.r) / 2, (r.t + r.b) / 2)))
     }
 
+    /// What an overlay opened for one thing does at once when its area is chosen (or on Enter):
+    /// record (opened for video), a GIF or a whole page (`after`). None for a plain capture.
+    fn chosen_action(&self) -> Option<Action> {
+        match self.after {
+            AFTER_GIF => Some(Action::Gif),
+            AFTER_PAGE => Some(Action::Scroll),
+            _ if self.video => Some(Action::Record),
+            _ => None,
+        }
+    }
+
     fn bare(shot: Shot, scale: f32, video: bool, sel: Option<R>, wins: Vec<R>, monitors: Vec<R>, color: u32, width: f32) -> Overlay {
+        // (marks are drawn with their shadow or without, as the settings say now)
+        crate::draw::MARK_SHADOW.store(crate::config::get().mark_shadow.min(3), std::sync::atomic::Ordering::Relaxed);
         Overlay {
             shot,
             scale,
@@ -1314,6 +1455,7 @@ impl Overlay {
             sel,
             shape: None,
             free: !video && FREE_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
+            after: AFTER_NEXT.swap(0, std::sync::atomic::Ordering::SeqCst),
             alt: false,
             lasso: Vec::new(),
             lasso_corners: Vec::new(),
@@ -1372,8 +1514,9 @@ impl Overlay {
             pill_on: Glide::at(0.0),
             history: Vec::new(),
             born: None,
-            dying: None,
+            dying: Vec::new(),
             menu_since: None,
+            menu_gone: None,
             menu_hl: Glide::at(0.0),
             menu_hl_on: Glide::at(0.0),
             menu_more: false,
@@ -1433,6 +1576,7 @@ impl Overlay {
             win_pick: None,
             win_round: Vec::new(),
             leaving: None,
+            scroll_explicit_auto: false,
         }
     }
 
@@ -1557,7 +1701,7 @@ impl Overlay {
             (false, Some(_)) => {
                 // (a new area: what was done in the one before is not undone into this one)
                 self.history.clear();
-                self.dying = None;
+                self.dying.clear();
                 Action::Copy
             }
             (true, _) if before.is_none() => {
@@ -1693,35 +1837,15 @@ impl Overlay {
             self.palette = false;
             self.ring_back = aside;
         }
-        // With words read: inside the selection the mouse picks words; anywhere else the
+        // With words read: inside the selection the mouse picks words, from the word nearest
+        // to where it went down (nothing shows as picked until it moves); anywhere else the
         // words go, and the click does what it always does (a new area, in the first place).
         if self.words.is_some() && self.menu.is_none() {
-            if self.bar_hit(x, y).1 {
-                // (the small toolbar: its buttons, and its grip)
-                self.pending = self.down(x, y);
-                self.refresh();
-                return;
-            }
             if self.sel.map(|s| s.has(x, y)).unwrap_or(false) {
                 let (fx, fy) = self.word_point(x, y);
-                let room = self.px(3.0) as f32;
-                let hit = self.words.as_ref().and_then(|(w, _)| w.at(fx, fy, room));
-                // On the first or the last word of what is picked: that end is taken hold of,
-                // and the other one stays. Anywhere else a new pick begins.
-                let ends = self.pick.map(|(a, b)| (a.min(b), a.max(b)));
-                let held = match (ends, hit) {
-                    (Some((lo, hi)), Some(i)) if i == hi => Some((lo, hi)),
-                    (Some((lo, hi)), Some(i)) if i == lo => Some((hi, lo)),
-                    _ => None,
-                };
-                match held {
-                    Some(p) => self.pick = Some(p),
-                    None => {
-                        let i = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy));
-                        self.pick = i.map(|i| (i, i));
-                    }
-                }
-                self.pick_from = Some((x, y, false, held.is_some()));
+                let i = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy));
+                self.pick = i.map(|i| (i, i));
+                self.pick_from = Some((x, y, false));
                 self.refresh();
                 return;
             }
@@ -1817,6 +1941,8 @@ impl Overlay {
         self.pick_from = None;
         self.tool = Tool::None;
         self.selected = None;
+        // (nothing to choose with words read: the ring goes too, as the toolbar does)
+        self.close_ring();
         self.refresh();
         true
     }
@@ -1904,7 +2030,7 @@ impl Overlay {
             self.refresh();
             return;
         }
-        if let (Some((px, py, moved, held)), Some((a, b0))) = (self.pick_from, self.pick) {
+        if let (Some((px, py, moved)), Some((a, b0))) = (self.pick_from, self.pick) {
             // Picking words: up to the word nearest to the mouse (once it has left its spot).
             let far = moved || (x - px).abs() > self.px(3.0) || (y - py).abs() > self.px(3.0);
             if far {
@@ -1912,7 +2038,7 @@ impl Overlay {
                 let b = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy)).unwrap_or(b0);
                 self.pick = Some((a, b));
             }
-            self.pick_from = Some((px, py, far, held));
+            self.pick_from = Some((px, py, far));
             self.refresh();
             return;
         }
@@ -1949,15 +2075,16 @@ impl Overlay {
         }
         self.mouse = (x, y);
         self.moved(x, y);
-        if let Some((px, py, moved, held)) = self.pick_from.take() {
-            // The words between the two ends stay picked. A plain click picks the word under
-            // it (on an end of what is picked it changes nothing), and beside every word it
-            // picks nothing.
-            if !moved && !held {
-                let (fx, fy) = self.word_point(px, py);
-                let hit = self.words.as_ref().and_then(|(w, _)| w.at(fx, fy, self.px(3.0) as f32));
-                self.pick = hit.map(|i| (i, i));
+        if let Some((px, py, moved)) = self.pick_from.take() {
+            // Let go after a drag over words: the words between its two ends are copied at
+            // once. A plain click, or a drag that met no word on its way (in the room
+            // between the lines, say), does nothing.
+            let (a, b) = (self.word_point(px, py), self.word_point(x, y));
+            let met = self.words.as_ref().is_some_and(|(w, _)| w.meets(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1), self.px(3.0) as f32));
+            if moved && met && self.take_picked() {
+                return Action::TextPicked;
             }
+            self.pick = None;
             self.refresh();
             return Action::None;
         }
@@ -1990,8 +2117,8 @@ impl Overlay {
         self.refresh();
         // Opened to record: the recording starts as soon as the area is chosen.
         let mut a = std::mem::replace(&mut self.pending, Action::None);
-        if a == Action::None && self.video && picked && self.sel.is_some() {
-            a = Action::Record;
+        if a == Action::None && picked && self.sel.is_some() {
+            a = self.chosen_action().unwrap_or(Action::None);
         }
         // Opened to copy text: the text is read as soon as the area is chosen or changed.
         if a == Action::None && self.text && framed && self.sel.is_some() {
@@ -2111,11 +2238,28 @@ impl Overlay {
             self.commit_text();
             self.refresh();
         }
-        // (the open palette and the eyedropper take the arrows, Enter and Esc first)
+        // (the open palette and the eyedropper take the arrows, Enter and Esc first; I toggles dropper off)
+        if !cmd && self.dropper && k == Key::Letter(b'I') {
+            self.dropper = false;
+            self.refresh();
+            return Action::None;
+        }
         if !cmd && (self.palette || self.dropper) {
             if let Some(a) = self.palette_key(k, shift) {
                 return a;
             }
+        }
+        // Unmodified single-key shortcuts for annotation tools when an area is selected.
+        if !cmd
+            && self.typing.is_none()
+            && self.sel.is_some()
+            && !self.video
+            && !self.text
+            && self.words.is_none()
+            && self.menu.is_none()
+            && self.apply_tool_shortcut(k)
+        {
+            return Action::None;
         }
         // (the choices of a command open in the toolbar's row take the arrows, Enter and Esc)
         if !cmd {
@@ -2164,11 +2308,12 @@ impl Overlay {
                 return Action::CopyColor;
             }
         }
-        // With words read: Enter and the copy key copy what is picked (all of it when nothing
-        // is); the select-all key picks everything; Esc gives the words up (opened to copy
-        // text, it closes as always).
+        // With words read: Enter and the copy key copy all of them (a drag copies some as it
+        // is let go); the select-all key shows them all picked (then Enter or the copy key, as
+        // ever); Esc gives the words up (opened to copy text, it closes as always).
         if let Some(n) = self.words.as_ref().map(|(w, _)| w.list.len()) {
             if k == Key::Enter || letter(b'C') {
+                self.pick = None;
                 return if self.take_picked() { Action::TextPicked } else { Action::None };
             }
             if letter(b'A') {
@@ -2183,8 +2328,8 @@ impl Overlay {
             }
         }
         if k == Key::Esc {
-            if self.menu.take().is_some() {
-                self.menu_focus = None;
+            if self.menu.is_some() {
+                self.menu_shut();
                 self.refresh();
                 Action::None
             } else {
@@ -2195,8 +2340,8 @@ impl Overlay {
             self.refresh();
             Action::None
         } else if k == Key::Enter {
-            if self.video {
-                Action::Record
+            if let Some(a) = self.chosen_action() {
+                a
             } else if self.text {
                 Action::Ocr
             } else {
@@ -2238,6 +2383,7 @@ impl Overlay {
         } else if letter(b'R') {
             Action::Record
         } else if letter(b'L') {
+            self.scroll_explicit_auto = false;
             Action::Scroll
         } else if letter(b'G') {
             Action::Gif
@@ -2263,6 +2409,48 @@ impl Overlay {
         } else {
             Action::None
         }
+    }
+
+    /// Selects, switches variant, or toggles off an annotation tool from a single-key shortcut.
+    fn apply_tool_shortcut(&mut self, k: Key) -> bool {
+        let Some(picked) = tool_shortcut(k) else {
+            return false;
+        };
+        match picked {
+            ToolShortcut::Dropper => {
+                self.dropper = !self.dropper;
+                self.palette = false;
+                self.ring = None;
+            }
+            ToolShortcut::Deselect => {
+                self.tool = Tool::None;
+                self.dropper = false;
+                self.row_peek = None;
+                self.ring = None;
+            }
+            ToolShortcut::Select(t, var) => {
+                let same_variant = var.map(|v| self.vars[t.idx()] == v).unwrap_or(true);
+                if self.tool == t && same_variant {
+                    self.tool = Tool::None;
+                } else {
+                    self.tool = t;
+                    if let Some(v) = var.filter(|&v| v < t.count()) {
+                        self.vars[t.idx()] = v;
+                        if crate::config::get().vars != self.vars {
+                            let vars = self.vars;
+                            crate::config::update(|c| c.vars = vars);
+                        }
+                    }
+                }
+                self.selected = None;
+                self.row_peek = None;
+                self.palette = false;
+                self.dropper = false;
+                self.ring = None;
+            }
+        }
+        self.refresh();
+        true
     }
 
     /// A typed character for the text tool (8 is backspace).
@@ -2297,7 +2485,7 @@ impl Overlay {
         use std::hash::{Hash, Hasher};
         let mut hs = std::collections::hash_map::DefaultHasher::new();
         let q = |b: (f32, f32, f32, f32)| ((b.0 * 4.0) as i64, (b.1 * 4.0) as i64, (b.2 * 4.0) as i64, (b.3 * 4.0) as i64);
-        for m in self.marks.iter().chain(self.dying.as_ref().map(|d| &d.0)) {
+        for m in self.marks.iter().chain(self.dying.iter().map(|d| &d.0)) {
             std::mem::discriminant(m).hash(&mut hs);
             q(m.bbox()).hash(&mut hs);
         }
@@ -2493,8 +2681,13 @@ impl Overlay {
 
     /// The menu's rows: every item, the edge of a freeform area only for one. The list under
     /// "More" has only the commands that lost their button, in the toolbar's order.
+    #[cfg(test)]
     pub fn menu_rows(&self) -> Vec<(Mi, &'static str, &'static str)> {
-        if self.menu_more {
+        self.menu_rows_of(self.menu_more)
+    }
+
+    fn menu_rows_of(&self, more: bool) -> Vec<(Mi, &'static str, &'static str)> {
+        if more {
             return self.overflow().into_iter().filter_map(mi_of).filter_map(|m| MENU.iter().chain(&MENU_MORE).copied().find(|(x, _, _)| *x == m)).collect();
         }
         MENU.iter().copied().filter(|(m, _, _)| *m != Mi::Edge || self.shaped()).collect()
@@ -2502,22 +2695,30 @@ impl Overlay {
 
     /// Whether a hairline sits above this row of the open menu (the short list under "More"
     /// has none: its rows are all of a kind).
-    fn row_sep(&self, m: Mi) -> bool {
-        !self.menu_more && Self::menu_sep(m)
+    fn row_sep_of(more: bool, m: Mi) -> bool {
+        !more && Self::menu_sep(m)
     }
 
     pub fn menu_size(&self) -> (i32, i32) {
-        let rows = self.menu_rows();
-        let seps = rows.iter().filter(|(m, _, _)| self.row_sep(*m)).count() as i32;
-        let cols = self.menu_cols.max(1);
+        self.menu_size_of(self.menu_more, self.menu_cols)
+    }
+
+    fn menu_size_of(&self, more: bool, cols: i32) -> (i32, i32) {
+        let rows = self.menu_rows_of(more);
+        let seps = rows.iter().filter(|(m, _, _)| Self::row_sep_of(more, *m)).count() as i32;
+        let cols = cols.max(1);
         // (side by side, the columns share the edge's room and keep 4 units between them)
         let (col, pad) = (self.px(236.0), self.px(6.0));
-        (cols * col + (cols - 1) * self.px(4.0) + 2 * pad, self.px(32.0) * self.menu_deep(rows.len()) + seps * self.px(9.0) + 2 * pad)
+        (cols * col + (cols - 1) * self.px(4.0) + 2 * pad, self.px(32.0) * Self::menu_deep_of(cols, rows.len()) + seps * self.px(9.0) + 2 * pad)
     }
 
     /// How many rows the open menu has in a column, with `n` rows in all.
     fn menu_deep(&self, n: usize) -> i32 {
-        let cols = self.menu_cols.max(1);
+        Self::menu_deep_of(self.menu_cols, n)
+    }
+
+    fn menu_deep_of(cols: i32, n: usize) -> i32 {
+        let cols = cols.max(1);
         (n as i32 + cols - 1) / cols
     }
 
@@ -2561,7 +2762,11 @@ impl Overlay {
     /// Auto, By hand): the row wears a "›", and Right, or a click on that end of it, opens
     /// the choices as the toolbar's row; a plain click on the row is still the command itself.
     pub fn more_choices(&self, m: Mi) -> Option<Btn> {
-        if !self.more_open() {
+        self.more_choices_of(self.more_open(), m)
+    }
+
+    fn more_choices_of(&self, more: bool, m: Mi) -> Option<Btn> {
+        if !more {
             return None;
         }
         self.overflow().into_iter().find(|b| mi_of(*b) == Some(m) && chipped(*b))
@@ -2646,6 +2851,7 @@ impl Overlay {
         let (x, y) = place.unwrap_or(if bar.vertical { (bar.rect.r + gap, (br.t + br.b) / 2 - h / 2) } else { ((br.l + br.r) / 2 - w / 2, bar.rect.b + gap) });
         self.menu = Some((x.min(m.r - w - e).max(m.l + e), y.min(m.b - h - e).max(m.t + e)));
         self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(crate::ui::anim::now);
+        self.menu_gone = None;
         self.menu_hl_on = Glide::at(0.0);
         self.menu_focus = None;
         self.palette = false;
@@ -2757,15 +2963,21 @@ impl Overlay {
         let e = self.px(6.0);
         self.menu = Some((x.min(m.r - w - e).max(m.l + e), y.min(m.b - h - e).max(m.t + e)));
         self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(crate::ui::anim::now);
+        self.menu_gone = None;
         self.menu_hl_on = Glide::at(0.0);
     }
 
     pub fn menu_layout(&self) -> Option<(R, Vec<(Mi, R)>)> {
-        let (mx, my) = self.menu?;
-        let (w, h) = self.menu_size();
+        Some(self.menu_layout_of(self.menu?, self.menu_more, self.menu_cols))
+    }
+
+    /// Where a menu standing at `at` and its rows are (the list under "More" with `more`, in
+    /// `cols` columns).
+    fn menu_layout_of(&self, (mx, my): (i32, i32), more: bool, cols: i32) -> (R, Vec<(Mi, R)>) {
+        let (w, h) = self.menu_size_of(more, cols);
         let (rh, pad, gap) = (self.px(32.0), self.px(6.0), self.px(9.0));
-        let rows = self.menu_rows();
-        let (deep, col) = (self.menu_deep(rows.len()).max(1), self.px(236.0) + self.px(4.0));
+        let rows = self.menu_rows_of(more);
+        let (deep, col) = (Self::menu_deep_of(cols, rows.len()).max(1), self.px(236.0) + self.px(4.0));
         let mut y = my + pad;
         let mut items = Vec::new();
         for (i, (m, _, _)) in rows.iter().enumerate() {
@@ -2774,13 +2986,31 @@ impl Overlay {
             if i as i32 % deep == 0 {
                 y = my + pad;
             }
-            if self.row_sep(*m) {
+            if Self::row_sep_of(more, *m) {
                 y += gap;
             }
             items.push((*m, R { l: mx + pad + k * col, t: y, r: mx + pad + k * col + self.px(236.0), b: y + rh }));
             y += rh;
         }
-        Some((R { l: mx, t: my, r: mx + w, b: my + h }, items))
+        (R { l: mx, t: my, r: mx + w, b: my + h }, items)
+    }
+
+    /// The menu is put away with nothing taken (a click beside it, Esc, the capture
+    /// cancelled): it takes no more clicks or keys at once and fades as it stood over
+    /// `MENU_OUT`. At once with less motion or when the overlay does not animate.
+    fn menu_shut(&mut self) {
+        if let Some(at) = self.menu.take() {
+            self.menu_gone = (self.animate && !crate::ui::anim::reduced()).then(|| (crate::ui::anim::now(), at, self.menu_more, self.menu_cols));
+        }
+        self.menu_focus = None;
+    }
+
+    /// The menu put away and still fading: where it stands, how much of it shows, and what it
+    /// was (the list under "More", its columns).
+    fn menu_fading(&self) -> Option<((i32, i32), f32, bool, i32)> {
+        let (since, at, more, cols) = self.menu_gone?;
+        let k = crate::ui::anim::since(since).as_secs_f32() / MENU_OUT;
+        (k < 1.0 && self.menu.is_none()).then(|| (at, 1.0 - crate::ui::anim::ease_out(k), more, cols))
     }
 
     /// How high typed text is at the current size setting.
@@ -2829,7 +3059,7 @@ impl Overlay {
         let through = !matches!(self.tool, Tool::None | Tool::Hide);
         (0..self.marks.len()).rev().find(|i| {
             let m = &self.marks[*i];
-            !(through && matches!(m, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. })) && m.hit(x as f32, y as f32, tol)
+            !(through && matches!(m, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. })) && m.hit(x as f32, y as f32, tol)
         })
     }
 
@@ -2958,13 +3188,13 @@ impl Overlay {
                 // (no shorter than their words need at their least size)
                 let least = |units: f32| self.ux(k * units).max(self.px(CHIP_LEAST * units));
                 let len = match b {
-                    Btn::Now | Btn::Auto | Btn::ByHand => bs,
+                    Btn::Now | Btn::Auto | Btn::ByHand | Btn::Sound(_) => bs,
                     Btn::Back(_) => cw,
                     Btn::BackPad => least(82.0),
                     _ => least(52.0),
                 };
-                // (the margin stands apart from the grounds)
-                if b == Btn::BackPad {
+                // (the margin stands apart from the grounds, the sound from the seconds)
+                if b == Btn::BackPad || b == Btn::Sound(0) {
                     seps.push(x + sep / 2);
                     x += sep;
                 }
@@ -2991,7 +3221,8 @@ impl Overlay {
             rel.push((Btn::Palette, x, cw));
             x += cw;
         }
-        if style & 2 != 0 {
+        // (a cover has no strength: a solid box, the same at any setting)
+        if style & 2 != 0 && !(tool == Tool::Hide && self.vars[Tool::Hide.idx()] == 3) {
             if x > pad {
                 seps.push(x + sep / 2);
                 x += sep;
@@ -3147,10 +3378,10 @@ impl Overlay {
                     self.hov_at = Glide::at(at);
                 }
                 self.hov_at.go(at, 0.14, anim);
-                self.hov_on.go(1.0, 0.1, anim);
+                self.hov_on.go(1.0, HOVER_IN, anim);
                 self.hov_red = matches!(b, Btn::Record | Btn::Gif | Btn::Delay | Btn::Close);
             }
-            None => self.hov_on.go(0.0, 0.12, anim),
+            None => self.hov_on.go(0.0, HOVER_OUT, anim),
         }
         match self.row_want() {
             Some((tool, style)) => {
@@ -3182,9 +3413,9 @@ impl Overlay {
                     self.menu_hl = Glide::at(top);
                 }
                 self.menu_hl.go(top, 0.1, anim);
-                self.menu_hl_on.go(1.0, 0.08, anim);
+                self.menu_hl_on.go(1.0, HOVER_IN, anim);
             }
-            None => self.menu_hl_on.go(0.0, 0.1, anim),
+            None => self.menu_hl_on.go(0.0, HOVER_OUT, anim),
         }
         // (and in the row beside it; the palette's opening)
         let row_hovered = if matches!(self.drag, Drag::None) && self.menu.is_none() {
@@ -3207,9 +3438,9 @@ impl Overlay {
                     self.row_hov_at = Glide::at(at);
                 }
                 self.row_hov_at.go(at, 0.14, anim);
-                self.row_hov_on.go(1.0, 0.1, anim);
+                self.row_hov_on.go(1.0, HOVER_IN, anim);
             }
-            None => self.row_hov_on.go(0.0, 0.12, anim),
+            None => self.row_hov_on.go(0.0, HOVER_OUT, anim),
         }
         self.pal_sync(anim);
     }
@@ -3222,7 +3453,12 @@ impl Overlay {
     /// A mark was removed: it fades away.
     fn fade_out(&mut self, m: Mark) {
         self.born = None;
-        self.dying = (self.animate && !crate::ui::anim::reduced()).then(|| (m, crate::ui::anim::now()));
+        if self.animate && !crate::ui::anim::reduced() {
+            if self.dying.len() >= DYING_MAX {
+                self.dying.remove(0);
+            }
+            self.dying.push((m, crate::ui::anim::now()));
+        }
     }
 
     /// A mark was selected: the colour and the size in use become its own, so that the
@@ -3280,10 +3516,23 @@ impl Overlay {
             // (a mark that was added last fades away; anything else is simply as before)
             let added = self.marks.len() == prev.len() + 1 && self.marks[..prev.len()] == prev[..];
             let last = if added { self.marks.last().cloned() } else { None };
+            // (one mark that was deleted comes back: it settles in as a new one does, unless
+            // it hides something or is words, which are back at once as they were)
+            let back = (prev.len() == self.marks.len() + 1)
+                .then(|| self.marks.iter().zip(&prev).position(|(a, b)| a != b).unwrap_or(self.marks.len()))
+                .filter(|&i| prev[i + 1..] == self.marks[i..]);
+            if let Some(i) = back {
+                // (no longer fading away as it comes back)
+                self.dying.retain(|d| d.0 != prev[i]);
+            }
+            let back = back.filter(|&i| !matches!(prev[i], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. }));
             self.marks = prev;
             self.born = None;
             if let Some(m) = last {
                 self.fade_out(m);
+            }
+            if let Some(i) = back {
+                self.settle(i);
             }
         }
         self.selected = None;
@@ -3371,6 +3620,7 @@ impl Overlay {
         let (l, t, r, b) = (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
         match (self.tool, self.vars[self.tool.idx()]) {
             (Tool::Hide, 1) => Mark::Pixel { l, t, r, b, k: strength(self.width, self.scale) },
+            (Tool::Hide, 3) => Mark::Cover { l, t, r, b },
             (Tool::Hide, _) => Mark::Blur { l, t, r, b, k: strength(self.width, self.scale) },
             (Tool::Focus, 1) => {
                 // The box marks the detail; the lens, twice as large, stands beside it where
@@ -3459,7 +3709,7 @@ impl Overlay {
     }
 
     pub fn menu_pick(&mut self, m: Mi) -> Action {
-        // (with words read, Copy copies the words picked, as the toolbar's Copy and Enter do)
+        // (with words read, Copy copies all of them, as Enter does)
         if m == Mi::Copy && self.words.is_some() {
             return if self.take_picked() { Action::TextPicked } else { Action::None };
         }
@@ -3474,7 +3724,10 @@ impl Overlay {
             Mi::Pin => return Action::Pin,
             Mi::Record => return Action::Record,
             Mi::Gif => return Action::Gif,
-            Mi::Scroll => return Action::Scroll,
+            Mi::Scroll => {
+                self.scroll_explicit_auto = false;
+                return Action::Scroll;
+            }
             Mi::Cancel => return Action::Close,
             Mi::Full if self.frame_locked() => {}
             Mi::Full => {
@@ -3560,7 +3813,7 @@ impl Overlay {
                     return Cursor::Hand;
                 }
                 if let Some(idx) = self.mark_at(x, y) {
-                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. });
+                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. });
                     if !large || matches!(self.tool, Tool::None | Tool::Hide) {
                         // (a hand on both systems: the Mac's move pointer is an open hand,
                         // while Windows' is four small arrows that say much less)
@@ -3607,8 +3860,7 @@ impl Overlay {
             return match hit {
                 Some(m) if self.menu_enabled(m) => self.menu_take(m),
                 _ => {
-                    self.menu = None;
-                    self.menu_focus = None;
+                    self.menu_shut();
                     Action::None
                 }
             };
@@ -3670,7 +3922,7 @@ impl Overlay {
             // be drawn over it.)
             if s.has(x, y) {
                 if let Some(idx) = self.mark_at(x, y) {
-                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. });
+                    let large = matches!(self.marks[idx], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. });
                     if !large || matches!(self.tool, Tool::None | Tool::Hide) {
                         // With the text tool, a plain click on text opens it for typing again
                         // (when the button is let go: a drag moves it, as any other mark).
@@ -3740,7 +3992,7 @@ impl Overlay {
         }
         // (a new selection: what was done in the one before is not undone into this one)
         self.history.clear();
-        self.dying = None;
+        self.dying.clear();
         self.shape = None;
         self.sel = Some(R { l: x, t: y, r: x, b: y });
         if self.lasso_on() {
@@ -4090,7 +4342,10 @@ impl Overlay {
                     }
                 }
             }
-            Btn::Scroll => return Action::Scroll,
+            Btn::Scroll => {
+                self.scroll_explicit_auto = false;
+                return Action::Scroll;
+            }
             // The colour is for what is drawn next, and for the selected mark.
             Btn::Color(i) => {
                 self.set_color(COLORS[i]);
@@ -4114,8 +4369,6 @@ impl Overlay {
                 self.moved(x, y);
             }
             Btn::Undo => self.undo(),
-            // (with words read, the toolbar's Copy copies the text picked)
-            Btn::Copy if self.words.is_some() => return if self.take_picked() { Action::TextPicked } else { Action::None },
             Btn::Copy => return Action::Copy,
             Btn::Save => return Action::Save,
             Btn::Print => return Action::Print,
@@ -4151,6 +4404,7 @@ impl Overlay {
             Btn::Auto | Btn::ByHand => {
                 if self.chips_of() == Some(Btn::Scroll) {
                     self.count_use(Btn::Scroll);
+                    self.scroll_explicit_auto = b == Btn::Auto;
                     return if b == Btn::ByHand && BY_HAND { Action::ScrollHand } else { Action::Scroll };
                 }
             }
@@ -4159,6 +4413,8 @@ impl Overlay {
             Btn::Backdrop => self.backdrop_toggle(),
             Btn::Back(k) => self.backdrop_pick(k),
             Btn::BackPad => self.backdrop_pad_next(),
+            // The sound of the recording: on or off, and the choices stay open.
+            Btn::Sound(i) => crate::ui::settings::toggle_rec_sound(i),
             Btn::Palette => self.palette = !self.palette,
             Btn::More => self.open_more(),
             Btn::Close => return Action::Close,
@@ -4342,9 +4598,9 @@ impl Overlay {
         if !self.animate || crate::ui::anim::reduced() || self.count.is_some() {
             return false;
         }
-        // (what stood open over the menu goes at once, as a menu does when one of its rows is
-        // taken; the toolbar stands where it was going)
-        self.menu = None;
+        // (an open menu fades as it stood, as the palette does (O03); the toolbar stands where
+        // it was going)
+        self.menu_shut();
         self.menu_more = false;
         self.palette = false;
         self.ring_hint = None;
@@ -4398,8 +4654,9 @@ impl Overlay {
         self.bar_from.as_ref().map(|(_, since, time)| crate::ui::anim::since(since).as_secs_f32() < *time).unwrap_or(false)
             || [&self.row_open, &self.row_len, &self.pill, &self.pill_on, &self.menu_hl, &self.menu_hl_on].iter().any(|g| g.busy())
             || within(self.born.map(|b| b.1), POP)
-            || within(self.dying.as_ref().map(|d| d.1), FADE)
+            || self.dying.iter().any(|d| within(Some(d.1), FADE))
             || within(self.menu_since, MENU_IN + 0.2)
+            || self.menu_fading().is_some()
             || self.ring.as_ref().map(|r| r.busy()).unwrap_or(false)
             || self.hov_at.busy()
             || self.hov_on.busy()
@@ -4423,8 +4680,9 @@ impl Overlay {
         if self.born.map(|b| crate::ui::anim::since(b.1).as_secs_f32() >= POP).unwrap_or(false) {
             self.born = None;
         }
-        if self.dying.as_ref().map(|d| crate::ui::anim::since(d.1).as_secs_f32() >= FADE).unwrap_or(false) {
-            self.dying = None;
+        self.dying.retain(|d| crate::ui::anim::since(d.1).as_secs_f32() < FADE);
+        if self.menu_gone.is_some() && self.menu_fading().is_none() {
+            self.menu_gone = None;
         }
         self.ring_tick();
         self.refresh();
@@ -4499,10 +4757,6 @@ impl Overlay {
 
     /// Every group of the toolbar, as it is where there is room for all of it.
     fn groups_all(&self) -> Vec<Vec<Btn>> {
-        if self.words.is_some() {
-            // With words read: only what there is to do with them.
-            return vec![vec![Btn::Copy], vec![Btn::Close]];
-        }
         let mut out = if EXTRAS {
             vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Backdrop, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif]
         } else {
@@ -4561,8 +4815,9 @@ impl Overlay {
         if self.ring_mode() {
             return None;
         }
-        // (opened to copy text: nothing to choose until the words are read, so no toolbar)
-        if self.text && self.words.is_none() {
+        // (opened to copy text: nothing to choose until the words are read, so no toolbar; and
+        // with words read, none either: a drag over them copies them, Enter copies all)
+        if self.text || self.words.is_some() {
             return None;
         }
         if matches!(self.drag, Drag::New { .. } | Drag::Lasso | Drag::Reshape { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
@@ -4646,7 +4901,7 @@ impl Overlay {
     /// top-left corner, or just inside it at the top of the screen.
     pub fn label_rect(&self, s: R) -> (R, String) {
         let txt = if self.words.is_some() {
-            "Drag over the text you want, then Copy (Enter)".to_string()
+            "Drag over the text to copy it · Enter copies all".to_string()
         } else if self.text {
             format!("Text in {} × {}", s.w(), s.h())
         } else {
@@ -4745,7 +5000,12 @@ impl Overlay {
         } else if sliding {
             format!("Size {}", self.width as i32)
         } else {
-            crate::ui::keys(self.tip(b))
+            let txt = crate::ui::keys(self.tip(b));
+            match b {
+                Btn::Tool(t) => format_tool_tip(t, self.vars[t.idx()], &txt),
+                Btn::Var(v) => format_tool_tip(self.row_shown, v, &txt),
+                _ => txt,
+            }
         };
         if txt.is_empty() {
             return None;
@@ -4857,6 +5117,9 @@ impl Overlay {
         }
         if let Some((r, _)) = self.menu_layout() {
             add(r, self.px(50.0));
+        }
+        if let Some((at, _, more, cols)) = self.menu_fading() {
+            add(self.menu_layout_of(at, more, cols).0, self.px(50.0));
         }
         if let Some(r) = self.pal_extent() {
             add(r, 0);
@@ -5161,6 +5424,19 @@ impl Overlay {
                     stroke_rrect(pm, cx - half - 3.0 * sc, cy - half - 3.0 * sc, 2.0 * half + 6.0 * sc, 2.0 * half + 6.0 * sc, 6.5 * sc * g, (2.0 * sc).max(1.0), if lit { lit_colors(false).1 } else { ACCENT }, 255);
                 }
             }
+            Btn::Sound(i) => {
+                // A sound of the recording: on, its icon in the blue ring of what is chosen (as a
+                // backdrop's ground in use); off, struck through and quieter.
+                let on = sound_on(i);
+                let (icon, _, size) = chip_face(b, self.row_cmd);
+                let ts = (sc * g).max(CHIP_LEAST * self.scale * g.min(1.0));
+                let isz = size * ts;
+                if whole && on {
+                    let half = isz / 2.0 + 3.0 * sc;
+                    stroke_rrect(pm, cx - half, cy - half, 2.0 * half, 2.0 * half, 7.0 * sc * g, (2.0 * sc).max(1.0), if lit { lit_colors(false).1 } else { ACCENT }, 255);
+                }
+                draw_icon(pm, icon, cx, cy, isz, if lit { lit_ink(false) } else if on { fg } else { muted() });
+            }
             Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::BackPad => {
                 // A chip. "Now" is the solid red dot of the rings, named only by its
                 // tooltip; the seconds are the stopwatch and their number; all in red as
@@ -5329,8 +5605,8 @@ impl Overlay {
                 };
                 draw_mark_in(&mut pm, m, 0.0, 0.0, pop, within);
             }
-            // The mark that was just removed fades away.
-            if let Some((m, since)) = self.dying.as_ref().filter(|_| !whole) {
+            // The marks that were just removed fade away, each its own way.
+            for (m, since) in self.dying.iter().filter(|_| !whole) {
                 let t = crate::ui::anim::since(since).as_secs_f32() / FADE;
                 if t < 1.0 {
                     ghost(&mut pm, around(m, 40.0 * sc), 1.0 - ease(t), |pm| draw_mark_in(pm, m, 0.0, 0.0, 1.0, within));
@@ -5340,9 +5616,9 @@ impl Overlay {
             // one reaches out of it (a long text, a mark left behind by a frame made
             // smaller), the dimmed screen comes back over it.
             if let Some(s) = self.sel.filter(|_| !whole) {
-                if !self.marks.is_empty() || self.dying.is_some() {
+                if !self.marks.is_empty() || !self.dying.is_empty() {
                     let mut area = clip;
-                    for m in self.marks.iter().chain(self.dying.as_ref().map(|d| &d.0)) {
+                    for m in self.marks.iter().chain(self.dying.iter().map(|d| &d.0)) {
                         let r = around(m, 60.0 * sc);
                         area = R { l: area.l.min(r.l), t: area.t.min(r.t), r: area.r.max(r.r), b: area.b.max(r.b) };
                     }
@@ -5378,7 +5654,7 @@ impl Overlay {
             // The selected mark: a thin frame around what has no outline of its own, round
             // handles where it can be reshaped. None of this is part of the picture.
             if let Some(m) = self.selected.and_then(|i| self.marks.get(i)) {
-                if matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. } | Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Pen { .. } | Mark::Step { .. } | Mark::Lens { .. }) {
+                if matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. } | Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Pen { .. } | Mark::Step { .. } | Mark::Lens { .. }) {
                     let (l, t, r, b) = m.bbox();
                     stroke_rrect(&mut pm, l - 3.0 * sc, t - 2.0 * sc, r - l + 6.0 * sc, b - t + 4.0 * sc, 3.0 * sc, 1.0, 0xffffff, 190);
                     stroke_rrect(&mut pm, l - 3.0 * sc - 1.0, t - 2.0 * sc - 1.0, r - l + 6.0 * sc + 2.0, b - t + 4.0 * sc + 2.0, 3.0 * sc, 1.0, 0x000000, 90);
@@ -5739,8 +6015,10 @@ impl Overlay {
                             let size = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(_, r)| if row.vertical { r.h() } else { r.w() } as f32).unwrap_or(self.cell() as f32);
                             let across = self.cell() as f32;
                             let (x, y, tw_, th_) = if row.vertical { (rr.l as f32 + 5.0 * sc + 1.0, at - size / 2.0 + 1.0, across - 2.0, size - 2.0) } else { (at - size / 2.0 + 1.0, rr.t as f32 + 5.0 * sc + 1.0, size - 2.0, across - 2.0) };
-                            // (red under the seconds of the three in red; not under Whole page's two ways)
-                            hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, matches!(row.items.first(), Some((Btn::Now, _))), true, sc);
+                            // (red under the seconds of the three in red; not under Whole page's two ways,
+                            // nor under Record's sound, which starts nothing)
+                            let on = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(b, _)| *b);
+                            hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, matches!(row.items.first(), Some((Btn::Now, _))) && !matches!(on, Some(Btn::Sound(_))), true, sc);
                         }
                         let n = row.items.len().max(1) as f32;
                         let (mx, my) = self.mouse;
@@ -5783,18 +6061,25 @@ impl Overlay {
             // (the palette and the eyedropper's loupe lie over that text, and write their own)
             self.draw_palette(&mut pm);
             self.draw_dropper(&mut pm);
-            if let Some((r, items)) = self.menu_layout() {
+            // (the open menu, or the one put away fading as it stood)
+            let look = match (self.menu, self.menu_fading()) {
+                (Some(at), _) => Some((at, self.menu_more, self.menu_cols, 1.0, true)),
+                (None, Some((at, out, more, cols))) => Some((at, more, cols, out, false)),
+                _ => None,
+            };
+            if let Some((at, more, cols, out, live)) = look {
+                let (r, items) = self.menu_layout_of(at, more, cols);
                 // It fades in, its rows arriving one after the other, and a highlight follows
                 // the mouse down them.
-                let since = self.menu_since.map(|s| crate::ui::anim::since(s).as_secs_f32());
+                let since = self.menu_since.filter(|_| live).map(|s| crate::ui::anim::since(s).as_secs_f32());
                 let ease = crate::ui::anim::ease_out;
-                let shown = since.map(|t| ease(t / MENU_IN)).unwrap_or(1.0);
+                let shown = since.map(|t| ease(t / MENU_IN)).unwrap_or(1.0) * out;
                 let m = self.px(26.0);
                 ghost(&mut pm, R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m }, shown, |pm| {
                     let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
                     glass::panel(pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 13.0 * sc, sc, 170);
                     let on = self.menu_hl_on.val();
-                    let lit_row = self.menu_hot();
+                    let lit_row = if live { self.menu_hot() } else { None };
                     if on > 0.01 {
                         // (in the column of the row that is lit)
                         if let Some((_, first)) = lit_row.and_then(|i| items.get(i)).or(items.first()) {
@@ -5809,7 +6094,7 @@ impl Overlay {
                     }
                     let body_h = text::measure("Ag", Font::Body, sc).1;
                     let small_h = text::measure("Ag", Font::Small, sc).1;
-                    let rows = self.menu_rows();
+                    let rows = self.menu_rows_of(more);
                     for (i, (mi, ir)) in items.iter().enumerate() {
                         let (_, label, key) = rows[i];
                         let edge;
@@ -5824,13 +6109,13 @@ impl Overlay {
                             label
                         };
                         // (a row with choices of its own says so with a "›" at its end)
-                        let key = if self.more_choices(*mi).is_some() { format!("{}   ›", crate::ui::keys(key)) } else { crate::ui::keys(key) };
+                        let key = if self.more_choices_of(more, *mi).is_some() { format!("{}   ›", crate::ui::keys(key)) } else { crate::ui::keys(key) };
                         let able = self.menu_enabled(*mi);
                         let hot = able && lit_row == Some(i);
                         // (each row a moment after the one above it)
                         let k = since.map(|t| ease((t - i as f32 * 0.014) / 0.13)).unwrap_or(1.0);
                         let dy = ((k - 1.0) * 6.0 * sc).round() as i32;
-                        if self.row_sep(*mi) {
+                        if Self::row_sep_of(more, *mi) {
                             fill_rect(pm, (ir.l + self.px(6.0)) as f32, (ir.t - self.px(5.0)) as f32, (ir.w() - self.px(12.0)) as f32, 1.0, layer(), la(22));
                         }
                         let fg = if !able {

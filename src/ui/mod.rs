@@ -5,6 +5,7 @@ pub mod anim;
 pub mod devices;
 pub mod hand;
 pub mod history;
+pub mod lit;
 pub mod note;
 pub mod overlay;
 pub mod panel;
@@ -19,8 +20,10 @@ pub mod setlive;
 pub mod welcome;
 pub mod words;
 pub mod setup;
+pub mod signal;
 pub mod stitch;
 pub mod thumb;
+pub mod trail;
 pub mod trim;
 pub mod update;
 
@@ -34,18 +37,27 @@ pub fn store_copy() -> bool {
     }
     #[cfg(not(windows))]
     {
-        false
+        // (the Mac App Store build: docs/MAC-APP-STORE.md)
+        cfg!(feature = "appstore")
     }
 }
 
 /// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac (and
 /// "Alt+drag", "⌥drag"; "Ctrl+Shift+P", "⇧⌘P").
 pub fn keys(s: &str) -> String {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || mac_look() {
         mac_keys_in(s)
     } else {
         s.to_string()
     }
+}
+
+/// For promotional pictures of the Mac made on Windows: `SKYSHOT_MAC_LOOK=1` in test mode
+/// writes shortcuts the Mac's way (⌘C, ⇧⌘P) in self-test renders and films. A real copy of
+/// Skyshot never reads it: outside test mode this is always false.
+fn mac_look() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::test_mode() && std::env::var("SKYSHOT_MAC_LOOK").map(|v| v == "1").unwrap_or(false))
 }
 
 /// Every shortcut in a text written the Mac's way ("Copy (Ctrl+C)" is "Copy (⌘C)"): a tooltip

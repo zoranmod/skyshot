@@ -42,6 +42,14 @@ pub fn faint() -> u32 {
     pick(0x959ca6, 0x6b7480, 0x8e959f)
 }
 
+/// Secondary words that must still read at 4.5 to 1 wherever the glass is (a status line, a
+/// hint, a version, an expiry): `muted` on the dark themes; on the light one `soft`, as its
+/// glass takes on what lies behind it and can be as dark as #b0b5c4, where `muted` and
+/// `faint` read at 2.2 to 3.8 to 1 (the audit of 15 Dec 2026, ideas/audit-anim).
+pub fn quiet() -> u32 {
+    if theme() == 1 { soft() } else { muted() }
+}
+
 /// Text and icons that cannot be used right now.
 pub fn dimmed() -> u32 {
     pick(0x7a8492, 0x9aa2ad, 0x6f7781)
@@ -269,6 +277,17 @@ pub fn lit_ink(danger: bool) -> u32 {
     }
 }
 
+/// How large the X that closes a window is in its header (design units), the same in every
+/// window (history, Settings, welcome, Devices, Print, Trim; audit V13). The floating pin keeps
+/// its own, on its darker tile.
+pub const CLOSE_GLYPH: f32 = 14.0;
+
+/// The colour of a window's closing X: quiet at rest (`quiet`, 4.5 to 1 on every theme's glass),
+/// the red tile's ink under the pointer.
+pub fn close_ink(hot: bool) -> u32 {
+    if hot { lit_ink(true) } else { quiet() }
+}
+
 /// The tile under what is in use (the tool, its variant): the accent, quieter than the hover tile.
 pub fn in_use_tile(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, on: f32) {
     let (hl, edge, k) = lit_colors(false);
@@ -358,6 +377,9 @@ pub enum ShapeKind {
 pub const LENS_ZOOM: f32 = 2.0;
 
 /// Something drawn over the screenshot, in the order it was made.
+/// The colour of a cover: near black, as a pen blacks out a line.
+pub const COVER: u32 = 0x111111;
+
 #[derive(Clone, PartialEq)]
 pub enum Mark {
     Arrow(Arrow),
@@ -371,6 +393,9 @@ pub enum Mark {
     /// A rectangle whose contents are turned into squares; `k` is how large they are (as for
     /// the blur).
     Pixel { l: f32, t: f32, r: f32, b: f32, k: f32 },
+    /// A solid box over what must not be seen: nothing of what was under it is left in the
+    /// picture (a blur or squares keep a trace; this keeps none).
+    Cover { l: f32, t: f32, r: f32, b: f32 },
     /// The outline of a rectangle.
     Rect { l: f32, t: f32, r: f32, b: f32, color: u32, width: f32 },
     /// A numbered step: a filled circle of radius `r` around (x, y) with `n` in it.
@@ -477,7 +502,7 @@ impl Mark {
                 let (mx, my) = a.mid();
                 (a.x1.min(a.x2).min(mx), a.y1.min(a.y2).min(my), a.x1.max(a.x2).max(mx), a.y1.max(a.y2).max(my))
             }
-            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Cover { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 (l.min(*r), t.min(*b), l.max(*r), t.max(*b))
             }
             Mark::Text { x, y, text, px, .. } => {
@@ -562,7 +587,7 @@ impl Mark {
         match self {
             Mark::Arrow(a) => vec![(a.x1, a.y1), (a.x2, a.y2), a.mid()],
             Mark::Lens { l, t, r, b, sx, sy } => vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b), (*sx, *sy)],
-            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Cover { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 vec![(*l, *t), (*r, *t), (*l, *b), (*r, *b)]
             }
             Mark::Callout { x, y, .. } => vec![(*x, *y)],
@@ -578,7 +603,7 @@ impl Mark {
                 a.y1 += dy;
                 a.y2 += dy;
             }
-            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Cover { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 *l += dx;
                 *r += dx;
                 *t += dy;
@@ -622,7 +647,7 @@ impl Mark {
             Mark::Rect { l, t, r, b, width, .. } | Mark::Shape { l, t, r, b, width, .. } => {
                 (*l, *t, *r, *b, *width) = (fx(*l), fy(*t), fx(*r), fy(*b), *width * k);
             }
-            Mark::Spot { l, t, r, b } => (*l, *t, *r, *b) = (fx(*l), fy(*t), fx(*r), fy(*b)),
+            Mark::Spot { l, t, r, b } | Mark::Cover { l, t, r, b } => (*l, *t, *r, *b) = (fx(*l), fy(*t), fx(*r), fy(*b)),
             Mark::Lens { l, t, r, b, sx, sy } => (*l, *t, *r, *b, *sx, *sy) = (fx(*l), fy(*t), fx(*r), fy(*b), fx(*sx), fy(*sy)),
             Mark::Step { x, y, r, .. } => (*x, *y, *r) = (fx(*x), fy(*y), *r * k),
             Mark::Text { x, y, px, .. } | Mark::Label { x, y, px, .. } => (*x, *y, *px) = (fx(*x), fy(*y), *px * k),
@@ -663,7 +688,7 @@ impl Mark {
                 *sx = x;
                 *sy = y;
             }
-            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
+            Mark::Blur { l, t, r, b, .. } | Mark::BlurShape { l, t, r, b, .. } | Mark::Pixel { l, t, r, b, .. } | Mark::Cover { l, t, r, b } | Mark::Spot { l, t, r, b } | Mark::Lens { l, t, r, b, .. } | Mark::Rect { l, t, r, b, .. } | Mark::Shape { l, t, r, b, .. } => {
                 if i.is_multiple_of(2) {
                     *l = x;
                 } else {
@@ -690,7 +715,7 @@ impl Mark {
         match self {
             Mark::Arrow(a) => Some(a.color),
             Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Label { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => Some(*color),
-            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => None,
+            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Spot { .. } | Mark::Lens { .. } => None,
         }
     }
 
@@ -706,26 +731,26 @@ impl Mark {
             Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => (px / scale - 10.0) / 2.4,
             Mark::Step { r, .. } => (r / scale - 9.0) / 0.9,
             Mark::Blur { k, .. } | Mark::BlurShape { k, .. } | Mark::Pixel { k, .. } => k * 5.0 / scale,
-            Mark::Spot { .. } | Mark::Lens { .. } => return None,
+            Mark::Spot { .. } | Mark::Lens { .. } | Mark::Cover { .. } => return None,
         })
     }
 
     /// Whether the colour means anything for this mark.
     pub fn styled(&self) -> bool {
-        !matches!(self, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. })
+        !matches!(self, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Spot { .. } | Mark::Lens { .. })
     }
 
     /// Whether the size means anything for it (for a blur and for pixels: how strong).
     pub fn sized(&self) -> bool {
         // (a filled box has no line to make thicker)
-        !matches!(self, Mark::Spot { .. } | Mark::Lens { .. } | Mark::Shape { kind: ShapeKind::Filled, .. })
+        !matches!(self, Mark::Spot { .. } | Mark::Lens { .. } | Mark::Cover { .. } | Mark::Shape { kind: ShapeKind::Filled, .. })
     }
 
     pub fn set_color(&mut self, c: u32) {
         match self {
             Mark::Arrow(a) => a.color = c,
             Mark::Rect { color, .. } | Mark::Text { color, .. } | Mark::Callout { color, .. } | Mark::Label { color, .. } | Mark::Step { color, .. } | Mark::Shape { color, .. } | Mark::Pen { color, .. } => *color = c,
-            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
+            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. } | Mark::Spot { .. } | Mark::Lens { .. } => {}
         }
     }
 
@@ -737,7 +762,7 @@ impl Mark {
             Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => *px = text_px(size, scale),
             Mark::Step { r, .. } => *r = step_r(size, scale),
             Mark::Blur { k, .. } | Mark::BlurShape { k, .. } | Mark::Pixel { k, .. } => *k = strength(size, scale),
-            Mark::Spot { .. } | Mark::Lens { .. } => {}
+            Mark::Spot { .. } | Mark::Lens { .. } | Mark::Cover { .. } => {}
         }
     }
 }
@@ -998,6 +1023,123 @@ fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, p
     stroke_circle(pm, cx, cy, rad - ring * 0.5 + 0.5, ring, 0xffffff, 255);
 }
 
+/// "Shadow on marks" (Settings > Capture, off at first): arrows, lines, shapes, pens, steps and
+/// texts get a soft shadow under them, so that they stand out on a busy picture. Set from the
+/// settings when a capture opens and when the switch is clicked; read by every drawing of a
+/// mark, on the screen and in the picture saved, so the two are the same.
+/// How strong: 0 none, 1 soft, 2 medium, 3 strong (`SHADOW_STRENGTH`).
+pub static MARK_SHADOW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// How dark a shadow is at its darkest, for each of the strengths.
+pub const SHADOW_STRENGTH: [f32; 4] = [0.0, 0.26, 0.4, 0.55];
+
+thread_local! {
+    /// Drawing a mark for its own shadow (not again with a shadow).
+    static IN_SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a mark has a shadow: what is drawn over the picture does, what changes the picture
+/// itself (a blur, pixels, the spotlight, a lens) does not; nor a highlighter's see-through line.
+pub fn casts_shadow(m: &Mark) -> bool {
+    match m {
+        Mark::Arrow(_) | Mark::Rect { .. } | Mark::Shape { .. } | Mark::Step { .. } | Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. } => true,
+        Mark::Pen { marker, .. } => !marker,
+        _ => false,
+    }
+}
+
+/// How far a mark's shadow spreads (its blur) and how far down it lies, in pixels, from how
+/// thick the mark is drawn.
+pub fn shadow_reach(m: &Mark) -> (i32, f32) {
+    let w = match m {
+        Mark::Arrow(a) => a.width,
+        Mark::Rect { width, .. } | Mark::Shape { width, .. } | Mark::Pen { width, .. } => *width,
+        Mark::Step { r, .. } => r * 0.3,
+        Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => px * 0.12,
+        _ => 4.0,
+    };
+    let rad = (w * 0.6).clamp(2.0, 10.0);
+    (rad.round() as i32, (rad * 0.6).max(1.5))
+}
+
+/// A soft shadow under a mark: the mark drawn alone on a piece the size of its box (and the
+/// shadow's reach), its shape blurred and laid on the picture as a see-through dark, a little
+/// lower.
+fn mark_shadow(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32, strength: f32) {
+    let (rad, drop) = shadow_reach(m);
+    let (l, t, r, b) = m.bbox();
+    let margin = (rad * 3) as f32 + 2.0;
+    let (x0, y0) = ((l - ox - margin).floor(), (t - oy - margin).floor());
+    let (w, h) = (((r - l) + 2.0 * margin).ceil() as i32, ((b - t) + 2.0 * margin).ceil() as i32);
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+        return;
+    }
+    let Some(mut tmp) = Pixmap::new(w as u32, h as u32) else { return };
+    IN_SHADOW.with(|s| s.set(true));
+    draw_mark_in(&mut tmp.as_mut(), m, ox + x0, oy + y0, pop, None);
+    IN_SHADOW.with(|s| s.set(false));
+    // The shape's cover, blurred twice with a box of the reach (near enough to a soft round
+    // blur), across then down.
+    let (wu, hu) = (w as usize, h as usize);
+    let mut a: Vec<f32> = tmp.data().chunks(4).map(|p| p[3] as f32 / 255.0).collect();
+    let mut tmpv = vec![0.0f32; a.len()];
+    for _ in 0..2 {
+        box_blur(&a, &mut tmpv, wu, hu, rad as usize, true);
+        box_blur(&tmpv, &mut a, wu, hu, rad as usize, false);
+    }
+    // Laid on: black, at most this strong, `drop` lower. (The blurred cover of a thin line is
+    // faint: it is doubled first, so that a line's shadow shows as well as a block's.)
+    // (text has many small strokes close together: its shadow is lighter, or it blurs the
+    // letters into one another)
+    let text = matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. });
+    let strength = if text { strength * 0.6 } else { strength };
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let (dx, dy) = (x0 as i32, (y0 + drop).round() as i32);
+    let data = pm.data_mut();
+    for y in 0..h {
+        let py = y + dy;
+        if py < 0 || py >= ph {
+            continue;
+        }
+        for x in 0..w {
+            let px = x + dx;
+            if px < 0 || px >= pw {
+                continue;
+            }
+            let k = (a[(y * w + x) as usize] * 2.0).min(1.0) * strength;
+            if k < 0.004 {
+                continue;
+            }
+            let i = ((py * pw + px) * 4) as usize;
+            // (black over what is there, in the premultiplied colours of the picture)
+            for c in 0..3 {
+                data[i + c] = (data[i + c] as f32 * (1.0 - k)).round() as u8;
+            }
+            data[i + 3] = (data[i + 3] as f32 + (255.0 - data[i + 3] as f32) * k).round() as u8;
+        }
+    }
+}
+
+/// One pass of a box blur of radius `r`, along the rows (`across`) or the columns.
+fn box_blur(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, across: bool) {
+    let (n, lines, step, line_step) = if across { (w, h, 1, w) } else { (h, w, w, 1) };
+    let div = (2 * r + 1) as f32;
+    for li in 0..lines {
+        let base = li * line_step;
+        let at = |k: isize| -> f32 {
+            if k < 0 || k >= n as isize {
+                0.0
+            } else {
+                src[base + k as usize * step]
+            }
+        };
+        let mut sum: f32 = (-(r as isize)..=r as isize).map(at).sum();
+        for k in 0..n {
+            dst[base + k * step] = sum / div;
+            sum += at(k as isize + r as isize + 1) - at(k as isize - r as isize);
+        }
+    }
+}
+
 pub fn draw_mark(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32) {
     draw_mark_pop(pm, m, ox, oy, 1.0)
 }
@@ -1017,12 +1159,23 @@ pub fn draw_mark_in(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32, cl
     if clip.2 <= clip.0 || clip.3 <= clip.1 {
         return;
     }
+    // (with "Shadow on marks" on: a soft shadow first, under the mark)
+    let level = MARK_SHADOW.load(std::sync::atomic::Ordering::Relaxed).min(3);
+    if level > 0 && casts_shadow(m) && !IN_SHADOW.with(|s| s.get()) {
+        mark_shadow(pm, m, ox, oy, pop, SHADOW_STRENGTH[level as usize]);
+    }
     let thin = 0.7 + 0.3 * pop;
     match m {
         Mark::Arrow(a) => draw_arrow_pop(pm, a, ox, oy, pop),
         Mark::Pixel { k, .. } => {
             let (l, t, r, b) = m.bbox();
             pixelate(pm, l - ox, t - oy, r - ox, b - oy, k * 10.0, clip)
+        }
+        Mark::Cover { .. } => {
+            // (solid, whole pixels and beyond: no edge pixel keeps a blend of what was there)
+            let (l, t, r, b) = m.bbox();
+            let (x0, y0, x1, y1) = ((l - ox).floor(), (t - oy).floor(), (r - ox).ceil(), (b - oy).ceil());
+            fill_rect(pm, x0, y0, x1 - x0, y1 - y0, COVER, 255);
         }
         Mark::Spot { .. } => {}
         Mark::Lens { l, t, r, b, sx, sy } => {
@@ -1354,6 +1507,14 @@ pub enum Icon {
     Backdrop,
     /// A picture between four corners that stand off from it: the backdrop's margin.
     Margin,
+    /// A loudspeaker with two waves: the computer's sound in a recording.
+    Speaker,
+    /// The same, struck through: that sound is left out.
+    SpeakerOff,
+    /// A microphone on its stand: the microphone in a recording.
+    Mic,
+    /// The same, struck through.
+    MicOff,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1914,6 +2075,41 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
                 pb.line_to(x, y + 1.5 * dy);
                 pb.cubic_to(x, y + 0.7 * dy, x + 0.7 * dx, y, x + 1.5 * dx, y);
                 pb.line_to(x + 2.6 * dx, y);
+            }
+        }
+        Icon::Speaker | Icon::SpeakerOff => {
+            // The box and its cone, closed; the waves, or the stroke through it all.
+            pb.move_to(3.5, 8.0);
+            pb.line_to(6.5, 8.0);
+            pb.line_to(10.5, 4.5);
+            pb.line_to(10.5, 15.5);
+            pb.line_to(6.5, 12.0);
+            pb.line_to(3.5, 12.0);
+            pb.close();
+            if icon == Icon::Speaker {
+                let q = std::f32::consts::FRAC_PI_4;
+                arc(&mut pb, 10.5, 10.0, 3.4, -q, q);
+                arc(&mut pb, 10.5, 10.0, 6.0, -q, q);
+            } else {
+                pb.move_to(13.0, 7.5);
+                pb.line_to(17.5, 12.5);
+                pb.move_to(17.5, 7.5);
+                pb.line_to(13.0, 12.5);
+            }
+        }
+        Icon::Mic | Icon::MicOff => {
+            // The head, the cradle round its foot, the stem and the base.
+            if let Some(p) = rrect(7.5, 2.8, 5.0, 9.2, 2.5) {
+                pb.push_path(&p);
+            }
+            arc(&mut pb, 10.0, 9.6, 5.0, 0.0, std::f32::consts::PI);
+            pb.move_to(10.0, 14.6);
+            pb.line_to(10.0, 17.0);
+            pb.move_to(7.2, 17.0);
+            pb.line_to(12.8, 17.0);
+            if icon == Icon::MicOff {
+                pb.move_to(3.5, 3.5);
+                pb.line_to(16.5, 16.5);
             }
         }
         Icon::Wheel => {

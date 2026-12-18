@@ -739,6 +739,22 @@ fn opened_to_record_the_recording_starts_when_the_area_is_chosen() {
     assert!(o.key_down(Key::Enter, false, false) == Action::Record);
 }
 
+#[test]
+fn a_jump_list_task_does_its_one_thing_when_the_area_is_chosen() {
+    use crate::ui::overlay::{AFTER_GIF, AFTER_PAGE};
+    // (set on the overlay itself: AFTER_NEXT is shared by tests that run side by side)
+    for (video, after, want) in [(true, AFTER_GIF, Action::Gif), (false, AFTER_PAGE, Action::Scroll)] {
+        let mut o = Overlay::new(shot(), 1.0, video, None, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+        o.after = after;
+        assert!(drag(&mut o, (300, 300), (900, 700)) == want);
+        assert!(o.key_down(Key::Enter, false, false) == want);
+    }
+    // (an ordinary capture still copies on Enter)
+    let mut o = Overlay::new(shot(), 1.0, false, None, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+    assert!(drag(&mut o, (300, 300), (900, 700)) != Action::Scroll);
+    assert!(o.key_down(Key::Enter, false, false) == Action::Copy);
+}
+
 // ---------------------------------------------------------------- the keys
 
 #[test]
@@ -2087,14 +2103,32 @@ fn no_words_leave_the_overlay_as_it_is() {
 }
 
 #[test]
-fn with_words_read_the_toolbar_has_only_copy_and_close() {
+fn with_words_read_there_is_no_toolbar_nor_ring() {
     let mut o = ov();
     make(&mut o, Tool::Arrow, 0);
     assert!(o.set_words(words()));
-    let bar = o.layout().unwrap();
-    assert!(bar.items.len() == 2 && bar.items[0].0 == Btn::Copy && bar.items[1].0 == Btn::Close);
+    assert!(o.layout().is_none(), "no toolbar: a drag over the words copies them");
     assert!(o.row_layout().is_none() && o.tool == Tool::None);
     frame(&o);
+    // (the label says what to do)
+    assert_eq!(o.label_rect(SEL).1, "Drag over the text to copy it · Enter copies all");
+    // (opened to copy text: no toolbar before the words, nor after them)
+    let mut o = ov();
+    o.text = true;
+    assert!(o.layout().is_none());
+    o.set_words(words());
+    assert!(o.layout().is_none());
+    // (with a ring: it goes once the words are read, and does not come back for a drag)
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = ring_ov(kind);
+        assert!(o.ring_live());
+        o.set_words(words());
+        assert!(!o.ring_live() && o.layout().is_none());
+        assert!(drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 330, SEL.t + 72)) == Action::TextPicked);
+        assert_eq!(o.picked, "reads these");
+        assert!(!o.ring_live());
+        frame(&o);
+    }
 }
 
 #[test]
@@ -2106,22 +2140,52 @@ fn enter_copies_all_the_words_when_none_is_picked() {
 }
 
 #[test]
-fn a_drag_over_words_picks_them_and_copy_takes_only_those() {
+fn letting_go_of_a_drag_over_words_copies_only_those_at_once() {
     let mut o = ov();
     o.set_words(words());
-    drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 330, SEL.t + 72));
+    // (while the mouse is down they show as picked)
+    o.mouse_move(SEL.l + 170, SEL.t + 70);
+    o.lbutton_down(SEL.l + 170, SEL.t + 70);
+    o.mouse_move(SEL.l + 330, SEL.t + 72);
     assert_eq!(o.pick, Some((1, 2)));
     frame(&o);
-    assert!(press(&mut o, Btn::Copy) == Action::TextPicked);
+    assert!(o.lbutton_up(SEL.l + 330, SEL.t + 72) == Action::TextPicked);
     assert_eq!(o.picked, "reads these");
+    // (from the margin before the first word to past the last: all of them)
+    let mut o = ov();
+    o.set_words(words());
+    assert!(drag(&mut o, (SEL.l + 10, SEL.t + 64), (SEL.l + 600, SEL.t + 80)) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot reads these words");
 }
 
 #[test]
-fn ctrl_a_picks_every_word_and_esc_gives_the_words_up() {
+fn a_plain_click_or_a_drag_over_no_word_does_nothing() {
+    let mut o = ov();
+    o.set_words(words());
+    // (a click on a word, and one beside every word)
+    for at in [(SEL.l + 200, SEL.t + 70), (SEL.l + 300, SEL.t + 300)] {
+        assert!(click(&mut o, at.0, at.1) == Action::None);
+        assert!(o.pick.is_none() && o.words.is_some() && o.picked.is_empty());
+    }
+    // (a drag below the words, and one above them: inside the area, over no word)
+    for (a, b) in [((SEL.l + 40, SEL.t + 200), (SEL.l + 500, SEL.t + 260)), ((SEL.l + 40, SEL.t + 10), (SEL.l + 500, SEL.t + 40))] {
+        assert!(drag(&mut o, a, b) == Action::None);
+        assert!(o.pick.is_none() && o.words.is_some() && o.picked.is_empty());
+    }
+    frame(&o);
+}
+
+#[test]
+fn ctrl_a_picks_every_word_ctrl_c_copies_and_esc_gives_the_words_up() {
+    let mut o = ov();
+    o.set_words(words());
+    assert!(ctrl(&mut o, b'A') == Action::None);
+    assert_eq!(o.pick, Some((0, 3)));
+    assert!(ctrl(&mut o, b'C') == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot reads these words");
     let mut o = ov();
     o.set_words(words());
     ctrl(&mut o, b'A');
-    assert_eq!(o.pick, Some((0, 3)));
     assert!(o.key_down(Key::Esc, false, false) == Action::None);
     assert!(o.words.is_none() && o.sel == Some(SEL));
 }
@@ -2166,11 +2230,151 @@ fn a_removed_mark_fades_and_is_then_forgotten() {
     o.animate = true;
     make(&mut o, Tool::Arrow, 0);
     ctrl(&mut o, b'Z');
-    assert!(o.dying.is_some());
+    assert!(!o.dying.is_empty());
     frame(&o);
     std::thread::sleep(std::time::Duration::from_millis(350));
     o.tick();
-    assert!(o.dying.is_none());
+    assert!(o.dying.is_empty());
+}
+
+/// The audit's O05: a deleted drawing that Ctrl+Z brings back settles in as a new one does;
+/// a blur (or words) comes back at once, as it was, and no mark fades away meanwhile.
+#[test]
+fn a_deleted_drawing_brought_back_settles_in_a_blur_is_back_at_once() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(30_000_000));
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Hide, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    o.animate = true;
+    test_clock(Some(31_000_000));
+    o.tick();
+    o.selected = Some(0);
+    o.key_down(Key::Delete, false, false);
+    assert_eq!(o.dying.len(), 1, "the deleted arrow fades");
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[0], Mark::Arrow(_)) && o.born.map(|b| b.0) == Some(0), "the arrow back settles in");
+    assert!(o.dying.is_empty(), "and no longer fades away as it comes back");
+    // (a blur: back at once)
+    test_clock(Some(32_000_000));
+    o.tick();
+    o.selected = Some(1);
+    o.key_down(Key::Delete, false, false);
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[1], Mark::Blur { .. }) && o.born.is_none() && o.dying.is_empty());
+    test_clock(None);
+}
+
+/// The audit's O06: marks deleted one right after the other each fade their whole way.
+#[test]
+fn marks_deleted_quickly_each_fade_their_whole_way() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(40_000_000));
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Shape, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    o.animate = true;
+    test_clock(Some(41_000_000));
+    o.tick();
+    o.selected = Some(1);
+    o.key_down(Key::Delete, false, false);
+    test_clock(Some(41_060_000));
+    o.selected = Some(0);
+    o.key_down(Key::Delete, false, false);
+    assert_eq!(o.dying.len(), 2, "the first goes on fading");
+    test_clock(Some(41_170_000));
+    o.tick();
+    assert_eq!(o.dying.len(), 1, "the first is gone after its own 160 ms");
+    assert!(o.animating());
+    test_clock(Some(41_250_000));
+    o.tick();
+    assert!(o.dying.is_empty() && !o.animating());
+    // (no more than a few fade at once)
+    o.animate = false;
+    for k in 0..6 {
+        draw_at(&mut o, (250 + k * 150, 200), (330 + k * 150, 280));
+    }
+    assert_eq!(o.marks.len(), 6);
+    o.animate = true;
+    while !o.marks.is_empty() {
+        o.selected = Some(o.marks.len() - 1);
+        o.key_down(Key::Delete, false, false);
+    }
+    assert_eq!(o.dying.len(), 4);
+    test_clock(None);
+}
+
+/// The audit's O04: a menu put away with nothing taken (Esc, a click beside it) fades as it
+/// stood over 120 ms, taking no click or key meanwhile; with no frames it is gone at once.
+#[test]
+fn a_menu_put_away_fades_as_it_stood_and_takes_nothing_meanwhile() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(60_000_000));
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    let (r, _) = o.menu_layout().expect("the menu is open");
+    test_clock(Some(61_000_000));
+    o.tick();
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert!(o.menu.is_none() && o.menu_layout().is_none(), "it takes nothing more");
+    assert!(o.animating() && o.menu_fading().is_some());
+    let e = o.extent().unwrap();
+    assert!(e.l <= r.l && e.t <= r.t && e.r >= r.r && e.b >= r.b, "its place is painted while it fades");
+    test_clock(Some(61_060_000));
+    let mid = frame(&o);
+    test_clock(Some(61_130_000));
+    o.tick();
+    assert!(o.menu_gone.is_none() && o.menu_fading().is_none());
+    let after = frame(&o);
+    let px = |f: &[u8]| f[(((r.t + 10) * SW + r.l + 40) * 4) as usize..][..3].to_vec();
+    assert_ne!(px(&mid), px(&after), "half way it still shows");
+    // (the next Esc is the overlay's: the menu that fades took none)
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::Close);
+    // a click beside it: the same
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    let (r, _) = o.menu_layout().unwrap();
+    o.lbutton_down(r.r + 40, r.b + 40);
+    assert!(o.menu.is_none() && o.menu_fading().is_some());
+    // opened again, the old one is gone at once
+    o.rbutton_up(600, 400);
+    assert!(o.menu_gone.is_none());
+    // without frames: at once
+    let mut o = ov();
+    o.rbutton_up(600, 400);
+    o.key_down(Key::Esc, false, false);
+    assert!(o.menu_gone.is_none() && !o.animating());
+    test_clock(None);
+}
+
+/// The audit's O03: a capture cancelled with the menu or the palette open lets them fade as
+/// they stood (120 ms) while the toolbar draws back, instead of dropping them in one frame.
+#[test]
+fn a_cancelled_capture_lets_its_open_menu_and_palette_fade() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(70_000_000));
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    test_clock(Some(71_000_000));
+    o.tick();
+    assert!(o.leave());
+    assert!(o.menu.is_none() && o.menu_fading().is_some());
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    press(&mut o, Btn::Palette);
+    o.animate = true;
+    assert!(o.palette);
+    test_clock(Some(72_000_000));
+    o.tick();
+    assert!(o.leave());
+    o.tick();
+    assert!(!o.palette && o.pal_gone.is_some(), "the palette fades as it does when closed");
+    test_clock(None);
 }
 
 #[test]
@@ -2193,7 +2397,7 @@ fn without_frames_everything_is_at_its_place_at_once() {
     assert_eq!(o.pill_on.val(), 1.0);
     make(&mut o, Tool::Shape, 0);
     ctrl(&mut o, b'Z');
-    assert!(o.born.is_none() && o.dying.is_none() && !o.animating());
+    assert!(o.born.is_none() && o.dying.is_empty() && !o.animating());
     o.rbutton_up(600, 400);
     assert!(o.menu_since.is_none() && !o.animating());
 }
@@ -2276,7 +2480,7 @@ fn a_picture_with_every_kind_of_mark_is_saved_as_a_png_and_read_back() {
             at += 1;
         }
     }
-    assert_eq!(o.marks.len(), 20);
+    assert_eq!(o.marks.len(), 21, "one of every kind (Cover with them since 17 Dec 2026)");
     let img = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
     let png = output::encode_png(&img).unwrap();
     assert_eq!(output::png_size(&png), Some((SEL.w() as u32, SEL.h() as u32)));
@@ -2611,6 +2815,31 @@ fn rows_alike(a: &[u8], b: &[u8], w: i32, x: i32) -> usize {
 }
 
 #[test]
+/// A cover (Hide's fourth way): in the copied picture every pixel under it is the cover's
+/// colour, nothing of what was there, to its edges and to the selection's; and it is what the
+/// overlay shows.
+fn a_cover_leaves_nothing_of_what_was_under_it() {
+    let mut o = ov();
+    take(&mut o, Tool::Hide, 3);
+    drag(&mut o, (SEL.l + 100, SEL.t + 60), (SEL.l - 300, SEL.t + 200));
+    assert!(matches!(o.marks.last(), Some(Mark::Cover { .. })));
+    o.selected = None;
+    o.mouse = (-1, -1);
+    let shown = frame(&o);
+    let copied = output::crop(&o.shot, SEL.l, SEL.t, SEL.r, SEL.b, &o.marks).unwrap();
+    let w = SEL.w();
+    let cov = [(crate::draw::COVER & 0xff) as u8, ((crate::draw::COVER >> 8) & 0xff) as u8, ((crate::draw::COVER >> 16) & 0xff) as u8];
+    for y in 60..200 {
+        for x in 0..100 {
+            let c = ((y * w + x) * 4) as usize;
+            assert_eq!(copied.px[c..c + 3], cov, "({x}, {y}) keeps something of the screen");
+            let a = (((SEL.t + y) * SW + SEL.l + x) * 4) as usize;
+            assert!(shown[a..a + 3] == copied.px[c..c + 3], "({x}, {y}): the copied picture is not what the overlay shows");
+        }
+    }
+}
+
+#[test]
 fn a_blur_up_to_the_edge_of_the_selection_hides_the_same_in_the_copied_picture() {
     for var in 0..2 {
         let mut o = ov();
@@ -2908,11 +3137,10 @@ fn the_size_of_a_mark_is_the_setting_that_made_it() {
 fn the_menus_copy_copies_the_words_when_words_are_read() {
     let mut o = ov();
     o.set_words(words());
-    drag(&mut o, (SEL.l + 290, SEL.t + 70), (SEL.l + 330, SEL.t + 72));
     o.rbutton_up(700, 400);
     let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == Mi::Copy).unwrap().1;
     assert!(click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2) == Action::TextPicked);
-    assert_eq!(o.picked, "these");
+    assert_eq!(o.picked, "Skyshot reads these words");
 }
 
 #[test]
@@ -5849,7 +6077,9 @@ fn the_seconds_open_with_now_first_and_delay_capture_never_captures_by_itself() 
     if !DELAYS {
         return;
     }
-    let chips = [Btn::Now, Btn::Secs(3), Btn::Secs(5), Btn::Secs(10)];
+    // (and, where this system records sound, the computer's and the microphone after them)
+    let chips = crate::ui::overlay::chips(Btn::Record);
+    assert_eq!(chips[..4], [Btn::Now, Btn::Secs(3), Btn::Secs(5), Btn::Secs(10)]);
     for kind in [radial::Kind::One, radial::Kind::Two] {
         // a plain click on Record starts at once, as it always did
         let mut o = ring_ov(kind);
@@ -5917,7 +6147,8 @@ fn the_seconds_open_with_now_first_and_delay_capture_never_captures_by_itself() 
     o.mouse_move(p.0 + 1, p.1);
     assert_eq!(o.row_cmd, Some(Btn::Gif));
     let row = o.row_layout().expect("the row of seconds");
-    assert_eq!(row.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), chips);
+    // (a GIF has no sound: the seconds alone)
+    assert_eq!(row.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), chips[..4]);
     let now = row.items[0].1;
     assert!(((now.l + now.r) / 2 - p.0).abs() <= 2, "now stands under GIF");
     let q = spot(&o, Btn::Now);
@@ -5983,7 +6214,7 @@ fn the_picture_taken_again_keeps_the_area_and_the_marks() {
         assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
         assert_eq!(click(&mut o, 700, 400), Action::None);
         assert!(o.count.is_some() && o.sel == Some(SEL));
-        o.count_age(3001.0);
+        o.count_at(3001.0);
         assert_eq!(o.count_tick(), count::Step::Shoot);
         assert!(o.count_shot(Some(other_shot())));
         assert!(o.sel == Some(SEL) && o.marks == marks, "{kind:?}");
@@ -6002,7 +6233,7 @@ fn the_picture_taken_again_keeps_the_area_and_the_marks() {
         // the menu grows back over it, and is the menu again
         assert_eq!(o.count_tick(), count::Step::Run);
         assert!(!o.count_live() && o.count_hot().is_none());
-        o.count_age(900.0);
+        o.count_at(900.0);
         assert_eq!(o.count_tick(), count::Step::Done);
         assert!(o.count.is_none());
         match kind {
@@ -6022,13 +6253,13 @@ fn the_picture_taken_again_keeps_the_area_and_the_marks() {
         o.marks.push(Mark::Rect { l: 300.0, t: 300.0, r: 500.0, b: 420.0, color: COLORS[1], width: 6.0 });
         let (old, marks) = (o.shot.px.clone(), o.marks.clone());
         assert!(o.count_start(Btn::Delay, 3));
-        o.count_age(3001.0);
+        o.count_at(3001.0);
         assert_eq!(o.count_tick(), count::Step::Shoot);
         assert!(!o.count_shot(shot), "bad picture {k} was taken");
         assert!(o.shot.px == old && o.marks == marks && o.sel == Some(SEL), "bad picture {k}: something was lost");
         assert_eq!(o.count.as_ref().map(|c| c.phase), Some(count::Phase::Cancel), "the menu comes back as after a cancel");
         assert!(!o.count_live() && o.count_flash() == 0.0);
-        o.count_age(900.0);
+        o.count_at(900.0);
         assert_eq!(o.count_tick(), count::Step::Done);
         assert!(o.count.is_none() && o.layout().is_some() && o.shot.px == old);
         // ("Now" under Delay capture: the same)
@@ -6052,7 +6283,7 @@ fn a_click_on_the_countdown_cancels_and_the_old_picture_stays() {
         o.marks.push(Mark::Rect { l: 300.0, t: 300.0, r: 500.0, b: 420.0, color: COLORS[1], width: 6.0 });
         let (old, marks) = (o.shot.px.clone(), o.marks.clone());
         assert!(o.count_start(Btn::Delay, 5));
-        o.count_age(1500.0);
+        o.count_at(1500.0);
         let hot = o.count_hot().expect("the shape takes a click");
         assert!(hot.w() < 120 && hot.h() < 120, "only the small shape: {hot:?}");
         assert!(!o.count_click(hot.l - 40, hot.t - 40) && o.count_live(), "a click beside it is not Skyshot's");
@@ -6062,9 +6293,9 @@ fn a_click_on_the_countdown_cancels_and_the_old_picture_stays() {
         assert_eq!(o.count.as_ref().map(|c| c.phase), Some(count::Phase::Cancel));
         // (its veil comes back from where it was: the frozen picture shows again)
         assert!(o.count_veil() < 0.2);
-        o.count_age(250.0);
+        o.count_at(250.0);
         assert!(o.count_veil() > 0.99);
-        o.count_age(700.0);
+        o.count_at(700.0);
         assert_eq!(o.count_tick(), count::Step::Done);
         assert!(o.count.is_none() && o.shot.px == old && o.marks == marks && o.sel == Some(SEL), "{kind:?}");
         match kind {
@@ -6118,17 +6349,17 @@ fn every_countdown_look_draws_its_frames() {
                 // the first frame: the real menu is still in the overlay's own picture, and the
                 // countdown's picture of it, as large as it was, fades in over it
                 assert!(o.menu_shows() && o.count_veil() > 0.9, "{what}");
-                o.count_age(112.0);
+                o.count_at(112.0);
                 assert!(!o.menu_shows(), "{what}: the countdown's own picture has the menu now");
                 let (big, buf) = pane_of(&o);
                 let (shown0, _) = shown_and_red(&buf);
                 assert!(shown0 > 3000, "{what}: the menu is in the countdown's picture ({shown0} pixels)");
                 // on its way into its shape
-                o.count_age(200.0);
+                o.count_at(200.0);
                 let (_, buf) = pane_of(&o);
                 assert!(shown_and_red(&buf).0 > 500, "{what}");
                 // counting: a small picture, with red on it, the screen live
-                o.count_age(1500.0);
+                o.count_at(1500.0);
                 let (small, buf) = pane_of(&o);
                 let (shown, red) = shown_and_red(&buf);
                 assert!(small.w() < big.w() && small.h() <= big.h(), "{what}: {small:?} against {big:?}");
@@ -6159,7 +6390,7 @@ fn every_countdown_look_draws_its_frames() {
                 let hot = o.count_hot().unwrap();
                 assert!(hot.l >= small.l && hot.r <= small.r && hot.t >= small.t && hot.b <= small.b, "{what}");
                 // just before zero
-                o.count_age(2900.0);
+                o.count_at(2900.0);
                 let (_, buf) = pane_of(&o);
                 let (shown, _) = shown_and_red(&buf);
                 if src == Btn::Delay {
@@ -6171,7 +6402,7 @@ fn every_countdown_look_draws_its_frames() {
                     let h = o.count_handoff().unwrap();
                     assert!(h.w >= 28.0 && h.w <= 66.0 && h.h >= 20.0 && h.h <= 48.0, "{what}: {h:?}");
                 }
-                o.count_age(3001.0);
+                o.count_at(3001.0);
                 match src {
                     Btn::Delay => assert_eq!(o.count_tick(), count::Step::Shoot),
                     _ => {
@@ -6181,7 +6412,7 @@ fn every_countdown_look_draws_its_frames() {
                 }
                 // back over the new picture: the menu grows again
                 assert!(o.count_shot(Some(other_shot())));
-                o.count_age(300.0);
+                o.count_at(300.0);
                 let (back, buf) = pane_of(&o);
                 assert!(back.w() == big.w() && shown_and_red(&buf).0 > 1000, "{what}: the menu grows back");
                 assert!(o.count_veil() > 0.99);
@@ -6385,7 +6616,7 @@ fn countdown_frame_time() {
                     let mut times = Vec::new();
                     let mut buf: Vec<u8> = Vec::new();
                     for k in 0..40 {
-                        o.count_age(from + (to - from) * k as f32 / 40.0);
+                        o.count_at(from + (to - from) * k as f32 / 40.0);
                         // (the window keeps its picture's memory from frame to frame)
                         let r = o.count_pane().unwrap();
                         buf.resize((r.w() * r.h() * 4) as usize, 0);
@@ -6412,7 +6643,7 @@ fn countdown_frame_time() {
                 // (the last second, with its kick and its tremble)
                 let (m3, w3) = time(&mut o, 1960.0, 2860.0);
                 // (and the return over the new picture, with Big bang's shock line)
-                o.count_age(3001.0);
+                o.count_at(3001.0);
                 assert!(o.count_shot(Some(Shot { x: 0, y: 0, w, h, px: o.shot.px.clone() })));
                 let (m4, w4) = time(&mut o, 0.0, 690.0);
                 eprintln!("{style:?} over {kind:?} at {size}: shrinking median {m1:.1} ms, worst {w1:.1} ms; counting median {m2:.1} ms, worst {w2:.1} ms; last second median {m3:.1} ms, worst {w3:.1} ms; return median {m4:.1} ms, worst {w4:.1} ms");
@@ -6446,6 +6677,8 @@ fn countdown_frame_time() {
 /// first (under the pointer on the ring with tools), then "By hand". A plain click on Whole
 /// page and Ctrl+L scroll by themselves, as they always did; only the chip "By hand" asks for
 /// the page scrolled by the user. Where the system cannot do that yet, there are no chips.
+// (the Mac App Store build has no Auto and no updater: tested for it below)
+#[cfg(not(feature = "appstore"))]
 #[test]
 fn whole_page_opens_auto_and_by_hand_and_a_plain_click_scrolls_by_itself() {
     assert!(!trio(Btn::Scroll), "Whole page is none of the three in red");
@@ -6824,6 +7057,8 @@ fn red_and_blue(f: &[u8], w: i32, r: R) -> (i64, i64) {
 /// The seconds of the three in red, and their "Now", light in red under the pointer, tile,
 /// icon and words alike, in every kind of menu and in every theme; the two ways to scroll a
 /// whole page light in blue. (In the light theme the words under a red tile were blue.)
+// (the Mac App Store build has no Auto and no updater: tested for it below)
+#[cfg(not(feature = "appstore"))]
 #[test]
 fn the_choices_of_the_three_in_red_light_in_red_and_whole_pages_in_blue() {
     if !DELAYS {
@@ -6964,10 +7199,10 @@ fn big_bang_takes_the_menu_over_and_hands_it_back_without_a_jump() {
         let alpha = |o: &Overlay| pane_of(o).1.chunks_exact(4).map(|p| p[3] as u64).sum::<u64>();
         // (it fades in over the real menu)
         assert!(o.menu_shows());
-        o.count_age(30.0);
+        o.count_at(30.0);
         let early = alpha(&o);
         assert!(o.menu_shows() && early > 0);
-        o.count_age(140.0);
+        o.count_at(140.0);
         assert!(!o.menu_shows() && alpha(&o) > early * 2, "{kind:?}");
         // (nearly solid on its way: the middle of a band, or of the capsule, lets little through)
         let (_, buf) = pane_of(&o);
@@ -6979,28 +7214,28 @@ fn big_bang_takes_the_menu_over_and_hands_it_back_without_a_jump() {
             let y = r.h() / 2;
             (0..r.w()).filter(|x| buf[((y * r.w() + x) * 4 + 3) as usize] > 200).count()
         };
-        o.count_age(1990.0);
+        o.count_at(1990.0);
         let rest = width(&o);
-        o.count_age(2012.0);
+        o.count_at(2012.0);
         assert!(width(&o) > rest, "{kind:?}: the core does not swell at the kick ({} against {rest})", width(&o));
         // The picture is taken: a white flash over the area that fades, and the real menu is
         // back under the countdown's for the last moment.
-        o.count_age(3001.0);
+        o.count_at(3001.0);
         assert_eq!(o.count_tick(), count::Step::Shoot);
         assert!(o.count_shot(Some(other_shot())));
         assert!((o.count_flash() - 0.28).abs() < 0.02);
         let lit = pixel(&frame(&o), SEL.l + 30, SEL.t + 30);
-        o.count_age(200.0);
+        o.count_at(200.0);
         assert!(o.count_flash() > 0.0 && o.count_flash() < 0.2);
-        o.count_age(330.0);
+        o.count_at(330.0);
         assert_eq!(o.count_flash(), 0.0);
         let plain = pixel(&frame(&o), SEL.l + 30, SEL.t + 30);
         assert_ne!(lit, plain, "{kind:?}: no flash");
         assert!(!o.menu_shows());
         let full = alpha(&o);
-        o.count_age(650.0);
+        o.count_at(650.0);
         assert!(o.menu_shows() && alpha(&o) < full, "{kind:?}: the real menu is under it at the end, and it fades");
-        o.count_age(701.0);
+        o.count_at(701.0);
         assert_eq!(o.count_tick(), count::Step::Done);
     }
 }
@@ -7023,7 +7258,7 @@ fn the_frame_goes_round_the_countdown_and_never_touches_it() {
                 select(&mut o, SEL);
                 assert!(o.count_start(Btn::Delay, 3));
                 o.count.as_mut().unwrap().style = style;
-                o.count_age(1500.0);
+                o.count_at(1500.0);
                 let n = o.count_notch().expect("a cut-out");
                 let hot = o.count_hot().expect("the shape");
                 // (the cut-out is the shape and more: `NOTCH` units at the least all round)
@@ -7091,7 +7326,7 @@ fn the_edge_lines_tab_is_whole_on_the_screen_for_the_narrowest_area() {
                         o.refresh();
                         assert!(o.count_start(Btn::Delay, secs), "{what}");
                         o.count.as_mut().unwrap().style = count::Style::Edge;
-                        o.count_age(900.0);
+                        o.count_at(900.0);
                         let hot = o.count_hot().expect("the tab");
                         assert!(inside(hot, SCREEN), "{what}: the tab or its click target is off the screen: {hot:?}");
                         // (the tab itself, without the room round it; its number fits it)
@@ -7367,6 +7602,8 @@ fn the_keys_work_the_open_choices() {
 /// wears a "›", and Right, or a click on that end of its row, opens Auto and By hand as the
 /// toolbar's row at "More", worked by the keys or the pointer; a plain click on the row still
 /// scrolls by itself, and the marks are warned of once.
+// (the Mac App Store build has no Auto and no updater: tested for it below)
+#[cfg(not(feature = "appstore"))]
 #[test]
 fn the_list_under_more_keeps_the_choices_of_whole_page() {
     if !BY_HAND {
@@ -8386,16 +8623,22 @@ fn now_breathes(kind: radial::Kind, frames: bool) -> Result<(), String> {
     };
     frames_for(&mut o, 250, |_| {});
     let mut seen = Vec::new();
+    // (by the clock, not by the count: on a slow machine 24 looks of 50 ms take much longer)
+    let start = std::time::Instant::now();
     for _ in 0..24 {
         seen.push(light(&o));
         assert_eq!(o.animating(), frames, "{kind:?}: frames go on while it breathes, and only then");
         std::thread::sleep(std::time::Duration::from_millis(50));
         o.tick();
     }
+    let secs = start.elapsed().as_secs_f32();
     let (lo, hi) = (*seen.iter().min().unwrap(), *seen.iter().max().unwrap());
-    // (about once a second: it turns from swelling to fading, or back, two or three times in
-    // 1.2 s, not at every frame)
+    // (about once a second: it turns from swelling to fading, or back, about twice a second,
+    // not at every frame; counted against the time the looks really took. Looks further apart
+    // than a fifth of a second cannot follow it, and only its swing is judged then)
     let turns = seen.windows(3).filter(|w| (w[1] - w[0]).signum() * (w[2] - w[1]).signum() < 0).count();
+    let most = (secs * 2.0).ceil() as usize + 2;
+    let followed = secs / seen.len() as f32 <= 0.2;
     // off it, on the next chip but one: no glow is left round the dot (it breathes round
     // that chip now), and off the seconds the frames end
     let off = polar(&o, (x.segs[2].1 + x.segs[2].2) / 2.0, o.ring.as_ref().unwrap().opts_mid().unwrap());
@@ -8411,8 +8654,8 @@ fn now_breathes(kind: radial::Kind, frames: bool) -> Result<(), String> {
     if theme() != th {
         return Err("the theme changed meanwhile".into());
     }
-    if frames && !(hi > lo + 800 && (1..=4).contains(&turns)) {
-        return Err(format!("{kind:?}: the glow swells and fades about once a second: {turns} turns, {seen:?}"));
+    if frames && !(hi > lo + 800 && (!followed || (1..=most).contains(&turns))) {
+        return Err(format!("{kind:?}: the glow swells and fades about once a second: {turns} turns in {secs:.2} s, {seen:?}"));
     }
     if !frames && lo != hi {
         return Err(format!("{kind:?}: nothing moves: {seen:?}"));
@@ -8429,12 +8672,25 @@ fn now_breathes(kind: radial::Kind, frames: bool) -> Result<(), String> {
 fn a_cancelled_capture_leaves_in_about_a_quarter_of_a_second() {
     assert!((LEAVE - 0.28).abs() < 1e-6);
     let mut o = open_with_frames(Some(radial::Kind::One));
+    // (judged by the clock, not by how long a sleep was meant to be: on a slow machine 140 ms
+    // of sleep took twice that. The leaving began between t0 and t1, so at any look its
+    // place is between what t1 and t0 say)
     let t0 = std::time::Instant::now();
     assert!(o.leave());
+    let t1 = std::time::Instant::now();
     std::thread::sleep(std::time::Duration::from_millis(140));
-    let (q, veil) = (t0.elapsed().as_secs_f32() / LEAVE, o.leave_veil());
-    assert!(!o.left() && (veil - (1.0 - q * q)).abs() < 0.08 && veil > 0.6, "{veil} at {q}");
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    let q_least = (t1.elapsed().as_secs_f32() / LEAVE).min(1.0);
+    let veil = o.leave_veil();
+    let q_most = (t0.elapsed().as_secs_f32() / LEAVE).min(1.0);
+    let (hi, lo) = (1.0 - q_least * q_least, 1.0 - q_most * q_most);
+    assert!(veil <= hi + 0.02 && veil >= lo - 0.02, "{veil} between {lo} and {hi}");
+    // (well before its end it has not left)
+    if q_most < 0.9 {
+        assert!(!o.left(), "left at {q_most}");
+    }
+    while t0.elapsed().as_secs_f32() <= LEAVE + 0.01 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     o.tick();
     assert!(o.left() && o.leave_veil() == 0.0);
 }
@@ -8786,7 +9042,7 @@ fn the_toolbars_seconds_match_the_rings() {
 #[ignore]
 fn calm_band_strip() {
     let Ok(dir) = std::env::var("SKYSHOT_STRIP_DIR") else { return };
-    use crate::ui::anim::set_film_time;
+    use crate::ui::anim::test_clock as set_film_time;
     let (w, h) = (3840, 2160);
     let mut t = 0u64;
     let mut step = |o: &mut Overlay, to: Option<(i32, i32)>| {
@@ -8885,4 +9141,266 @@ fn calm_band_strip() {
         }
     }
     set_film_time(None);
+}
+
+/// The Mac App Store build has no Auto (scrolling for the user needs Accessibility): Whole
+/// page opens no choices, and a plain click and Cmd+L ask for Whole page, which that build
+/// takes by hand (mac/overlay.rs `perform`).
+#[cfg(feature = "appstore")]
+#[test]
+fn the_store_build_offers_no_auto_whole_page() {
+    assert!(!AUTO_PAGE);
+    assert!(!chipped(Btn::Scroll), "no Auto / By hand choices");
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = ring_ov(kind);
+        let p = act_at(&o, Btn::Scroll);
+        glide_to(&mut o, p);
+        assert_eq!(click(&mut o, p.0, p.1), Action::Scroll, "{kind:?}");
+        assert_eq!(ring_ov(kind).key_down(Key::Letter(b'L'), true, false), Action::Scroll);
+    }
+}
+
+/// How long each frame takes while the menu comes in after an area is chosen, as the window
+/// draws them (`update_frame`: only what changed), on a 4K screen at 100 and 200 %: the
+/// toolbar and both rings, a small area and the whole screen. For 120 frames a second each
+/// must be under 8.3 ms. (`cargo test --release menu_open_frame_time -- --ignored --nocapture`)
+#[test]
+#[ignore]
+fn menu_open_frame_time() {
+    let (w, h) = (3840, 2160);
+    for scale in [1.0f32, 2.0] {
+        for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+            for area in [R { l: 600, t: 400, r: 2000, b: 1300 }, R { l: 0, t: 0, r: w, b: h }] {
+                let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+                let mut o = Overlay::new(shot, scale, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+                o.ring_kind = kind;
+                o.animate = true;
+                let mut frame = vec![0u8; (w * h * 4) as usize];
+                o.compose(&mut frame, o.bounds());
+                o.prev_ext = o.extent();
+                select(&mut o, area);
+                let t = std::time::Instant::now();
+                let mut times = Vec::new();
+                while t.elapsed().as_secs_f32() < 0.6 {
+                    o.tick();
+                    let t0 = std::time::Instant::now();
+                    o.update_frame(&mut frame);
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                let first = times[0];
+                times.sort_by(|a, b| a.total_cmp(b));
+                eprintln!(
+                    "{kind:?} at {scale}, {}: {} frames, first {first:.1} ms, median {:.1} ms, 90th {:.1} ms, worst {:.1} ms",
+                    if area.l == 0 { "whole screen" } else { "an area" },
+                    times.len(),
+                    times[times.len() / 2],
+                    times[times.len() * 9 / 10],
+                    times[times.len() - 1]
+                );
+            }
+        }
+    }
+}
+
+/// How long the first frame takes after Skyshot rested (the helpers that draw rows end after
+/// 30 s without work, glass.rs, and the next frame starts them again): the whole 4K screen at
+/// 200 %, a frame, 31 s of rest, the screen taken (the helpers woken meanwhile), then frames again.
+/// (`cargo test --release a_frame_after_rest -- --ignored --nocapture`)
+#[test]
+#[ignore]
+fn a_frame_after_rest() {
+    let (w, h) = (3840, 2160);
+    let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+    let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+    let mut frame = vec![0u8; (w * h * 4) as usize];
+    let whole = |o: &Overlay, frame: &mut Vec<u8>| {
+        let t0 = std::time::Instant::now();
+        o.compose(frame, o.bounds());
+        t0.elapsed().as_secs_f64() * 1000.0
+    };
+    let warm: Vec<f64> = (0..5).map(|_| whole(&o, &mut frame)).collect();
+    std::thread::sleep(std::time::Duration::from_secs(31));
+    // (as the overlay opens: the screen is taken first, 20 ms or so, and the helpers start
+    // meanwhile)
+    crate::glass::wake_helpers();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let after = whole(&o, &mut frame);
+    let again = whole(&o, &mut frame);
+    select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
+    eprintln!("the whole 4K frame: warm {:.1} ms, the first after 31 s of rest {after:.1} ms, the next {again:.1} ms", warm[4]);
+}
+
+
+/// Record's sound after its seconds: a click on the speaker or the microphone turns that sound
+/// on or off (the same setting as Settings > Capture), starts nothing and leaves the choices
+/// open; GIF and Delay capture have no such chips.
+#[test]
+fn the_sound_chips_turn_the_sound_on_and_off_and_stay_open() {
+    if !crate::ui::settings::REC_SOUND {
+        return;
+    }
+    let before = (crate::config::get().rec_sound, crate::config::get().rec_mic);
+    assert!(!chips(Btn::Gif).iter().chain(&chips(Btn::Delay)).any(|b| matches!(b, Btn::Sound(_))));
+    let mut o = overlay_at(1.0);
+    select(&mut o, SEL);
+    (o.row_cmd, o.cmd_sticky, o.cmd_dwell) = (Some(Btn::Record), true, None);
+    o.row_open = crate::ui::anim::Glide::at(1.0);
+    for _ in 0..40 {
+        o.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for i in 0..2u8 {
+        let was = sound_on(i);
+        let r = o.row_layout().unwrap().items.iter().find(|(b, _)| *b == Btn::Sound(i)).unwrap().1;
+        let (x, y) = ((r.l + r.r) / 2, (r.t + r.b) / 2);
+        o.mouse_move(x, y);
+        assert_eq!(click(&mut o, x, y), Action::None, "the sound starts nothing");
+        assert_eq!(sound_on(i), !was, "sound {i} turned");
+        assert_eq!(o.row_cmd, Some(Btn::Record), "the choices stay open");
+        assert!(chip_face(Btn::Sound(i), None).0 == match (i, !was) {
+            (0, true) => Icon::Speaker,
+            (0, false) => Icon::SpeakerOff,
+            (_, true) => Icon::Mic,
+            _ => Icon::MicOff,
+        }, "its icon says whether it is on");
+    }
+    crate::config::update(|c| (c.rec_sound, c.rec_mic) = before);
+}
+
+#[test]
+fn single_key_tool_shortcuts_select_and_toggle_tools_like_macshot() {
+    let mut o = ov();
+    // Each tool/variant shortcut activates the matching tool and variant.
+    let cases = [
+        (Key::Letter(b'A'), Tool::Arrow, Some(0)),
+        (Key::Letter(b'L'), Tool::Arrow, Some(2)),
+        (Key::Letter(b'R'), Tool::Shape, Some(0)),
+        (Key::Letter(b'O'), Tool::Shape, Some(1)),
+        (Key::Letter(b'P'), Tool::Pen, Some(0)),
+        (Key::Letter(b'M'), Tool::Pen, Some(1)),
+        (Key::Letter(b'T'), Tool::Text, None),
+        (Key::Letter(b'N'), Tool::Step, Some(0)),
+        (Key::Letter(b'B'), Tool::Hide, None),
+        (Key::Letter(b'H'), Tool::Focus, Some(0)),
+    ];
+    for (k, want_tool, want_var) in cases {
+        assert_eq!(o.key_down(k, false, false), Action::None);
+        assert_eq!(o.tool, want_tool, "key pressed for {want_tool:?}");
+        if let Some(v) = want_var {
+            assert_eq!(o.vars[want_tool.idx()], v, "variant for {want_tool:?}");
+        }
+        // Pressing the exact same key again toggles back to Tool::None.
+        assert_eq!(o.key_down(k, false, false), Action::None);
+        assert_eq!(o.tool, Tool::None);
+    }
+
+    // V and Space deselect the active tool.
+    o.key_down(Key::Letter(b'R'), false, false);
+    assert_eq!(o.tool, Tool::Shape);
+    o.key_down(Key::Letter(b'V'), false, false);
+    assert_eq!(o.tool, Tool::None);
+
+    o.key_down(Key::Letter(b'P'), false, false);
+    assert_eq!(o.tool, Tool::Pen);
+    o.key_down(Key::Space, false, false);
+    assert_eq!(o.tool, Tool::None);
+
+    // I toggles eyedropper on and off.
+    o.key_down(Key::Letter(b'I'), false, false);
+    assert!(o.dropper);
+    o.key_down(Key::Letter(b'I'), false, false);
+    assert!(!o.dropper);
+}
+
+#[test]
+fn custom_tool_shortcuts_remap_and_clear_bindings() {
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = crate::config::tool_shortcuts();
+    // Remap Rectangle (slot 2) to Q, and clear Arrow (slot 0) to 0.
+    crate::config::set_tool_shortcut(2, b'Q');
+    crate::config::set_tool_shortcut(0, 0);
+
+    let mut o = ov();
+    assert_eq!(o.key_down(Key::Letter(b'R'), false, false), Action::None);
+    assert_eq!(o.tool, Tool::None);
+    assert_eq!(o.key_down(Key::Letter(b'A'), false, false), Action::None);
+    assert_eq!(o.tool, Tool::None);
+    assert_eq!(o.key_down(Key::Letter(b'Q'), false, false), Action::None);
+    assert_eq!(o.tool, Tool::Shape);
+    assert_eq!(o.vars[Tool::Shape.idx()], 0);
+    assert_eq!(Tool::Shape.shortcut(0).as_deref(), Some("Q"));
+    assert_eq!(Tool::Arrow.shortcut(0), None);
+
+    crate::config::reset_tool_shortcuts();
+    for (i, k) in before.into_iter().enumerate() {
+        crate::config::set_tool_shortcut(i, k);
+    }
+}
+
+#[test]
+fn tool_shortcuts_do_not_hijack_typing_or_preselection_guides() {
+    // Before selection: guides color-copy C still works and tool shortcuts do not activate.
+    let mut o = overlay_at(1.0);
+    o.mouse_move(100, 100);
+    assert_eq!(o.key_down(Key::Letter(b'R'), false, false), Action::None);
+    assert_eq!(o.tool, Tool::None);
+    if o.guides() {
+        assert_eq!(o.key_down(Key::Letter(b'C'), false, false), Action::CopyColor);
+    }
+
+    // While typing in a text mark: unmodified letters and Space must not switch tools.
+    let mut o = ov();
+    o.key_down(Key::Letter(b'T'), false, false);
+    assert_eq!(o.tool, Tool::Text);
+    o.typing = Some((300, 300, "hello".into()));
+    o.key_down(Key::Letter(b'R'), false, false);
+    o.key_down(Key::Space, false, false);
+    assert_eq!(o.tool, Tool::Text);
+    o.type_char(' ' as u32);
+    o.type_char('r' as u32);
+    assert_eq!(o.typing.as_ref().map(|t| t.2.as_str()), Some("hello r"));
+}
+
+#[test]
+fn tool_shortcut_closes_open_ring_and_activates_tool() {
+    let mut o = overlay_at(1.0);
+    o.ring_kind = Some(radial::Kind::One);
+    select(&mut o, SEL);
+    assert!(o.ring.is_some());
+    o.key_down(Key::Letter(b'B'), false, false);
+    assert!(o.ring.is_none());
+    assert_eq!(o.tool, Tool::Hide);
+}
+
+#[cfg(not(feature = "appstore"))]
+#[test]
+fn scroll_explicit_auto_distinguishes_default_from_explicit_auto() {
+    let press = |o: &mut Overlay, btn: Btn| {
+        let p = o.layout().unwrap().items.into_iter().find(|(x, _)| *x == btn).map(|(_, r)| ((r.l + r.r) / 2, (r.t + r.b) / 2)).unwrap();
+        click(o, p.0, p.1)
+    };
+    let mut o = ov();
+    assert!(!o.scroll_explicit_auto);
+    assert_eq!(press(&mut o, Btn::Scroll), Action::Scroll);
+    assert!(!o.scroll_explicit_auto);
+
+    let mut o = ov();
+    assert_eq!(o.key_down(Key::Letter(b'L'), true, false), Action::Scroll);
+    assert!(!o.scroll_explicit_auto);
+
+    let mut o = ov();
+    let p = spot(&o, Btn::Scroll);
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    let q = o.row_layout().unwrap().items.into_iter().find(|(b, _)| *b == Btn::Auto).map(|(_, r)| ((r.l + r.r) / 2, (r.t + r.b) / 2)).unwrap();
+    assert_eq!(click(&mut o, q.0, q.1), Action::Scroll);
+    assert!(o.scroll_explicit_auto);
+
+    let mut o = ov();
+    let p = spot(&o, Btn::Scroll);
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    let q = o.row_layout().unwrap().items.into_iter().find(|(b, _)| *b == Btn::ByHand).map(|(_, r)| ((r.l + r.r) / 2, (r.t + r.b) / 2)).unwrap();
+    assert_eq!(click(&mut o, q.0, q.1), Action::ScrollHand);
+    assert!(!o.scroll_explicit_auto);
 }

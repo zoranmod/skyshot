@@ -703,7 +703,8 @@ fn the_distance_to_a_stretch_is_to_its_nearest_point() {
 
 // ---------------------------------------------------------------- icons and small parts
 
-const ICONS: [Icon; 51] = [
+const ICONS: [Icon; 55] = [
+    Icon::Speaker, Icon::SpeakerOff, Icon::Mic, Icon::MicOff,
     Icon::Backdrop, Icon::Margin,
     Icon::Wheel, Icon::Stopwatch, Icon::Camera,
     Icon::Arrow, Icon::Undo, Icon::Copy, Icon::Save, Icon::Close, Icon::Area, Icon::Monitor, Icon::Video, Icon::Folder, Icon::Power, Icon::Stop, Icon::Blur,
@@ -894,3 +895,103 @@ fn the_new_icons_draw() {
         assert!((0..40).all(|i| !inked(i, 0) && !inked(i, 39) && !inked(0, i) && !inked(39, i)));
     }
 }
+
+/// The X that closes a window looks the same in every header (audit V13): 14 units, `quiet` at
+/// rest, reading at 4.5 to 1 on every theme's glass, and the red tile's ink under the pointer.
+#[test]
+fn every_window_closes_with_the_same_quiet_x() {
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = theme();
+    // (the headers' glass as the audit measured it, darkest light case included)
+    let under = [[0x2d3445, 0x363d4b], [0xb6bccc, 0xb0b5c4], [0x050507, 0x141518]];
+    for t in 0..3u8 {
+        set_theme(t);
+        assert_eq!(close_ink(false), quiet());
+        assert_eq!(close_ink(true), lit_ink(true));
+        for bg in under[t as usize] {
+            let c = contrast(close_ink(false), bg);
+            assert!(c >= 4.5, "theme {t} on {bg:06x}: {c:.2}");
+        }
+    }
+    set_theme(before);
+    assert_eq!(CLOSE_GLYPH, 14.0);
+}
+
+/// The words the animation audit of 15 Dec 2026 found under 4.5 to 1 read at 4.5 or more now,
+/// on the very backgrounds it measured under them (ideas/audit-anim/contrast.csv: the colour
+/// most often under the words, at 100 %, in the dark, the light and the OLED theme): the
+/// secondary words (`quiet`), the lit row's words (`soft`), counts and errors (`ink`) and the
+/// link and busy words (`tool_ink`).
+#[test]
+fn the_words_the_audit_measured_read_at_4_5_to_1() {
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = theme();
+    // (what, its colour by theme, the backgrounds measured in the dark, light and OLED theme)
+    type Role = fn() -> u32;
+    let cases: [(&str, Role, [u32; 3]); 15] = [
+        ("history count", ink, [0x344665, 0xbfd0ee, 0x122036]),
+        ("history search hint", quiet, [0x363d4b, 0xd3d7e5, 0x141518]),
+        ("history lit row's source and age", soft, [0x3b4f72, 0xbdcce8, 0x22314a]),
+        ("history footer", quiet, [0x252a35, 0xc4c8d3, 0x050507]),
+        ("pairing error", ink, [0x40495e, 0xc0c9dc, 0x17181b]),
+        ("rename hint", soft, [0x525a6e, 0xb7bfd2, 0x333436]),
+        ("pairing expiry", quiet, [0x40495e, 0xc0c9dc, 0x17181b]),
+        ("Devices footer", quiet, [0x282e3e, 0xb0b5c4, 0x040506]),
+        ("sharing help", quiet, [0x3f485c, 0xbfc7d9, 0x17181a]),
+        ("Settings version", quiet, [0x2d3445, 0xb6bccc, 0x050507]),
+        ("panel version", quiet, [0x262b39, 0xaeb2bf, 0x040405]),
+        ("installed version", quiet, [0x474951, 0xe8e8f0, 0x080809]),
+        ("Printer settings", tool_ink, [0x2a2e35, 0xf8f9fb, 0x0b0b0c]),
+        // (Setup's version and its permission note, `faint` before: 2.3 to 1 on light glass.
+        // On the hardest glass measured above, the brightest dark and OLED and the darkest
+        // light; the note on that light glass under the footer's shade, 20 of 255 black)
+        ("Setup version", quiet, [0x474951, 0xaeb2bf, 0x17181b]),
+        ("Setup permission note", quiet, [0x474951, 0xa0a4b0, 0x17181b]),
+    ];
+    let mut low = Vec::new();
+    for t in 0..3u8 {
+        set_theme(t);
+        for (what, role, under) in cases {
+            let c = contrast(role(), under[t as usize]);
+            if c < 4.5 {
+                low.push(format!("{what}, theme {t}: {c:.2}"));
+            }
+        }
+        // (the print hint on the print window's plain surface)
+        let c = contrast(muted(), solid_rgb());
+        if c < 4.5 {
+            low.push(format!("print hint, theme {t}: {c:.2}"));
+        }
+    }
+    set_theme(before);
+    assert!(low.is_empty(), "{low:?}");
+}
+
+/// "Shadow on marks": a mark's shadow only darkens, lies within the mark's box and its reach
+/// (a little lower), is darkest just under the mark, and a blur, pixels or a highlighter cast
+/// none.
+#[test]
+fn a_marks_shadow_darkens_only_near_it_and_lower() {
+    let m = Mark::Arrow(Arrow { x1: 80.0, y1: 150.0, x2: 300.0, y2: 150.0, color: 0xff3b30, width: 6.0, heads: 1, bx: 0.0, by: 0.0 });
+    let before = canvas();
+    // (the shadow alone, drawn as the switch would draw it under the mark)
+    let after_ = after(|pm| mark_shadow(pm, &m, 0.0, 0.0, 1.0, SHADOW_STRENGTH[2]));
+    let (rad, drop) = shadow_reach(&m);
+    let (l, t, r, b) = m.bbox();
+    let reach = (rad * 3) as f32 + 2.0;
+    let px = |buf: &[u8], x: i32, y: i32| { let i = ((y * W + x) * 4) as usize; buf[i] as u32 + buf[i + 1] as u32 + buf[i + 2] as u32 };
+    let mut darker = 0;
+    for (x, y) in changed(&before, &after_) {
+        assert!(px(&after_, x, y) <= px(&before, x, y), "a shadow never lightens ({x}, {y})");
+        assert!(x as f32 >= l - reach - 1.0 && x as f32 <= r + reach + 1.0 && y as f32 >= t - reach - 1.0 && y as f32 <= b + reach + drop + 1.0, "({x}, {y}) is beyond the shadow's reach");
+        darker += 1;
+    }
+    assert!(darker > 0, "the shadow shows");
+    // (lower: under the line it is darker than as far above it)
+    let (under, over) = (px(&before, 190, 158) - px(&after_, 190, 158), px(&before, 190, 142) - px(&after_, 190, 142));
+    assert!(under > over, "darker under ({under}) than over ({over})");
+    for m in [Mark::Blur { l: 10.0, t: 10.0, r: 90.0, b: 90.0, k: 1.0 }, Mark::Pen { pts: vec![(10.0, 10.0), (90.0, 90.0)], color: 0xffcc00, width: 20.0, marker: true }] {
+        assert!(!casts_shadow(&m));
+    }
+}
+

@@ -1104,7 +1104,7 @@ fn tool_words(t: Tool) -> (&'static str, &'static str) {
         Tool::Pen => ("Pen", "Draw freely"),
         Tool::Text => ("Text", "Click to type"),
         Tool::Step => (names::STEP, "Click to place"),
-        Tool::Hide => ("Blur", "Drag to hide"),
+        Tool::Hide => ("Redact", "Drag to hide"),
         Tool::Focus => ("Spotlight", "Drag to show"),
         Tool::None => ("", ""),
     }
@@ -1115,7 +1115,8 @@ fn tool_words(t: Tool) -> (&'static str, &'static str) {
 fn var_name(t: Tool, v: u8) -> &'static str {
     match (t, v) {
         (Tool::Hide, 1) => "Pixelate",
-        (Tool::Hide, 2) => "Blur a shape",
+        (Tool::Hide, 2) => "Shape",
+        (Tool::Hide, 3) => "Cover",
         (Tool::Hide, _) => "Blur",
         _ => {
             let full = t.var(v).1;
@@ -1214,6 +1215,8 @@ fn secs_words(cmd: Btn, chip: Btn) -> (String, String) {
         // (the margin says what it is now; a click takes the next)
         Btn::BackPad => return ("Margin".into(), backdrop::PADS[backdrop::Choice::last().pad as usize].into()),
         Btn::Secs(n) => format!("in {n} s"),
+        // (the sound of the recording: what it is, and whether it is in)
+        Btn::Sound(i) => format!("{} {}", if i == 0 { "sound" } else { "mic" }, if sound_on(i) { "on" } else { "off" }),
         Btn::Auto => "automatic".to_string(),
         Btn::ByHand => "you scroll".to_string(),
         _ => "now".to_string(),
@@ -1240,7 +1243,11 @@ pub fn beat_glow(pm: &mut PixmapMut, x: f32, y: f32, hw: f32, hh: f32, dot: bool
 /// Whether two sets of chips look the same (the seconds of the three in red): one in place
 /// of the other moves over as it is, instead of cross-fading (`draw_ring`).
 fn same_chips(a: &Opts, b: &Opts) -> bool {
-    a.cmd.is_some() && b.cmd.is_some() && a.segs.len() == b.segs.len() && a.segs.iter().zip(&b.segs).all(|(x, y)| x.0 == y.0 && (x.0 == Btn::Now || chip_face(x.0, a.cmd) == chip_face(y.0, b.cmd)))
+    // (Record has its sound after the seconds that GIF and Delay capture have too: the
+    // seconds are the same, and only the sound comes or goes)
+    let n = a.segs.len().min(b.segs.len());
+    let rest = a.segs[n..].iter().chain(&b.segs[n..]).all(|s| matches!(s.0, Btn::Sound(_)));
+    a.cmd.is_some() && b.cmd.is_some() && rest && a.segs[..n].iter().zip(&b.segs[..n]).all(|(x, y)| x.0 == y.0 && (x.0 == Btn::Now || chip_face(x.0, a.cmd) == chip_face(y.0, b.cmd)))
 }
 
 /// Whether `b` is one of the commands in red.
@@ -1732,7 +1739,8 @@ impl Overlay {
             }
             parts.push((Some(Btn::Palette), deg(23.0)));
         }
-        if style & 2 != 0 {
+        // (a cover has no strength, as on the toolbar)
+        if style & 2 != 0 && !(tool == Tool::Hide && self.vars[Tool::Hide.idx()] == 3) {
             if !parts.is_empty() {
                 parts.push((None, deg(10.0)));
             }
@@ -1821,10 +1829,15 @@ impl Overlay {
             let lay = |deg: &[f32]| {
                 let start = base - deg.first().copied().unwrap_or(0.0) / 2.0;
                 let mut at = start;
+                // (Record's sound stands a little apart from its seconds, as on the toolbar)
+                let apart = (8.0 / rm).to_degrees();
                 let segs: Vec<(Btn, f32, f32)> = chips
                     .iter()
                     .zip(deg)
                     .map(|(b, d)| {
+                        if *b == Btn::Sound(0) {
+                            at += apart;
+                        }
                         let a0 = at;
                         at += d;
                         (*b, a0, at)
@@ -2158,20 +2171,20 @@ impl Overlay {
                 } else {
                     r.wedge.go(cur + turn(cur, target), 0.14, anim);
                 }
-                r.wedge_on.go(1.0, 0.1, anim);
+                r.wedge_on.go(1.0, HOVER_IN, anim);
             }
             // (a red command stays lit while its seconds are picked from)
             Some(Slot::Opt(_)) if r.opts.as_ref().map(|o| o.cmd.is_some()).unwrap_or(false) => {
                 let target = r.opts.as_ref().map(|o| r.act_angle(o.owner)).unwrap_or(r.wedge.val());
                 let cur = r.wedge.val();
                 r.wedge.go(cur + turn(cur, target), 0.14, anim);
-                r.wedge_on.go(1.0, 0.1, anim);
+                r.wedge_on.go(1.0, HOVER_IN, anim);
             }
             Some(Slot::Tool(_)) | Some(Slot::Opt(_)) if r.kind == Kind::Two => {
                 // ("Mark up" stays half lit while its tools are picked from)
-                r.wedge_on.go(0.5, 0.1, anim);
+                r.wedge_on.go(0.5, HOVER_IN, anim);
             }
-            _ => r.wedge_on.go(0.0, 0.12, anim),
+            _ => r.wedge_on.go(0.0, HOVER_OUT, anim),
         }
         // (the tool whose options are open stays lit while they are picked from)
         let parent = r.opts.as_ref().and_then(|o| o.parent).map(Slot::Tool);
@@ -2188,9 +2201,9 @@ impl Overlay {
                 } else {
                     r.twedge.go(cur + turn(cur, target), 0.14, anim);
                 }
-                r.twedge_on.go(1.0, 0.1, anim);
+                r.twedge_on.go(1.0, HOVER_IN, anim);
             }
-            _ => r.twedge_on.go(0.0, 0.12, anim),
+            _ => r.twedge_on.go(0.0, HOVER_OUT, anim),
         }
         let on = r.look.focus != 0 && r.hover.is_some() && (r.kb || r.dist > DEAD_OUT);
         r.focus.go(if on { 1.0 } else { 0.0 }, 0.2, anim);
@@ -2743,7 +2756,13 @@ impl Overlay {
                 (n.into(), s.into())
             }
             Some(Slot::Tool(k)) => {
-                let (n, s) = tool_words(Tool::ALL[k]);
+                let tool = Tool::ALL[k];
+                let (n, s) = tool_words(tool);
+                if r.look.keys {
+                    if let Some(key) = tool.shortcut(self.vars[tool.idx()]) {
+                        return (n.into(), key);
+                    }
+                }
                 (n.into(), s.into())
             }
             Some(Slot::Opt(j)) => {
@@ -2758,7 +2777,17 @@ impl Overlay {
                     return o.segs.get(j).map(|s| secs_words(cmd, s.0)).unwrap_or_default();
                 }
                 match o.segs.get(j) {
-                    Some(seg) => opt_words(o.tool, o.style, seg.0, self.width),
+                    Some(seg) => {
+                        let (n, mut s) = opt_words(o.tool, o.style, seg.0, self.width);
+                        if r.look.keys {
+                            if let Some(Btn::Var(v)) = Some(seg.0) {
+                                if let Some(key) = o.tool.shortcut(v) {
+                                    s = key;
+                                }
+                            }
+                        }
+                        (n, s)
+                    }
                     None => (String::new(), String::new()),
                 }
             }
@@ -3202,7 +3231,8 @@ impl Overlay {
             if let Some((b, a0, a1)) = o.segs.get(j) {
                 if *b != Btn::Slider && *q > 0.6 {
                     let (c0, c1) = r.radii_of(o.cmd.is_some());
-                    tile_lit(pm, c0, c1, *a0, *a1, 1.0, o.cmd.map(red).unwrap_or(false), !look.halo, Some(2));
+                    // (red under the three in red, but blue under Record's sound: it starts nothing)
+                    tile_lit(pm, c0, c1, *a0, *a1, 1.0, o.cmd.map(red).unwrap_or(false) && !matches!(b, Btn::Sound(_)), !look.halo, Some(2));
                 }
             }
         }
@@ -3431,6 +3461,22 @@ impl Overlay {
                             }
                         }
                         backdrop::swatch(pm, x, y, 14.0 * sc * s * if lit { 1.15 } else { 1.0 }, *k, (l * 3.2).min(1.0));
+                    }
+                    Btn::Sound(i) => {
+                        // The sound of the recording: on, on the blue tile of what is in use (as a
+                        // backdrop's ground); off, struck through and quieter.
+                        let on = sound_on(*i);
+                        if on && !lit {
+                            if let Some(path) = tile_path(cx, cy, (c0 + 3.0) * sc, (c1 - 3.0) * sc, *a0, *a1, 3.0 * sc, 8.0 * sc) {
+                                let (hl, edge, kk) = lit_colors(false);
+                                fill(pm, &path, hl, (64.0 * kk) as u8);
+                                stroke(pm, &path, edge, 90, 1.0);
+                            }
+                        }
+                        let (icon, _, size) = chip_face(*b, o.cmd);
+                        let al = (l * 3.2).min(1.0);
+                        let rgb = if lit { lit_ink(false) } else if on { ink() } else { muted() };
+                        icon_alpha(pm, icon, x, y, size * sc * s * if lit { 1.12 } else { 1.0 }, rgb, al, -90.0);
                     }
                     Btn::BackPad => {
                         // The margin: its sign over the word of the one in use.
@@ -3958,7 +4004,7 @@ fn tool_name(t: Tool) -> &'static str {
         Tool::Pen => "Pen",
         Tool::Text => "Type",
         Tool::Step => names::STEP,
-        Tool::Hide => "Blur",
+        Tool::Hide => "Redact",
         Tool::Focus => "Spot",
         Tool::None => "",
     }

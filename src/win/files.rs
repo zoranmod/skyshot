@@ -191,6 +191,7 @@ fn save_dialog_inner(dir: &std::path::Path, name: &str, ext: &str, owner: isize)
         dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)?;
         let kind = HSTRING::from(match ext {
             "png" => "PNG picture",
+            "jpg" => "JPEG picture",
             "pdf" => "PDF document",
             "gif" => "GIF animation",
             _ => "MP4 video",

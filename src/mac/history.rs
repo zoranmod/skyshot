@@ -32,8 +32,9 @@ use crate::glass;
 use crate::history::Entry;
 use crate::ui::anim;
 use crate::ui::history::{draw, follow, items, Did, Item, View, H, HEAD, M, ROWS, W};
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::AnyObject;
+use objc2_foundation::NSString;
 use objc2::{class, msg_send};
 use objc2_foundation::{NSPoint, NSRect};
 use std::cell::{Cell, RefCell};
@@ -52,6 +53,9 @@ struct Win {
     view: View,
     /// The app that was in front, to hand the keyboard back to (where the text is pasted).
     before: Option<Retained<AnyObject>>,
+    /// Whether the user was typing in a text field of that app when the window opened (asked
+    /// before this window takes the keyboard): a click then pastes there, else only copies.
+    before_types: bool,
     /// What the wheel has moved since the last row.
     wheel: f64,
     /// The history's change count when the list was last read (see `tick`).
@@ -65,6 +69,9 @@ struct Win {
     inside: bool,
     /// The entry that was just pasted (true) or copied, and how far the sign of it has faded.
     flash: Option<((bool, String), f32, Did)>,
+    /// The window that is not pinned, after a click on an entry: it stays for the sign of it
+    /// (`signal::HOLD_S`) and then goes, and pastes (`held`). Clicks and keys wait meanwhile.
+    hold: Option<Hold>,
     last: Instant,
     ticking: bool,
     /// The history as it is searched (ui/history.rs `Found`).
@@ -88,10 +95,13 @@ impl Win {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
         let mut moving = anim::approach(&mut self.solid, if self.view.pinned && !self.inside { 0.0 } else { 1.0 }, dt, 0.16);
-        if let Some((id, p, pasted)) = self.flash.take() {
-            let p = p + dt / 1.1;
-            if p < 1.0 && !anim::reduced() {
-                self.flash = Some((id, p, pasted));
+        // (the sign of what was done: a pulse and a chip, ui/signal.rs; with less motion the
+        // chip still shows, and fades)
+        // (only for as long as the pulse lasts: the word is in a chip of its own window)
+        if let Some((id, p, did)) = self.flash.take() {
+            let p = p + dt / crate::ui::signal::CHIP_S;
+            if !crate::ui::history::flash_over(p) {
+                self.flash = Some((id, p, did));
                 moving = true;
             }
         }
@@ -146,12 +156,11 @@ impl Win {
 
     /// Reads the list again, keeping the chosen entry chosen wherever it went. (The change
     /// count is read before the list: words read on a picture meanwhile show at the next look.)
+    /// The list as it is now: the chosen entry stays chosen and, in a scrolled list, the entry
+    /// at the top where it is; a new one rises in (`take_entries`, as on Windows).
     fn reload(&mut self) {
-        let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
         (self.seen, self.found) = crate::ui::history::Found::snapshot();
-        self.view.entries = self.found.shown();
-        self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
-        follow(&mut self.view);
+        crate::ui::history::take_entries(&mut self.view, self.found.shown());
     }
 
     /// The search field changed: the list shows what has its words now, from the top.
@@ -206,6 +215,12 @@ pub fn toggle() {
 /// Opens the window: pinned, where it was left; otherwise in the middle of the screen the
 /// pointer is on.
 pub fn open() {
+    // (the history is off and holds nothing: there is nothing to show, and a note says why, as
+    // on Windows)
+    if !crate::history::on() && crate::history::summary().is_empty() && !is_open() {
+        crate::notify("Clipboard history is off", "Turn it on in Settings > General.");
+        return;
+    }
     open_at(None);
 }
 
@@ -243,13 +258,15 @@ fn open_at(at: Option<(f64, f64)>) {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, frontmostApplication]
     };
+    // (settled now, while that app still has its text field focused: see `types_in`)
+    let before_types = before.as_ref().map(|a| types_in(unsafe { msg_send![&**a, processIdentifier] })).unwrap_or(false);
     crate::ui::history::opened();
     // (the window that is not pinned has the keyboard, and so has its search field)
     crate::ui::history::set_focus(!pinned);
     // (the list and the change count it is as new as, read as `reload` reads them)
     let (seen, found) = crate::ui::history::Found::snapshot();
     let view = View { entries: found.shown(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
-    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false, found, hidden: false };
+    let mut w = Win { surface, bd, s, view, before, before_types, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, hidden: false };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -268,7 +285,9 @@ pub fn tick() {
         let Ok(mut g) = c.try_borrow_mut() else { return };
         let Some(w) = g.as_mut() else { return };
         let mut again = false;
-        if crate::history::changes() != w.seen {
+        // (not while it shows the sign of a click before it goes: the entry stays in its row
+        // under its sign, and does not jump to the top)
+        if crate::history::changes() != w.seen && w.hold.is_none() {
             w.reload();
             w.rehover();
             again = true;
@@ -305,8 +324,15 @@ pub fn frame() {
 fn close(back: bool) {
     super::stop_timer(super::Timer::History);
     super::stop_timer(super::Timer::HistoryFrame);
-    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        w.surface.close();
+    if let Some(mut w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        // (closed while it waited after a click (it lost the keyboard): nothing is pasted, but
+        // the entry is on the pasteboard, and that is said, as on Windows)
+        if w.hold.take().is_some() && super::signal::may_show() {
+            crate::sound::play(crate::sound::Sound::TextCopied);
+            super::signal::chip_by_pointer(Did::Copied.word());
+        }
+        // (its short way out, also after the hold of a click: fade.rs)
+        super::fade::fade_out(w.surface);
         crate::ui::history::closed();
         if back && !w.view.pinned {
             if let Some(app) = &w.before {
@@ -356,11 +382,17 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::Pin if !right => Act::PinWindow,
         Item::Clear if !right => {
             // (the pinned entries stay; a list that could not be written is left as it was)
+            let had = crate::ui::history::total();
             if !crate::history::clear() {
                 crate::notify("Skyshot", "The history could not be cleared. Try again.");
+            } else if crate::ui::history::cleared_any(had, crate::ui::history::total()) && super::signal::may_show() {
+                // (said by the pointer: only that it was done, nothing of what went)
+                super::signal::chip_by_pointer(crate::ui::history::CLEARED);
             }
             w.reload();
             w.view.scroll = 0;
+            // (other rows lie under the pointer now)
+            w.rehover();
             w.render();
             Act::None
         }
@@ -389,8 +421,16 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
                     w.view.selected = row;
                     crate::ui::history::follow(&mut w.view);
                 }
-                w.flash = Some((key, 0.0, if e.pinned { Did::Unpinned } else { Did::Pinned }));
-                w.last = Instant::now();
+                // (not while a capture or a recording is under way: it would be in it; the pulse
+                // not with less motion, the word by the pointer even so)
+                let did = if e.pinned { Did::Unpinned } else { Did::Pinned };
+                if super::signal::may_show() {
+                    if !anim::reduced() {
+                        w.flash = Some((key, 0.0, did));
+                        w.last = Instant::now();
+                    }
+                    super::signal::chip_by_pointer(did.word());
+                }
             }
             w.rehover();
             w.render();
@@ -424,6 +464,11 @@ fn put(e: &Entry) -> bool {
 /// (`SKYSHOT_HISTORY_KEYS=1`): it must not type into the user's apps.
 /// Whether Cmd+V can be sent at all (without Accessibility it cannot; that is said once).
 fn can_send_keys() -> bool {
+    // (the Mac App Store build never pastes: that needs Accessibility, which a sandboxed app
+    // cannot have. A click copies, and the history says so)
+    if cfg!(feature = "appstore") {
+        return false;
+    }
     if super::test_mode() && super::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
         return true;
     }
@@ -434,6 +479,133 @@ fn can_send_keys() -> bool {
         return false;
     }
     true
+}
+
+/// Whether the app `pid` has a text field focused, where Cmd+V would paste: its focused
+/// element (asked through Accessibility, 0.1 s at most) is a text field, text area, combo box
+/// or search field, or editable (web text fields included). False when unsure: without the
+/// Accessibility permission, when the app does not answer, or for nothing focused.
+/// For the live test: what Accessibility says of the app's focus (its error codes and role).
+pub fn focus_said(pid: i32) -> String {
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return "no app element".into();
+        }
+        AXUIElementSetMessagingTimeout(app, 0.5);
+        let mut out = String::new();
+        for name in ["AXFocusedUIElement", "AXFocusedWindow"] {
+            let a = NSString::from_str(name);
+            let mut v: Ref = std::ptr::null();
+            let e = AXUIElementCopyAttributeValue(app, Retained::as_ptr(&a) as Ref, &mut v);
+            out += &format!("{name}: error {e}");
+            if e == 0 && !v.is_null() {
+                let r = NSString::from_str("AXRole");
+                let mut role: Ref = std::ptr::null();
+                if AXUIElementCopyAttributeValue(v, Retained::as_ptr(&r) as Ref, &mut role) == 0 && !role.is_null() {
+                    let s = role as *const NSString;
+                    out += &format!(" role {}", (*s));
+                    CFRelease(role);
+                }
+                CFRelease(v);
+            }
+            out += "; ";
+        }
+        CFRelease(app);
+        out
+    }
+}
+
+pub fn types_in(pid: i32) -> bool {
+    if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+        return false;
+    }
+    unsafe {
+        let attr = |name: &str| NSString::from_str(name);
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.1);
+        let mut focused: Ref = std::ptr::null();
+        let a = attr("AXFocusedUIElement");
+        let ok = AXUIElementCopyAttributeValue(app, Retained::as_ptr(&a) as Ref, &mut focused) == 0 && !focused.is_null();
+        CFRelease(app);
+        if !ok {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(focused, 0.1);
+        let copy = |name: &str| -> Option<Retained<AnyObject>> {
+            let a = attr(name);
+            let mut v: Ref = std::ptr::null();
+            (AXUIElementCopyAttributeValue(focused, Retained::as_ptr(&a) as Ref, &mut v) == 0 && !v.is_null()).then(|| Retained::from_raw(v as *mut AnyObject)).flatten()
+        };
+        let role = copy("AXRole").map(|r| {
+            let s: *const NSString = Retained::as_ptr(&r) as *const NSString;
+            (*s).to_string()
+        });
+        let mut typing = matches!(role.as_deref(), Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"));
+        if !typing {
+            // (editable: a web page's text box, a field of a program drawn by itself)
+            typing = copy("AXEditable").map(|v| -> bool { msg_send![&*v, boolValue] }).unwrap_or(false);
+        }
+        if !typing {
+            let mut settable = 0u8;
+            let v = attr("AXValue");
+            let value_settable = AXUIElementIsAttributeSettable(focused, Retained::as_ptr(&v) as Ref, &mut settable) == 0 && settable != 0;
+            typing = value_settable && copy("AXSelectedTextRange").is_some();
+        }
+        CFRelease(focused);
+        typing
+    }
+}
+
+/// `SKYSHOT_TYPES_TEST=1`: a window of the test's own with a text field in it is put in front,
+/// the field focused, and `types_in` asked of Skyshot itself (it must say typing); then the
+/// window itself is focused, with no field (it must say not). The log says ("types test: ...")
+/// whether Accessibility is allowed, and each answer. Nothing of any other app is touched.
+pub fn types_test() {
+    let me = std::process::id() as i32;
+    super::log(&format!("types test: Accessibility allowed {}", unsafe { AXIsProcessTrusted() }));
+    unsafe {
+        let mtm = objc2::MainThreadMarker::new().expect("main thread");
+        let _ = mtm;
+        let frame = objc2_foundation::NSRect::new(objc2_foundation::NSPoint::new(200.0, 200.0), objc2_foundation::NSSize::new(320.0, 120.0));
+        let win: Allocated<AnyObject> = msg_send![class!(NSWindow), alloc];
+        // (titled, closable)
+        let win: Retained<AnyObject> = msg_send![win, initWithContentRect: frame, styleMask: 3usize, backing: 2usize, defer: false];
+        let _: () = msg_send![&*win, setReleasedWhenClosed: false];
+        let field_frame = objc2_foundation::NSRect::new(objc2_foundation::NSPoint::new(20.0, 40.0), objc2_foundation::NSSize::new(280.0, 24.0));
+        let field: Allocated<AnyObject> = msg_send![class!(NSTextField), alloc];
+        let field: Retained<AnyObject> = msg_send![field, initWithFrame: field_frame];
+        let content: Retained<AnyObject> = msg_send![&*win, contentView];
+        let _: () = msg_send![&*content, addSubview: &*field];
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+        let _: () = msg_send![&*win, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        let _: bool = msg_send![&*win, makeFirstResponder: &*field];
+        let keep = (win, field);
+        // (asked from a thread of its own: this app's main thread is what answers it)
+        let ask = move |what: &'static str| {
+            std::thread::spawn(move || super::log(&format!("types test: {what}: typing {} ({})", types_in(me), focus_said(me))));
+        };
+        super::later(0.6, move || {
+            ask("a text field focused");
+            let again = keep.clone();
+            super::later(0.4, move || {
+                let keep = again;
+                let (win, _field) = &keep;
+                let _: bool = msg_send![&**win, makeFirstResponder: std::ptr::null::<AnyObject>()];
+                ask("no field focused");
+            });
+            super::later(1.0, move || {
+                let (win, _f) = &keep;
+                let _: () = msg_send![&**win, close];
+                super::log("types test: done");
+                super::later(0.3, super::quit);
+            });
+        });
+    }
 }
 
 /// The process id of the app in front (0 when none is).
@@ -499,19 +671,29 @@ fn paste_keys(after: f64, expect: i32, id: (bool, String)) {
 
 /// The pinned window's row of that entry says what was done (false when there is no such
 /// window to say it).
+/// Also, for either window, the word of what was done by the pointer: only now is it known
+/// whether the keys went ("Pasted") or the entry is only on the pasteboard ("Copied").
 fn said(id: &(bool, String), did: Did) -> bool {
-    WIN.with(|c| {
+    let pinned = WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return false };
         let Some(w) = g.as_mut() else { return false };
         if !w.view.pinned {
             return false;
         }
-        w.flash = Some((id.clone(), 0.0, did));
-        w.last = Instant::now();
-        w.render();
+        // (asked again now: a result that comes after a recording began must not pulse)
+        let row = w.view.entries.iter().position(|x| x.id() == *id);
+        if super::signal::may_show() && !anim::reduced() && row.is_some_and(|r| crate::ui::history::row_in_view(&w.view, r)) {
+            w.flash = Some((id.clone(), 0.0, did));
+            w.last = Instant::now();
+            w.render();
+        }
         super::log(&format!("history: the row says {}", did.word()));
         true
-    })
+    });
+    if super::signal::may_show() {
+        super::signal::chip_by_pointer(did.word());
+    }
+    pinned
 }
 
 fn perform(act: Act) {
@@ -540,6 +722,10 @@ fn perform(act: Act) {
                 let Ok(mut g) = c.try_borrow_mut() else { return };
                 let Some(w) = g.as_mut() else { return };
                 w.view.pinned = now;
+                // (its pin's tile pulses once: what was clicked answers, as a row does)
+                if super::signal::may_show() {
+                    crate::ui::history::window_pinned();
+                }
                 // (pinned, it has the keyboard only while its search field is clicked)
                 crate::ui::history::set_focus(!now);
                 if now {
@@ -554,6 +740,7 @@ fn perform(act: Act) {
                         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
                         msg_send![&*ws, frontmostApplication]
                     };
+                    w.before_types = w.before.as_ref().map(|a| types_in(unsafe { msg_send![&**a, processIdentifier] })).unwrap_or(false);
                     w.solid = 1.0;
                     unsafe {
                         let _: () = msg_send![&*w.surface.win, setAlphaValue: 1.0f64];
@@ -664,6 +851,12 @@ fn put_and(e: Entry, paste: bool) {
     // (a test can ask for another app to seem in front by then: `SKYSHOT_HISTORY_OTHER_FRONT=1`)
     let expect = if super::test_env("SKYSHOT_HISTORY_OTHER_FRONT").is_some() { Some(-1) } else { expect };
     let expect = expect.filter(|&p| p != 0 && p != std::process::id() as i32);
+    // It pastes only where the user was typing (a text field focused there): settled as the
+    // window opened, or for the pinned window by the app in front at the click; else a click
+    // only copies, says "Copied", and sends nothing (owner's choice, as on Windows).
+    let typing = WIN.with(|c| c.borrow().as_ref().map(|w| if w.view.pinned { expect.map(types_in).unwrap_or(false) } else { w.before_types })).unwrap_or(false);
+    let typing = typing || super::test_env("SKYSHOT_HISTORY_TYPING").is_some();
+    let paste = paste && typing;
     // (the pinned window searched has the keyboard: it goes back first, for Cmd+V to land there)
     give_keys_back();
     if !put(&e) {
@@ -679,32 +872,137 @@ fn put_and(e: Entry, paste: bool) {
             w.reload();
             // (the row says "Pasted" only once the keys were sent: see `paste_keys`)
             if !keys {
-                w.flash = Some((e.id(), 0.0, Did::Copied));
-                w.last = Instant::now();
+                if super::signal::may_show() {
+                    if !anim::reduced() {
+                        w.flash = Some((e.id(), 0.0, Did::Copied));
+                        w.last = Instant::now();
+                    }
+                    super::signal::chip_by_pointer(Did::Copied.word());
+                }
             }
             w.render();
         }
         w.view.pinned
     });
+    // (the quiet click of the sign that something was done, ui/signal.rs)
+    crate::sound::play(crate::sound::Sound::TextCopied);
+    let hold = Hold { paste, keys, expect, id: e.id() };
     if !pinned {
-        close(true);
-        if !paste && config::get().toasts {
-            crate::notify("Copied to the clipboard", "");
+        // The row shows the sign first, the window waiting for it; only then does it close
+        // and paste (as on Windows, win/history.rs `click_then`). With nothing to show it on,
+        // or while a capture or a recording is under way, at once.
+        let shown = super::signal::may_show() && sign(&e, if paste { Did::Pasted } else { Did::Copied });
+        // (a copy is done already: "Copied" by the pointer now, in a chip of its own that stays
+        // while the window goes. A paste says its word only once the keys went: `said`, from
+        // `paste_keys`)
+        if !(paste && keys) && super::signal::may_show() {
+            super::signal::chip_by_pointer(Did::Copied.word());
         }
-    }
-    if paste && !keys && expect.is_none() && !pinned {
-        crate::notify("Copied: paste it with Cmd+V", "Skyshot could not tell where to paste it.");
+        if shown {
+            wait_for_sign(hold);
+        } else {
+            held(hold);
+        }
+        return;
     }
     if let (true, Some(pid)) = (keys, expect) {
-        // (unpinned, the app that had the keyboard needs a moment to have it back)
-        paste_keys(if pinned { 0.03 } else { 0.15 }, pid, e.id());
+        paste_keys(0.03, pid, e.id());
     }
+}
+
+/// What the window that is not pinned still has to do once the sign of a click was seen.
+#[derive(Clone)]
+struct Hold {
+    paste: bool,
+    /// Whether Cmd+V can be sent (`can_send_keys`), to `expect`.
+    keys: bool,
+    expect: Option<i32>,
+    id: (bool, String),
+}
+
+/// The wait (`signal::HOLD_S`): the window keeps what is left to do, and takes no clicks or
+/// keys meanwhile.
+fn wait_for_sign(hold: Hold) {
+    let kept = WIN.with(|c| {
+        let mut g = c.borrow_mut();
+        let Some(w) = g.as_mut() else { return false };
+        w.hold = Some(hold.clone());
+        true
+    });
+    if !kept {
+        return held(hold);
+    }
+    super::later(crate::ui::signal::HOLD_S as f64, || {
+        let hold = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().and_then(|w| w.hold.take())));
+        if let Some(h) = hold {
+            held(h);
+        }
+    });
+}
+
+/// After the sign: the window closes, giving the keyboard back to the app the user was typing
+/// in; for a paste, Cmd+V goes there. When it could not, the entry is on the pasteboard and a
+/// note says so.
+fn held(hold: Hold) {
+    close(true);
+    if hold.paste && !hold.keys && hold.expect.is_none() {
+        crate::notify("Copied: paste it with Cmd+V", "Skyshot could not tell where to paste it.");
+    }
+    if let (true, Some(pid)) = (hold.keys, hold.expect) {
+        // (the app that had the keyboard needs a moment to have it back)
+        paste_keys(0.15, pid, hold.id);
+    }
+}
+
+/// The row of an entry pulses for what was done with it (ui/signal.rs). (Its word is in a chip
+/// by the pointer: `put_and`, `said`.) False when there is nothing to
+/// see: no window, no such row, its row scrolled out of sight, or less motion (no pulse then):
+/// the window then goes at once, with no wait.
+fn sign(e: &Entry, did: Did) -> bool {
+    if anim::reduced() {
+        return false;
+    }
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(w) = g.as_mut() else { return false };
+        let id = e.id();
+        if !w.view.entries.iter().position(|x| x.id() == id).is_some_and(|row| crate::ui::history::row_in_view(&w.view, row)) {
+            return false;
+        }
+        w.flash = Some((id, 0.0, did));
+        w.last = Instant::now();
+        w.render();
+        true
+    })
+}
+
+/// (before the screen is taken) The sign of what was done goes at once: it is never in a
+/// screenshot. True when there was one.
+pub fn hush() -> bool {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let pin = crate::ui::history::hush_pin();
+        let Some(w) = g.as_mut().filter(|w| w.flash.is_some() || pin) else { return false };
+        w.flash = None;
+        w.render();
+        true
+    })
+}
+
+/// For the live test: the sign on a row (its entry's words, how far it has come, what was
+/// done), and whether the window waits before it goes.
+pub fn test_sign() -> Option<(Option<(f32, Did)>, bool)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.flash.as_ref().map(|f| (f.1, f.2)), w.hold.is_some()))))
 }
 
 pub fn event(ev: Ev) {
     let act = WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return Act::None };
         let Some(w) = g.as_mut() else { return Act::None };
+        // (showing the sign of a click before it goes: no other click or key is taken)
+        if w.hold.is_some() && matches!(ev, Ev::MouseUp(..) | Ev::RightUp(..) | Ev::MouseDown(..) | Ev::Key(_) | Ev::Wheel(..)) {
+            return Act::None;
+        }
         match ev {
             Ev::Draw(dirty) => {
                 w.surface.blit(dirty);

@@ -10,7 +10,7 @@
 
 use crate::draw::*;
 use crate::text::{self, Font};
-use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, shift_checked, shift_sure, still_bottom, still_sides, Moved, BANDS};
+use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, settled_fuzzy, shift_checked, shift_fuzzy, shift_sure, still_bottom, still_bottom_fuzzy, still_sides, Moved, BANDS};
 use std::collections::HashMap;
 use tiny_skia::PixmapMut;
 
@@ -168,13 +168,31 @@ impl Joiner {
         }
         let bands = row_bands(&cur, self.w, self.h);
         // (the first time the page moves shows how much of the bottom stands still)
-        let bottom = if self.started { self.bottom } else { self.bottom.max(still_bottom(&self.prev_bands, &bands).min(self.h / 3)) };
+        let mut bottom = if self.started { self.bottom } else { self.bottom.max(still_bottom(&self.prev_bands, &bands).min(self.h / 3)) };
         // (the automatic capture only ever moves on, by about as far as it asked the page to;
         // and on a page that repeats, a guess that fits is not yet the distance: `Unsure`)
-        let moved = if self.by_hand {
+        let exact = if self.by_hand {
             shift_sure(&self.prev_bands, &bands, bottom)
         } else {
             shift_checked(&self.prev_bands, &bands, bottom, near.unwrap_or(0))
+        };
+        let moved = match exact {
+            Moved::Nowhere => {
+                if settled_fuzzy(&self.prev, &cur, self.w) {
+                    self.lost = false;
+                    return Step::Same;
+                }
+                if !self.started {
+                    bottom = self.bottom.max(still_bottom_fuzzy(&self.prev, &cur, self.w, self.h).min(self.h / 3));
+                }
+                let fuzzy = shift_fuzzy(&self.prev, &cur, self.w, self.h, bottom);
+                if !self.by_hand && matches!(fuzzy, Moved::Back(_)) {
+                    Moved::Nowhere
+                } else {
+                    fuzzy
+                }
+            }
+            m => m,
         };
         let (d, back) = match moved {
             Moved::On(d) => (d, false),
@@ -281,6 +299,61 @@ impl Joiner {
         self.out.extend_from_slice(&self.prev[content * self.row..]);
         let h = self.out.len() / self.row;
         (self.out, h)
+    }
+
+    /// Downsamples the stitched image so far (including the pinned bottom edge) into a
+    /// compact BGRX preview `(pw, ph, px)` of width `target_w` and at most `max_h` rows.
+    /// Once taller than `max_h`, anchors to the newest bottom rows at crisp `target_w`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+    pub fn render_preview(&self, target_w: usize, max_h: usize) -> Option<(usize, usize, Vec<u8>)> {
+        if self.w == 0 || target_w == 0 || max_h == 0 || self.row == 0 {
+            return None;
+        }
+        let out_rows = self.out.len() / self.row;
+        let total_h = out_rows + self.bottom;
+        if total_h == 0 {
+            return None;
+        }
+        let scale = target_w as f64 / self.w as f64;
+        let full_scaled_h = ((total_h as f64 * scale).round() as usize).max(1);
+        let (src_start, src_span, out_h) = if full_scaled_h <= max_h {
+            (0usize, total_h, full_scaled_h)
+        } else {
+            let span = ((max_h as f64 / scale).round() as usize).clamp(1, total_h);
+            (total_h - span, span, max_h)
+        };
+        let row_slice = |sy: usize| -> &[u8] {
+            if sy < out_rows {
+                &self.out[sy * self.row..(sy + 1) * self.row]
+            } else {
+                let by = self.h - self.bottom + (sy - out_rows);
+                &self.prev[by * self.row..(by + 1) * self.row]
+            }
+        };
+        let mut px = vec![0u8; target_w * out_h * 4];
+        for dy in 0..out_h {
+            let y0 = src_start + (dy * src_span) / out_h;
+            let y1 = (src_start + ((dy + 1) * src_span) / out_h).max(y0 + 1).min(total_h);
+            let ym = (y0 + y1) / 2;
+            let r0 = row_slice(y0);
+            let rm = row_slice(ym);
+            let dst = &mut px[dy * target_w * 4..(dy + 1) * target_w * 4];
+            for dx in 0..target_w {
+                let x0 = (dx * self.w) / target_w;
+                let x1 = (((dx + 1) * self.w) / target_w).max(x0 + 1).min(self.w);
+                let xm = (x0 + x1) / 2;
+                let p0 = &r0[x0 * 4..x0 * 4 + 4];
+                let p1 = &r0[xm * 4..xm * 4 + 4];
+                let p2 = &rm[x0 * 4..x0 * 4 + 4];
+                let p3 = &rm[xm * 4..xm * 4 + 4];
+                let di = dx * 4;
+                for c in 0..3 {
+                    dst[di + c] = ((p0[c] as u16 + p1[c] as u16 + p2[c] as u16 + p3[c] as u16 + 2) >> 2) as u8;
+                }
+                dst[di + 3] = 255;
+            }
+        }
+        Some((target_w, out_h, px))
     }
 }
 
@@ -457,6 +530,8 @@ pub trait Rig {
     /// A picture was joined; `still`: the page had not moved. (A control that has to leave
     /// the screen for every look comes back here, while the page rests.)
     fn rest(&mut self, _still: bool) {}
+    /// Called with the updated `Joiner` after initial capture and whenever new rows are added.
+    fn preview(&mut self, _join: &Joiner) {}
 }
 
 /// How scrolling by hand came out.
@@ -505,6 +580,7 @@ pub fn session(rig: &mut impl Rig, w: usize, h: usize, scale: f32, max_rows: usi
     }
     let Some(first) = rig.grab().filter(|px| px.len() == w * h * 4) else { return Outcome::Failed };
     let mut join = Joiner::new(first, w, h, scale, max_rows, true);
+    rig.preview(&join);
     rig.tell(Says::Height(join.height()));
     let (mut blind, mut fault) = (0, false);
     loop {
@@ -521,6 +597,9 @@ pub fn session(rig: &mut impl Rig, w: usize, h: usize, scale: f32, max_rows: usi
             Some(px) => {
                 blind = 0;
                 let step = join.push(px, None);
+                if matches!(step, Step::Added(_)) {
+                    rig.preview(&join);
+                }
                 rig.tell(if join.full() {
                     Says::Full
                 } else if join.lost() {
@@ -715,6 +794,22 @@ pub const PW: f32 = 214.0;
 pub use crate::ui::recpill::{PH, PM};
 /// The Done button: from where to where along the control, and how high.
 const DONE: (f32, f32, f32) = (PW - 62.0, PW - 6.0, 28.0);
+/// Interactive macOS capsule dimensions (adds a compact Cancel button beside Done so
+/// manual scrolling works with Screen Recording permission alone, no global event taps).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub const PW_INTERACTIVE: f32 = 248.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+const DONE_I: (f32, f32, f32) = (PW_INTERACTIVE - 94.0, PW_INTERACTIVE - 38.0, 28.0);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+const CANCEL_I: (f32, f32, f32) = (PW_INTERACTIVE - 34.0, PW_INTERACTIVE - 6.0, 28.0);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub enum PillHover {
+    None,
+    Done,
+    Cancel,
+}
 /// How long the control takes to come in (s); with less motion it is there at once.
 pub const ARRIVE: f32 = 0.18;
 
@@ -737,6 +832,12 @@ pub enum Spot {
 /// The size of the control's window at this scaling (the capsule and its shadow).
 pub fn size(s: f32) -> (i32, i32) {
     (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32)
+}
+
+/// The size of the interactive macOS control (with Done + Cancel).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub fn size_interactive(s: f32) -> (i32, i32) {
+    (((PW_INTERACTIVE + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32)
 }
 
 /// Where the control's window (`ww` by `wh`) goes: just under the area (l, t, r, b), else
@@ -781,6 +882,23 @@ pub fn on_done(px: i32, py: i32, s: f32) -> bool {
     x >= DONE.0 && x < DONE.1 && (y - PH / 2.0).abs() <= DONE.2 / 2.0
 }
 
+/// Hit-tests the interactive macOS capsule (`Done` or `Cancel`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub fn hit_interactive(px: i32, py: i32, s: f32) -> PillHover {
+    let o = (PM * s).round();
+    let (x, y) = ((px as f32 - o) / s, (py as f32 - o) / s);
+    if (y - PH / 2.0).abs() > DONE_I.2 / 2.0 {
+        return PillHover::None;
+    }
+    if x >= DONE_I.0 && x < DONE_I.1 {
+        PillHover::Done
+    } else if x >= CANCEL_I.0 && x < CANCEL_I.1 {
+        PillHover::Cancel
+    } else {
+        PillHover::None
+    }
+}
+
 /// What the control says.
 #[derive(Clone, Copy, PartialEq)]
 #[cfg_attr(test, derive(Debug))]
@@ -810,9 +928,41 @@ pub fn words(says: Says) -> String {
     }
 }
 
+/// The room between the words and Done, in units (no word ever comes closer to it).
+const GAP: f32 = 8.0;
+/// Where the words begin, beside the arrow (or the warning).
+const WORDS_X: f32 = 38.0;
+
+/// The words of the control as they fit before Done at this scaling: a warning too long for its
+/// room says the same in fewer words (the fonts differ from system to system).
+pub fn fitted(says: Says, s: f32) -> String {
+    let w = words(says);
+    let room = (DONE.0 - GAP - WORDS_X) * s;
+    if says == Says::Saving || (text::measure(&w, Font::Strong, s).0 as f32) <= room {
+        return w;
+    }
+    match says {
+        Says::Lost => "Scroll back".into(),
+        Says::Full => "At limit".into(),
+        _ => w,
+    }
+}
+
+/// Whether the control warns (the page could not be lined up, the limit is reached): then a
+/// warning sign in `draw::warn` stands where the arrow of Whole page stands, so that a warning
+/// is never taken for the height.
+pub fn warns(says: Says) -> bool {
+    matches!(says, Says::Lost | Says::Full)
+}
+
 /// The control: the arrow of Whole page, what it says, and Done (`hover`: pointed at).
 pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, hover: bool) {
-    let label = words(says);
+    render_with(buf, lw, lh, s, says, if hover { 1.0 } else { 0.0 });
+}
+
+/// The control with Done `hot` lit (0 to 1, eased in and out by the host; up to 1.5 held down).
+pub fn render_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, hot: f32) {
+    let label = fitted(says, s);
     let saving = says == Says::Saving;
     buf.fill(0);
     let o = (PM * s).round();
@@ -821,24 +971,198 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, hover: bool)
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
         crate::ui::recpill::capsule(&mut pm, o, PW, s);
         if !saving {
-            draw_icon(&mut pm, Icon::Scroll, u(22.0), u(PH / 2.0), 18.0 * s, ink());
+            if warns(says) {
+                draw_icon(&mut pm, Icon::Warn, u(22.0), u(PH / 2.0), 18.0 * s, warn());
+            } else {
+                draw_icon(&mut pm, Icon::Scroll, u(22.0), u(PH / 2.0), 18.0 * s, ink());
+            }
             let (x, y, w, h) = (u(DONE.0), u((PH - DONE.2) / 2.0), (DONE.1 - DONE.0) * s, DONE.2 * s);
             fill_rrect(&mut pm, x, y, w, h, h / 2.0, layer(), la(32));
-            if hover {
-                hover_tile(&mut pm, x, y, w, h, h / 2.0, 1.0, false, true, s);
-            }
+            hover_tile(&mut pm, x, y, w, h, h / 2.0, hot, false, true, s);
         }
     }
     let (tw, th) = text::measure(&label, Font::Strong, s);
     let mid = (o + PH * s / 2.0).round() as i32 - th / 2;
     // ("Saving…" sits in the middle; the height beside the arrow)
-    let tx = if saving { o + (PW * s - tw as f32) / 2.0 } else { u(38.0) };
+    let tx = if saving { o + (PW * s - tw as f32) / 2.0 } else { u(WORDS_X) };
     text::draw(buf, lw, lh, tx.round() as i32, mid, &label, Font::Strong, ink(), 255, s);
     if !saving {
         let (dw, dh) = text::measure("Done", Font::Strong, s);
         let dx = u((DONE.0 + DONE.1) / 2.0) - dw as f32 / 2.0;
-        text::draw(buf, lw, lh, dx.round() as i32, (o + PH * s / 2.0).round() as i32 - dh / 2, "Done", Font::Strong, if hover { lit_ink(false) } else { ink() }, 255, s);
+        text::draw(buf, lw, lh, dx.round() as i32, (o + PH * s / 2.0).round() as i32 - dh / 2, "Done", Font::Strong, if hot > 0.5 { lit_ink(false) } else { ink() }, 255, s);
     }
+}
+
+/// How long the control takes to go once the page is put together, as the recording's does
+/// (only its strength: nothing of it moves over the page).
+pub const LEAVE: f32 = 0.16;
+
+/// How much of the control still shows `t` seconds after the page was put together (from 255);
+/// None once it is gone, and at once with less motion.
+pub fn leave(t: f32, reduced: bool) -> Option<u8> {
+    if reduced || t >= LEAVE {
+        return None;
+    }
+    Some(((1.0 - crate::ui::anim::ease_out(t / LEAVE)) * 255.0).round() as u8)
+}
+
+/// Interactive macOS capsule with `Done` and `×` (`Cancel`) buttons.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub fn render_interactive(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, hover: PillHover) {
+    let label = words(says);
+    let saving = says == Says::Saving;
+    buf.fill(0);
+    let o = (PM * s).round();
+    let u = |v: f32| o + v * s;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+        crate::ui::recpill::capsule(&mut pm, o, PW_INTERACTIVE, s);
+        if !saving {
+            draw_icon(&mut pm, Icon::Scroll, u(22.0), u(PH / 2.0), 18.0 * s, ink());
+            let (dx, dy, dw, dh) = (u(DONE_I.0), u((PH - DONE_I.2) / 2.0), (DONE_I.1 - DONE_I.0) * s, DONE_I.2 * s);
+            fill_rrect(&mut pm, dx, dy, dw, dh, dh / 2.0, layer(), la(32));
+            if hover == PillHover::Done {
+                hover_tile(&mut pm, dx, dy, dw, dh, dh / 2.0, 1.0, false, true, s);
+            }
+            let (cx, cy, cw, ch) = (u(CANCEL_I.0), u((PH - CANCEL_I.2) / 2.0), (CANCEL_I.1 - CANCEL_I.0) * s, CANCEL_I.2 * s);
+            fill_rrect(&mut pm, cx, cy, cw, ch, ch / 2.0, layer(), la(22));
+            if hover == PillHover::Cancel {
+                hover_tile(&mut pm, cx, cy, cw, ch, ch / 2.0, 1.0, true, true, s);
+            }
+            let cancel_ink = if hover == PillHover::Cancel { lit_ink(true) } else { soft() };
+            draw_icon(&mut pm, Icon::Close, u((CANCEL_I.0 + CANCEL_I.1) / 2.0), u(PH / 2.0), 14.0 * s, cancel_ink);
+        }
+    }
+    let (tw, th) = text::measure(&label, Font::Strong, s);
+    let mid = (o + PH * s / 2.0).round() as i32 - th / 2;
+    let tx = if saving { o + (PW_INTERACTIVE * s - tw as f32) / 2.0 } else { u(38.0) };
+    text::draw(buf, lw, lh, tx.round() as i32, mid, &label, Font::Strong, ink(), 255, s);
+    if !saving {
+        let (dw, dh) = text::measure("Done", Font::Strong, s);
+        let dx = u((DONE_I.0 + DONE_I.1) / 2.0) - dw as f32 / 2.0;
+        let done_ink = if hover == PillHover::Done { lit_ink(false) } else { ink() };
+        text::draw(buf, lw, lh, dx.round() as i32, (o + PH * s / 2.0).round() as i32 - dh / 2, "Done", Font::Strong, done_ink, 255, s);
+    }
+}
+
+/// Outer margin of the live side stitched preview window (for its drop shadow).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub const PREVIEW_W: f32 = 196.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub const PREVIEW_M: f32 = 14.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub const PREVIEW_PAD: f32 = 8.0;
+
+/// Draws the persistent capture boundary around the chosen rectangle `(pad, pad, aw, ah)`
+/// so the user always sees what area is being recorded while scrolling.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub fn render_frame(buf: &mut [u8], lw: i32, lh: i32, pad: i32, aw: i32, ah: i32, s: f32) {
+    buf.fill(0);
+    let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+    let bw = (2.0 * s).round().max(2.0);
+    let halo = (1.0 * s).round().max(1.0);
+    let (ox, oy, fw, fh) = (pad as f32 - bw - halo, pad as f32 - bw - halo, aw as f32 + 2.0 * (bw + halo), ah as f32 + 2.0 * (bw + halo));
+    stroke_rrect(&mut pm, ox, oy, fw, fh, 3.0 * s, halo, 0x000000, 110);
+    let (bx, by, bw_w, bw_h) = (pad as f32 - bw, pad as f32 - bw, aw as f32 + 2.0 * bw, ah as f32 + 2.0 * bw);
+    fill_rect(&mut pm, bx, by, bw_w, bw, ACCENT, 240);
+    fill_rect(&mut pm, bx, by + bw_h - bw, bw_w, bw, ACCENT, 240);
+    fill_rect(&mut pm, bx, by + bw, bw, bw_h - 2.0 * bw, ACCENT, 240);
+    fill_rect(&mut pm, bx + bw_w - bw, by + bw, bw, bw_h - 2.0 * bw, ACCENT, 240);
+    let rim = (1.0 * s).round().max(1.0);
+    stroke_rrect(&mut pm, pad as f32 - rim * 0.5, pad as f32 - rim * 0.5, aw as f32 + rim, ah as f32 + rim, 2.0 * s, rim, 0xffffff, 180);
+}
+
+/// Positions the side preview panel (`pw` x `ph` points) right beside the captured rectangle
+/// `(l, t, r, b)` inside screen bounds `m`, falling back left or inset on full-width areas.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub fn place_preview(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), pw: i32, ph: i32) -> (i32, i32) {
+    let (l, t, r, _) = area;
+    let gap = 12;
+    let y = t.clamp(m.1, (m.3 - ph).max(m.1));
+    if r + gap + pw <= m.2 {
+        (r + gap, y)
+    } else if l - gap - pw >= m.0 {
+        (l - gap - pw, y)
+    } else {
+        ((m.2 - pw - 8).max(m.0), y)
+    }
+}
+
+/// Renders the live stitched preview card into premultiplied BGRA `buf` (`lw` x `lh`), returning
+/// the rendered image bounds `[x, y, w, h]` in window-local design units for fly-out targeting.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // (the Mac's by-hand control and preview: Windows keeps its own)
+pub fn render_preview_panel(buf: &mut [u8], lw: i32, lh: i32, s: f32, img: Option<(usize, usize, &[u8])>, total_rows: usize) -> [f32; 4] {
+    buf.fill(0);
+    let card_w = lw as f32 / s - 2.0 * PREVIEW_M;
+    let card_h = lh as f32 / s - 2.0 * PREVIEW_M;
+    let o = (PREVIEW_M * s).round();
+    let rad = 12.0 * s;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else {
+            return [PREVIEW_M + PREVIEW_PAD, PREVIEW_M + PREVIEW_PAD, 10.0, 10.0];
+        };
+        for i in (1..=8).rev() {
+            let g = i as f32 * 1.5 * s;
+            let f = 1.0 - i as f32 / 9.0;
+            fill_rrect(&mut pm, o - g, o - g + 3.0 * s, card_w * s + 2.0 * g, card_h * s + 2.0 * g, rad + g, 0x000000, (14.0 * f * f).round().max(1.0) as u8);
+        }
+        fill_rrect(&mut pm, o, o, card_w * s, card_h * s, rad, glass_rgb(), 238);
+        stroke_rrect(&mut pm, o, o, card_w * s, card_h * s, rad, 1.0, layer(), la(42));
+    }
+
+    let inner_x = o + PREVIEW_PAD * s;
+    let inner_y = o + PREVIEW_PAD * s;
+    let inner_w = ((card_w - 2.0 * PREVIEW_PAD) * s).max(1.0);
+    let mut drawn = [PREVIEW_M + PREVIEW_PAD, PREVIEW_M + PREVIEW_PAD, (card_w - 2.0 * PREVIEW_PAD).max(1.0), (card_h - 2.0 * PREVIEW_PAD).max(1.0)];
+
+    if let Some((iw, ih, px)) = img {
+        if iw > 0 && ih > 0 && px.len() >= iw * ih * 4 {
+            let max_dh = ((card_h - 2.0 * PREVIEW_PAD) * s).round() as usize;
+            let (dw, dh) = (inner_w.round().max(1.0) as usize, ih.min(max_dh.max(1)));
+            let x0 = inner_x.round() as i32;
+            let y0 = inner_y.round() as i32;
+            let irad = 6.0 * s;
+            let copy_w = dw.min(iw);
+            for y in 0..dh {
+                let py = y0 + y as i32;
+                if py < 0 || py >= lh {
+                    continue;
+                }
+                for x in 0..copy_w {
+                    let px_x = x0 + x as i32;
+                    if px_x < 0 || px_x >= lw {
+                        continue;
+                    }
+                    // Soft rounded-corner coverage at 6pt radius.
+                    let cx = if (x as f32) < irad { irad - x as f32 } else if (x as f32) > copy_w as f32 - irad { x as f32 - (copy_w as f32 - irad) } else { 0.0 };
+                    let cy = if (y as f32) < irad { irad - y as f32 } else if (y as f32) > dh as f32 - irad { y as f32 - (dh as f32 - irad) } else { 0.0 };
+                    if cx > 0.0 && cy > 0.0 && cx * cx + cy * cy > irad * irad {
+                        continue;
+                    }
+                    let si = (y * iw + x) * 4;
+                    let di = (py as usize * lw as usize + px_x as usize) * 4;
+                    buf[di..di + 4].copy_from_slice(&px[si..si + 4]);
+                }
+            }
+            if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
+                stroke_rrect(&mut pm, x0 as f32 - 0.5, y0 as f32 - 0.5, copy_w as f32 + 1.0, dh as f32 + 1.0, irad, 1.0, layer(), la(45));
+                // Subtle bottom-left height badge.
+                let label = if total_rows >= 1000 { format!("{} {:03} px", total_rows / 1000, total_rows % 1000) } else { format!("{total_rows} px") };
+                let (tw, th) = text::measure(&label, Font::Small, s);
+                let pw_b = tw as f32 + 12.0 * s;
+                let ph_b = th as f32 + 6.0 * s;
+                let bx = (x0 as f32 + 6.0 * s).round();
+                let by = ((y0 + dh as i32) as f32 - ph_b - 6.0 * s).round().max(y0 as f32 + 4.0 * s);
+                fill_rrect(&mut pm, bx, by, pw_b, ph_b, ph_b / 2.0, 0x000000, 165);
+                let tx = (bx + 6.0 * s).round() as i32;
+                let ty = (by + 3.0 * s).round() as i32;
+                drop(pm);
+                text::draw(buf, lw, lh, tx, ty, &label, Font::Small, 0xffffff, 240, s);
+            }
+            drawn = [x0 as f32 / s, y0 as f32 / s, copy_w as f32 / s, dh as f32 / s];
+        }
+    }
+    drawn
 }
 
 /// How the control comes in, `t` seconds after it was shown: how much of it shows (0 to 255)
@@ -854,6 +1178,50 @@ pub fn arrive(t: f32, s: f32, reduced: bool) -> (u8, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every word the control says stands 8 units clear of Done at every scaling, the longest
+    /// warning too; a warning shows the warning sign, the height the arrow, and the two are
+    /// different pictures where the arrow stands (R06, V15).
+    #[test]
+    fn the_words_keep_clear_of_done_and_a_warning_looks_like_one() {
+        for s in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            for says in [Says::Height(999_999), Says::Height(12_345), Says::Lost, Says::Full, Says::Preparing] {
+                let w = text::measure(&fitted(says, s), Font::Strong, s).0 as f32;
+                assert!(w <= (DONE.0 - GAP - WORDS_X) * s, "{says:?} at {s}: {w}");
+            }
+        }
+        assert!(warns(Says::Lost) && warns(Says::Full) && !warns(Says::Height(10)));
+        let s = 2.0;
+        let (w, h) = size(s);
+        let arrow = |says: Says| {
+            let mut b = vec![0u8; (w * h * 4) as usize];
+            render(&mut b, w, h, s, says, false);
+            let (o, r) = ((PM * s).round() as i32, (10.0 * s) as i32);
+            let (cx, cy) = (o + (22.0 * s) as i32, o + (PH / 2.0 * s) as i32);
+            (cy - r..cy + r).flat_map(|y| (cx - r..cx + r).map(move |x| ((y * w + x) * 4) as usize)).flat_map(|k| b[k..k + 3].to_vec()).collect::<Vec<u8>>()
+        };
+        assert!(arrow(Says::Lost) != arrow(Says::Height(400)));
+        assert!(arrow(Says::Full) == arrow(Says::Lost));
+        // Done eases: half lit is between unlit and lit
+        let done = |hot: f32| {
+            let mut b = vec![0u8; (w * h * 4) as usize];
+            render_with(&mut b, w, h, s, Says::Height(400), hot);
+            b.iter().map(|v| *v as u64).sum::<u64>()
+        };
+        let (off, half, on) = (done(0.0), done(0.5), done(1.0));
+        assert!((off < half && half < on) || (off > half && half > on), "{off} {half} {on}");
+    }
+
+    /// Once the page is put together the control fades in 160 ms as the recording's does, and
+    /// is gone at once with less motion (R05).
+    #[test]
+    fn the_control_fades_out_once_the_page_is_put_together() {
+        assert_eq!(leave(0.0, false), Some(255));
+        let mid = leave(0.08, false).unwrap();
+        assert!(mid > 0 && mid < 100, "{mid}");
+        assert_eq!(leave(LEAVE, false), None);
+        assert_eq!(leave(0.0, true), None);
+    }
 
     /// A page `w` wide and `rows` high in which no two rows are alike, and no row is plain.
     fn page(w: usize, rows: usize) -> Vec<u8> {
@@ -1862,5 +2230,51 @@ mod tests {
         let mut j = Joiner::new(pa.px.clone(), w, h, scale, 60_000, false);
         eprintln!("replay: as the automatic capture joins it: {:?}", j.push(pb.px.clone(), Some(near)));
     }
-}
 
+    #[test]
+    fn interactive_control_hits_done_and_cancel_cleanly() {
+        for s in [1.0f32, 2.0] {
+            let (lw, lh) = size_interactive(s);
+            let o = (PM * s).round();
+            let done_mid = ((o + (DONE_I.0 + DONE_I.1) / 2.0 * s) as i32, (o + PH / 2.0 * s) as i32);
+            let cancel_mid = ((o + (CANCEL_I.0 + CANCEL_I.1) / 2.0 * s) as i32, (o + PH / 2.0 * s) as i32);
+            assert_eq!(hit_interactive(done_mid.0, done_mid.1, s), PillHover::Done);
+            assert_eq!(hit_interactive(cancel_mid.0, cancel_mid.1, s), PillHover::Cancel);
+            assert_eq!(hit_interactive((o + 30.0 * s) as i32, done_mid.1, s), PillHover::None);
+            let mut buf = vec![0u8; (lw * lh * 4) as usize];
+            render_interactive(&mut buf, lw, lh, s, Says::Height(3240), PillHover::Cancel);
+            assert!(buf.iter().any(|&b| b != 0));
+        }
+    }
+
+    #[test]
+    fn joiner_render_preview_scales_and_anchors_to_bottom_when_tall() {
+        let (w, h) = (400, 200);
+        let first = page(w, h);
+        let mut join = Joiner::new(first.clone(), w, h, 1.0, 5000, true);
+        let (pw, ph, px) = join.render_preview(100, 300).expect("initial preview");
+        assert_eq!((pw, ph), (100, 50));
+        assert_eq!(px.len(), pw * ph * 4);
+
+        // Append several strips so scaled height > 80 px and verify preview caps cleanly at 80 px.
+        let mut full = first;
+        for step in 1..=6 {
+            let extra = page(w, h + step * 80);
+            let slice = extra[step * 80 * w * 4..(step * 80 + h) * w * 4].to_vec();
+            assert_eq!(join.push(slice, None), Step::Added(80));
+            full = extra;
+        }
+        let _ = full;
+        let (pw2, ph2, px2) = join.render_preview(100, 80).expect("capped preview");
+        assert_eq!((pw2, ph2), (100, 80));
+        assert_eq!(px2.len(), pw2 * ph2 * 4);
+    }
+
+    #[test]
+    fn place_preview_prefers_right_then_left_then_inset() {
+        let m = (0, 0, 1440, 900);
+        assert_eq!(place_preview((100, 120, 600, 700), m, 224, 500), (612, 120));
+        assert_eq!(place_preview((800, 120, 1400, 700), m, 224, 500), (564, 120));
+        assert_eq!(place_preview((20, 50, 1420, 850), m, 224, 500), (1208, 50));
+    }
+}

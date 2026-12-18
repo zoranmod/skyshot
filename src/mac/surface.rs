@@ -13,7 +13,7 @@ use std::ffi::c_void;
 /// Which part of Skyshot a window belongs to: its events go there (see `super::dispatch`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
-    Overlay,
+    Overlay(usize),
     Panel,
     Note,
     Pill,
@@ -41,11 +41,17 @@ pub enum Kind {
     Print,
     /// The control of a whole page scrolled by hand.
     Hand,
+    /// Persistent border highlighting the capture rectangle during manual scrolling.
+    HandFrame,
+    /// Live side stitched preview window shown during manual scrolling.
+    HandPreview,
     /// The test's own page under Whole page (wholetest.rs).
     TestPage,
     /// A countdown's windows while the screen is live (count.rs): 0 its shape, 1 to 4 the thin
     /// ones along the area's edges.
     Count(u8),
+    /// The chip near the corner that says text came from another computer (signal.rs).
+    Signal,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.
@@ -465,24 +471,9 @@ impl Surface {
             self.show(key);
             return;
         }
-        unsafe {
-            let frame: NSRect = msg_send![&*self.win, frame];
-            let mut low = frame;
-            // (AppKit counts upwards: lower is less)
-            low.origin.y -= 8.0;
-            let _: () = msg_send![&*self.win, setAlphaValue: 0.0f64];
-            let _: () = msg_send![&*self.win, setFrame: low, display: false];
-            self.show(key);
-            let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
-            let ctx: Retained<AnyObject> = msg_send![class!(NSAnimationContext), currentContext];
-            let _: () = msg_send![&*ctx, setDuration: 0.16f64];
-            let ease: Retained<AnyObject> = msg_send![class!(CAMediaTimingFunction), functionWithName: &*NSString::from_str("easeOut")];
-            let _: () = msg_send![&*ctx, setTimingFunction: &*ease];
-            let anim: Retained<AnyObject> = msg_send![&*self.win, animator];
-            let _: () = msg_send![&*anim, setAlphaValue: 1.0f64];
-            let _: () = msg_send![&*anim, setFrame: frame, display: true];
-            let _: () = msg_send![class!(NSAnimationContext), endGrouping];
-        }
+        // (on the shared timings and curve, frame by frame: fade.rs `arrive`, as on Windows)
+        super::fade::arrive(self.win.clone());
+        self.show(key);
     }
 
     /// A new number of pixels to the point (the window went to another screen).

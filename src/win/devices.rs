@@ -38,6 +38,9 @@ struct Win {
     view: View,
     started: Instant,
     tracking: bool,
+    /// Where the pointer is on the window while it is there (pixels): what it is on is looked
+    /// at again whenever the window is drawn, as the list can change under a still pointer.
+    mouse: Option<(i32, i32)>,
     fade: super::fade::Fade,
 }
 
@@ -46,6 +49,13 @@ thread_local! {
 }
 
 impl Win {
+    /// Frames while something moves (the tile, a switch's knob).
+    fn frames(&self) {
+        if crate::ui::devices::animating() {
+            unsafe { SetTimer(self.hwnd, T_FRAME, 15, None) };
+        }
+    }
+
     fn render(&mut self) {
         self.view.sync = sync::view();
         // (out of the group, or on another page, there is no row to rename or take out)
@@ -53,10 +63,17 @@ impl Win {
             self.view.editing = None;
             self.view.removing = None;
         }
+        // (the computers can come, go or change places under a still pointer: what it is on
+        // is what is there now)
+        if let Some((mx, my)) = self.mouse {
+            self.view.hover = self.item_at(mx, my);
+        }
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         self.layer.present(self.hwnd, self.x, self.y + dy, a);
+        // (a new page, a row that moves or comes, a hover or a press: frames meanwhile)
+        self.frames();
     }
 
     /// The window came onto a screen of another scale (WM_DPICHANGED): laid out, drawn and put
@@ -125,7 +142,7 @@ pub fn open() {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Devices").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None, caret: None, removing: None };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false, fade: super::fade::Fade::new() };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false, mouse: None, fade: super::fade::Fade::new() };
         crate::ui::devices::opened();
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -137,7 +154,8 @@ pub fn open() {
 
 fn close() {
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        if w.view.page == Page::Code {
+        let shows_code = w.view.page == Page::Code;
+        if shows_code {
             sync::close_pairing();
         }
         // (a joining still on its way does not join behind a closed window)
@@ -149,8 +167,10 @@ fn close() {
             KillTimer(w.hwnd, T_TICK);
             KillTimer(w.hwnd, T_FRAME);
             crate::ui::devices::closed();
-            DestroyWindow(w.hwnd);
         }
+        // (it fades out over 110 ms; a pairing code it shows goes at once)
+        let a = if shows_code { 0 } else { w.fade.alpha_now() };
+        super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, a);
     }
 }
 
@@ -255,12 +275,14 @@ fn click(w: &mut Win, item: Item) -> Act {
             // (off: text from the others is refused here too)
             crate::sync::take_text(w.view.share_clip);
             w.render();
+            w.frames();
         }
         (Item::SharePictures, _) => {
             crate::config::update(|c| c.share_pictures = !c.share_pictures);
             w.view.share_pictures = crate::config::get().share_pictures;
             sync::take_pictures(w.view.share_pictures);
             w.render();
+            w.frames();
         }
         (Item::Primary, Page::Main) => {
             if sync::open_pairing().is_some() {
@@ -277,6 +299,10 @@ fn click(w: &mut Win, item: Item) -> Act {
             w.view.error.clear();
             w.started = Instant::now();
             w.go(Page::Joining);
+            // (its bar travels on the frames, not on the half-second look: smooth)
+            if !crate::ui::anim::reduced() {
+                unsafe { SetTimer(w.hwnd, T_FRAME, 15, None) };
+            }
             return Act::Join(w.view.typed.clone());
         }
         (Item::Secondary, Page::Main) if w.view.sync.in_group => {
@@ -330,24 +356,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TrackMouseEvent(&mut t);
                     w.tracking = true;
                 }
+                w.mouse = Some((mx, my));
                 let h = w.item_at(mx, my);
                 if h != w.view.hover {
                     w.view.hover = h;
                     w.render();
-                    if crate::ui::devices::animating() {
-                        SetTimer(hwnd, T_FRAME, 15, None);
-                    }
                 }
                 Some(Act::None)
             }
             WM_MOUSELEAVE => {
                 w.tracking = false;
-                if w.view.hover.take().is_some() {
-                    w.render();
-                    if crate::ui::devices::animating() {
-                        SetTimer(hwnd, T_FRAME, 15, None);
-                    }
-                }
+                w.mouse = None;
+                // (a button held down while the pointer left: given up, it eases back)
+                crate::ui::devices::release();
+                w.view.hover = None;
+                w.render();
+                Some(Act::None)
+            }
+            // A button held down shows so at once; it acts when let go, as before.
+            WM_LBUTTONDOWN => {
+                crate::ui::devices::press(w.item_at(mx, my));
+                w.render();
                 Some(Act::None)
             }
             WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
@@ -355,7 +384,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             // (a click on an empty spot keeps a name being typed, as on a Mac)
-            WM_LBUTTONUP => Some(match w.item_at(mx, my) {
+            WM_LBUTTONUP => Some(match {
+                crate::ui::devices::release();
+                w.item_at(mx, my)
+            } {
                 // (a click in the name being typed puts the caret there)
                 Some(Item::Name(n)) if w.view.editing.is_some() && crate::ui::devices::row_of(&w.view, n).map(|r| r.0) == w.view.editing.as_ref().map(|e| e.0.clone()) => {
                     w.view.caret = Some(crate::ui::devices::caret_at(&w.view, mx as f32 / w.s - M, w.s));
@@ -466,8 +498,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_TIMER if wp == T_FRAME => {
+                let joining = w.view.page == Page::Joining && !crate::ui::anim::reduced();
+                if joining {
+                    w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                }
                 w.render();
-                if !crate::ui::devices::animating() {
+                if !crate::ui::devices::animating() && !joining {
                     KillTimer(hwnd, T_FRAME);
                 }
                 Some(Act::None)

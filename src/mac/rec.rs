@@ -2,12 +2,13 @@
 //! frame around the area and a small stop control while it runs. ScreenCaptureKit delivers the
 //! frames (leaving Skyshot's own windows out of them), AVFoundation writes the film.
 
+use super::audio;
 use super::capture::{self, Screen};
 use super::ffi::*;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
 use crate::output;
 use crate::ui::overlay::count::{self, Handoff};
-use crate::ui::recpill::{self, button_at, Button, PH, PM, PW};
+use crate::ui::recpill::{self, button_at_xy, Button, PH, PM, SOUNDS};
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, AnyProtocol};
@@ -101,6 +102,31 @@ struct Shared {
     frames: u64,
     failed: bool,
     done: bool,
+    /// The film's clock on the host clock (seconds), the one ScreenCaptureKit stamps frames
+    /// and sound with: when the first frame was taken, the pauses so far, and the one going
+    /// on (`film_at`).
+    t0_host: Option<f64>,
+    pauses: Vec<(f64, f64)>,
+    pause_host: Option<f64>,
+    /// Where the last frame was put on the film (seconds): the next goes after it.
+    last_at: f64,
+    /// The film's sound, when it has any: the encoder's input, and the mix not yet written.
+    sound: Option<Sound>,
+    /// The sounds asked for (the computer's, the microphone), how many packets each gave,
+    /// the microphone's loudest sample, and whether the sound was lost on the way: for the
+    /// note said once it is saved (`sound_note`).
+    asked: [bool; 2],
+    packets: [u64; 2],
+    mic_peak: f32,
+    sound_lost: bool,
+}
+
+struct Sound {
+    input: Obj,
+    mix: audio::Mix,
+    /// Where the last packet of each source ended (the computer's, the microphone's): the
+    /// next is joined on to it (`audio::join`).
+    next: [Option<i64>; 2],
 }
 
 impl Shared {
@@ -110,20 +136,142 @@ impl Shared {
         t0.elapsed().saturating_sub(self.held + self.pause_at.map(|p| p.elapsed()).unwrap_or_default())
     }
 
-    /// One frame from the screen.
-    unsafe fn frame(&mut self, pb: *mut CVBuffer) {
+    /// Where a moment of the host clock lies on the film (seconds), the pauses taken out; None
+    /// before the first frame and during a pause.
+    fn film_at(&self, host: f64) -> Option<f64> {
+        let t0 = self.t0_host?;
+        if host < t0 || self.pause_host.is_some_and(|p| host >= p) {
+            return None;
+        }
+        let mut cut = 0.0;
+        for &(a, b) in &self.pauses {
+            if host >= a && host < b {
+                return None;
+            }
+            if host >= b {
+                cut += b - a;
+            }
+        }
+        Some(host - t0 - cut)
+    }
+
+    /// How long the film is now (seconds on its timeline).
+    fn film_now(&self) -> f64 {
+        let Some(t0) = self.t0_host else { return 0.0 };
+        let h = self.pause_host.unwrap_or_else(audio::host_now);
+        let cut: f64 = self.pauses.iter().map(|(a, b)| b - a).sum();
+        (h - t0 - cut).max(0.0)
+    }
+
+    /// One packet of sound (the computer's or the microphone's), put on the film where it was
+    /// heard; what is old enough is written.
+    unsafe fn sound(&mut self, buf: *mut CMSampleBuffer, source: usize) {
+        if self.done || self.failed || self.sound.is_none() {
+            return;
+        }
+        let heard = audio::heard_at(buf);
+        let film = heard.and_then(|h| self.film_at(h));
+        let samples = audio::samples_of(buf);
+        // (`SKYSHOT_SOUND_LOG`, for the tests: each packet as it comes)
+        if super::test_env("SKYSHOT_SOUND_LOG").is_some() {
+            let loud = samples.as_ref().map(|s| s.iter().fold(0f32, |m, v| m.max(v.abs()))).unwrap_or(-1.0);
+            super::log(&format!("sound packet {source}: heard {:?} (now {:.3}), film {film:?}, {} frames, loudest {loud:.2}; t0 {:?}, pauses {:?} {:?}", heard.map(|h| (h * 1000.0).round() / 1000.0), audio::host_now(), samples.as_ref().map(|s| s.len() / 2).unwrap_or(0), self.t0_host, self.pauses, self.pause_host));
+        }
+        let Some(at) = film else { return };
+        let Some(samples) = samples else { return };
+        let Some(snd) = self.sound.as_mut() else { return };
+        let len = (samples.len() / audio::CHANNELS) as i64;
+        let source = source.min(1);
+        // (the control's bars hear it, muted or not; a muted sound leaves silence in the film)
+        let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+        SOUNDS.heard(source, peak);
+        self.packets[source] += 1;
+        if source == 1 {
+            self.mic_peak = self.mic_peak.max(peak);
+        }
+        let pos = audio::join(&mut snd.next[source], (at * audio::RATE as f64).round() as i64, len);
+        if !SOUNDS.is_muted(source) {
+            snd.mix.place(pos, &samples);
+        }
+        let upto = snd.mix.latest - (audio::OPEN_S * audio::RATE as f64) as i64;
+        self.write_sound(upto, false);
+    }
+
+    /// Writes the sound up to `upto` (samples), silence where nothing was heard. Only when the
+    /// encoder has room, unless `last` (the end of the film: it waits a moment for room).
+    unsafe fn write_sound(&mut self, upto: i64, last: bool) {
+        let Some(snd) = self.sound.as_mut() else { return };
+        if upto <= snd.mix.written() {
+            return;
+        }
+        let mut ready: bool = msg_send![&*snd.input.0, isReadyForMoreMediaData];
+        let mut waited = 0;
+        while !ready && last && waited < 200 {
+            std::thread::sleep(Duration::from_millis(5));
+            waited += 1;
+            ready = msg_send![&*snd.input.0, isReadyForMoreMediaData];
+        }
+        if !ready {
+            return;
+        }
+        let Some((at, samples)) = snd.mix.take(upto) else { return };
+        // (in pieces of a second at most)
+        for (i, part) in samples.chunks(audio::RATE as usize * audio::CHANNELS).enumerate() {
+            let Some(sb) = audio::film_buffer(at + (i * audio::RATE as usize) as i64, part) else { continue };
+            let ok: bool = msg_send![&*snd.input.0, appendSampleBuffer: sb as *mut CMSampleBuffer];
+            CFRelease(sb);
+            if !ok {
+                // (the sound is lost, not the film: it goes on without)
+                self.sound = None;
+                self.sound_lost = true;
+                return;
+            }
+        }
+    }
+
+    /// Why the film's sound is not what was asked for, if it is not: as on Windows (win/rec.rs).
+    fn sound_note(&self, film_s: f64) -> Option<(&'static str, &'static str)> {
+        if self.sound_lost {
+            return Some(recpill::SOUND_NO_AAC);
+        }
+        let mut note = None;
+        if self.asked[0] && self.packets[0] == 0 {
+            note = Some(recpill::SOUND_SYSTEM_FAILED);
+        }
+        if self.asked[1] {
+            if self.packets[1] == 0 {
+                note = Some(recpill::SOUND_MIC_FAILED);
+            } else if film_s > recpill::MIC_SILENT_AFTER_S && self.mic_peak < recpill::MIC_SILENT_PEAK {
+                note = Some(recpill::SOUND_MIC_SILENT);
+            }
+        }
+        note
+    }
+
+    /// One frame from the screen, taken at `host` on the host clock (when the stream says).
+    unsafe fn frame(&mut self, pb: *mut CVBuffer, host: Option<f64>) {
         if self.done || self.failed || self.pause_at.is_some() {
             return;
         }
         if self.t0.is_none() {
             self.t0 = Some(Instant::now());
+            self.t0_host = Some(host.unwrap_or_else(audio::host_now));
         }
-        let at = self.now();
+        // (where it lies on the film: when it was taken, as the sound is placed)
+        let at = match host.and_then(|h| self.film_at(h)) {
+            Some(a) => a,
+            None if host.is_some() => return,
+            None => self.now().as_secs_f64(),
+        };
+        if at <= self.last_at {
+            return;
+        }
         if let (Some(input), Some(adaptor)) = (&self.input, &self.adaptor) {
             // (a frame the encoder has no room for is dropped: the next one comes in a moment)
             let ready: bool = msg_send![&*input.0, isReadyForMoreMediaData];
             if ready {
-                let t = CMTime::millis(at.as_millis() as i64);
+                self.last_at = at;
+                let t = CMTime { value: (at * 1_000_000.0).round() as i64, timescale: 1_000_000, flags: 1, epoch: 0 };
                 let ok: bool = msg_send![&*adaptor.0, appendPixelBuffer: pb, withPresentationTime: t];
                 if ok {
                     self.frames += 1;
@@ -131,6 +279,10 @@ impl Shared {
                     self.failed = true;
                 }
             }
+            // (the sound follows the picture: what is old enough is written, silence where
+            // nothing was heard)
+            let upto = ((at - audio::OPEN_S) * audio::RATE as f64) as i64;
+            self.write_sound(upto, false);
         } else if self.gif.is_some() {
             // About 12 frames a second, each with its own 256-colour palette.
             if self.last_gif.map(|l| l.elapsed() < Duration::from_millis(80)).unwrap_or(false) {
@@ -182,15 +334,26 @@ define_class!(
     impl Sink {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         fn output(&self, _stream: &AnyObject, buf: *mut CMSampleBuffer, kind: isize) {
-            // (kind 0 is the screen; a buffer without a picture only says "nothing changed")
-            if kind != 0 || buf.is_null() {
+            // (kind 0 is the screen, 1 what the computer plays, 2 the microphone; a buffer
+            // without a picture only says "nothing changed")
+            if buf.is_null() {
                 return;
             }
             unsafe {
+                if kind == 1 || kind == 2 {
+                    if let Ok(mut s) = self.ivars().shared.lock() {
+                        s.sound(buf, kind as usize - 1);
+                    }
+                    return;
+                }
+                if kind != 0 {
+                    return;
+                }
                 let pb = CMSampleBufferGetImageBuffer(buf);
                 if !pb.is_null() {
+                    let host = audio::heard_at(buf);
                     if let Ok(mut s) = self.ivars().shared.lock() {
-                        s.frame(pb);
+                        s.frame(pb, host);
                     }
                 }
             }
@@ -216,6 +379,18 @@ struct Rec {
     started: Instant,
     scale: f32,
     hover: Option<Button>,
+    /// How lit Pause and Stop are with the pointer on them (0 to 1: 90 ms in, 120 ms out), the
+    /// button held down (firmer until let go), how far the Pause/Play glyphs have crossed over
+    /// after a pause or a resume (`recpill::GLYPH_S`), and when the look was last eased. As on
+    /// Windows (win/rec.rs `ease`).
+    hot: [f32; 4],
+    /// The level bars of each sound, eased: up at once, down gently (as a level meter's).
+    bars: [f32; 2],
+    press: crate::ui::anim::Press<Button>,
+    swap: f32,
+    eased: Instant,
+    /// The look is still moving: frames come (`Timer::RecFrame`).
+    easing: bool,
     stopping: bool,
     /// Begun by a countdown: where it came from, and the overlay comes back over that area
     /// once the recording is saved (`come_back`).
@@ -303,7 +478,7 @@ fn shareable(screen: &Screen) -> Option<(Retained<AnyObject>, Vec<Retained<AnyOb
 }
 
 /// The writer of the MP4, with its input and the adaptor frames are handed to.
-unsafe fn mp4_writer(path: &std::path::Path, w: i32, h: i32) -> Option<(Obj, Obj, Obj)> {
+unsafe fn mp4_writer(path: &std::path::Path, w: i32, h: i32, sound: bool) -> Option<(Obj, Obj, Obj, Option<Obj>)> {
     let url: Retained<AnyObject> = msg_send![class!(NSURL), fileURLWithPath: &*NSString::from_str(&path.to_string_lossy())];
     let kind = NSString::from_str("public.mpeg-4");
     let writer: Option<Retained<AnyObject>> = msg_send![class!(AVAssetWriter), assetWriterWithURL: &*url, fileType: &*kind, error: std::ptr::null_mut::<*mut AnyObject>()];
@@ -332,12 +507,34 @@ unsafe fn mp4_writer(path: &std::path::Path, w: i32, h: i32) -> Option<(Obj, Obj
         return None;
     }
     let _: () = msg_send![&*writer, addInput: &*input];
+    // The sound, as on Windows: AAC, 48 kHz, two channels, 192 kbit/s.
+    let snd = if sound {
+        let settings: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), dictionary];
+        let num32 = |v: u32| -> Retained<AnyObject> { msg_send![class!(NSNumber), numberWithUnsignedInt: v] };
+        let _: () = msg_send![&*settings, setObject: &*num32(u32::from_be_bytes(*b"aac ")), forKey: &*NSString::from_str("AVFormatIDKey")];
+        let rate: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithDouble: audio::RATE as f64];
+        let _: () = msg_send![&*settings, setObject: &*rate, forKey: &*NSString::from_str("AVSampleRateKey")];
+        let _: () = msg_send![&*settings, setObject: &*num(audio::CHANNELS as i64), forKey: &*NSString::from_str("AVNumberOfChannelsKey")];
+        let _: () = msg_send![&*settings, setObject: &*num(192_000), forKey: &*NSString::from_str("AVEncoderBitRateKey")];
+        let media = NSString::from_str("soun");
+        let a: Retained<AnyObject> = msg_send![class!(AVAssetWriterInput), assetWriterInputWithMediaType: &*media, outputSettings: &*settings];
+        let _: () = msg_send![&*a, setExpectsMediaDataInRealTime: true];
+        let can: bool = msg_send![&*writer, canAddInput: &*a];
+        if can {
+            let _: () = msg_send![&*writer, addInput: &*a];
+            Some(Obj(a))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let started: bool = msg_send![&*writer, startWriting];
     if !started {
         return None;
     }
     let _: () = msg_send![&*writer, startSessionAtSourceTime: CMTime::millis(0)];
-    Some((Obj(writer), Obj(input), Obj(adaptor)))
+    Some((Obj(writer), Obj(input), Obj(adaptor), snd))
 }
 
 /// Starts recording the rectangle (points on the screen), as an MP4 or as an animated GIF.
@@ -377,7 +574,18 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     };
     let dir = output::videos_dir();
     let path = output::reserve(&dir, "Recording", if gif { "gif" } else { "mp4" });
-    let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false };
+    // (sound only in a film; a GIF has none)
+    let cfg_now = crate::config::get();
+    let (with_system, with_mic) = (!gif && cfg_now.rec_sound, !gif && cfg_now.rec_mic);
+    // (in case it was turned on where nothing asked: macOS asks once; until it is answered, the
+    // film has the computer's sound only)
+    if with_mic {
+        super::audio::ask_microphone();
+    }
+    // (the control shows a button for each sound the film has; a GIF has none)
+    let mic_ok = with_mic && unsafe { msg_send![class!(SCStreamConfiguration), instancesRespondToSelector: objc2::sel!(setCaptureMicrophone:)] };
+    SOUNDS.reset([with_system, mic_ok]);
+    let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked: [false; 2], packets: [0; 2], mic_peak: 0.0, sound_lost: false };
     if gif {
         let enc = std::fs::File::create(&path).ok().and_then(|f| gif::Encoder::new(std::io::BufWriter::new(f), fw as u16, fh as u16, &[]).ok());
         let Some(mut enc) = enc else {
@@ -391,7 +599,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         // (AVAssetWriter makes the file itself and refuses one that is there: the empty file
         // that kept the name goes just before)
         let _ = std::fs::remove_file(&path);
-        let Some((writer, input, adaptor)) = (unsafe { mp4_writer(&path, fw, fh) }) else {
+        let Some((writer, input, adaptor, snd)) = (unsafe { mp4_writer(&path, fw, fh, with_system || with_mic) }) else {
             crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The recording could not be saved.");
             return;
@@ -399,11 +607,17 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         shared.writer = Some(writer);
         shared.input = Some(input);
         shared.adaptor = Some(adaptor);
+        shared.sound = snd.map(|input| Sound { input, mix: audio::Mix::default(), next: [None; 2] });
+        shared.asked = [with_system, mic_ok];
+        // (sound was asked for and the film cannot have it: said once it is saved)
+        shared.sound_lost = (with_system || mic_ok) && shared.sound.is_none();
     }
     let shared = Arc::new(Mutex::new(shared));
 
     let (stream, sink) = unsafe {
-        let apps = NSArray::from_retained_slice(&own);
+        // (`SKYSHOT_REC_OWN`, for the sound test: Skyshot's own windows and sound are filmed too)
+        let own_too = super::test_env("SKYSHOT_REC_OWN").is_some();
+        let apps = if own_too { NSArray::new() } else { NSArray::from_retained_slice(&own) };
         let none: Retained<NSArray<AnyObject>> = NSArray::new();
         let filter: Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
         let filter: Retained<AnyObject> = msg_send![filter, initWithDisplay: &*display, excludingApplications: &*apps, exceptingWindows: &*none];
@@ -418,6 +632,17 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         let _: () = msg_send![&*cfg, setShowsCursor: true];
         let _: () = msg_send![&*cfg, setQueueDepth: 5isize];
         let _: () = msg_send![&*cfg, setColorSpaceName: kCGColorSpaceSRGB as *const CFString];
+        // What the computer plays (not Skyshot's own sounds), and the default microphone.
+        if with_system {
+            let _: () = msg_send![&*cfg, setCapturesAudio: true];
+            let _: () = msg_send![&*cfg, setSampleRate: audio::RATE as isize];
+            let _: () = msg_send![&*cfg, setChannelCount: audio::CHANNELS as isize];
+            let _: () = msg_send![&*cfg, setExcludesCurrentProcessAudio: !own_too];
+        }
+        let mic = with_mic && msg_send![&*cfg, respondsToSelector: objc2::sel!(setCaptureMicrophone:)];
+        if mic {
+            let _: () = msg_send![&*cfg, setCaptureMicrophone: true];
+        }
         // (the class says it is a stream output and a stream delegate, for a stream that asks)
         for name in [c"SCStreamOutput", c"SCStreamDelegate"] {
             if let Some(p) = AnyProtocol::get(name) {
@@ -430,7 +655,13 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         let stream: Allocated<AnyObject> = msg_send![class!(SCStream), alloc];
         let stream: Retained<AnyObject> = msg_send![stream, initWithFilter: &*filter, configuration: &*cfg, delegate: &*sink];
         let queue = dispatch_queue_create(c"skyshot.frames".as_ptr(), std::ptr::null());
-        let added: bool = msg_send![&*stream, addStreamOutput: &*sink, type: 0isize, sampleHandlerQueue: queue, error: std::ptr::null_mut::<*mut AnyObject>()];
+        let mut added: bool = msg_send![&*stream, addStreamOutput: &*sink, type: 0isize, sampleHandlerQueue: queue, error: std::ptr::null_mut::<*mut AnyObject>()];
+        // (the sound on the same queue as the frames: one lock, one clock)
+        for (on, kind) in [(with_system, 1isize), (mic, 2isize)] {
+            if on && added {
+                added = msg_send![&*stream, addStreamOutput: &*sink, type: kind, sampleHandlerQueue: queue, error: std::ptr::null_mut::<*mut AnyObject>()];
+            }
+        }
         // (the stream keeps the queue as long as it needs it; this code's reference goes now)
         if !queue.is_null() {
             dispatch_release(queue);
@@ -472,7 +703,8 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     });
 
     // The stop control: under the area, or above it, or inside it at the bottom.
-    let (ww, wh) = ((PW + 2.0 * PM) as f64, (PH + 2.0 * PM) as f64);
+    // (longer by a button for each sound the film has: `SOUNDS.reset` at its start)
+    let (ww, wh) = ((recpill::pill_w() + 2.0 * PM) as f64, (PH + 2.0 * PM) as f64);
     let px = (x + w / 2.0 - ww / 2.0).min(screen.x + screen.w - ww).max(screen.x);
     let mut py = y + h;
     if py + wh > screen.y + screen.h {
@@ -501,7 +733,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         pill.hide_from_capture();
     }
     let intro = from.map(|(from, at)| Intro { t0: Instant::now(), from, at, start: count::box_near(x as f32, y as f32, w as f32, h as f32, at.0 as f32, at.1 as f32) });
-    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, again: None, area: [x, y, w, h], pos: (px, py), intro, _busy: busy };
+    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, hot: [0.0; 4], bars: [0.0; 2], press: crate::ui::anim::Press::new(), swap: 1.0, eased: Instant::now(), easing: false, stopping: false, again: None, area: [x, y, w, h], pos: (px, py), intro, _busy: busy };
     if arriving {
         rec.intro_frame();
     } else {
@@ -519,8 +751,22 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
 /// The frames of the control's way in (from a countdown) and of its way out.
 pub fn frame() {
     let arriving = REC.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|r| !r.intro_frame())).unwrap_or(false));
+    // (the buttons' light and the glyphs easing)
+    let easing = REC.with(|c| {
+        c.try_borrow_mut()
+            .ok()
+            .and_then(|mut g| {
+                g.as_mut().map(|r| {
+                    if r.easing {
+                        r.render();
+                    }
+                    r.easing
+                })
+            })
+            .unwrap_or(false)
+    });
     let leaving = leave_frame();
-    if !arriving && !leaving {
+    if !arriving && !leaving && !easing {
         super::stop_timer(super::Timer::RecFrame);
     }
 }
@@ -613,12 +859,22 @@ pub fn stop() {
                 let written = g.into_inner().ok().and_then(|w| w.into_inner().ok()).map(|f| f.sync_all().is_ok()).unwrap_or(false);
                 return super::rec_done(ok && written);
             }
+            // (the sound to the end of the film, silence where nothing more was heard)
+            let film = s.film_now().max(s.last_at.max(0.0));
+            unsafe {
+                s.write_sound((film * audio::RATE as f64).round() as i64, true);
+            }
+            *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = s.sound_note(film);
+            let sound = s.sound.take();
             let (Some(writer), Some(input)) = (s.writer.take(), s.input.take()) else { return super::rec_done(false) };
             s.adaptor = None;
-            let end = CMTime::millis(s.now().as_millis() as i64);
+            let end = CMTime { value: (film * 1_000_000.0).round() as i64, timescale: 1_000_000, flags: 1, epoch: 0 };
             unsafe {
                 let _: () = msg_send![&*writer.0, endSessionAtSourceTime: end];
                 let _: () = msg_send![&*input.0, markAsFinished];
+                if let Some(snd) = sound {
+                    let _: () = msg_send![&*snd.input.0, markAsFinished];
+                }
                 let keep = Obj(writer.0.clone());
                 let written = RcBlock::new(move || {
                     // (1 is "writing", 2 "completed")
@@ -632,6 +888,15 @@ pub fn stop() {
             let _: () = msg_send![&*r.stream, stopCaptureWithCompletionHandler: &*stopped];
         }
     });
+}
+
+/// Why the last recording's sound is not what was asked for, said once it is saved (set on
+/// the stream's queue as it ends, taken on the main thread).
+static SOUND_NOTE: Mutex<Option<(&'static str, &'static str)>> = Mutex::new(None);
+
+/// For the tests: the note the last recording left, if any.
+pub fn test_sound_note() -> Option<(&'static str, &'static str)> {
+    *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The film is written (or not): tidy up and say where the file is.
@@ -655,7 +920,11 @@ pub fn finished(ok: bool) {
                 // (its card in the corner: its first picture, Trim, its folder, flying in from
                 // the area recorded)
                 super::fly::fly_from(area);
-                super::thumb::show_film("Recording saved", &path)
+                super::thumb::show_film("Recording saved", &path);
+                // (and why it has less sound than was asked for, when it has)
+                if let Some((title, line)) = SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    crate::notify(title, line);
+                }
             }
             None => crate::notify("Recording discarded", ""),
         }
@@ -675,6 +944,23 @@ pub fn finished(ok: bool) {
     }
 }
 
+/// For the live tests: as if sound `i`'s button on the control was clicked.
+pub fn test_click_sound(i: u8) {
+    crate::ui::recpill::SOUNDS.toggle_mute(i as usize);
+    REC.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(r) = g.as_mut() {
+                r.render();
+            }
+        }
+    });
+}
+
+/// For the live tests: the control's window (points: x, y, w, h) and its bars now.
+pub fn test_pill() -> Option<([f64; 4], [f32; 2])> {
+    REC.with(|c| c.borrow().as_ref().map(|r| (super::fly::frame_of(&r.pill), r.bars)))
+}
+
 /// Pauses the recording, or carries on with it. The paused time is left out of the file.
 pub fn toggle_pause() {
     REC.with(|c| {
@@ -689,10 +975,21 @@ pub fn toggle_pause() {
                     s.held += since.elapsed();
                     // (the GIF's next frame waits only as long as the film ran, not the pause)
                     s.last_gif = None;
+                    // (the film's clock goes on from where it stopped: sound and picture both)
+                    if let Some(p) = s.pause_host.take() {
+                        s.pauses.push((p, audio::host_now()));
+                    }
                 }
-                None => s.pause_at = Some(Instant::now()),
+                None => {
+                    s.pause_at = Some(Instant::now());
+                    if s.t0_host.is_some() {
+                        s.pause_host = Some(audio::host_now());
+                    }
+                }
             }
         }
+        // (the state and the clock change at once; only the glyph crosses over)
+        r.swap = if crate::ui::anim::reduced() { 1.0 } else { 1.0 - r.swap };
         r.render();
     });
 }
@@ -737,8 +1034,10 @@ pub fn event(kind: Kind, ev: Ev) {
         let Ok(mut g) = c.try_borrow_mut() else { return None };
         let r = g.as_mut()?;
         match ev {
-            Ev::MouseMove(x, _) => {
-                let h = button_at(x, r.scale);
+            // (the buttons answer only on the control's own height, not in the shadow above or
+            // below it: `button_at_xy`, as on Windows; positions count from the top)
+            Ev::MouseMove(x, y) => {
+                let h = button_at_xy(x, y, r.scale);
                 if h != r.hover {
                     r.hover = h;
                     r.render();
@@ -751,13 +1050,32 @@ pub fn event(kind: Kind, ev: Ev) {
                 }
                 None
             }
-            Ev::MouseUp(x, _) => button_at(x, r.scale),
+            // (held down: that button is firmer until it is let go, wherever the pointer goes
+            // meanwhile)
+            Ev::MouseDown(x, y) => {
+                let b = button_at_xy(x, y, r.scale);
+                r.press.down(b.filter(|_| !r.stopping));
+                r.render();
+                None
+            }
+            // (let go over the button that was pressed: it is done; over another, or beside
+            // them, nothing)
+            Ev::MouseUp(x, y) => {
+                let at = button_at_xy(x, y, r.scale);
+                let held = r.press.held();
+                r.press.release();
+                r.render();
+                at.filter(|b| held.is_none_or(|h| h == *b))
+            }
             _ => None,
         }
     });
     match clicked {
         Some(Button::Stop) => stop(),
         Some(Button::Pause) => toggle_pause(),
+        // (a sound muted for this recording, or back: silence in the film meanwhile, its bars
+        // still moving)
+        Some(Button::Sound(i)) => crate::ui::recpill::SOUNDS.toggle_mute(i as usize),
         None => {}
     }
 }
@@ -830,8 +1148,66 @@ impl Rec {
         // The clock counts recorded time only.
         let (secs, paused) = self.shared.lock().map(|s| (s.now().as_secs(), s.pause_at.is_some())).unwrap_or((0, false));
         let blink = (self.started.elapsed().as_millis() / 500).is_multiple_of(2);
-        let (s, hover, stopping) = (self.scale, self.hover, self.stopping);
-        recpill::render(&mut self.pill.buf, lw, lh, s, secs, paused, blink, stopping, hover);
+        let (s, stopping) = (self.scale, self.stopping);
+        let look = self.ease();
+        recpill::render_with(&mut self.pill.buf, lw, lh, s, secs, paused, blink, stopping, look);
         self.pill.invalidate(None);
+    }
+
+    /// Eases the glyph and the buttons by the time since the last frame, and keeps frames
+    /// coming while any of them moves (as on Windows).
+    fn ease(&mut self) -> recpill::Look {
+        use crate::ui::anim;
+        let dt = self.eased.elapsed().as_secs_f32().min(0.05);
+        self.eased = Instant::now();
+        let mut moving = anim::approach(&mut self.swap, 1.0, dt, recpill::GLYPH_S);
+        for (i, b) in [Button::Pause, Button::Stop, Button::Sound(0), Button::Sound(1)].into_iter().enumerate() {
+            let want = if self.hover == Some(b) { 1.0 } else { 0.0 };
+            moving |= anim::approach(&mut self.hot[i], want, dt, if want > 0.0 { anim::HOVER_IN } else { anim::HOVER_OUT });
+        }
+        moving |= self.press.busy();
+        // The bars of each sound: up at once with what is heard, down gently. As on Windows
+        // (win/rec.rs `ease`).
+        for i in 0..2 {
+            let heard = SOUNDS.level(i);
+            self.bars[i] = if heard > self.bars[i] { self.bars[i] + (heard - self.bars[i]) * (dt * 30.0).min(1.0) } else { (self.bars[i] - dt * 1.8).max(heard) };
+        }
+        // (while it records sound and runs, the bars move: frames come; with less motion asked
+        // for, they stand still at their level, drawn with the clock)
+        let paused = self.shared.lock().map(|s| s.pause_at.is_some()).unwrap_or(false);
+        moving |= !SOUNDS.shown().is_empty() && !paused && !self.stopping && !anim::reduced();
+        if moving && !self.easing {
+            super::start_timer(super::Timer::RecFrame, 1.0 / 60.0);
+        }
+        self.easing = moving;
+        let lit = |i: usize, b: Button| anim::lit(self.hot[i], self.press.of(b));
+        recpill::Look { swap: self.swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)], sound_lit: [lit(2, Button::Sound(0)), lit(3, Button::Sound(1))], bars: self.bars, t: self.started.elapsed().as_secs_f32() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(asked: [bool; 2], packets: [u64; 2], mic_peak: f32, lost: bool) -> Shared {
+        Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked, packets, mic_peak, sound_lost: lost }
+    }
+
+    /// The note after a recording says what Windows says, by the same rules (win/rec.rs).
+    #[test]
+    fn a_recording_whose_sound_is_missing_says_why_as_on_windows() {
+        // (all well: nothing to say, even with a silent computer)
+        assert_eq!(shared([true, true], [40, 40], 0.3, false).sound_note(10.0), None);
+        assert_eq!(shared([false, false], [0, 0], 0.0, false).sound_note(10.0), None);
+        // (the encoder could not take the sound)
+        assert_eq!(shared([true, false], [40, 0], 0.0, true).sound_note(10.0), Some(recpill::SOUND_NO_AAC));
+        // (a source that gave nothing at all)
+        assert_eq!(shared([true, false], [0, 0], 0.0, false).sound_note(10.0), Some(recpill::SOUND_SYSTEM_FAILED));
+        assert_eq!(shared([false, true], [0, 0], 0.0, false).sound_note(10.0), Some(recpill::SOUND_MIC_FAILED));
+        // (a microphone that gave only silence, in a film long enough to tell)
+        assert_eq!(shared([false, true], [0, 300], 0.0001, false).sound_note(10.0), Some(recpill::SOUND_MIC_SILENT));
+        assert_eq!(shared([false, true], [0, 50], 0.0001, false).sound_note(2.0), None);
+        assert_eq!(shared([false, true], [0, 300], 0.01, false).sound_note(10.0), None);
+        assert!(recpill::SOUND_MIC_FAILED.1.contains("System Settings"));
     }
 }

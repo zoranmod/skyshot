@@ -268,6 +268,28 @@ fn overlay(path: &str, sc: f32) {
                         }
                     }
                 }
+                // (`brec`: the mouse on the toolbar's Record, `wait ms`: time passes (its
+                // choices open after a moment), `bsound i`: the mouse on Record's sound chip `i`)
+                Some("brec") => {
+                    let r = ov.layout().and_then(|bar| bar.items.iter().find(|(b, _)| *b == crate::ui::overlay::Btn::Record).map(|i| i.1));
+                    if let Some(r) = r {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
+                Some("wait") => {
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(n(1) as u64);
+                    while std::time::Instant::now() < until {
+                        ov.tick();
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                Some("bsound") => {
+                    let i = n(1) as u8;
+                    let r = ov.row_layout().and_then(|l| l.items.iter().find(|(b, _)| *b == crate::ui::overlay::Btn::Sound(i)).map(|x| x.1));
+                    if let Some(r) = r {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
                 // (`bitem i`: the mouse on the toolbar's button `i`, whatever it is)
                 Some("bitem") => {
                     if let Some(r) = ov.layout().and_then(|bar| bar.items.get(n(1) as usize).map(|i| i.1)) {
@@ -436,10 +458,29 @@ fn a_note(path: &str, s: f32) {
 
 /// The control that shows while a recording runs.
 fn pill(path: &str, s: f32) {
-    let (ww, wh) = (((recpill::PW + 2.0 * recpill::PM) * s).round() as i32, ((recpill::PH + 2.0 * recpill::PM) * s).round() as i32);
+    // (`SKYSHOT_PILL_SOUNDS="sys mic"`: the sounds the film has, each with how loud it is and
+    // `m` after the level if it is muted, e.g. "0.7 0.2m"; the pointer on the first sound's
+    // button with `SKYSHOT_PILL_HOVER=sound`)
+    let spec = std::env::var("SKYSHOT_PILL_SOUNDS").unwrap_or_default();
+    let parts: Vec<&str> = spec.split_whitespace().collect();
+    let on = [!parts.is_empty(), parts.len() > 1];
+    recpill::SOUNDS.reset(on);
+    let mut bars = [0.0f32; 2];
+    for (i, p) in parts.iter().take(2).enumerate() {
+        bars[i] = p.trim_end_matches('m').parse().unwrap_or(0.0);
+        if p.ends_with('m') {
+            recpill::SOUNDS.toggle_mute(i);
+        }
+    }
+    let hover = match std::env::var("SKYSHOT_PILL_HOVER").as_deref() {
+        Ok("sound") => Some(recpill::Button::Sound(0)),
+        _ => Some(recpill::Button::Pause),
+    };
+    let (ww, wh) = (((recpill::pill_w() + 2.0 * recpill::PM) * s).round() as i32, ((recpill::PH + 2.0 * recpill::PM) * s).round() as i32);
     let mut base = desktop(ww, wh, s);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
-    recpill::render(&mut layer, ww, wh, s, 83, false, true, false, Some(recpill::Button::Pause));
+    let look = recpill::Look { bars, t: 0.4, ..recpill::Look::at_rest(hover) };
+    recpill::render_with(&mut layer, ww, wh, s, 83, false, true, false, look);
     over(&mut base, &layer);
     save(path, ww, wh, base);
 }
@@ -580,8 +621,12 @@ fn devices(path: &str, s: f32) {
     if std::env::var_os("SKYSHOT_DEVICES_REMOVE").is_some() {
         view.removing = Some((Some("a1".into()), "HOME-PC".into()));
     }
-    if std::env::var_os("SKYSHOT_DEVICES_HOVER").is_some() {
-        view.hover = Some(crate::ui::devices::Item::Name(1));
+    match std::env::var("SKYSHOT_DEVICES_HOVER").as_deref() {
+        // (`clip` or `pictures`: the pointer on a sharing switch)
+        Ok("clip") => view.hover = Some(crate::ui::devices::Item::ShareClip),
+        Ok("pictures") => view.hover = Some(crate::ui::devices::Item::SharePictures),
+        Ok(_) => view.hover = Some(crate::ui::devices::Item::Name(1)),
+        Err(_) => {}
     }
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
@@ -599,6 +644,10 @@ fn settings(path: &str, s: f32) {
     use crate::ui::setlive;
     use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // (`SKYSHOT_SETTINGS_SUB=1`: Shortcuts shows its Annotation keys)
+    if let Some(sub) = std::env::var("SKYSHOT_SETTINGS_SUB").ok().and_then(|v| v.parse().ok()) {
+        crate::ui::settings::set_keys_sub(sub);
+    }
     // (`SKYSHOT_SETTINGS_HOVER`: the pointer on `tab N`, `close`, `guides`, `devices` or `link N`)
     let hv = std::env::var("SKYSHOT_SETTINGS_HOVER").unwrap_or_default();
     let hn = hv.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0usize);
@@ -607,6 +656,8 @@ fn settings(path: &str, s: f32) {
         Some("close") => Some(crate::ui::settings::Item::Close),
         Some("guides") => Some(crate::ui::settings::Item::Guides),
         Some("devices") => Some(crate::ui::settings::Item::OpenDevices),
+        Some("sounds") => Some(crate::ui::settings::Item::Sounds),
+        Some("shareclip") => Some(crate::ui::settings::Item::ShareClip),
         Some("link") => Some(crate::ui::settings::Item::Link(hn)),
         _ => None,
     };
@@ -730,6 +781,8 @@ fn welcome(path: &str, s: f32) {
         Ok("back") => Some(crate::ui::welcome::Item::Back),
         Ok("close") => Some(crate::ui::welcome::Item::Close),
         Ok("try") => Some(crate::ui::welcome::Item::Try),
+        // (the "Start with the system" row)
+        Ok("login") => Some(crate::ui::welcome::Item::P(crate::ui::panel::Item::Toggle(5))),
         _ => view.hover,
     };
     view.hover_a = 1.0;

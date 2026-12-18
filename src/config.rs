@@ -18,6 +18,16 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
+impl Hotkey {
+    /// A cleared shortcut: it takes no key (Backspace or Delete while one is being set).
+    pub const NONE: Hotkey = Hotkey { mods: 0, vk: 0 };
+
+    /// (no modifier and key 0: on a Mac key 0 is A, and a shortcut there always has a modifier)
+    pub fn is_none(self) -> bool {
+        self.mods == 0 && self.vk == 0
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
@@ -65,6 +75,15 @@ pub struct Config {
     /// The newer version the last look found ("" when none): kept here so that it is still
     /// known after Skyshot was closed and opened again.
     pub update_available: String,
+    /// The clipboard history is kept at all (on by default). Off: nothing new enters it, from
+    /// this computer or the others, and its pictures are not read.
+    pub history_on: bool,
+    /// Recordings (MP4) take what the computer plays (off by default).
+    pub rec_sound: bool,
+    /// Recordings (MP4) take the microphone (off by default).
+    pub rec_mic: bool,
+    /// Which microphone: its device id, empty for the default one.
+    pub rec_mic_id: String,
     /// The clipboard history is still there after Skyshot was closed and opened again
     /// (pinned entries always are).
     pub history_keep: bool,
@@ -83,6 +102,12 @@ pub struct Config {
     pub repeat_hotkey: Hotkey,
     /// "Active window": the window in front is taken at once, and copied.
     pub window_hotkey: Hotkey,
+    /// Single-key annotation shortcuts in fixed order:
+    /// Arrow, Line, Rectangle, Ellipse, Pen, Highlighter, Text, Step, Blur, Spotlight,
+    /// Eyedropper, Select, Deselect. Stored as ASCII uppercase `A..=Z`, `' '` (Space), or `0`
+    /// when unassigned.
+    #[serde(default = "default_tool_shortcuts")]
+    pub tool_shortcuts: [u8; TOOL_SHORTCUTS],
     /// The look: 0 dark, 1 light, 2 OLED.
     pub theme: u8,
     /// The side of the selection the toolbar was last put on by hand: 0 its own choice, 1 below,
@@ -165,6 +190,18 @@ pub struct Config {
     /// A window captured by a click on it while it is lit goes out with its rounded corners
     /// and a soft shadow, on nothing (Settings > Capture; off by default).
     pub window_shadow: bool,
+    /// A soft shadow under arrows, lines, shapes, pens, steps and texts: 0 none (the default),
+    /// 1 soft, 2 medium, 3 strong.
+    #[serde(deserialize_with = "shadow_level")]
+    pub mark_shadow: u8,
+    /// How screenshots are saved to a file: 0 PNG, 1 JPEG, 2 Auto (JPEG for a photo-like
+    /// picture, PNG for text and screens). Copied pictures are always PNG.
+    pub save_format: u8,
+    /// The JPEG quality, 50 to 100.
+    pub jpeg_quality: u8,
+    /// How saved files are named: 0 "Screenshot 7", 1 "Screenshot 2026-12-17 18.42.07", 2 the
+    /// app that was in front and the date ("Chrome 2026-12-17 18.42.07").
+    pub file_names: u8,
     /// Text is read with the Snipping Tool's sharper engine when it is on this PC, else with
     /// Windows' own (win/oneocr.rs; Settings > Capture; off by default; Windows only).
     pub sharper_ocr: bool,
@@ -356,6 +393,66 @@ pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 13 };
 /// How many shortcuts there are.
 pub const HOTKEYS: usize = 8;
 
+/// How many single-key annotation tool shortcuts there are (Arrow, Line, Rectangle, Ellipse, Pen,
+/// Highlighter, Text, Step, Blur, Spotlight, Eyedropper, Select, Deselect).
+pub const TOOL_SHORTCUTS: usize = 13;
+
+/// Default single-key annotation tool shortcuts (`0` means unassigned).
+pub const DEFAULT_TOOL_SHORTCUTS: [u8; TOOL_SHORTCUTS] = [b'A', b'L', b'R', b'O', b'P', b'M', b'T', b'N', b'B', b'H', b'I', b'V', b' '];
+
+fn default_tool_shortcuts() -> [u8; TOOL_SHORTCUTS] {
+    DEFAULT_TOOL_SHORTCUTS
+}
+
+/// Normalizes a candidate single-key annotation shortcut to `0`, `' '`, or `A..=Z`.
+pub fn normalize_tool_shortcut(key: u8) -> Option<u8> {
+    if key == 0 || key == b' ' {
+        Some(key)
+    } else if key.is_ascii_alphabetic() {
+        Some(key.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Configured single-key annotation tool shortcuts (`A..=Z`, `' '`, or `0` for unassigned).
+pub fn tool_shortcuts() -> [u8; TOOL_SHORTCUTS] {
+    get().tool_shortcuts
+}
+
+/// Sets annotation tool shortcut `i`, clearing any duplicate assignment on another tool.
+pub fn set_tool_shortcut(i: usize, key: u8) {
+    if i >= TOOL_SHORTCUTS {
+        return;
+    }
+    let Some(key) = normalize_tool_shortcut(key) else { return };
+    update(|c| {
+        if key != 0 {
+            for (idx, slot) in c.tool_shortcuts.iter_mut().enumerate() {
+                if idx != i && *slot == key {
+                    *slot = 0;
+                }
+            }
+        }
+        c.tool_shortcuts[i] = key;
+    });
+}
+
+/// Restores all single-key annotation tool shortcuts to their defaults.
+pub fn reset_tool_shortcuts() {
+    update(|c| c.tool_shortcuts = DEFAULT_TOOL_SHORTCUTS);
+}
+
+/// Human-readable chip label for a single-key annotation tool shortcut byte.
+pub fn tool_shortcut_label(key: u8) -> String {
+    match key {
+        0 => "—".into(),
+        b' ' => "Space".into(),
+        b'A'..=b'Z' => (key as char).to_string(),
+        _ => "—".into(),
+    }
+}
+
 /// All the shortcuts: first those of the panel's actions, in their order (capture area, full
 /// screen, freeform area, record video, copy text, clipboard history: `ui::panel::ACT_*`),
 /// then repeat last area and active window. (The settings keep each under its own name, so
@@ -413,6 +510,10 @@ impl Default for Config {
             update_checked_at: 0,
             update_check_ok: false,
             update_available: String::new(),
+            history_on: true,
+            rec_sound: false,
+            rec_mic: false,
+            rec_mic_id: String::new(),
             history_keep: true,
             history_max: crate::history::MAX_ITEMS,
             hotkeys: DEFAULT_HOTKEYS,
@@ -421,6 +522,7 @@ impl Default for Config {
             free_hotkey: DEFAULT_FREE_HOTKEY,
             repeat_hotkey: DEFAULT_REPEAT_HOTKEY,
             window_hotkey: DEFAULT_WINDOW_HOTKEY,
+            tool_shortcuts: DEFAULT_TOOL_SHORTCUTS,
             theme: 0,
             bar_side: 0,
             vars: [0; 7],
@@ -451,6 +553,10 @@ impl Default for Config {
             backdrop: 0,
             backdrop_pad: 1,
             window_shadow: false,
+            mark_shadow: 0,
+            save_format: 0,
+            jpeg_quality: 90,
+            file_names: 0,
             sharper_ocr: false,
             sounds: false,
         }
@@ -657,6 +763,7 @@ fn load() -> Config {
     }
     // (what is still on its way to the file is there first)
     wait_written(Some(std::time::Duration::from_secs(5)));
+    rescue(&path());
     if !path().exists() {
         FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
         // (a new user starts with the Premium preset)
@@ -701,6 +808,36 @@ pub fn take_set_aside() -> Vec<String> {
 }
 
 /// The settings a file's text holds; text that is not settings gives the usual ones.
+/// "Shadow on marks" as written: a level 0 to 3, or the switch it was before (`true` is the
+/// medium shadow it gave). Without this a file with the switch could not be read at all, and
+/// was set aside with every other setting in it.
+fn shadow_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Level {
+        Switch(bool),
+        Number(u64),
+    }
+    Ok(match <Level as serde::Deserialize>::deserialize(d)? {
+        Level::Switch(on) => if on { 2 } else { 0 },
+        Level::Number(n) => n.min(3) as u8,
+    })
+}
+
+/// A settings file kept aside ("<name>.bad") that this version reads after all is put back in
+/// its place: it was set aside by a version that could not read it (the shadow's switch in
+/// the 2.6 builds of 18 Dec), and holds the user's real settings. One that still cannot be
+/// read stays aside.
+fn rescue(file: &std::path::Path) {
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
+    let bad = file.with_file_name(format!("{name}.bad"));
+    let Ok(text) = std::fs::read_to_string(&bad) else { return };
+    if serde_json::from_str::<Config>(&text).is_ok() {
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::rename(&bad, file);
+    }
+}
+
 fn read(text: &str) -> Config {
     let mut c: Config = serde_json::from_str(text).unwrap_or_default();
     // (a file from before each kind of menu kept its own values: what it had is every kind's)
@@ -1307,13 +1444,39 @@ mod tests {
         assert_eq!(read(&std::fs::read_to_string(&b).unwrap()).menu_far, 39);
         // (and nothing but the two files is left behind)
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
-        // (the settings themselves: changed in memory at once, in their file after a flush)
-        UPDATE_WAITS.with(|w| w.set(false));
-        update(|c| c.skipped_version = "soon".into());
-        UPDATE_WAITS.with(|w| w.set(true));
-        assert_eq!(get().skipped_version, "soon");
-        flush();
-        assert!(std::fs::read_to_string(path()).unwrap().contains("\"soon\""));
+        // (the settings themselves: changed in memory at once, in their file after a flush.
+        // The tests side by side share that one file, and another's write can come between
+        // this change and the look at it: then it is tried again, a few times)
+        let ok = (0..10).any(|_| {
+            UPDATE_WAITS.with(|w| w.set(false));
+            update(|c| c.skipped_version = "soon".into());
+            UPDATE_WAITS.with(|w| w.set(true));
+            let now = get().skipped_version == "soon";
+            flush();
+            now && std::fs::read_to_string(path()).map(|t| t.contains("\"soon\"")).unwrap_or(false)
+        });
+        assert!(ok, "a change is in memory at once and in its file after a flush");
+    }
+
+    /// The shadow written as the switch it was is read as a level, and a file set aside for
+    /// it is put back with everything in it; one that still cannot be read stays aside.
+    #[test]
+    fn a_file_with_the_old_shadow_switch_is_read_and_put_back() {
+        assert_eq!(read(r#"{"mark_shadow": true}"#).mark_shadow, 2);
+        assert_eq!(read(r#"{"mark_shadow": false}"#).mark_shadow, 0);
+        assert_eq!(read(r#"{"mark_shadow": 9}"#).mark_shadow, 3);
+        assert_eq!(read(r#"{"mark_shadow": 1, "history_max": 7}"#).history_max, 7);
+        let d = folder("rescue");
+        let f = d.join("config.json");
+        std::fs::write(&f, "{}").unwrap();
+        std::fs::write(d.join("config.json.bad"), r#"{"mark_shadow": true, "history_max": 7}"#).unwrap();
+        rescue(&f);
+        assert!(!d.join("config.json.bad").exists());
+        assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 7);
+        std::fs::write(d.join("config.json.bad"), "{ cut sho").unwrap();
+        rescue(&f);
+        assert!(d.join("config.json.bad").exists());
+        assert_eq!(read(&std::fs::read_to_string(&f).unwrap()).history_max, 7);
     }
 
     /// The program ends right after a change, or panics: the change is in the file. (This test
@@ -1409,6 +1572,29 @@ mod hotkey_tests {
             for j in i + 1..all.len() {
                 assert!(all[i] != all[j], "{i} and {j}");
             }
+        }
+    }
+
+    #[test]
+    fn tool_shortcuts_default_dedup_clear_and_reset() {
+        let before = tool_shortcuts();
+        assert_eq!(Config::default().tool_shortcuts, DEFAULT_TOOL_SHORTCUTS);
+        let legacy: Config = serde_json::from_str("{\"toasts\":false}").expect("legacy config");
+        assert_eq!(legacy.tool_shortcuts, DEFAULT_TOOL_SHORTCUTS);
+
+        // Assigning 'R' to Arrow clears Rectangle (slot 2) to prevent duplicates.
+        set_tool_shortcut(0, b'r');
+        let now = tool_shortcuts();
+        assert_eq!(now[0], b'R');
+        assert_eq!(now[2], 0);
+        assert_eq!(tool_shortcut_label(now[0]), "R");
+        assert_eq!(tool_shortcut_label(now[2]), "—");
+        assert_eq!(tool_shortcut_label(b' '), "Space");
+
+        reset_tool_shortcuts();
+        assert_eq!(tool_shortcuts(), DEFAULT_TOOL_SHORTCUTS);
+        for (i, k) in before.into_iter().enumerate() {
+            set_tool_shortcut(i, k);
         }
     }
 }

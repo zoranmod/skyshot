@@ -1,6 +1,7 @@
 //! The clipboard history window as a picture: the pinned entries, then the last things copied,
 //! newest first, with where each came from and how long ago. A click pastes an entry where the
-//! user was typing; a right click only copies it. The window can be pinned (it then stays open
+//! user was typing in a text field, and only copies it when they were not (each system's
+//! window tells which); a right click only copies it. The window can be pinned (it then stays open
 //! above everything), and so can entries. The same on every system, in the look of the Devices
 //! window; the window itself is each system's own (src/mac/history.rs, src/win/history.rs).
 //! What it shows comes from src/history.rs.
@@ -49,6 +50,157 @@ struct Motion {
     y: crate::ui::anim::Glide,
     on: crate::ui::anim::Glide,
     opened: std::time::Instant,
+    /// Where each row in sight was drawn, to glide from when the list changes under it (None
+    /// until the first picture).
+    places: Option<Places>,
+    /// Since when the list shows that it is empty (a search that found nothing, a pill with
+    /// nothing of its kind): its picture fades in (`EMPTY_IN`). None while there are rows.
+    empty: Option<std::time::Instant>,
+}
+
+/// The rows in sight as last drawn: an entry that moves to another place in them (pinned,
+/// unpinned, pushed down by a new one) glides there (`MOVE`) rather than jump; one that was not
+/// in the list at all rises into its place (`COME`, `COME_RISE`) as the rows do when the window
+/// opens. Scrolling, a search or a pill changes the list wholesale: everything is at its place at
+/// once then, as with less motion.
+struct Places {
+    scroll: usize,
+    query: String,
+    show: (bool, bool),
+    /// The rows in sight, top to bottom (`row_key`).
+    visible: Vec<u64>,
+    /// Every entry of the list as it was at the last change.
+    all: std::collections::HashSet<u64>,
+    /// Where each row in sight is drawn (design units, its top).
+    y: std::collections::HashMap<u64, crate::ui::anim::Glide>,
+    /// The rows that are new in the list: since when they come.
+    came: std::collections::HashMap<u64, std::time::Instant>,
+}
+
+/// How long a row takes to glide to its new place in the list.
+const MOVE: f32 = 0.14;
+/// How long a new entry takes to rise into its row, and from how far below.
+const COME: f32 = 0.2;
+const COME_RISE: f32 = 8.0;
+/// How long the picture of an empty list takes to fade in.
+const EMPTY_IN: f32 = 0.09;
+
+/// A row's identity, cheap enough for every frame: a picture by its name, a text by its length
+/// and its two ends (its full name, `Entry::id`, reads all of a text, which can be long).
+fn row_key(e: &Entry) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    e.is_image().hash(&mut h);
+    if e.is_image() {
+        e.image.hash(&mut h);
+    } else {
+        let b = e.text.as_bytes();
+        b.len().hash(&mut h);
+        b[..b.len().min(256)].hash(&mut h);
+        b[b.len().saturating_sub(256)..].hash(&mut h);
+    }
+    h.finish()
+}
+
+/// How far below its place each row in sight is drawn at this moment (design units, by its
+/// place in sight): rising as the window opens, gliding to a new place, rising as a new entry;
+/// and of that, how much is its glide to a new place.
+/// Keeps `places` up to date with the view. `since`: seconds since the window opened, while its
+/// rows still arrive.
+fn row_offsets(mo: &mut Motion, v: &View, since: Option<f32>) -> Vec<(f32, f32)> {
+    use crate::ui::anim::{ease_out, now, since as ago, Glide};
+    let n = v.entries.len().min(v.scroll + ROWS).saturating_sub(v.scroll);
+    let keys: Vec<u64> = (0..n).map(|k| row_key(&v.entries[v.scroll + k])).collect();
+    let slot = |k: usize| CARD_Y + 4.0 + k as f32 * ROW_H;
+    let query = FIELD.with(|f| f.borrow().query.clone());
+    let show = (showing(false), showing(true));
+    let all = || v.entries.iter().map(row_key).collect::<std::collections::HashSet<u64>>();
+    let wholesale = crate::ui::anim::reduced() || mo.places.as_ref().is_none_or(|p| p.scroll != v.scroll || p.query != query || p.show != show);
+    if wholesale {
+        let y = keys.iter().enumerate().map(|(k, key)| (*key, Glide::at(slot(k)))).collect();
+        mo.places = Some(Places { scroll: v.scroll, query, show, visible: keys.clone(), all: all(), y, came: Default::default() });
+    } else if let Some(p) = mo.places.as_mut().filter(|p| p.visible != keys) {
+        let now_all = all();
+        for (k, key) in keys.iter().enumerate() {
+            match p.y.get_mut(key) {
+                Some(g) => g.go(slot(k), MOVE, true),
+                None => {
+                    p.y.insert(*key, Glide::at(slot(k)));
+                    // (new in the list: it rises into its row; one that was in the list and
+                    // only comes into sight, as another left, is simply there)
+                    if !p.all.contains(key) {
+                        p.came.insert(*key, now());
+                    }
+                }
+            }
+        }
+        p.y.retain(|key, _| keys.contains(key));
+        p.came.retain(|key, _| keys.contains(key));
+        (p.visible, p.all) = (keys.clone(), now_all);
+    }
+    let p = mo.places.as_mut().expect("set above");
+    p.came.retain(|_, t| ago(*t).as_secs_f32() < COME);
+    keys.iter()
+        .enumerate()
+        .map(|(k, key)| {
+            let open = since.map(|t| (1.0 - ease_out((t - k as f32 * 0.025) / 0.2)) * 8.0).unwrap_or(0.0);
+            let moved = p.y.get(key).map(|g| g.val() - slot(k)).unwrap_or(0.0);
+            let come = p.came.get(key).map(|t| (1.0 - ease_out(ago(*t).as_secs_f32() / COME)) * COME_RISE).unwrap_or(0.0);
+            (open + moved + come, moved)
+        })
+        .collect()
+}
+
+/// Where the lit row's tile is drawn (its top, design units), from where its own glide has it
+/// (`glided`, from row to row), its row's place (`slot`) and how far below that its row is drawn
+/// (`row_offsets`): with the row as it rises (the window opening, a new entry), never ahead of
+/// its words (audit H11). The chosen entry's tile (`chosen`: lit by the arrow keys, not the
+/// pointer) is on it while it glides to a new place; the pointer's stays under the pointer.
+fn tile_y(glided: f32, slot: f32, (all, moved): (f32, f32), chosen: bool) -> f32 {
+    if chosen && moved != 0.0 { slot + all } else { glided + all - moved }
+}
+
+/// Whether a row of the list is still on its way to its place (`row_offsets`).
+fn rows_moving(mo: &Motion) -> bool {
+    mo.places.as_ref().is_some_and(|p| p.y.values().any(|g| g.busy()) || p.came.values().any(|t| crate::ui::anim::since(*t).as_secs_f32() < COME))
+        || mo.empty.is_some_and(|t| crate::ui::anim::since(t).as_secs_f32() < EMPTY_IN)
+}
+
+/// How strongly the picture of an empty list shows (0 to 1): it fades in over `EMPTY_IN` when the
+/// list becomes empty while the window is open; whole when the window opens empty, with less
+/// motion, and in a picture drawn with no window (`opened` not called).
+fn empty_art(v: &View) -> f32 {
+    MOTION.with(|m| match m.borrow_mut().as_mut() {
+        Some(mo) if v.entries.is_empty() && !crate::ui::anim::reduced() => {
+            let now = crate::ui::anim::now();
+            // (the first picture of the window: it arrives with the window)
+            let from = if mo.places.is_none() { now.checked_sub(std::time::Duration::from_secs_f32(EMPTY_IN)).unwrap_or(now) } else { now };
+            let t = crate::ui::anim::since(*mo.empty.get_or_insert(from)).as_secs_f32();
+            crate::ui::anim::ease_out(t / EMPTY_IN)
+        }
+        Some(mo) => {
+            mo.empty = None;
+            1.0
+        }
+        None => 1.0,
+    })
+}
+
+/// Puts a new list in the view (the history changed, or a pill or a pin moved things): the
+/// entry the arrow keys were on stays chosen wherever it went, and while the list is scrolled
+/// the entry at its top stays there, so that what is read does not move when something new comes
+/// in above it (at the top of the list the new entry is seen arriving). Every system's window
+/// reloads with it.
+pub fn take_entries(v: &mut View, entries: Vec<Entry>) {
+    let chosen = v.entries.get(v.selected).map(row_key);
+    let top = (v.scroll > 0).then(|| v.entries.get(v.scroll).map(row_key)).flatten();
+    v.entries = entries;
+    let at = |key: Option<u64>| key.and_then(|k| v.entries.iter().position(|e| row_key(e) == k));
+    v.selected = at(chosen).unwrap_or(0);
+    if let Some(row) = at(top) {
+        v.scroll = row;
+    }
+    follow(v);
 }
 
 thread_local! {
@@ -62,7 +214,7 @@ const ARRIVE: f32 = 0.45;
 /// `animating` says so. Without the call nothing in the list moves.
 pub fn opened() {
     use crate::ui::anim::Glide;
-    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), on: Glide::at(0.0), opened: crate::ui::anim::now() }));
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), on: Glide::at(0.0), opened: crate::ui::anim::now(), places: None, empty: None }));
 }
 
 /// The window was closed.
@@ -74,7 +226,37 @@ pub fn closed() {
 
 /// True while something in the list is moving: its window draws it again for every frame.
 pub fn animating() -> bool {
-    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.on.busy() || crate::ui::anim::since(m.opened).as_secs_f32() < ARRIVE).unwrap_or(false))
+    !crate::ui::anim::reduced() && (pin_pulse().is_some() || MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.on.busy() || rows_moving(m) || crate::ui::anim::since(m.opened).as_secs_f32() < ARRIVE).unwrap_or(false)))
+}
+
+thread_local! {
+    /// Since when the window's own pin pulses (it was just pinned or unpinned).
+    static PIN_PULSE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The window's own pin was just clicked: its tile pulses once (ui/signal.rs), as an entry's
+/// row does; the host asks for frames while `animating`. Nothing with less motion (its tile
+/// shows the new state either way), nor while a capture is under way (the host asks).
+pub fn window_pinned() {
+    if !crate::ui::anim::reduced() {
+        PIN_PULSE.set(Some(crate::ui::anim::now()));
+    }
+}
+
+/// (before the screen is taken) The window's pin stops pulsing; true when it did.
+pub fn hush_pin() -> bool {
+    PIN_PULSE.take().is_some()
+}
+
+/// How far into its pulse the window's pin is, in seconds; None when it does not pulse.
+fn pin_pulse() -> Option<f32> {
+    let t = crate::ui::anim::since(PIN_PULSE.get()?).as_secs_f32();
+    if t < crate::ui::signal::PULSE_S {
+        Some(t)
+    } else {
+        PIN_PULSE.set(None);
+        None
+    }
 }
 
 /// A picture entry's thumbnail, ready to draw (read once, then kept: see `Thumbs`).
@@ -107,6 +289,9 @@ fn thumb_with(e: &Entry, load: impl FnOnce(&Entry) -> Option<Pixmap>) -> Option<
 }
 
 // Design units (multiplied by the display scaling).
+/// How strong the window's dark tint over its blurred backdrop is (of 255): 196, firmer than
+/// the other windows' 132, so that its lines read easily.
+pub const TINT: u8 = 196;
 pub const W: f32 = 420.0;
 pub const H: f32 = 522.0 + FIELD_ROOM;
 /// Room around the window for its shadow.
@@ -453,7 +638,7 @@ fn fit_start(t: &str, max: f32, font: Font, s: f32) -> String {
 }
 
 /// A magnifying glass, in lines as the other icons: the search field's sign.
-fn draw_glass(pm: &mut PixmapMut, cx: f32, cy: f32, size: f32, rgb: u32) {
+fn draw_glass(pm: &mut PixmapMut, cx: f32, cy: f32, size: f32, rgb: u32, a: f32) {
     let mut pb = PathBuilder::new();
     let (r, c) = (size * 0.3, size * 0.08);
     pb.push_circle(cx - c, cy - c, r);
@@ -462,8 +647,26 @@ fn draw_glass(pm: &mut PixmapMut, cx: f32, cy: f32, size: f32, rgb: u32) {
     pb.line_to(cx + size * 0.42, cy + size * 0.42);
     if let Some(p) = pb.finish() {
         let stroke = Stroke { width: (size * 0.1).max(1.0), line_cap: LineCap::Round, ..Default::default() };
-        pm.stroke_path(&p, &paint(rgb, 255), &stroke, Transform::identity(), None);
+        pm.stroke_path(&p, &paint(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8), &stroke, Transform::identity(), None);
     }
+}
+
+/// An icon at `a` of its strength (0 to 1): drawn apart and laid on, as icons have no strength
+/// of their own.
+fn draw_icon_at(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: f32, rgb: u32, a: f32) {
+    if a >= 1.0 {
+        draw_icon(pm, icon, cx, cy, size, rgb);
+        return;
+    }
+    let n = (size * 1.5).ceil() as u32 + 2;
+    let (ox, oy) = ((cx - n as f32 / 2.0).floor(), (cy - n as f32 / 2.0).floor());
+    let Some(mut tmp) = Pixmap::new(n, n) else { return };
+    if a <= 0.0 {
+        return;
+    }
+    draw_icon(&mut tmp.as_mut(), icon, cx - ox, cy - oy, size, rgb);
+    let paint = PixmapPaint { opacity: a, ..PixmapPaint::default() };
+    pm.draw_pixmap(ox as i32, oy as i32, tmp.as_ref(), &paint, Transform::identity(), None);
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -549,8 +752,8 @@ pub struct View {
     pub this: &'static str,
     /// The window is pinned: it stays open, above everything.
     pub pinned: bool,
-    /// Something was just done with an entry: which one, how far the sign of it has faded
-    /// (0 to 1), and what.
+    /// Something was just done with an entry: which one, how far its sign (ui/signal.rs: a
+    /// pulse and a chip) has come (0 to 1 over `signal::CHIP_S`; see `flash_secs`), and what.
     pub flash: Option<(usize, f32, Did)>,
 }
 
@@ -612,7 +815,7 @@ pub fn marks_up(e: &Entry) -> bool {
 fn hint(pictures: bool) -> &'static str {
     match (PINS, MARK_UP && pictures) {
         (true, true) => "Right-click text to copy it, or a picture to mark it up",
-        (true, false) => "A click pastes it; a right click only copies",
+        (true, false) => "A click pastes where you were typing, else copies",
         _ => "What you copied lately; a click copies it again",
     }
 }
@@ -668,7 +871,8 @@ fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, bd: Option<&Pixmap>) {
     let o = M * s;
     let u = |x: f32| o + x * s;
         let bottom = u(H).round();
-        glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 14.0 * s, s, 132);
+        // (a firmer glass than the other windows: its lines of text are read, owner's choice, 15 Dec 2026)
+        glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 14.0 * s, s, TINT);
 
         // The footer: a darker strip that follows the window's bottom corners.
         let y_foot = H - FOOT_H;
@@ -715,6 +919,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         CHROME.with(|c| *c.borrow_mut() = Some((key, buf.to_vec())));
     }
     let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
+    // (the middle of the row that shows what was just done, in units: its chip)
     let field = FIELD.with(|f| f.borrow().clone());
     let words = terms(&field.query);
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
@@ -730,7 +935,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         if hot {
             hover_tile(&mut pm, u(W - P - 26.0), u(P - 4.0), 28.0 * s, 28.0 * s, 7.0 * s, 1.0, true, true, s);
         }
-        draw_icon(&mut pm, Icon::Close, u(W - P - 12.0), u(P + 10.0), 14.0 * s, if hot { lit_ink(true) } else { muted() });
+        draw_icon(&mut pm, Icon::Close, u(W - P - 12.0), u(P + 10.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(hot));
         if PINS {
             // The window's pin: coloured while the window is pinned.
             let (x, y) = (W - P - 26.0 - 32.0, P - 4.0);
@@ -739,6 +944,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 hover_tile(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, 1.0, false, true, s);
             } else if v.pinned {
                 in_use_tile(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, 1.0);
+            }
+            if let Some(t) = pin_pulse() {
+                crate::ui::signal::draw_pulse(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, s, t);
             }
             draw_icon(&mut pm, Icon::Pin, u(x + 14.0), u(y + 14.0), 15.0 * s, if hot { lit_ink(false) } else if v.pinned { tool_ink() } else { muted() });
         }
@@ -754,7 +962,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 stroke_rrect(&mut pm, u(x - 2.0), u(y - 2.0), (w + 4.0) * s, (h + 4.0) * s, 10.0 * s, (2.0 * s).max(1.0), ACCENT, 230);
             }
             let typed = !field.query.is_empty();
-            draw_glass(&mut pm, u(x + 17.0), u(y + h / 2.0), 15.0 * s, if typed || field.focus { soft() } else { muted() });
+            draw_glass(&mut pm, u(x + 17.0), u(y + h / 2.0), 15.0 * s, if typed || field.focus { soft() } else { muted() }, 1.0);
             let (tx, ty) = (x + 34.0, y + (h - th(Font::Body)) / 2.0);
             let mut caret = tx;
             if typed {
@@ -767,7 +975,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 draw_icon(&mut pm, Icon::Close, u(x + w - 17.0), u(y + h / 2.0), 11.0 * s, if over { lit_ink(false) } else { muted() });
             } else {
-                labels.push((PLACEHOLDER.into(), tx, ty, Font::Body, faint()));
+                // (the first thing read in the window: at 4.5 to 1 or more on any glass)
+                labels.push((PLACEHOLDER.into(), tx, ty, Font::Body, quiet()));
             }
             if field.focus {
                 fill_rect(&mut pm, u(caret).round(), u(y + 8.0), (1.5 * s).round().max(1.0), (h - 16.0) * s, ink(), 235);
@@ -805,12 +1014,15 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let x0 = x + (w - iw - 6.0 - lw_ - 6.0 - cw) / 2.0;
             draw_icon(&mut pm, icon, u(x0 + iw / 2.0), u(y + h / 2.0), iw * s, if on { ACCENT } else { muted() });
             labels.push((label.into(), x0 + iw + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { muted() }));
-            labels.push((count, x0 + iw + 6.0 + lw_ + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ACCENT } else { faint() }));
+            labels.push((count, x0 + iw + 6.0 + lw_ + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { muted() }));
         }
+        // (an empty list's picture fades in as the list becomes empty, the words with it at once:
+        // the search keeps up with each key, and the next key that finds something ends it)
+        let art = empty_art(v);
         if v.entries.is_empty() && !words.is_empty() {
             // (searched, and nothing has the words)
             let mid = W / 2.0;
-            draw_glass(&mut pm, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint());
+            draw_glass(&mut pm, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint(), art);
             let t = "No matches";
             labels.push((t.into(), mid - tw(t, Font::Body) / 2.0, CARD_Y + CARD_H / 2.0, Font::Body, soft()));
             let t = match field.unread {
@@ -821,7 +1033,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             labels.push((t.clone(), mid - tw(&t, Font::Small) / 2.0, CARD_Y + CARD_H / 2.0 + 20.0, Font::Small, muted()));
         } else if v.entries.is_empty() {
             let mid = W / 2.0;
-            draw_icon(&mut pm, Icon::Copy, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint());
+            draw_icon_at(&mut pm, Icon::Copy, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint(), art);
             let t = match (showing(false), showing(true)) {
                 (true, false) => "No copied text here",
                 (false, true) => "No screenshots here",
@@ -839,7 +1051,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             _ => false,
         });
         let target = lit_row.map(|(_, r)| r[1]);
-        let (lit, since) = MOTION.with(|m| match m.borrow_mut().as_mut() {
+        let (lit, dys) = MOTION.with(|m| match m.borrow_mut().as_mut() {
             Some(mo) if !crate::ui::anim::reduced() => {
                 match target {
                     Some(y) => {
@@ -852,27 +1064,47 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     None => mo.on.go(0.0, 0.12, true),
                 }
                 let t = crate::ui::anim::since(mo.opened).as_secs_f32();
-                (Some((mo.y.val(), mo.on.val())), (t < ARRIVE).then_some(t))
+                let dys = row_offsets(mo, v, (t < ARRIVE).then_some(t));
+                (Some((mo.y.val(), mo.on.val())), dys)
             }
-            _ => (target.map(|y| (y, 1.0)), None),
+            Some(mo) => {
+                // (with less motion everything is in its place: nothing to glide from later)
+                mo.places = None;
+                (target.map(|y| (y, 1.0)), Vec::new())
+            }
+            None => (target.map(|y| (y, 1.0)), Vec::new()),
         });
+        // (how far below its place a row in sight is drawn, and how much of that is a glide to
+        // a new place)
+        let dy = |k: usize| dys.get(k).copied().unwrap_or((0.0, 0.0));
         if let (Some((y, on)), Some((_, [x, _, w, h]))) = (lit.filter(|l| l.1 > 0.01), rows.first()) {
+            // (the tile goes with its row: it rises with it as the window opens or the entry is
+            // new, and follows it to its new place, never ahead of its words)
+            let y = match lit_row {
+                // (lit by the pointer it stays under the pointer; lit as the entry the arrow keys
+                // chose it goes where that entry goes)
+                Some((Item::Row(i), [_, ry, _, _])) => tile_y(y, *ry, dy(i - v.scroll), v.hover.is_none()),
+                _ => y,
+            };
             hover_tile(&mut pm, u(*x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, on, false, false, s);
         }
         for (item, [x, y, w, h]) in rows.iter().copied() {
             let Item::Row(i) = item else { continue };
             let e = &v.entries[i];
             let k = i - v.scroll;
-            // (each row a moment after the one above it, rising into its place)
-            let y = y + since.map(|t| (1.0 - crate::ui::anim::ease_out((t - k as f32 * 0.025) / 0.2)) * 8.0).unwrap_or(0.0);
+            // (each row a moment after the one above it, rising into its place; an entry that
+            // moved in the list gliding to its new one; a new one rising in)
+            let (all, moved) = dy(k);
+            // (the line between rows stays with the rows, not with an entry that passes)
             if k > 0 {
-                fill_rect(&mut pm, u(P + 12.0), u(y).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(14));
+                fill_rect(&mut pm, u(P + 12.0), u(y + all - moved).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(14));
             }
+            let y = y + all;
             let on_row = v.hover == Some(item) || v.hover == Some(Item::RowPin(i)) || v.hover == Some(Item::RowEdit(i));
-            // Just pasted or copied: the row lights up and says so, and both fade.
-            let flash = v.flash.filter(|(row, _, _)| *row == i).map(|(_, p, did)| (1.0 - p.clamp(0.0, 1.0), did));
-            if let Some((a, _)) = flash {
-                fill_rrect(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, ACCENT, (70.0 * a) as u8);
+            // Just pasted or copied (pinned, unpinned): the row pulses, and a chip on it says
+            // what was done (ui/signal.rs; drawn over the words, below).
+            if let Some((_, p, _)) = v.flash.filter(|(row, _, _)| *row == i) {
+                crate::ui::signal::draw_pulse(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, s, flash_secs(p));
             }
             // The entry's pin, at the far right, on every row: coloured on a pinned entry,
             // faint on the others, clearer under the pointer.
@@ -906,19 +1138,17 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 let rgb = if e.pinned { ACCENT } else if hot { ink() } else if on_row { soft() } else { faint() };
                 draw_icon(&mut pm, Icon::Pin, u(x + w - 18.0), u(y + h / 2.0), 13.0 * s, rgb);
             }
-            // Right: where it came from and how long ago (or what was just done with it);
-            // left: the text, up to them.
-            let (meta, meta_rgb) = match flash {
-                Some((a, did)) if a > 0.25 => (did.word().to_string(), ACCENT),
-                // (a picture in a searched list: the room is for the words found on it)
-                _ if !words.is_empty() && e.is_image() => (String::new(), muted()),
-                _ => (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), meta_room(e), s), muted()),
+            // Right: where it came from and how long ago; left: the text, up to them.
+            // (a picture in a searched list: the room is for the words found on it)
+            let (meta, meta_rgb) = if !words.is_empty() && e.is_image() {
+                (String::new(), muted())
+            } else {
+                // (on the lit row a step clearer: `muted` on its tile read under 4.5 to 1)
+                let lit = lit_row.is_some_and(|(it, _)| *it == item);
+                (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), meta_room(e), s), if lit { soft() } else { muted() })
             };
             let meta = crate::ui::panel::fit_end(&meta, meta_room(e), Font::Small, s);
             let mw = tw(&meta, Font::Small);
-            if let Some((a, _)) = flash.filter(|(a, _)| *a > 0.25) {
-                draw_icon(&mut pm, Icon::Check, u(x + w - 10.0 - side - mw - 12.0), u(y + h / 2.0), 13.0 * s * (0.7 + 0.3 * a.min(1.0)), ACCENT);
-            }
             let (x, w) = (x, w - side);
             labels.push((meta, x + w - 10.0 - mw, y + (h - th(Font::Small)) / 2.0, Font::Small, meta_rgb));
             let mut left = x + 10.0;
@@ -990,7 +1220,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         } else {
             format!("{} of {} kept on this computer", v.entries.len(), crate::history::max_items())
         };
-        labels.push((t, P + 4.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+        // (it says what "Clear unpinned" keeps: readable on the light glass too)
+        labels.push((t, P + 4.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, quiet()));
         for (item, [x, y, w, h]) in items(v) {
             if item != Item::Clear {
                 continue;
@@ -1015,6 +1246,40 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     text::draw_px(buf, lw, lh, (o + (P + 62.0) * s).round() as i32, (o + (P + 4.0) * s).round() as i32, "Clipboard history", 22.0 * s, ink());
 }
 
+/// The seconds into the sign of what was done with an entry, from how far it has come (the
+/// view's `flash`, 0 to 1 over `signal::CHIP_S`).
+pub fn flash_secs(p: f32) -> f32 {
+    p.clamp(0.0, 1.0) * crate::ui::signal::CHIP_S
+}
+
+/// Whether the row's sign at `p` (the view's `flash`) has nothing more to show: its pulse is
+/// over (the word is said by the pointer, in a chip of its own window). A host stops asking
+/// for frames then, rather than drawing the same picture until the chip would have ended.
+pub fn flash_over(p: f32) -> bool {
+    flash_secs(p) >= crate::ui::signal::PULSE_S
+}
+
+/// The word of the chip after "Clear unpinned" took something away.
+pub const CLEARED: &str = "Cleared";
+
+/// How many entries the history holds (texts and pictures).
+pub fn total() -> usize {
+    let (t, p) = crate::history::counts();
+    t + p
+}
+
+/// Whether "Clear unpinned" took anything away, from the count before and after: only then is
+/// "Cleared" said (with only pinned entries there, nothing was).
+pub fn cleared_any(before: usize, after: usize) -> bool {
+    after < before
+}
+
+/// Whether the row of the entry at `row` (in the view's list) is in sight: a sign on a row
+/// scrolled away would be a wait with nothing to see.
+pub fn row_in_view(v: &View, row: usize) -> bool {
+    row >= v.scroll && row < v.scroll + ROWS && row < v.entries.len()
+}
+
 /// Keeps the selected entry in view.
 pub fn follow(v: &mut View) {
     if v.selected < v.scroll {
@@ -1037,6 +1302,144 @@ fn came(from: &str, ago: &str, room: f32, s: f32) -> String {
 mod tests {
     use super::*;
 
+    /// The window's own pin pulses once when clicked, as long as a pulse lasts, and stops at
+    /// once before the screen is taken; a row's sign is over with its pulse; a sign waits only
+    /// for a row in sight; "Cleared" only when something went.
+    #[test]
+    fn the_window_pin_pulses_once_and_signs_end_with_their_pulse() {
+        window_pinned();
+        assert!(pin_pulse().is_some_and(|t| t < crate::ui::signal::PULSE_S));
+        assert!(animating());
+        assert!(hush_pin());
+        assert!(!hush_pin() && pin_pulse().is_none());
+        // (the row's sign: over when its pulse is, well before the chip would have been)
+        assert!(!flash_over(0.0) && !flash_over(0.4));
+        assert!(flash_over(crate::ui::signal::PULSE_S / crate::ui::signal::CHIP_S + 1e-4));
+        let v = View { entries: (0..12).map(|i| Entry { text: format!("e{i}"), ..Default::default() }).collect(), scroll: 2, selected: 2, hover: None, this: "This PC", pinned: false, flash: None };
+        assert!(!row_in_view(&v, 1) && row_in_view(&v, 2) && row_in_view(&v, 2 + ROWS - 1) && !row_in_view(&v, 2 + ROWS) && !row_in_view(&v, 40));
+        assert!(cleared_any(5, 2) && !cleared_any(2, 2));
+    }
+
+    /// The offsets of the rows in sight at this moment, as `draw` works them out.
+    fn offsets(v: &View) -> Vec<(f32, f32)> {
+        MOTION.with(|m| row_offsets(m.borrow_mut().as_mut().expect("opened"), v, None))
+    }
+
+    /// A pinned entry glides from its old row to its new one in 140 ms (H06) rather than jump,
+    /// the rows it passes by one row; a new entry rises 8 units into its row over 200 ms while
+    /// the others glide down (H08); scrolling and a search put everything in place at once, and
+    /// so does less motion.
+    #[test]
+    fn rows_glide_to_their_new_place_and_a_new_entry_rises_in() {
+        use crate::ui::anim::{test_clock, test_reduced};
+        test_clock(Some(10_000_000));
+        opened();
+        let mut v = view(12);
+        assert!(offsets(&v).iter().all(|o| *o == (0.0, 0.0)), "the first picture: all in place");
+        // entry 3 is pinned: it goes to the top, 0, 1 and 2 one row down
+        let e3 = v.entries.remove(3);
+        v.entries.insert(0, e3);
+        let o = offsets(&v);
+        assert_eq!(o[0], (3.0 * ROW_H, 3.0 * ROW_H), "it starts from its old row");
+        assert_eq!(o[1].1, -ROW_H);
+        assert_eq!(o[4], (0.0, 0.0), "the rows below stay");
+        let moving = || MOTION.with(|m| rows_moving(m.borrow().as_ref().expect("opened")));
+        assert!(moving());
+        test_clock(Some(10_000_000 + 70_000));
+        let o = offsets(&v);
+        assert!(o[0].1 > 0.0 && o[0].1 < 3.0 * ROW_H * 0.5, "past half way at 70 ms (ease out): {}", o[0].1);
+        // (a picture drawn mid-way: the row between its places, the tile on the chosen entry)
+        let mut mid = v.clone();
+        mid.selected = 0;
+        let a = drawn(&mid, 1.5, [P, CARD_Y, W - 2.0 * P, CARD_H]);
+        assert!(a.iter().any(|&b| b != 0));
+        test_clock(Some(10_000_000 + 150_000));
+        assert!(offsets(&v).iter().all(|o| *o == (0.0, 0.0)), "in place at 140 ms");
+        assert!(!moving());
+        // a new entry comes at the top
+        test_clock(Some(11_000_000));
+        v.entries.insert(0, Entry { text: "just copied".into(), at: 2000, ..Default::default() });
+        let o = offsets(&v);
+        assert_eq!(o[0], (COME_RISE, 0.0), "the new one starts 8 units low, it does not glide");
+        assert_eq!(o[1], (-ROW_H, -ROW_H), "the others glide down from where they were");
+        test_clock(Some(11_000_000 + 100_000));
+        assert!(offsets(&v)[0].0 > 0.0 && offsets(&v)[0].0 < COME_RISE * 0.25);
+        test_clock(Some(11_000_000 + 210_000));
+        assert!(offsets(&v).iter().all(|o| *o == (0.0, 0.0)));
+        // scrolling: everything is in its place at once
+        v.entries.swap(0, 5);
+        v.scroll = 1;
+        assert!(offsets(&v).iter().all(|o| *o == (0.0, 0.0)));
+        // less motion: the same move is in its place at once
+        test_reduced(Some(true));
+        v.entries.swap(1, 4);
+        assert!(offsets(&v).iter().all(|o| *o == (0.0, 0.0)));
+        test_reduced(None);
+        closed();
+        test_clock(None);
+    }
+
+    /// A search puts the rows in place at once; the picture of a list that becomes empty fades
+    /// in over 90 ms, and a window that opens empty shows it whole (H10).
+    #[test]
+    fn a_search_snaps_and_an_empty_list_fades_its_picture_in() {
+        use crate::ui::anim::test_clock;
+        test_clock(Some(20_000_000));
+        opened();
+        let mut v = view(6);
+        assert_eq!(empty_art(&v), 1.0);
+        offsets(&v);
+        set_query("entry");
+        v.entries.reverse();
+        assert!(offsets(&v).iter().all(|o| *o == (0.0, 0.0)), "a search changes the list wholesale");
+        v.entries.clear();
+        assert!(empty_art(&v) < 0.01, "it starts unseen");
+        assert!(MOTION.with(|m| rows_moving(m.borrow().as_ref().expect("opened"))));
+        test_clock(Some(20_000_000 + 45_000));
+        let a = empty_art(&v);
+        assert!(a > 0.5 && a < 1.0, "{a}");
+        test_clock(Some(20_000_000 + 95_000));
+        assert_eq!(empty_art(&v), 1.0);
+        // (still empty after the next key: it does not start again)
+        assert_eq!(empty_art(&v), 1.0);
+        closed();
+        // a window that opens on an empty list shows its picture whole
+        opened();
+        assert_eq!(empty_art(&View { entries: Vec::new(), ..view(0) }), 1.0);
+        closed();
+        test_clock(None);
+    }
+
+    /// The lit row's tile goes with its row: it rises with it (the window opening, a new entry)
+    /// and is on it while it glides to a new place (H11).
+    #[test]
+    fn the_lit_tile_goes_with_its_row() {
+        for chosen in [false, true] {
+            assert_eq!(tile_y(100.0, 100.0, (6.0, 0.0), chosen), 106.0, "rising with its row");
+            assert_eq!(tile_y(140.0, 100.0, (6.0, 0.0), chosen), 146.0, "while it glides from row to row");
+        }
+        assert_eq!(tile_y(100.0, 100.0, (80.0, 80.0), true), 180.0, "on the chosen entry that moves to its new place");
+        assert_eq!(tile_y(100.0, 100.0, (80.0, 80.0), false), 100.0, "under the pointer, whatever passes there");
+    }
+
+    /// A new entry at the top of a scrolled list leaves what is read where it is, and the
+    /// chosen entry stays chosen (H08).
+    #[test]
+    fn a_new_entry_above_a_scrolled_list_leaves_it_where_it_is() {
+        let mut v = view(20);
+        (v.scroll, v.selected) = (4, 6);
+        let (top, chosen) = (v.entries[4].text.clone(), v.entries[6].text.clone());
+        let mut more = v.entries.clone();
+        more.insert(0, Entry { text: "new".into(), at: 5000, ..Default::default() });
+        take_entries(&mut v, more.clone());
+        assert_eq!(v.entries[v.scroll].text, top);
+        assert_eq!(v.entries[v.selected].text, chosen);
+        // at the top of the list the new one is seen coming
+        let mut v = view(20);
+        take_entries(&mut v, more);
+        assert_eq!((v.scroll, v.entries[v.selected].text.as_str()), (0, "entry 0"));
+    }
+
     fn view(n: usize) -> View {
         let entries = (0..n).map(|i| Entry { text: format!("entry {i}"), at: 1000 - i as u64, ..Default::default() }).collect();
         View { entries, scroll: 0, selected: 0, hover: None, this: "This PC", pinned: false, flash: None }
@@ -1046,7 +1449,7 @@ mod tests {
     fn a_long_computer_name_never_hides_how_long_ago() {
         for s in [1.0, 1.5, 2.0] {
             for ago in ["now", "5 min", "23 h", "12 d"] {
-                let m = came("Zoran's MacBook Pro of many words", ago, 112.0, s);
+                let m = came("The MacBook Pro in the studio of many words", ago, 112.0, s);
                 assert!(m.ends_with(&format!(" · {ago}")), "{m}");
                 assert!(m.contains('…'), "the name was not cut: {m}");
                 assert!(text::measure(&m, Font::Small, s).0 as f32 / s <= 112.0 + 1.0, "{m} is too wide at {s}");
@@ -1216,7 +1619,11 @@ mod tests {
 
     #[test]
     fn the_header_says_what_a_right_click_does() {
-        assert_eq!(hint(false), if PINS { "A click pastes it; a right click only copies" } else { "What you copied lately; a click copies it again" });
+        assert_eq!(hint(false), if PINS { "A click pastes where you were typing, else copies" } else { "What you copied lately; a click copies it again" });
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let wide = text::measure(hint(false), Font::Small, s).0 as f32 / s;
+            assert!(wide <= W - P - 62.0 - P, "the hint is {wide} wide at {s}");
+        }
         if MARK_UP {
             // (a mixed history: what a right click does on each kind of row)
             assert_eq!(hint(true), "Right-click text to copy it, or a picture to mark it up");

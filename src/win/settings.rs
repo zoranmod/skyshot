@@ -75,6 +75,8 @@ struct Win {
     /// the timer that asks for frames for it runs.
     warm: bool,
     warm_timer: bool,
+    /// The first frame is being drawn, before the window shows (`render_first`).
+    first: bool,
 }
 
 /// Who asks for frames: the Settings window (`own`: something of it moves) and its preview
@@ -246,20 +248,13 @@ impl Win {
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
             moving |= anim::approach(k, t, dt, 0.14);
         }
-        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, 0.09);
-        moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
-        moving |= anim::approach(&mut self.cross, 1.0, dt, 0.18);
-        self.view.slide = 10.0 * (1.0 - anim::ease_out(self.cross));
-        // The panel glides to the tab's own height (fast at first, settling at the end).
-        let want = crate::ui::settings::tab_height(&self.view, self.s);
-        if self.view.height <= 0.0 || anim::reduced() {
-            self.view.height = want;
-        } else if (self.view.height - want).abs() > 0.5 {
-            self.view.height += (want - self.view.height) * (dt * 16.0).min(1.0);
-            moving = true;
-        } else {
-            self.view.height = want;
-        }
+        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, anim::HOVER_IN);
+        moving |= anim::approach(&mut self.shown, 1.0, dt, anim::ARRIVE_S);
+        moving |= anim::approach(&mut self.cross, 1.0, dt, anim::SWAP_S);
+        self.view.slide = anim::RISE * (1.0 - anim::ease_out(self.cross));
+        // The panel glides to the tab's own height on the clock (fast at first, settling at
+        // the end), in step with the rows that open with it.
+        moving |= crate::ui::settings::glide_height(&mut self.view, self.s);
         moving |= crate::update::checking();
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
@@ -279,7 +274,7 @@ impl Win {
         }
         // (it rises a little as it fades in)
         let a = anim::ease_out(self.shown);
-        let rise = ((1.0 - a) * 10.0 * self.s) as i32;
+        let rise = ((1.0 - a) * anim::RISE * self.s) as i32;
         // (shown again only when its picture, its place or how solid it is changed)
         let put = (self.x, self.y + rise, (a * 255.0) as u8);
         if self.put == Some(put) {
@@ -292,7 +287,13 @@ impl Win {
         }
         self.own_moving = moving;
         self.pace.own = moving;
-        self.render_side();
+        if self.first {
+            // (the preview comes with the next frame: see `render_first`)
+            let hwnd = self.hwnd;
+            self.pace.keep(|| super::overlay::Pacer::start(hwnd));
+        } else {
+            self.render_side();
+        }
         // (while something is still to be made ahead: a frame now and then for it, which
         // makes a piece when nothing else is drawn)
         let warm = crate::ui::settings::warming() || self.warm;
@@ -306,6 +307,17 @@ impl Win {
             }
             self.warm_timer = warm;
         }
+    }
+
+    /// The window's first frame, drawn before it shows. It fades in from nothing, so nothing of
+    /// that frame is seen yet, the live preview beside it least of all: the preview (10 ms to make
+    /// the first time) is drawn from the next frame on, the first in which any of it shows, and
+    /// the window is on the screen that much sooner. (With less motion the window is there whole
+    /// at once, and so is the preview, in the same frame as before.)
+    fn render_first(&mut self) {
+        self.first = !anim::reduced();
+        self.render();
+        self.first = false;
     }
 
     /// One frame of whatever moves: all of the window while something of its own does, else
@@ -471,6 +483,7 @@ impl Win {
         if tab == self.view.tab {
             return;
         }
+        crate::ui::settings::end_tool_capture();
         // (what Tab had reached belongs to the tab that goes)
         self.view.focus = None;
         // (the picture as it is now stays under the new tab while that comes in)
@@ -546,8 +559,8 @@ pub fn open(tab: Option<usize>) {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
         let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false };
-        w.render();
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false, first: false };
+        w.render_first();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_WATCH, 500, None);
         ShowWindow(hwnd, SW_SHOW);
@@ -565,8 +578,21 @@ pub fn close() {
         }
         unsafe {
             KillTimer(w.hwnd, T_WATCH);
-            DestroyWindow(w.hwnd);
         }
+        // (it fades out over 110 ms, taking no clicks, and its preview with it when the
+        // preview stands out whole: win/fade.rs; a preview half out goes at once)
+        let mut w = w;
+        if let Some(mut side) = w.side.take() {
+            if let Some((px, py, _, a)) = side.put.filter(|p| p.2 == side.layer.w) {
+                if let Some(spare) = Layer::new(1, 1) {
+                    let layer = std::mem::replace(&mut side.layer, spare);
+                    let hwnd = std::mem::replace(&mut side.hwnd, null_mut());
+                    super::fade::fade_out(hwnd, layer, px, py, a);
+                }
+            }
+        }
+        let (x, y, a) = w.put.unwrap_or((w.x, w.y, 255));
+        super::fade::fade_out(w.hwnd, w.layer, x, y, a);
     }
     // (what was changed in it is in the settings file once it is gone: `config::update`
     // writes on a thread of its own, soon after each change)
@@ -593,12 +619,17 @@ enum Act {
     Do(Item),
     SetKey(config::Hotkey),
     CancelKey,
+    SetToolKey(u8),
+    CancelToolKey,
 }
 
 fn perform(act: Act) {
     match act {
         Act::None => {}
-        Act::Close => close(),
+        Act::Close => {
+            crate::ui::settings::end_tool_capture();
+            close();
+        }
         Act::Tab(t) => WIN.with(|c| {
             if let Some(w) = c.borrow_mut().as_mut() {
                 w.go(t);
@@ -610,6 +641,14 @@ fn perform(act: Act) {
         }
         Act::CancelKey => {
             flyout::end_capture();
+            refresh();
+        }
+        Act::SetToolKey(k) => {
+            crate::ui::settings::set_captured_tool_key(k);
+            refresh();
+        }
+        Act::CancelToolKey => {
+            crate::ui::settings::end_tool_capture();
             refresh();
         }
         Act::Do(item) => {
@@ -625,12 +664,33 @@ fn perform(act: Act) {
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
+                Item::MarkShadow => {}
+                Item::ShadowLvl(i) => crate::ui::settings::pick_mark_shadow(i),
+                Item::RecSound(i) => crate::ui::settings::toggle_rec_sound(i),
+                Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
+                Item::SaveQ => crate::ui::settings::next_quality(),
+                Item::SaveRow | Item::NameRow => {}
+                Item::NameFmt(i) => crate::ui::settings::pick_file_names(i),
                 Item::Sharper => crate::ui::settings::toggle_sharper(),
                 Item::Sounds => crate::ui::settings::toggle_sounds(),
                 Item::DesktopMenu => crate::toggle_desktop_menu(),
+                Item::HistoryOn => crate::ui::settings::toggle_history_on(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad | Item::Preset(_) => crate::ui::settings::pick_menu(item),
                 Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),
+                Item::KeysSub(sub) => {
+                    flyout::end_capture();
+                    crate::ui::settings::set_keys_sub(sub);
+                }
+                Item::ToolKey(i) => {
+                    flyout::end_capture();
+                    crate::ui::settings::start_tool_capture(i);
+                }
+                Item::ResetToolKeys => {
+                    flyout::end_capture();
+                    crate::ui::settings::end_tool_capture();
+                    config::reset_tool_shortcuts();
+                }
                 Item::ResetKeys => {
                     flyout::end_capture();
                     // (all together: if another app holds one of the defaults, the shortcuts
@@ -750,6 +810,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(i) => Act::Do(i),
                 None => Act::None,
             }),
+            // Waiting for an annotation tool shortcut: Esc cancels, Backspace/Delete clears,
+            // unmodified A-Z or Space sets the shortcut.
+            WM_KEYDOWN if crate::ui::settings::capturing_tool().is_some() => {
+                let vk = wp as u16;
+                let mods = GetKeyState(VK_CONTROL as i32) < 0 || GetKeyState(VK_MENU as i32) < 0 || GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0;
+                if vk == VK_ESCAPE {
+                    Some(Act::CancelToolKey)
+                } else if vk == VK_BACK || vk == VK_DELETE {
+                    Some(Act::SetToolKey(0))
+                } else if vk == VK_SPACE && !mods {
+                    Some(Act::SetToolKey(b' '))
+                } else if (0x41..=0x5A).contains(&vk) && !mods {
+                    Some(Act::SetToolKey(vk as u8))
+                } else {
+                    Some(Act::None)
+                }
+            }
             // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
             // held. Print Screen only ever sends a key-up.
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if capturing().is_some() => {
@@ -760,6 +837,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(Act::None)
                 } else if vk == VK_ESCAPE as u32 {
                     Some(Act::CancelKey)
+                } else if vk == VK_BACK as u32 || vk == VK_DELETE as u32 {
+                    // (Backspace or Delete: the shortcut is cleared and takes no key)
+                    Some(Act::SetKey(config::Hotkey::NONE))
                 } else {
                     let down = |k: u16| GetKeyState(k as i32) < 0;
                     let mut mods = 0;
@@ -892,6 +972,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn selftest(path: &str) {
     use crate::ui::settings::Opt;
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // (`SKYSHOT_SETTINGS_SUB`: the Shortcuts tab's Global (0) or Annotation (1))
+    if let Some(sub) = std::env::var("SKYSHOT_SETTINGS_SUB").ok().and_then(|v| v.parse().ok()) {
+        crate::ui::settings::set_keys_sub(sub);
+    }
     let mut view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
     if let Some((a, b)) = std::env::var("SKYSHOT_SETTINGS_REVEAL").ok().and_then(|v| v.split_once(' ').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) {
         crate::ui::settings::reveal_force(Some((a, b)));
@@ -1005,7 +1089,7 @@ mod tests {
             let m = (M * s).round() as i32;
             let bd = super::super::layer::glass_behind(hwnd, x + m, y + m, (W * s) as i32, (H * s) as i32);
             let view = View { tab: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false };
+            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false, first: false };
             w.render();
             WIN.with(|c| *c.borrow_mut() = Some(w));
             hwnd

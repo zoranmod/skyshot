@@ -1017,6 +1017,14 @@ pub fn open_text() {
     crate::ui::overlay::TEXT_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Opens the overlay for a task of the Jump list that does one thing once the area is chosen
+/// (`AFTER_GIF`: a GIF, opened as for video; `AFTER_PAGE`: a whole page).
+pub fn open_after(after: u8) {
+    crate::ui::overlay::AFTER_NEXT.store(after, std::sync::atomic::Ordering::SeqCst);
+    open(after == crate::ui::overlay::AFTER_GIF);
+    crate::ui::overlay::AFTER_NEXT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn open(video: bool) {
     let _ = open_with(video, false, None, None);
 }
@@ -1411,6 +1419,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// For the measuring test (`--selftest-repeat`, repeat.rs): the window of the overlay that is
+/// open.
+#[cfg(feature = "measure")]
+pub fn test_window() -> Option<HWND> {
+    OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.hwnd)))
+}
+
+/// For the same: one of the overlay's commands done on the area chosen, as its button does it.
+#[cfg(feature = "measure")]
+pub fn test_perform(act: Action) {
+    if let Some(hwnd) = test_window() {
+        perform(hwnd, act);
+    }
+}
+
+/// For the same: the overlay closed at once, whatever it is doing.
+#[cfg(feature = "measure")]
+pub fn test_close() {
+    if let Some(hwnd) = test_window() {
+        close(hwnd);
+    }
+}
+
+/// For the same: a countdown of Delay capture begun on the area chosen, as its button begins it.
+#[cfg(feature = "measure")]
+pub fn test_count(secs: u8) -> bool {
+    let Some(hwnd) = test_window() else { return false };
+    let begun = OV.with(|o| o.borrow_mut().as_mut().is_some_and(|h| h.ov.count_start(crate::ui::overlay::Btn::Delay, secs)));
+    if begun {
+        perform(hwnd, Action::Count);
+    }
+    begun
+}
+
 /// Closes the overlay: what the next capture starts from is kept (`keep`), and the window goes.
 fn close(hwnd: HWND) {
     keep();
@@ -1654,7 +1696,9 @@ fn perform(hwnd: HWND, act: Action) {
             return;
         }
         Action::CopyColor => {
-            let Some(hex) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
+            // (and where the mouse is: a short value gets a chip by the pointer, not a note at
+            // the bottom of the screen, as Copy text has)
+            let Some((hex, at)) = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.picked.clone(), (h.ov.shot.x + h.ov.mouse.0, h.ov.shot.y + h.ov.mouse.1)))).filter(|(t, _)| !t.is_empty()) else { return };
             // (a test writes the colour to a file and leaves the clipboard alone)
             if let Some(f) = crate::test_env("SKYSHOT_COLOR_OUT") {
                 let _ = std::fs::write(f, &hex);
@@ -1667,12 +1711,15 @@ fn perform(hwnd: HWND, act: Action) {
                 return;
             }
             close(hwnd);
+            // (the sign: the quiet click and the value itself in the chip, tick beside it)
             crate::sound::play(crate::sound::Sound::TextCopied);
-            crate::notify("Copied the colour", &hex);
+            super::signal::chip_at(&hex, at.0, at.1);
             return;
         }
         Action::TextPicked => {
-            let Some(t) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
+            // (and where the mouse is, on the screen: the chip that says it was copied stands
+            // there once the overlay is gone)
+            let Some((t, at)) = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.picked.clone(), (h.ov.shot.x + h.ov.mouse.0, h.ov.shot.y + h.ov.mouse.1)))).filter(|(t, _)| !t.is_empty()) else { return };
             // (a test writes the text to a file and leaves the clipboard alone)
             if let Some(f) = crate::test_env("SKYSHOT_OCR_OUT") {
                 let _ = std::fs::write(f, &t);
@@ -1686,11 +1733,9 @@ fn perform(hwnd: HWND, act: Action) {
                 return;
             }
             close(hwnd);
+            // (the sign that it was done: the quiet click and a chip by the pointer, no note)
             crate::sound::play(crate::sound::Sound::TextCopied);
-            // (the note shows how the text begins)
-            let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
-            let more = t.chars().count() > first.chars().count();
-            crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));
+            super::signal::chip_at("Copied", at.0, at.1);
             return;
         }
         Action::Pin => {
@@ -1710,6 +1755,9 @@ fn perform(hwnd: HWND, act: Action) {
             completed();
             close(hwnd);
             crate::sound::play(crate::sound::Sound::Shutter);
+            // (the new picture pulses and "Pinned" shows by the pointer, as from the card; the
+            // shutter was its sound)
+            super::pin::sign_newest("Pinned", true, false);
             return;
         }
         Action::Print => {
@@ -1738,6 +1786,8 @@ fn perform(hwnd: HWND, act: Action) {
             // nothing, and can be tried again)
             // (the same picture is the thumbnail's that says it was copied: a see-through one
             // is copied from where it is, and then goes to the card)
+            // (the card shares the picture with the history's packing, no copy of it is made)
+            let img = std::sync::Arc::new(img);
             let (copied, card) = if clear {
                 let ok = copy_clear(&img);
                 (ok, notify.then_some(img))
@@ -1755,7 +1805,7 @@ fn perform(hwnd: HWND, act: Action) {
                 crate::sound::play(crate::sound::Sound::Shutter);
                 super::thumb::fly_from(from.0, from.1, from.2, from.3);
                 match card {
-                    Some(img) if clear => super::thumb::show_clear("Copied", img),
+                    Some(img) if clear => super::thumb::show_clear("Copied", std::sync::Arc::unwrap_or_clone(img)),
                     Some(img) => crate::shot_done("Copied", img),
                     None => {}
                 }
@@ -1764,12 +1814,17 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Save | Action::SavePdf => {
             // Straight into the folder chosen in the panel, under the next free number; or
             // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
-            let ext = if act == Action::SavePdf { "pdf" } else { "png" };
+            // (packed first: Settings' format, and Auto by the picture, decide the file's kind)
+            let (ext, data) = if act == Action::SavePdf { ("pdf", None) } else { output::encode_for_file(&img, clear) };
             let Some(path) = output::target(false, "Screenshot", ext, hwnd as isize) else { return };
             // Written beside its place and put there whole (a write that fails halfway leaves
             // no half file); and the picture stays open until it is saved, so that a save that
             // fails loses nothing.
-            if !write_out(&img, clear, ext, &path) {
+            let written = match data {
+                Some(d) => write_bytes(&d, &path),
+                None => write_out(&img, clear, ext, &path),
+            };
+            if !written {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again, or copy it.");
                 return;
@@ -1779,9 +1834,9 @@ fn perform(hwnd: HWND, act: Action) {
             config::count(config::Counted::Shot);
             crate::sound::play(crate::sound::Sound::Shutter);
             super::thumb::fly_from(from.0, from.1, from.2, from.3);
-            if notify && ext == "png" && clear {
+            if notify && ext != "pdf" && clear {
                 super::thumb::show_clear("Saved", img);
-            } else if notify && ext == "png" {
+            } else if notify && ext != "pdf" {
                 crate::shot_done("Saved", img);
             } else if notify {
                 // (a PDF: the same card in the corner, its buttons for the file; laid on white,
@@ -1791,6 +1846,15 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
+}
+
+/// Writes packed bytes to their file, whole or not at all (as `write_out`).
+fn write_bytes(d: &[u8], path: &std::path::Path) -> bool {
+    let ok = config::write_safely(path, d);
+    if !ok && std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false) {
+        let _ = std::fs::remove_file(path);
+    }
+    ok
 }
 
 /// Writes the picture to its file, whole or not at all; false when it could not be written
@@ -1846,7 +1910,9 @@ struct Made {
 
 /// Puts a picture on the clipboard; and, when that worked, into the clipboard history and out
 /// to the other computers when sharing is on (packed on a thread of its own).
-pub fn copy_out(img: output::Image) -> bool {
+/// (`img` may be shared with the card that shows it: packed from the same picture, not a copy.)
+pub fn copy_out(img: impl Into<std::sync::Arc<output::Image>>) -> bool {
+    let img = img.into();
     if !output::copy_to_clipboard(crate::tray_hwnd(), &img) {
         return false;
     }
@@ -2047,6 +2113,7 @@ impl Host {
                         VK_UP => Key::Up,
                         VK_DOWN => Key::Down,
                         VK_DELETE => Key::Delete,
+                        VK_SPACE => Key::Space,
                         k @ 0x41..=0x5A => Key::Letter(k as u8),
                         _ => Key::Other,
                     };

@@ -1,6 +1,7 @@
 //! Skyshot on Windows: the tray icon, the global hotkeys, and what they start.
 
 pub mod capture;
+pub mod audio;
 pub mod clip;
 pub mod count;
 pub mod devices;
@@ -8,6 +9,7 @@ pub mod fade;
 pub mod film;
 pub mod files;
 pub mod history;
+pub mod jump;
 pub mod flyout;
 pub mod layer;
 pub mod menucap;
@@ -20,17 +22,22 @@ pub mod print;
 pub mod printers;
 pub mod quick;
 pub mod rec;
+#[cfg(feature = "measure")]
+pub mod repeat;
 pub mod scroll;
 pub mod secret;
 pub mod settings;
 pub mod setup;
 pub mod setupwin;
+pub mod signal;
 pub mod sound;
 pub mod text;
 pub mod thumb;
 pub mod toast;
 pub mod trim;
 pub mod update;
+#[cfg(any(test, feature = "measure"))]
+pub mod weigh;
 pub mod welcome;
 
 use crate::{config, draw, icon, output};
@@ -107,7 +114,8 @@ pub fn register_hotkeys() -> bool {
             UnregisterHotKey(hwnd, id);
         }
         let mut ok = true;
-        for (i, h) in config::hotkeys().iter().enumerate() {
+        // (a cleared shortcut takes no key, and is no failure)
+        for (i, h) in config::hotkeys().iter().enumerate().filter(|(_, h)| !h.is_none()) {
             ok &= RegisterHotKey(hwnd, i as i32 + 1, h.mods | MOD_NOREPEAT, h.vk) != 0;
         }
         ok
@@ -122,8 +130,53 @@ pub fn unregister_hotkeys() {
     }
 }
 
+/// Now on this computer's clock: year, month, day, hour, minute, second.
+pub fn local_now() -> [u32; 6] {
+    unsafe {
+        let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        [t.wYear as u32, t.wMonth as u32, t.wDay as u32, t.wHour as u32, t.wMinute as u32, t.wSecond as u32]
+    }
+}
+
+/// The app whose window is in front, by the name of its program ("Chrome", "Winword"): for
+/// file names. Empty for Skyshot itself and when it cannot be read.
+pub fn front_app() -> String {
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let w = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, &mut pid);
+        if w.is_null() || pid == 0 || pid == std::process::id() {
+            return String::new();
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 520];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0;
+        windows_sys::Win32::Foundation::CloseHandle(h);
+        if !ok {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..n as usize]);
+        let stem = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        // (as people say it: "Chrome", not "chrome"; the desktop is "Explorer")
+        let mut c = stem.chars();
+        match c.next() {
+            Some(f) => f.to_uppercase().chain(c).collect(),
+            None => String::new(),
+        }
+    }
+}
+
 /// "Ctrl+Shift+PrtSc"
 pub fn hotkey_name(h: config::Hotkey) -> String {
+    if h.is_none() {
+        return crate::ui::panel::NO_KEY.to_string();
+    }
     let mut s = String::new();
     for (bit, name) in [(2, "Ctrl+"), (4, "Shift+"), (1, "Alt+"), (8, "Win+")] {
         if h.mods & bit != 0 {
@@ -288,7 +341,7 @@ fn menu_capture_msg() -> u32 {
 const MENU_CAPTURE_TAKEN: usize = 0x5C5;
 
 /// How long ago this process was started, ms (None: Windows would not say).
-fn since_started() -> Option<u64> {
+pub(crate) fn since_started() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     unsafe {
@@ -542,12 +595,17 @@ pub fn check_updates(manual: bool) {
 /// TODO (Windows): the window is not written yet. See src/mac/history.rs, the shared list in
 /// src/history.rs (fill it with history::add from clip.rs) and the picture in src/ui/history.rs.
 pub fn open_history() {
+    // (off and empty: there is nothing to show, and the note says how to turn it on)
+    if !crate::history::on() && crate::history::summary().is_empty() && !history::is_open() {
+        notify("Clipboard history is off", "Turn it on in Settings > General.");
+        return;
+    }
     history::toggle();
 }
 
 /// A capture was made and copied or saved: its thumbnail in the corner (see thumb.rs), when
 /// the notes are on.
-pub fn shot_done(label: &str, img: output::Image) {
+pub fn shot_done(label: &str, img: impl Into<std::sync::Arc<output::Image>>) {
     quick::done(label, img);
 }
 
@@ -564,6 +622,20 @@ fn add_icon() {
     copy_w(&mut d.szTip, "Skyshot");
     unsafe {
         Shell_NotifyIconW(NIM_ADD, &d);
+    }
+}
+
+/// What the tray icon says when the pointer rests on it ("Skyshot"; while a recording runs
+/// whose control cannot show, how to stop it: win/rec.rs).
+pub fn tray_tip(text: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let mut d = nid();
+    d.uFlags = NIF_TIP;
+    copy_w(&mut d.szTip, text);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &d);
     }
 }
 
@@ -655,7 +727,9 @@ pub fn full_save() {
     let cfg = config::get();
     let Some(shot) = capture::capture(cfg.capture_cursor) else { return };
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
-    let path = match output::place(false, "Screenshot", "png", 0) {
+    // (packed first: the format in Settings decides the file's kind)
+    let (ext, data) = output::encode_for_file(&img, false);
+    let path = match output::place(false, "Screenshot", ext, 0) {
         Ok(path) => path,
         // (a portable copy whose own folder cannot be made: said, and the picture stays on its
         // card, to copy or to save once a folder is chosen)
@@ -668,7 +742,7 @@ pub fn full_save() {
         Err(_) => return,
     };
     // (written whole or not at all: a picture that is replaced survives a full disk)
-    let ok = output::encode_png(&img).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+    let ok = data.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
     // Always shown, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
@@ -690,6 +764,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             flyout::close();
+            // (the app in front now, before the overlay comes over it: for file names)
+            output::note_app(&front_app());
             use crate::ui::panel::*;
             match (wp as i32 - 1) as usize {
                 ACT_HISTORY => open_history(),
@@ -700,6 +776,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ACT_AREA => overlay::open(false),
                 ACT_VIDEO => overlay::open(true),
                 ACT_FULL if !overlay::is_open() => full_save(),
+                jump::DO_GIF => overlay::open_after(crate::ui::overlay::AFTER_GIF),
+                jump::DO_PAGE => overlay::open_after(crate::ui::overlay::AFTER_PAGE),
                 _ => {}
             }
             0
@@ -1119,6 +1197,15 @@ pub fn run() {
             return;
         }
 
+        // `--selftest-repeat report.txt` (test mode): every action repeated many times, then
+        // Skyshot at rest, measured (repeat.rs); in a window station of its own.
+        // (only in a measuring build: `--features measure`)
+        let repeating = cfg!(feature = "measure") && args.len() == 3 && args[1] == "--selftest-repeat" && test_mode();
+        #[cfg(feature = "measure")]
+        if repeating && !repeat::inside() {
+            std::process::exit(repeat::launch());
+        }
+
         // `skyshot --shot`: one capture and exit, without the tray icon or hotkeys.
         // `skyshot --check-update`: one look for a newer version, by hand, and exit (for tests).
         let checking = args.len() == 2 && args[1] == "--check-update";
@@ -1150,10 +1237,29 @@ pub fn run() {
                 return;
             }
         }
+        // `skyshot --do <task>` (the Jump list, jump.rs): the Skyshot that runs is handed the
+        // task, as if its shortcut were pressed; with none running, this one starts as usual
+        // and then does it.
+        let jumped = if args.len() == 3 && args[1] == "--do" { jump::task(&args[2]) } else { None };
+        if let Some(id) = jumped {
+            let w = FindWindowW(wide("SkyshotTray").as_ptr(), std::ptr::null());
+            if !w.is_null() {
+                // (the shell started this process, so it may bring a window to the front:
+                // that right is passed on to the Skyshot that opens the overlay)
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(w, &mut pid);
+                AllowSetForegroundWindow(pid);
+                // (the Jump list fades out after the click, as a menu does: taken at once, the
+                // screen had it still on, frozen in the picture over the area to choose)
+                wait_for_menu_gone();
+                PostMessageW(w, WM_HOTKEY, id + 1, 0);
+                return;
+            }
+        }
         let oneshot = checking || text_shot || capture || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
 
-        if !oneshot {
+        if !oneshot && !repeating {
             let m = CreateMutexW(std::ptr::null(), 0, wide("Skyshot_SingleInstance").as_ptr());
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 // Another Skyshot runs: this one goes. But a copy that hangs (one run from
@@ -1203,6 +1309,16 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             if !overlay::is_open() {
                 return;
             }
+        } else if repeating {
+            // (as an ordinary start has it, without the tray icon, the shortcuts, the
+            // right-click entries, updates and sharing)
+            crate::ui::settings::warm_text();
+            crate::history::start();
+            clip::start(hwnd);
+            history::warm();
+            #[cfg(feature = "measure")]
+            repeat::run(&args[2]);
+            return;
         } else {
             // Earlier versions asked for autostart with a Run entry that Windows ignored: turn
             // (the right-click entries, of the desktop and of folders, follow this program,
@@ -1224,6 +1340,8 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             clip::start(hwnd);
             // (the sounds made now, while nothing waits: the first is heard on time)
             crate::sound::warm();
+            // (and what the history asks a browser of its caret with, loaded aside)
+            history::warm();
             // (a settings file that could not be read was kept aside: the user is told)
             for name in config::take_set_aside() {
                 notify("Settings could not be read", &format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));
@@ -1240,6 +1358,14 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             // The first start after a fresh install: the welcome.
             if config::fresh() {
                 welcome::open(0);
+            } else if let Some(id) = jumped {
+                // (started from the Jump list with no Skyshot running: now the task, once the
+                // list has faded off the screen)
+                wait_for_menu_gone();
+                PostMessageW(hwnd, WM_HOTKEY, id + 1, 0);
+            }
+            if !test_mode() {
+                jump::set_aside();
             }
         }
 
@@ -1256,6 +1382,18 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleared_shortcut_says_none_and_reads_back_cleared() {
+        assert_eq!(hotkey_name(config::Hotkey::NONE), "None");
+        assert!(config::Hotkey::NONE.is_none() && !config::Hotkey { mods: 2, vk: 0x2C }.is_none() && !config::Hotkey { mods: 8, vk: 0 }.is_none());
+        assert_eq!(hotkey_name(config::Hotkey { mods: 2 | 4, vk: 0x2C }), "Ctrl+Shift+PrtSc");
+        // (saved and read again: still cleared; an older file's shortcuts read as before)
+        let mut c = config::Config::default();
+        c.hotkeys[1] = config::Hotkey::NONE;
+        let back: config::Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.hotkeys[1].is_none() && !back.hotkeys[0].is_none());
+    }
 
     /// The tray icon is drawn at the size of the small icons at the taskbar's scale, and again
     /// only when that size changes.

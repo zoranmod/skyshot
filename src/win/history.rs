@@ -3,8 +3,10 @@
 //!
 //! It opens with its shortcut or from the panel, in the middle of the screen the pointer is
 //! on. A click or Enter puts the entry on the clipboard (and, with sharing on, sends it),
-//! closes the window, gives the keyboard back to the window that had it and pastes there
-//! (Ctrl+V is sent to it). A right click only copies. Esc, or a click anywhere else, closes it.
+//! closes the window and gives the keyboard back to the window that had it. Whether it also
+//! pastes there (Ctrl+V is sent to it) is settled as the window opens: only when the user was
+//! typing in a text field of that window (`typing_in`); else the click only copies, and the
+//! row says "Copied". A right click only copies. Esc, or a click anywhere else, closes it.
 //!
 //! What is typed goes into the search field at its top (ui/history.rs: the list then shows
 //! what has the words, texts by their text and pictures by the words read on them); Backspace
@@ -15,13 +17,14 @@
 //! everything and never takes the keyboard, so a click pastes straight into whatever is being
 //! typed in; it is see-through while the pointer is elsewhere and solid under it; it is moved
 //! by its header and opens where it was left. Entries have pins of their own (history.rs).
-//! A click on its search field gives it the keyboard for the search; a paste gives the
-//! keyboard back to where the user was typing first.
+//! A click pastes when the window in front has a text field with the keyboard at that moment,
+//! else it only copies (the same rule). A click on its search field gives it the keyboard for
+//! the search; a paste gives the keyboard back to where the user was typing first.
 
 use crate::glass::{self, Layer};
 use crate::history::Entry;
 use crate::ui::anim;
-use crate::ui::history::{draw, follow, items, Did, Item, View, H, HEAD, M, ROWS, W};
+use crate::ui::history::{cleared_any, draw, follow, items, total, Did, Item, View, CLEARED, H, HEAD, M, ROWS, W};
 use crate::{capture, config, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -42,6 +45,9 @@ const WM_EXITSIZEMOVE: u32 = 0x0232;
 const T_LOOK: usize = 1;
 /// The frames of whatever is moving (the window turning solid, the sign of a paste).
 const T_FRAME: usize = 2;
+/// The window that is not pinned has shown the sign of a click on an entry: it goes now, and
+/// pastes (`Hold`).
+const T_DONE: usize = 3;
 /// How see-through the pinned window is while the pointer is elsewhere (its opacity, 0 to 1).
 const IDLE: f32 = 0.5;
 
@@ -55,6 +61,10 @@ struct Win {
     view: View,
     /// The window that had the keyboard before: it gets it back (when this one took it).
     before: HWND,
+    /// Whether the user was typing in a text field of `before` (`typing_in`, seen as this
+    /// window opened, while that window still had its caret): a click pastes there only then,
+    /// else it only copies.
+    before_types: bool,
     tracking: bool,
     /// Wheel turns not yet a whole row.
     wheel: i32,
@@ -65,8 +75,12 @@ struct Win {
     solid: f32,
     /// The pointer is over the window.
     inside: bool,
-    /// The entry that was just pasted (true) or copied, and how far the sign of it has faded.
+    /// The entry that was just pasted, copied, pinned or unpinned, how far its sign has come
+    /// (0 to 1 over `signal::CHIP_S`), and what was done.
     flash: Option<((bool, String), f32, Did)>,
+    /// The window that is not pinned, after a click on an entry: it stays for the sign of it
+    /// and then goes, and pastes (`T_DONE`). Clicks and keys wait meanwhile.
+    hold: Option<Hold>,
     last: Instant,
     ticking: bool,
     /// The history as it is searched (ui/history.rs `Found`).
@@ -76,10 +90,14 @@ struct Win {
     /// Hidden while a picture of it opens in the capture overlay (`mark_up`): it is not closed
     /// for losing the keyboard then, and comes back when the overlay did not open.
     hidden: bool,
+    /// How opaque it was shown last (0 to 255): where its way out starts (`fade::fade_out`).
+    shown: u8,
 }
 
 thread_local! {
     static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
+    /// The window is being opened (see `open_at`).
+    static OPENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Win {
@@ -88,10 +106,13 @@ impl Win {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
         let mut moving = anim::approach(&mut self.solid, if self.view.pinned && !self.inside { 0.0 } else { 1.0 }, dt, 0.16);
-        if let Some((id, p, pasted)) = self.flash.take() {
-            let p = p + dt / 1.1;
-            if p < 1.0 && !anim::reduced() {
-                self.flash = Some((id, p, pasted));
+        // (the sign of what was done: a pulse and a chip, ui/signal.rs; with less motion the
+        // chip still shows, and fades)
+        // (only for as long as the pulse lasts: the word is in a chip of its own window)
+        if let Some((id, p, did)) = self.flash.take() {
+            let p = p + dt / crate::ui::signal::CHIP_S;
+            if !crate::ui::history::flash_over(p) {
+                self.flash = Some((id, p, did));
                 moving = true;
             }
         }
@@ -103,7 +124,8 @@ impl Win {
         moving |= crate::ui::history::animating();
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         let opacity = IDLE + (1.0 - IDLE) * anim::ease_out(self.solid);
-        self.layer.present(self.hwnd, self.x, self.y + dy, (a as f32 * opacity) as u8);
+        self.shown = (a as f32 * opacity) as u8;
+        self.layer.present(self.hwnd, self.x, self.y + dy, self.shown);
         unsafe {
             if moving && !self.ticking {
                 SetTimer(self.hwnd, T_FRAME, 15, None);
@@ -145,13 +167,11 @@ impl Win {
         self.render();
     }
 
-    /// Reads the list again, keeping the chosen entry chosen wherever it went.
+    /// Reads the list again, keeping the chosen entry chosen wherever it went, and what is read
+    /// at the top of a scrolled list where it is (`take_entries`).
     fn reload(&mut self) {
-        let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
         (self.seen, self.found) = crate::ui::history::Found::snapshot();
-        self.view.entries = self.found.shown();
-        self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
-        follow(&mut self.view);
+        crate::ui::history::take_entries(&mut self.view, self.found.shown());
     }
 
     /// The search field changed: the list shows what has its words now, from the top.
@@ -191,13 +211,19 @@ pub fn open() {
 }
 
 fn open_at(at: Option<(i32, i32)>) {
-    if is_open() {
+    if is_open() || OPENING.get() {
         return;
     }
     let cfg = config::get();
     let pinned = cfg.history_pinned;
     unsafe {
         let before = GetForegroundWindow();
+        // (seen now: the window loses its caret once this one takes the keyboard. Asking may
+        // wait on another program a moment, when nothing else here answers, and messages
+        // come in meanwhile: the window is not opened twice.)
+        OPENING.set(true);
+        let before_types = typing_in(before);
+        OPENING.set(false);
         // The place: asked for; or, pinned, where it was left; or by the pointer.
         let want = at.or(if pinned { cfg.history_pos.map(|p| (p[0], p[1])) } else { None });
         let mut pt: POINT = zeroed();
@@ -251,6 +277,7 @@ fn open_at(at: Option<(i32, i32)>) {
             y,
             view,
             before,
+            before_types,
             tracking: false,
             wheel: 0,
             seen,
@@ -258,11 +285,13 @@ fn open_at(at: Option<(i32, i32)>) {
             solid: 1.0,
             inside: true,
             flash: None,
+            hold: None,
             last: Instant::now(),
             ticking: false,
             found,
             high: None,
             hidden: false,
+            shown: 0,
         };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -282,14 +311,24 @@ fn open_at(at: Option<(i32, i32)>) {
 /// whether it was pinned (it never had the keyboard then).
 fn close(back: bool) -> bool {
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        // (a paste still waiting for its sign, cut short: the window lost the keyboard (Alt+Tab)
+        // or its shortcut closed it. Nothing is pasted where the user went; the entry is on the
+        // clipboard, and that is said as a copy says it, after the click that was heard: below)
+        let cut = w.hold.is_some_and(|h| h.paste);
         unsafe {
             KillTimer(w.hwnd, T_LOOK);
             KillTimer(w.hwnd, T_FRAME);
-            DestroyWindow(w.hwnd);
+            KillTimer(w.hwnd, T_DONE);
+            // (it fades out over 110 ms, taking no clicks; at once when it is hidden or with
+            // less motion: win/fade.rs)
+            super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, w.shown);
             crate::ui::history::closed();
             if back && !w.view.pinned && !w.before.is_null() && IsWindow(w.before) != 0 {
                 SetForegroundWindow(w.before);
             }
+        }
+        if cut && super::signal::may_show() {
+            chip_by_pointer(Did::Copied.word());
         }
         return w.view.pinned;
     }
@@ -300,7 +339,8 @@ fn close(back: bool) -> bool {
 enum Act {
     None,
     Close,
-    /// Onto the clipboard, and pasted where the user was.
+    /// Onto the clipboard, and pasted where the user was when they were typing in a text field
+    /// there (else only copied).
     Paste(Entry),
     /// Onto the clipboard only.
     Copy(Entry),
@@ -313,6 +353,8 @@ enum Act {
     /// Esc in the pinned window, its search field empty: the keyboard goes back to the window
     /// that had it.
     Back,
+    /// The sign of a click was seen: the window goes, and pastes.
+    Held(Hold),
 }
 
 fn click(w: &mut Win, item: Item, right: bool) -> Act {
@@ -336,11 +378,17 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::Pin if !right => Act::PinWindow,
         Item::Clear if !right => {
             // (the pinned entries stay)
+            let had = total();
             if !crate::history::clear() {
                 crate::notify("Skyshot", "The history could not be cleared. Try again.");
+            } else if cleared_any(had, total()) && super::signal::may_show() {
+                // (said by the pointer: only that it was done, nothing of what went)
+                chip_by_pointer(CLEARED);
             }
             w.reload();
             w.view.scroll = 0;
+            // (other rows lie under the pointer now)
+            w.rehover();
             w.render();
             Act::None
         }
@@ -358,8 +406,16 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
                         w.view.selected = row;
                         follow(&mut w.view);
                     }
-                    w.flash = Some(((pic, id), 0.0, if now.pinned { Did::Pinned } else { Did::Unpinned }));
-                    w.last = Instant::now();
+                    // (not while a capture or a recording is under way: it would be in it)
+                    let did = if now.pinned { Did::Pinned } else { Did::Unpinned };
+                    if super::signal::may_show() {
+                        if !anim::reduced() {
+                            w.flash = Some(((pic, id), 0.0, did));
+                            w.last = Instant::now();
+                        }
+                        // (the word by the pointer, as for a copy; with less motion too)
+                        chip_by_pointer(did.word());
+                    }
                 }
                 // (why it was not pinned: too many pinned, or the picture not written to the disk)
                 Err(why) => {
@@ -404,26 +460,28 @@ fn put(e: &Entry) -> bool {
 }
 
 /// Sends Ctrl+V to `target`, the window the user was typing in, once it has the keyboard
-/// (a moment, when this window had taken it). False when it does not have it (another window
-/// came in front meanwhile) or Windows did not take the keys: the entry is on the clipboard
-/// and nothing was typed anywhere. A test run sends keys only when it asks to
-/// (`SKYSHOT_HISTORY_KEYS=1`): it must not type into the user's programs.
-fn paste_keys(target: HWND) -> bool {
+/// (a moment, when this window had taken it), and then tells `then` whether the keys went:
+/// false when it never got it (another window came in front meanwhile) or Windows did not
+/// take the keys; the entry is on the clipboard then and nothing was typed anywhere. The wait
+/// never holds the thread that draws (the closed window's fade goes on meanwhile): it looks
+/// every 10 ms for up to 300 ms on a timer (`wait_for`). A test run sends keys only when it
+/// asks to (`SKYSHOT_HISTORY_KEYS=1`): it must not type into the user's programs.
+fn paste_later(target: HWND, then: Box<dyn FnOnce(bool)>) {
     if crate::test_mode() && crate::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
-        return true;
+        then(true);
+        return;
     }
+    wait_for(target, has_keyboard, send_ctrl_v, then);
+}
+
+/// Whether `target` is the window in front, the one the keys go to.
+fn has_keyboard(target: HWND) -> bool {
+    !target.is_null() && unsafe { GetForegroundWindow() } == target
+}
+
+/// Ctrl+V, down and up. True when Windows took all of it.
+fn send_ctrl_v() -> bool {
     unsafe {
-        let mut there = false;
-        for _ in 0..30 {
-            if !target.is_null() && GetForegroundWindow() == target {
-                there = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        if !there {
-            return false;
-        }
         let key = |vk: u16, up: bool| {
             let mut i: INPUT = zeroed();
             i.r#type = INPUT_KEYBOARD;
@@ -439,6 +497,196 @@ fn paste_keys(target: HWND) -> bool {
             SendInput(up.len() as u32, up.as_ptr(), size_of::<INPUT>() as i32);
         }
         sent == keys.len()
+    }
+}
+
+/// How many looks (10 ms apart) a paste waits for its window: 300 ms, as before.
+const LOOKS: u32 = 30;
+
+/// A paste waiting for its window to have the keyboard (`wait_for`).
+struct Waiting {
+    target: HWND,
+    looks: u32,
+    there: fn(HWND) -> bool,
+    send: fn() -> bool,
+    then: Box<dyn FnOnce(bool)>,
+    timer: usize,
+}
+
+thread_local! {
+    static WAITING: RefCell<Option<Waiting>> = const { RefCell::new(None) };
+}
+
+/// The keys go (`send`) only once `target` has the keyboard (`there`), never before: looked at
+/// now, then every 10 ms on a thread timer, `LOOKS` times at most. `then` hears whether they
+/// went. A paste that comes while one still waits settles that one first, unsent: only one
+/// Ctrl+V is ever on its way, and never into a window it was not meant for.
+fn wait_for(target: HWND, there: fn(HWND) -> bool, send: fn() -> bool, then: Box<dyn FnOnce(bool)>) {
+    if let Some(old) = WAITING.with(|w| w.borrow_mut().take()) {
+        unsafe { KillTimer(null_mut(), old.timer) };
+        (old.then)(false);
+    }
+    if there(target) {
+        then(send());
+        return;
+    }
+    let timer = unsafe { SetTimer(null_mut(), 0, 10, Some(waiting_tick)) };
+    WAITING.with(|w| *w.borrow_mut() = Some(Waiting { target, looks: 0, there, send, then, timer }));
+}
+
+unsafe extern "system" fn waiting_tick(_: HWND, _: u32, _: usize, _: u32) {
+    look_again();
+}
+
+/// One more look for the waiting paste: the keys go when its window is there; after the last
+/// look it is settled, unsent.
+fn look_again() {
+    let settled = WAITING.with(|w| {
+        let mut g = w.try_borrow_mut().ok()?;
+        let x = g.as_mut()?;
+        x.looks += 1;
+        if (x.there)(x.target) {
+            Some(true)
+        } else if x.looks >= LOOKS {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    let Some(go) = settled else { return };
+    let Some(x) = WAITING.with(|w| w.borrow_mut().take()) else { return };
+    unsafe { KillTimer(null_mut(), x.timer) };
+    let sent = go && (x.send)();
+    (x.then)(sent);
+}
+
+// ---------------------------------------------------------------- typing there, or not
+
+/// What was seen of the window the user came from: whether it is none or Skyshot's own,
+/// whether its thread has a caret in it, the class of the window in it that has the keyboard,
+/// and that window.
+struct Seen {
+    ours: bool,
+    caret: bool,
+    focus_class: String,
+    focus: HWND,
+}
+
+/// Whether the user is typing in a text field of the window seen (then a click pastes there;
+/// else it only copies: a wrong "copy only" is better than keys sent to a window with no text
+/// field). A caret in it says so (Notepad, Word, WordPad, the edit fields of most programs,
+/// File Explorer while a name is typed), and so does the keyboard in an edit control of any
+/// kind; only when neither does, the caret a window draws itself and tells of to
+/// accessibility tools, as the magnifier follows it (`caret_object`: Chrome, Edge, Firefox,
+/// and the programs made of them, which have no caret of Windows' own).
+fn types_in(seen: &Seen, caret_object: impl FnOnce(HWND) -> bool) -> bool {
+    if seen.ours {
+        return false;
+    }
+    seen.caret || edit_class(&seen.focus_class) || caret_object(seen.focus)
+}
+
+/// Whether a window of this class is a field to type in: Windows' own edit and rich edit
+/// controls (the new Notepad's too), Scintilla (Notepad++ and many editors), Word's page, and
+/// the edit fields of Windows Forms, Delphi and Visual Basic programs.
+fn edit_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    c == "edit"
+        || c.contains("richedit")
+        || c.starts_with("scintilla")
+        || c == "_wwg"
+        || matches!(c.as_str(), "tedit" | "tmemo" | "thundertextbox" | "thunderrt6textbox")
+        || (c.starts_with("windowsforms10.") && c.contains(".edit."))
+}
+
+/// Whether the user is typing in a text field of `target` (a window of another program; see
+/// `types_in`). Asked at once, without waiting on that program (`GetGUIThreadInfo`); the caret
+/// a window draws itself is asked of it only when nothing else told, with a short time limit.
+fn typing_in(target: HWND) -> bool {
+    let seen = look(target);
+    types_in(&seen, caret_object)
+}
+
+/// See `Seen`: what Windows knows of the keyboard in `target`'s thread, without asking it.
+fn look(target: HWND) -> Seen {
+    let none = Seen { ours: true, caret: false, focus_class: String::new(), focus: null_mut() };
+    unsafe {
+        if target.is_null() || IsWindow(target) == 0 {
+            return none;
+        }
+        let mut pid = 0u32;
+        let tid = GetWindowThreadProcessId(target, &mut pid);
+        if tid == 0 || pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() {
+            return none;
+        }
+        let mut gti: GUITHREADINFO = zeroed();
+        gti.cbSize = size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(tid, &mut gti) == 0 {
+            return Seen { ours: false, ..none };
+        }
+        // (in that window, not in another one of the same thread)
+        let root = GetAncestor(target, GA_ROOT);
+        let inside = |h: HWND| !h.is_null() && GetAncestor(h, GA_ROOT) == root;
+        let caret = inside(gti.hwndCaret) || (gti.hwndCaret.is_null() && gti.flags & GUI_CARETBLINKING != 0);
+        let focus = if inside(gti.hwndFocus) { gti.hwndFocus } else { null_mut() };
+        let mut name = [0u16; 128];
+        let n = if focus.is_null() { 0 } else { GetClassNameW(focus, name.as_mut_ptr(), name.len() as i32).max(0) as usize };
+        Seen { ours: false, caret, focus_class: String::from_utf16_lossy(&name[..n]), focus }
+    }
+}
+
+/// (at the start, on a thread of its own) Windows' accessibility library, with which
+/// `caret_object` asks, loaded, and asked once of the window in front (only asked: what it
+/// tells is not used), so that the first opening of the history does not make ready what
+/// talking to another program takes: 6 to 13 ms then without this, about 3 with it, and half
+/// a millisecond each time after.
+pub fn warm() {
+    std::thread::spawn(|| unsafe {
+        windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide("oleacc.dll").as_ptr());
+        let fg = GetForegroundWindow();
+        if !look(fg).ours {
+            windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0);
+            let _ = caret_told(fg);
+            windows_sys::Win32::System::Com::CoUninitialize();
+        }
+    });
+}
+
+/// Whether `hwnd` tells of a caret of its own that shows (Microsoft Active Accessibility's
+/// caret, which a browser keeps where text is typed in a page, for the magnifier and screen
+/// readers). Only a window that answers for its caret itself is asked further; one that is
+/// hung, or slow, is not waited on (100 ms at most). About half a millisecond. (Chromium
+/// tells of a caret "invisible", at its last place, when no text field has the keyboard: the
+/// state is what tells.)
+fn caret_object(hwnd: HWND) -> bool {
+    const STATE_INVISIBLE: i32 = 0x8000;
+    caret_told(hwnd).is_some_and(|(state, [_, _, _, h])| state & STATE_INVISIBLE == 0 && h > 0)
+}
+
+/// What `hwnd` tells of its caret, when it answers for it itself: its state (`STATE_SYSTEM_*`)
+/// and where it is ([x, y, w, h] on the screen).
+fn caret_told(hwnd: HWND) -> Option<(i32, [i32; 4])> {
+    use windows::core::{Interface, VARIANT};
+    use windows::Win32::UI::Accessibility::{IAccessible, ObjectFromLresult};
+    if hwnd.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut res: usize = 0;
+        let sent = SendMessageTimeoutW(hwnd, WM_GETOBJECT, 0, OBJID_CARET as LPARAM, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &mut res);
+        if sent == 0 || res == 0 {
+            return None;
+        }
+        let mut p: *mut core::ffi::c_void = null_mut();
+        if ObjectFromLresult(windows::Win32::Foundation::LRESULT(res as isize), &IAccessible::IID, windows::Win32::Foundation::WPARAM(0), &mut p).is_err() || p.is_null() {
+            return None;
+        }
+        let acc = IAccessible::from_raw(p);
+        let me = VARIANT::from(0i32);
+        let state = acc.get_accState(&me).ok().and_then(|v| i32::try_from(&v).ok())?;
+        let (mut x, mut y, mut w, mut h) = (0, 0, 0, 0);
+        acc.accLocation(&mut x, &mut y, &mut w, &mut h, &me).ok()?;
+        Some((state, [x, y, w, h]))
     }
 }
 
@@ -458,6 +706,10 @@ fn perform(act: Act) {
                 w.view.pinned = now;
                 w.inside = true;
                 w.last = Instant::now();
+                // (its pin's tile pulses once: what was clicked answers, as a row does)
+                if super::signal::may_show() {
+                    crate::ui::history::window_pinned();
+                }
                 Some((w.hwnd, (w.x, w.y), w.before))
             }) else {
                 return;
@@ -482,9 +734,11 @@ fn perform(act: Act) {
                     // when this window closes)
                     let had = GetForegroundWindow();
                     if had != hwnd {
+                        let types = typing_in(had);
                         WIN.with(|c| {
                             if let Some(w) = c.borrow_mut().as_mut() {
                                 w.before = had;
+                                w.before_types = types;
                             }
                         });
                     }
@@ -503,9 +757,12 @@ fn perform(act: Act) {
             unsafe {
                 let had = GetForegroundWindow();
                 if had != hwnd {
+                    // (whether a paste goes there: seen before the keyboard leaves it)
+                    let types = typing_in(had);
                     WIN.with(|c| {
                         if let Some(w) = c.borrow_mut().as_mut() {
                             w.before = had;
+                            w.before_types = types;
                         }
                     });
                     SetForegroundWindow(hwnd);
@@ -537,6 +794,7 @@ fn perform(act: Act) {
             }
             mark_up(img, hide_for_overlay, crate::overlay::open_picture, || _ = close(false), show_again);
         }
+        Act::Held(hold) => finish(hold),
         Act::Paste(e) => put_and(e, true),
         Act::Copy(e) => put_and(e, false),
     }
@@ -606,48 +864,199 @@ fn show_again() {
     crate::notify("Skyshot", "That screenshot could not be opened. Try again.");
 }
 
-/// Puts the entry on the clipboard and, for a paste, sends Ctrl+V to where the user was. The
-/// pinned window stays open and its row says what was done; the other kind closes.
+/// Puts the entry on the clipboard and, for a paste, sends Ctrl+V to where the user was: only
+/// when they were typing in a text field there (`typing_in`), else it is only copied. The
+/// pinned window stays open and its row says what was done; the other kind shows the sign of
+/// it on the row first (`hold`), and only then closes and pastes.
 fn put_and(e: Entry, paste: bool) {
     // Where the keys go: the window that has the keyboard now (pinned, this one never takes
     // it) or the one that had it before this window opened. Settled at the click, before the
     // clipboard work: a large picture takes a moment, and the user may have gone elsewhere.
-    let (pinned, target) = WIN.with(|c| match c.borrow().as_ref() {
+    let (pinned, target, types) = WIN.with(|c| match c.borrow().as_ref() {
         // (the pinned window has the keyboard itself while it is searched: the paste goes to
         // the window that had it before, which gets it back below)
-        Some(w) if w.view.pinned && unsafe { GetForegroundWindow() } == w.hwnd => (true, w.before),
-        Some(w) if w.view.pinned => (true, unsafe { GetForegroundWindow() }),
-        Some(w) => (false, w.before),
-        None => (false, std::ptr::null_mut()),
+        Some(w) if w.view.pinned && unsafe { GetForegroundWindow() } == w.hwnd => (true, w.before, Some(w.before_types)),
+        // (pinned, the window in front keeps the keyboard and its caret: seen now, below)
+        Some(w) if w.view.pinned => (true, unsafe { GetForegroundWindow() }, None),
+        Some(w) => (false, w.before, Some(w.before_types)),
+        None => (false, std::ptr::null_mut(), Some(false)),
     });
+    let paste = paste && types.unwrap_or_else(|| typing_in(target));
     if !put(&e) {
         crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "The clipboard is in use by another program. Try again." });
         return;
     }
     if !pinned {
-        close(true);
-    } else if paste && !target.is_null() && unsafe { IsWindow(target) != 0 && GetForegroundWindow() != target } {
+        let hold = Hold { paste, target };
+        // (the row's pulse, then a wait for it; with nothing to see (its row out of sight,
+        // less motion) or while a capture or a recording is under way, it goes at once: no
+        // wait with nothing on the screen)
+        let shown = super::signal::may_show() && sign(&e, if paste { Did::Pasted } else { Did::Copied });
+        // (a copy is done already: "Copied" by the pointer now, in a chip of its own that
+        // stays while the window goes. A paste is said only once the keys went: `finish`)
+        if !paste && super::signal::may_show() {
+            chip_by_pointer(Did::Copied.word());
+        }
+        click_then(shown, || crate::sound::play(crate::sound::Sound::TextCopied), || wait_for_sign(hold), || finish(hold));
+        return;
+    }
+    crate::sound::play(crate::sound::Sound::TextCopied);
+    if paste && !target.is_null() && unsafe { IsWindow(target) != 0 && GetForegroundWindow() != target } {
         // (see above: the searched pinned window gives the keyboard back)
         unsafe {
             SetForegroundWindow(target);
         }
     }
     // (said only once it is known: "Pasted" when the keys went to that window, else "Copied")
-    let pasted = paste && paste_keys(target);
-    if pinned {
+    let after = move |pasted: bool| {
         WIN.with(|c| {
             if let Some(w) = c.borrow_mut().as_mut() {
                 w.reload();
-                w.flash = Some((e.id(), 0.0, if pasted { Did::Pasted } else { Did::Copied }));
-                w.last = Instant::now();
                 w.render();
             }
         });
-    } else if paste && !pasted {
-        crate::notify("Copied to the clipboard", "Press Ctrl+V to paste it.");
-    } else if !paste && config::get().toasts {
-        crate::notify("Copied to the clipboard", "");
+        if super::signal::may_show() {
+            let did = if pasted { Did::Pasted } else { Did::Copied };
+            // (the row pulses when it is in sight; the word shows by the pointer either way)
+            sign(&e, did);
+            chip_by_pointer(did.word());
+        }
+    };
+    if paste {
+        paste_later(target, Box::new(after));
+    } else {
+        after(false);
     }
+}
+
+/// The chip of what was done, by the pointer (win/signal.rs `chip_at`).
+fn chip_by_pointer(word: &str) {
+    // (a test hears what would be said, and shows nothing)
+    #[cfg(test)]
+    tests::SAID.with(|s| s.borrow_mut().push(word.to_string()));
+    #[cfg(not(test))]
+    {
+        let mut at: POINT = unsafe { zeroed() };
+        if unsafe { GetCursorPos(&mut at) } != 0 {
+            super::signal::chip_at(word, at.x, at.y);
+        }
+    }
+}
+
+/// What the window that is not pinned still has to do once the sign of a click was seen: where
+/// the keys go, when it was a paste.
+#[derive(Clone, Copy)]
+struct Hold {
+    paste: bool,
+    target: HWND,
+}
+
+/// The order at a click in the window that is not pinned, the entry on the clipboard already:
+/// the click is heard, and the row's sign shows (`shown`: it is on the screen now) while the
+/// window waits for it (`wait`); only after that does it close and paste (`done`). With no
+/// sign to see it does that at once.
+fn click_then(shown: bool, click: impl FnOnce(), wait: impl FnOnce(), done: impl FnOnce()) {
+    click();
+    if shown {
+        wait();
+    } else {
+        done();
+    }
+}
+
+/// The wait (`T_DONE`, `signal::HOLD_S`): the window keeps what is left to do, and takes no
+/// clicks or keys meanwhile.
+fn wait_for_sign(hold: Hold) {
+    let hwnd = WIN.with(|c| {
+        let mut g = c.borrow_mut();
+        let w = g.as_mut()?;
+        w.hold = Some(hold);
+        Some(w.hwnd)
+    });
+    match hwnd {
+        Some(hwnd) => unsafe {
+            SetTimer(hwnd, T_DONE, (crate::ui::signal::HOLD_S * 1000.0) as u32, None);
+        },
+        None => finish(hold),
+    }
+}
+
+/// What is left after the sign (`held`), and then, for a paste, its word by the pointer: only
+/// now is it known whether the keys went ("Pasted") or the entry is only on the clipboard
+/// ("Copied"). (A copy said its word at the click.)
+fn finish(hold: Hold) {
+    held(hold, || _ = close(true), paste_later, nowhere, move |did: Did| {
+        if hold.paste && super::signal::may_show() {
+            chip_by_pointer(did.word());
+        }
+    });
+}
+
+/// After the sign: the window closes, giving the keyboard back to the window the user was
+/// typing in (`close`); for a paste, Ctrl+V goes there (`keys`). When it could not go there,
+/// the entry is on the clipboard and a note says so (`nowhere`). What was done goes to `said`
+/// once known (the keys wait for their window without holding the thread: `paste_later`):
+/// `Pasted` only when the keys went.
+fn held<'a>(hold: Hold, close: impl FnOnce(), keys: impl FnOnce(HWND, Box<dyn FnOnce(bool) + 'a>), nowhere: impl FnOnce() + 'a, said: impl FnOnce(Did) + 'a) {
+    close();
+    if !hold.paste {
+        said(Did::Copied);
+        return;
+    }
+    keys(
+        hold.target,
+        Box::new(move |went| {
+            if went {
+                said(Did::Pasted);
+            } else {
+                nowhere();
+                said(Did::Copied);
+            }
+        }),
+    );
+}
+
+/// Nowhere to paste: the entry is on the clipboard, to be pasted by hand.
+fn nowhere() {
+    crate::notify("Copied to the clipboard", "Press Ctrl+V to paste it.");
+}
+
+/// The row of an entry pulses for what was done with it (ui/signal.rs; its word is in a chip
+/// by the pointer). False when there is nothing to see: no window, no such row, its row
+/// scrolled out of sight, or less motion (no pulse then).
+fn sign(e: &Entry, did: Did) -> bool {
+    if anim::reduced() {
+        return false;
+    }
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(w) = g.as_mut() else { return false };
+        let id = e.id();
+        if !w.view.entries.iter().position(|x| x.id() == id).is_some_and(|row| crate::ui::history::row_in_view(&w.view, row)) {
+            return false;
+        }
+        w.flash = Some((id, 0.0, did));
+        w.last = Instant::now();
+        // (its frames: the first a moment from now)
+        if !w.ticking {
+            unsafe { SetTimer(w.hwnd, T_FRAME, 15, None) };
+            w.ticking = true;
+        }
+        true
+    })
+}
+
+/// (before the screen is taken) The sign of what was done goes at once: it is never in a
+/// screenshot. True when there was one.
+pub fn hush() -> bool {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let pin = crate::ui::history::hush_pin();
+        let Some(w) = g.as_mut().filter(|w| w.flash.is_some() || pin) else { return false };
+        w.flash = None;
+        w.render();
+        true
+    })
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -655,6 +1064,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let act = WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return None };
         let w = g.as_mut().filter(|w| w.hwnd == hwnd)?;
+        // (showing the sign of a click before it goes: no other click or key is taken)
+        if w.hold.is_some() && matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN | WM_CHAR | WM_MOUSEWHEEL) {
+            return Some(Act::None);
+        }
         match msg {
             WM_MOUSEMOVE => {
                 if !w.tracking {
@@ -745,13 +1158,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 VK_ESCAPE => Some(Act::Close),
                 _ => Some(Act::None),
             },
+            WM_TIMER if wp == T_DONE => {
+                KillTimer(hwnd, T_DONE);
+                Some(w.hold.take().map(Act::Held).unwrap_or(Act::None))
+            }
             WM_TIMER if wp == super::fade::T_FADE || wp == T_FRAME => {
                 w.render();
                 Some(Act::None)
             }
             WM_TIMER => {
                 let mut again = false;
-                if crate::history::changes() != w.seen {
+                // (not while it shows the sign of a click before it goes: the entry stays in
+                // its row under its sign, and does not jump to the top)
+                if crate::history::changes() != w.seen && w.hold.is_none() {
                     w.reload();
                     if w.view.hover.is_some() {
                         w.rehover();
@@ -950,6 +1369,11 @@ pub fn selftest(path: &str) {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// The words said by the pointer (`chip_by_pointer`), heard instead of shown.
+        pub static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
     /// Onto a screen of another scale the window is drawn anew at it, as large to the eye, its
     /// glass taken again for its new size; back, it is as it was. (Its window hidden, never shown.)
     #[test]
@@ -968,7 +1392,7 @@ mod tests {
             assert!(!hwnd.is_null());
             let view = View { entries: Vec::new(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned: true, flash: None };
             let (seen, found) = crate::ui::history::Found::snapshot();
-            let mut w = Win { hwnd, layer: Layer::new(w1, h1).unwrap(), bd: None, s: 1.0, x: 100, y: 100, view, before: null_mut(), tracking: false, wheel: 0, seen, fade: super::super::fade::Fade::done(), solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false, found, high: None, hidden: false };
+            let mut w = Win { hwnd, layer: Layer::new(w1, h1).unwrap(), bd: None, s: 1.0, x: 100, y: 100, view, before: null_mut(), before_types: false, tracking: false, wheel: 0, seen, fade: super::super::fade::Fade::done(), solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, high: None, hidden: false, shown: 0 };
             w.render();
             WIN.with(|c| *c.borrow_mut() = Some(w));
             let state = || WIN.with(|c| c.borrow().as_ref().map(|w| (w.s, w.layer.w, w.layer.h, w.bd.as_ref().map(|b| (b.width(), b.height())))).unwrap());
@@ -1014,5 +1438,257 @@ mod tests {
         assert_eq!(steps(true), (true, vec!["hide", "open", "close"]));
         // (not opened: the window is never closed, and comes back for another try)
         assert_eq!(steps(false), (false, vec!["hide", "open", "back"]));
+    }
+
+    /// Whether a click pastes or only copies, for the windows users come from most (made-up
+    /// looks at them: nothing is asked of a real program, no key is sent).
+    #[test]
+    fn a_click_pastes_only_where_the_user_was_typing() {
+        let seen = |ours: bool, caret: bool, class: &str| Seen { ours, caret, focus_class: class.into(), focus: null_mut() };
+        let asked = std::cell::Cell::new(0);
+        let object = |answer: bool| {
+            let asked = &asked;
+            move |_: HWND| {
+                asked.set(asked.get() + 1);
+                answer
+            }
+        };
+        for (what, s, obj, want) in [
+            ("Notepad, Windows 10", seen(false, true, "Edit"), false, true),
+            ("Notepad, Windows 11", seen(false, true, "RichEditD2DPT"), false, true),
+            ("Notepad, its caret not made yet", seen(false, false, "RichEditD2DPT"), false, true),
+            ("Word", seen(false, true, "_WwG"), false, true),
+            ("Notepad++", seen(false, false, "Scintilla"), false, true),
+            ("a Windows Forms field", seen(false, false, "WindowsForms10.EDIT.app.0.141b42a_r6_ad1"), false, true),
+            ("File Explorer, a name being typed", seen(false, true, "Edit"), false, true),
+            ("a text box in Chrome or Edge", seen(false, false, "Chrome_RenderWidgetHostHWND"), true, true),
+            ("a page in Chrome, no text box", seen(false, false, "Chrome_RenderWidgetHostHWND"), false, false),
+            ("the desktop", seen(false, false, "SysListView32"), false, false),
+            ("File Explorer, nothing chosen", seen(false, false, "DirectUIHWND"), false, false),
+            ("a window with nothing in it that has the keyboard", seen(false, false, ""), false, false),
+        ] {
+            assert_eq!(types_in(&s, object(obj)), want, "{what}");
+        }
+        // (what Windows knows answers first: the program is asked of its caret only when
+        // nothing else told)
+        asked.set(0);
+        assert!(types_in(&seen(false, true, "Chrome_RenderWidgetHostHWND"), object(true)));
+        assert!(types_in(&seen(false, false, "Edit"), object(true)));
+        assert_eq!(asked.get(), 0);
+        // (none, or Skyshot's own: never, and nothing is asked)
+        assert!(!types_in(&seen(true, true, "Edit"), object(true)));
+        assert_eq!(asked.get(), 0);
+        for c in ["Edit", "RICHEDIT50W", "RichEdit20W", "TRichEdit", "Scintilla", "TMemo", "ThunderRT6TextBox"] {
+            assert!(edit_class(c), "{c}");
+        }
+        for c in ["", "Button", "ComboBox", "SysListView32", "SysTreeView32", "DirectUIHWND", "Chrome_WidgetWin_1", "WindowsForms10.BUTTON.app.0.1", "ConsoleWindowClass"] {
+            assert!(!edit_class(c), "{c}");
+        }
+        // (none, and a window of Skyshot's own, even an edit field: only copied)
+        assert!(!typing_in(null_mut()));
+        unsafe {
+            let edit = CreateWindowExW(0, wide("Edit").as_ptr(), null_mut(), WS_POPUP, 0, 0, 100, 20, null_mut(), null_mut(), GetModuleHandleW(null_mut()), null_mut());
+            assert!(!edit.is_null());
+            assert!(look(edit).ours && !typing_in(edit));
+            DestroyWindow(edit);
+        }
+    }
+
+    /// (by hand: `cargo test --release typing_in_the_window_in_front -- --ignored --nocapture`)
+    /// What is seen of the window in front, and how long it took. It only asks: no key is
+    /// sent, nothing is copied.
+    #[test]
+    #[ignore]
+    fn typing_in_the_window_in_front() {
+        warm();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        unsafe {
+            windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 2);
+            let fg = GetForegroundWindow();
+            for _ in 0..3 {
+                let t = Instant::now();
+                let seen = look(fg);
+                let cheap = t.elapsed();
+                let told = caret_told(if seen.focus.is_null() { fg } else { seen.focus });
+                println!("caret {}, focus {:?}, caret object {told:?}; {:?} then {:?} in all; a click {}", seen.caret, seen.focus_class, cheap, t.elapsed(), if typing_in(fg) { "pastes" } else { "copies" });
+            }
+        }
+    }
+
+    /// The order of a click in the window that is not pinned: the click is heard and the row
+    /// shows its sign first; the window closes, and pastes, only after the wait for the sign.
+    #[test]
+    fn the_history_shows_the_sign_first_and_closes_and_pastes_after() {
+        let did = RefCell::new(Vec::new());
+        // the sign is seen: the click, then the wait; nothing is closed or pasted yet
+        click_then(true, || did.borrow_mut().push("click"), || did.borrow_mut().push("wait"), || did.borrow_mut().push("done"));
+        assert_eq!(did.take(), vec!["click", "wait"]);
+        // no sign to see (a capture under way, the row not in the list): at once
+        click_then(false, || did.borrow_mut().push("click"), || did.borrow_mut().push("wait"), || did.borrow_mut().push("done"));
+        assert_eq!(did.take(), vec!["click", "done"]);
+        // after the wait: closed first (the keyboard back where the user was), then the keys
+        let target = 0x7fff_fff5usize as HWND;
+        for (paste, keys_go, want, says) in [
+            (true, true, vec!["close", "keys"], Did::Pasted),
+            // (the keys could not go there: the note that says Ctrl+V pastes it, and the
+            // word is "Copied", never "Pasted")
+            (true, false, vec!["close", "keys", "nowhere"], Did::Copied),
+            // (a right click only copies: no keys, no note)
+            (false, true, vec!["close"], Did::Copied),
+        ] {
+            let said = std::cell::Cell::new(None);
+            held(
+                Hold { paste, target },
+                || did.borrow_mut().push("close"),
+                |to, then| {
+                    assert_eq!(to, target, "the keys go to the window the user was in");
+                    did.borrow_mut().push("keys");
+                    then(keys_go)
+                },
+                || did.borrow_mut().push("nowhere"),
+                |d| said.set(Some(d)),
+            );
+            assert_eq!(did.take(), want);
+            assert_eq!(said.get(), Some(says), "paste {paste}, keys went {keys_go}");
+        }
+        // (the window waits less than the sign lasts, and long enough to see its pulse)
+        assert!(crate::ui::signal::HOLD_S >= 0.3 && crate::ui::signal::HOLD_S < crate::ui::signal::CHIP_S);
+    }
+
+    /// The window that is not pinned, hidden (never shown), with twelve entries in it.
+    fn hidden_window() -> (HWND, Vec<Entry>) {
+        unsafe {
+            let hinst = GetModuleHandleW(null_mut());
+            let class = wide("SkyshotHistory");
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            let (w1, h1) = size_at(1.0);
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), null_mut(), WS_POPUP, 100, 100, w1, h1, null_mut(), null_mut(), hinst, null_mut());
+            assert!(!hwnd.is_null());
+            let entries: Vec<Entry> = (0..12).map(|i| Entry { text: format!("entry {i}"), at: 1000 - i, ..Default::default() }).collect();
+            let view = View { entries: entries.clone(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned: false, flash: None };
+            let (seen, found) = crate::ui::history::Found::snapshot();
+            let mut w = Win { hwnd, layer: Layer::new(w1, h1).unwrap(), bd: None, s: 1.0, x: 100, y: 100, view, before: null_mut(), before_types: false, tracking: false, wheel: 0, seen, fade: super::super::fade::Fade::done(), solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, high: None, hidden: false, shown: 0 };
+            w.render();
+            WIN.with(|c| *c.borrow_mut() = Some(w));
+            (hwnd, entries)
+        }
+    }
+
+    /// The window itself (hidden, never shown): the row's sign shows, the window stays and
+    /// takes no other click while it does, and goes at the end of the wait.
+    #[test]
+    fn the_history_window_stays_for_the_sign_and_then_goes() {
+        unsafe {
+            let (hwnd, entries) = hidden_window();
+            let picked = entries[1].clone();
+            // (a row scrolled out of sight: nothing to see, so no wait for it)
+            let below = entries[ROWS + 2].clone();
+            // (an entry that is not in the list has no row to show it on)
+            assert!(!sign(&Entry { text: "elsewhere".into(), ..Default::default() }, Did::Copied));
+            assert!(!sign(&below, Did::Copied));
+            assert!(sign(&picked, Did::Copied));
+            wait_for_sign(Hold { paste: false, target: null_mut() });
+            let state = || WIN.with(|c| c.borrow().as_ref().map(|w| (w.flash.as_ref().map(|f| (f.0.clone(), f.2)), w.hold.is_some())));
+            assert_eq!(state(), Some((Some((picked.id(), Did::Copied)), true)));
+            // a click on another row meanwhile does nothing: the window is still there, the same
+            let at = |row: usize| {
+                let r = items(&WIN.with(|c| c.borrow().as_ref().unwrap().view.clone())).into_iter().find(|(i, _)| *i == Item::Row(row)).unwrap().1;
+                (((r[0] + M + 5.0) as isize) | (((r[1] + M + 5.0) as isize) << 16)) as LPARAM
+            };
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, at(2));
+            SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE as WPARAM, 0);
+            assert!(is_open());
+            assert_eq!(state(), Some((Some((picked.id(), Did::Copied)), true)));
+            // the wait is over: it goes
+            SendMessageW(hwnd, WM_TIMER, T_DONE, 0);
+            assert!(!is_open());
+            assert_eq!(IsWindow(hwnd), 0);
+        }
+    }
+
+    /// A paste cut short while the window waits for its sign (Alt+Tab takes the keyboard, or
+    /// its shortcut closes it): nothing is pasted anywhere, and since the entry is on the
+    /// clipboard the pointer says "Copied", as a copy does, after the click that was heard. A
+    /// copy cut short says nothing more: it said "Copied" at the click.
+    #[test]
+    fn a_paste_cut_short_during_the_wait_says_copied() {
+        unsafe {
+            for (paste, says) in [(true, vec!["Copied".to_string()]), (false, vec![])] {
+                let (hwnd, entries) = hidden_window();
+                SAID.with(|s| s.borrow_mut().clear());
+                assert!(sign(&entries[1], if paste { Did::Pasted } else { Did::Copied }));
+                wait_for_sign(Hold { paste, target: 0x7fff_fff5usize as HWND });
+                assert!(SAID.with(|s| s.borrow().is_empty()), "nothing said while it waits");
+                // another window takes the keyboard before the wait is over
+                SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE as WPARAM, 0);
+                assert!(!is_open());
+                assert_eq!(IsWindow(hwnd), 0);
+                assert_eq!(SAID.with(|s| s.take()), says, "paste {paste}");
+                // (the wait's timer went with the window: nothing pastes later)
+                assert!(WAITING.with(|w| w.borrow().is_none()));
+            }
+        }
+    }
+
+    thread_local! {
+        static THERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static SENT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    fn fake_there(_: HWND) -> bool {
+        THERE.get()
+    }
+    fn fake_send() -> bool {
+        SENT.set(SENT.get() + 1);
+        true
+    }
+
+    /// A paste waits for its window without holding the thread that draws the closed window's
+    /// fade: it returns at once, the keys go only once the window has the keyboard, and never
+    /// after the 30 looks (300 ms). A second paste settles the first, unsent: one Ctrl+V at most.
+    /// (No key is sent: the window and the keys are made up.)
+    #[test]
+    fn a_paste_waits_for_its_window_without_holding_the_thread() {
+        let target = 0x7fff_fff7usize as HWND;
+        let got = std::rc::Rc::new(std::cell::Cell::new(None));
+        let tell = |g: &std::rc::Rc<std::cell::Cell<Option<bool>>>| {
+            let g = g.clone();
+            Box::new(move |sent: bool| g.set(Some(sent))) as Box<dyn FnOnce(bool)>
+        };
+        THERE.set(false);
+        SENT.set(0);
+        let t = std::time::Instant::now();
+        wait_for(target, fake_there, fake_send, tell(&got));
+        assert!(t.elapsed().as_millis() < 5, "returned at once");
+        assert_eq!((got.get(), SENT.get()), (None, 0), "no keys before the window is there");
+        look_again();
+        assert_eq!((got.get(), SENT.get()), (None, 0));
+        THERE.set(true);
+        look_again();
+        assert_eq!((got.get(), SENT.get()), (Some(true), 1), "the keys go once it has the keyboard");
+        look_again();
+        assert_eq!(SENT.get(), 1, "once");
+        // never there: settled unsent after the last look
+        THERE.set(false);
+        got.set(None);
+        wait_for(target, fake_there, fake_send, tell(&got));
+        for _ in 0..LOOKS - 1 {
+            look_again();
+        }
+        assert_eq!(got.get(), None);
+        look_again();
+        assert_eq!((got.get(), SENT.get()), (Some(false), 1));
+        // a second paste while one waits: the first is settled unsent
+        let first = std::rc::Rc::new(std::cell::Cell::new(None));
+        wait_for(target, fake_there, fake_send, tell(&first));
+        got.set(None);
+        THERE.set(true);
+        wait_for(target, fake_there, fake_send, tell(&got));
+        assert_eq!((first.get(), got.get(), SENT.get()), (Some(false), Some(true), 2));
+        assert!(WAITING.with(|w| w.borrow().is_none()));
+        assert_eq!(LOOKS * 10, 300);
     }
 }
