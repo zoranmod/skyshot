@@ -51,7 +51,7 @@ thread_local! {
     static CHIP: RefCell<Option<ChipWin>> = const { RefCell::new(None) };
 }
 
-/// Shows a chip with `word` ("Text from Zoran's PC") near the bottom right corner of the screen
+/// Shows a chip with `word` ("Text from Office PC") near the bottom right corner of the screen
 /// the pointer is on, where the capture's card stands; it shows and fades by itself
 /// (`signal::CHIP_S`). Nothing when a sign may not show, or the window would be in captures.
 pub fn chip_near_corner(word: &str) {
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn the_text_chip_says_where_the_text_came_from() {
-        assert_eq!(text_from("Zoran's PC"), "Text from Zoran's PC");
+        assert_eq!(text_from("Office PC"), "Text from Office PC");
         assert_eq!(text_from(" "), "Text from another computer");
         // (nothing to take away when there is none)
         assert!(!close_chip());
