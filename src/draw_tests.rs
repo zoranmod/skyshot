@@ -975,7 +975,7 @@ fn a_marks_shadow_darkens_only_near_it_and_lower() {
     let m = Mark::Arrow(Arrow { x1: 80.0, y1: 150.0, x2: 300.0, y2: 150.0, color: 0xff3b30, width: 6.0, heads: 1, bx: 0.0, by: 0.0 });
     let before = canvas();
     // (the shadow alone, drawn as the switch would draw it under the mark)
-    let after_ = after(|pm| mark_shadow(pm, &m, 0.0, 0.0, 1.0));
+    let after_ = after(|pm| mark_shadow(pm, &m, 0.0, 0.0, 1.0, SHADOW_STRENGTH[2]));
     let (rad, drop) = shadow_reach(&m);
     let (l, t, r, b) = m.bbox();
     let reach = (rad * 3) as f32 + 2.0;

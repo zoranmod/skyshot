@@ -1027,7 +1027,10 @@ fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, p
 /// texts get a soft shadow under them, so that they stand out on a busy picture. Set from the
 /// settings when a capture opens and when the switch is clicked; read by every drawing of a
 /// mark, on the screen and in the picture saved, so the two are the same.
-pub static MARK_SHADOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How strong: 0 none, 1 soft, 2 medium, 3 strong (`SHADOW_STRENGTH`).
+pub static MARK_SHADOW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// How dark a shadow is at its darkest, for each of the strengths.
+pub const SHADOW_STRENGTH: [f32; 4] = [0.0, 0.26, 0.4, 0.55];
 
 thread_local! {
     /// Drawing a mark for its own shadow (not again with a shadow).
@@ -1051,7 +1054,7 @@ pub fn shadow_reach(m: &Mark) -> (i32, f32) {
         Mark::Arrow(a) => a.width,
         Mark::Rect { width, .. } | Mark::Shape { width, .. } | Mark::Pen { width, .. } => *width,
         Mark::Step { r, .. } => r * 0.3,
-        Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => px * 0.2,
+        Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => px * 0.12,
         _ => 4.0,
     };
     let rad = (w * 0.6).clamp(2.0, 10.0);
@@ -1061,7 +1064,7 @@ pub fn shadow_reach(m: &Mark) -> (i32, f32) {
 /// A soft shadow under a mark: the mark drawn alone on a piece the size of its box (and the
 /// shadow's reach), its shape blurred and laid on the picture as a see-through dark, a little
 /// lower.
-fn mark_shadow(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32) {
+fn mark_shadow(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32, strength: f32) {
     let (rad, drop) = shadow_reach(m);
     let (l, t, r, b) = m.bbox();
     let margin = (rad * 3) as f32 + 2.0;
@@ -1085,7 +1088,10 @@ fn mark_shadow(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32) {
     }
     // Laid on: black, at most this strong, `drop` lower. (The blurred cover of a thin line is
     // faint: it is doubled first, so that a line's shadow shows as well as a block's.)
-    const STRENGTH: f32 = 0.5;
+    // (text has many small strokes close together: its shadow is lighter, or it blurs the
+    // letters into one another)
+    let text = matches!(m, Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. });
+    let strength = if text { strength * 0.6 } else { strength };
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let (dx, dy) = (x0 as i32, (y0 + drop).round() as i32);
     let data = pm.data_mut();
@@ -1099,7 +1105,7 @@ fn mark_shadow(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32) {
             if px < 0 || px >= pw {
                 continue;
             }
-            let k = (a[(y * w + x) as usize] * 2.0).min(1.0) * STRENGTH;
+            let k = (a[(y * w + x) as usize] * 2.0).min(1.0) * strength;
             if k < 0.004 {
                 continue;
             }
@@ -1154,8 +1160,9 @@ pub fn draw_mark_in(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32, cl
         return;
     }
     // (with "Shadow on marks" on: a soft shadow first, under the mark)
-    if MARK_SHADOW.load(std::sync::atomic::Ordering::Relaxed) && casts_shadow(m) && !IN_SHADOW.with(|s| s.get()) {
-        mark_shadow(pm, m, ox, oy, pop);
+    let level = MARK_SHADOW.load(std::sync::atomic::Ordering::Relaxed).min(3);
+    if level > 0 && casts_shadow(m) && !IN_SHADOW.with(|s| s.get()) {
+        mark_shadow(pm, m, ox, oy, pop, SHADOW_STRENGTH[level as usize]);
     }
     let thin = 0.7 + 0.3 * pop;
     match m {

@@ -99,11 +99,9 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the menu on the Appearance tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 24;
-/// "Shadow on marks", on the Capture tab.
-pub const MARK_SHADOW_SW: usize = 23;
+pub const SWITCHES: usize = 23;
 /// What the switch of shadows on marks says.
-pub const MARK_SHADOW_TEXT: (&str, &str) = ("Shadow on marks", "Arrows, shapes, lines and texts stand out on a busy picture");
+pub const MARK_SHADOW_TEXT: (&str, &str) = ("Shadow on marks", "Marks stand out on a busy picture");
 /// "Computer sound" and "Microphone" for recordings, on the Capture tab.
 pub const REC_SOUND_SW: usize = 21;
 pub const REC_MIC_SW: usize = 22;
@@ -213,7 +211,9 @@ pub enum Item {
     DesktopMenu,
     /// "Shadow on clicked windows" on the Capture tab (`config.window_shadow`).
     WinShadow,
+    /// "Shadow on marks": the row, and its strengths (0 off to 3 strong).
     MarkShadow,
+    ShadowLvl(u8),
     /// Sound in recordings: 0 the computer's, 1 the microphone.
     RecSound(u8),
     /// "Save screenshots as": the row, its three kinds (0 PNG, 1 JPEG, 2 Auto) and the JPEG
@@ -276,10 +276,14 @@ pub fn toggle_win_shadow() {
     crate::config::update(|c| c.window_shadow = !c.window_shadow);
 }
 
-/// The switch of shadows on marks is clicked.
-pub fn toggle_mark_shadow() {
-    crate::config::update(|c| c.mark_shadow = !c.mark_shadow);
-    crate::draw::MARK_SHADOW.store(crate::config::get().mark_shadow, std::sync::atomic::Ordering::Relaxed);
+/// The strengths of the shadow on marks, and how wide each chip is.
+pub const SHADOW_KINDS: [&str; 4] = ["Off", "Soft", "Medium", "Strong"];
+const SHADOW_CHIPS: [f32; 4] = [46.0, 52.0, 64.0, 60.0];
+
+/// A strength of the shadow on marks is picked (0 none to 3 strong).
+pub fn pick_mark_shadow(i: u8) {
+    crate::config::update(|c| c.mark_shadow = i.min(3));
+    crate::draw::MARK_SHADOW.store(i.min(3), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The switch of the sharper text recognition is clicked.
@@ -657,7 +661,7 @@ pub const TOOL_SHORTCUT_ROWS: [(&str, Icon); crate::config::TOOL_SHORTCUTS] = [
     ("Highlighter", Icon::Marker),
     ("Text", Icon::Text),
     ("Step", Icon::Step),
-    ("Blur / Pixelate", Icon::Blur),
+    ("Redact", Icon::Blur),
     ("Spotlight", Icon::Spot),
     ("Eyedropper", Icon::Dropper),
     ("Select / Move", Icon::Move),
@@ -1052,7 +1056,7 @@ pub fn switches() -> [bool; SWITCHES] {
     let desk = crate::desktop_menu_on();
     #[cfg(not(windows))]
     let desk = c.desktop_menu;
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr, c.history_on, c.rec_sound, c.rec_mic, c.mark_shadow]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr, c.history_on, c.rec_sound, c.rec_mic]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -1196,7 +1200,13 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             if crate::ui::overlay::backdrop::WIN_SHADOW {
                 it.push((Item::WinShadow, [cx, TOP + 4.0 * ROW, cw, ROW]));
             }
-            it.push((Item::MarkShadow, [cx, TOP + (if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 }) * ROW, cw, ROW]));
+            let sy = TOP + (if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 }) * ROW;
+            let mut sx = cx + cw - 12.0 - SHADOW_CHIPS.iter().sum::<f32>();
+            for (i, w) in SHADOW_CHIPS.iter().enumerate() {
+                it.push((Item::ShadowLvl(i as u8), [sx, sy + (ROW - 26.0) / 2.0, *w, 26.0]));
+                sx += w;
+            }
+            it.push((Item::MarkShadow, [cx, sy, cw, ROW]));
             if SHARPER {
                 it.push((Item::Sharper, [cx, TOP + (CAPTURE_ROWS - 1.0) * ROW, cw, ROW]));
             }
@@ -2395,10 +2405,20 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                 }
                 Item::MarkShadow => {
                     line(&mut pm, y);
-                    row_light(&mut pm);
                     labels.push((MARK_SHADOW_TEXT.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
                     labels.push((MARK_SHADOW_TEXT.1.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
-                    switch(&mut pm, x, y, w, h, v.knobs[MARK_SHADOW_SW]);
+                    let wide = SHADOW_CHIPS.iter().sum::<f32>();
+                    fill_rrect(&mut pm, u(x + w - 12.0 - wide - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (wide + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
+                }
+                Item::ShadowLvl(i) => {
+                    let chosen = crate::config::get().mark_shadow.min(3) == *i;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
+                    }
+                    let name = SHADOW_KINDS[*i as usize];
+                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
                 }
                 Item::WinShadow => {
                     line(&mut pm, y);

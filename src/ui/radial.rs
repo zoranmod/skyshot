@@ -1104,7 +1104,7 @@ fn tool_words(t: Tool) -> (&'static str, &'static str) {
         Tool::Pen => ("Pen", "Draw freely"),
         Tool::Text => ("Text", "Click to type"),
         Tool::Step => (names::STEP, "Click to place"),
-        Tool::Hide => ("Blur", "Drag to hide"),
+        Tool::Hide => ("Redact", "Drag to hide"),
         Tool::Focus => ("Spotlight", "Drag to show"),
         Tool::None => ("", ""),
     }
@@ -1115,7 +1115,8 @@ fn tool_words(t: Tool) -> (&'static str, &'static str) {
 fn var_name(t: Tool, v: u8) -> &'static str {
     match (t, v) {
         (Tool::Hide, 1) => "Pixelate",
-        (Tool::Hide, 2) => "Blur a shape",
+        (Tool::Hide, 2) => "Shape",
+        (Tool::Hide, 3) => "Cover",
         (Tool::Hide, _) => "Blur",
         _ => {
             let full = t.var(v).1;
@@ -4002,7 +4003,7 @@ fn tool_name(t: Tool) -> &'static str {
         Tool::Pen => "Pen",
         Tool::Text => "Type",
         Tool::Step => names::STEP,
-        Tool::Hide => "Blur",
+        Tool::Hide => "Redact",
         Tool::Focus => "Spot",
         Tool::None => "",
     }

@@ -113,10 +113,10 @@ impl Tool {
             (Tool::Text, 2) => (Icon::Label, "Text label (T): click, then type"),
             (Tool::Text, _) => (Icon::Text, "Text (T): click, then type"),
             (Tool::Step, _) => (Icon::Step, "Step (N): click to place 1, 2, 3..."),
-            (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area (B)"),
-            (Tool::Hide, 2) => (Icon::Lasso, "Blur a shape you draw (B)"),
-            (Tool::Hide, 3) => (Icon::Filled, "Cover with a solid box: nothing under it is kept (B)"),
-            (Tool::Hide, _) => (Icon::Blur, "Blur an area (B)"),
+            (Tool::Hide, 1) => (Icon::Pixel, "Redact: pixelate an area (B)"),
+            (Tool::Hide, 2) => (Icon::Lasso, "Redact: blur a shape you draw (B)"),
+            (Tool::Hide, 3) => (Icon::Filled, "Redact: cover with a solid box, nothing under it kept (B)"),
+            (Tool::Hide, _) => (Icon::Blur, "Redact: blur an area (B)"),
             (Tool::Focus, 1) => (Icon::Lens, "Magnifier: drag over a detail to show it larger"),
             (Tool::Focus, _) => (Icon::Spot, "Spotlight (H): dims everything else"),
         }
@@ -1441,7 +1441,7 @@ impl Overlay {
 
     fn bare(shot: Shot, scale: f32, video: bool, sel: Option<R>, wins: Vec<R>, monitors: Vec<R>, color: u32, width: f32) -> Overlay {
         // (marks are drawn with their shadow or without, as the settings say now)
-        crate::draw::MARK_SHADOW.store(crate::config::get().mark_shadow, std::sync::atomic::Ordering::Relaxed);
+        crate::draw::MARK_SHADOW.store(crate::config::get().mark_shadow.min(3), std::sync::atomic::Ordering::Relaxed);
         Overlay {
             shot,
             scale,
@@ -3221,7 +3221,8 @@ impl Overlay {
             rel.push((Btn::Palette, x, cw));
             x += cw;
         }
-        if style & 2 != 0 {
+        // (a cover has no strength: a solid box, the same at any setting)
+        if style & 2 != 0 && !(tool == Tool::Hide && self.vars[Tool::Hide.idx()] == 3) {
             if x > pad {
                 seps.push(x + sep / 2);
                 x += sep;

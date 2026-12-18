@@ -664,7 +664,8 @@ fn perform(act: Act) {
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
-                Item::MarkShadow => crate::ui::settings::toggle_mark_shadow(),
+                Item::MarkShadow => {}
+                Item::ShadowLvl(i) => crate::ui::settings::pick_mark_shadow(i),
                 Item::RecSound(i) => crate::ui::settings::toggle_rec_sound(i),
                 Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
                 Item::SaveQ => crate::ui::settings::next_quality(),

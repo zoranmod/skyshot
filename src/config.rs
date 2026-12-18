@@ -190,8 +190,9 @@ pub struct Config {
     /// A window captured by a click on it while it is lit goes out with its rounded corners
     /// and a soft shadow, on nothing (Settings > Capture; off by default).
     pub window_shadow: bool,
-    /// A soft shadow under arrows, lines, shapes, pens, steps and texts (off by default).
-    pub mark_shadow: bool,
+    /// A soft shadow under arrows, lines, shapes, pens, steps and texts: 0 none (the default),
+    /// 1 soft, 2 medium, 3 strong.
+    pub mark_shadow: u8,
     /// How screenshots are saved to a file: 0 PNG, 1 JPEG, 2 Auto (JPEG for a photo-like
     /// picture, PNG for text and screens). Copied pictures are always PNG.
     pub save_format: u8,
@@ -551,7 +552,7 @@ impl Default for Config {
             backdrop: 0,
             backdrop_pad: 1,
             window_shadow: false,
-            mark_shadow: false,
+            mark_shadow: 0,
             save_format: 0,
             jpeg_quality: 90,
             file_names: 0,
@@ -1411,13 +1412,18 @@ mod tests {
         assert_eq!(read(&std::fs::read_to_string(&b).unwrap()).menu_far, 39);
         // (and nothing but the two files is left behind)
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
-        // (the settings themselves: changed in memory at once, in their file after a flush)
-        UPDATE_WAITS.with(|w| w.set(false));
-        update(|c| c.skipped_version = "soon".into());
-        UPDATE_WAITS.with(|w| w.set(true));
-        assert_eq!(get().skipped_version, "soon");
-        flush();
-        assert!(std::fs::read_to_string(path()).unwrap().contains("\"soon\""));
+        // (the settings themselves: changed in memory at once, in their file after a flush.
+        // The tests side by side share that one file, and another's write can come between
+        // this change and the look at it: then it is tried again, a few times)
+        let ok = (0..10).any(|_| {
+            UPDATE_WAITS.with(|w| w.set(false));
+            update(|c| c.skipped_version = "soon".into());
+            UPDATE_WAITS.with(|w| w.set(true));
+            let now = get().skipped_version == "soon";
+            flush();
+            now && std::fs::read_to_string(path()).map(|t| t.contains("\"soon\"")).unwrap_or(false)
+        });
+        assert!(ok, "a change is in memory at once and in its file after a flush");
     }
 
     /// The program ends right after a change, or panics: the change is in the file. (This test

@@ -1590,7 +1590,15 @@ mod tests {
                 let o = (M * s).round() as i32;
                 let bd = glass::backdrop(&screen(3, lw, lh, s), lw as usize, lh as usize, o, o, (W * s).round() as i32, (H * s).round() as i32);
                 let mut buf = vec![0u8; (lw * lh * 4) as usize];
-                frame(&mut buf, lw, lh, s, bd.as_ref(), false);
+                // (the theme is the program's own, and a test beside this one may change it while
+                // the card is drawn: then it is drawn again, in the theme it is about)
+                for _ in 0..5 {
+                    set_theme(t);
+                    frame(&mut buf, lw, lh, s, bd.as_ref(), false);
+                    if theme() == t {
+                        break;
+                    }
+                }
                 let at = |x: f32, y: f32| &buf[((((M + y) * s) as i32 * lw + ((M + x) * s) as i32) * 4) as usize..][..4];
                 // (in the frame beside the picture: 4 units in from the left and the right edge)
                 let (left, right) = (at(4.0, PIC_H / 2.0), at(W - 4.0, PIC_H / 2.0));
