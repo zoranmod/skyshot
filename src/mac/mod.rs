@@ -2401,24 +2401,6 @@ fn tests(args: &[String]) {
                 log(&format!("settings test: closed: {}", !settings::is_open()));
             });
         }
-        // `SKYSHOT_CHECKNOW_TEST=folder`: opens the panel, clicks "Check now", and saves a
-        // picture of the screen while it looks and after the answer (with SKYSHOT_UPDATE_URL).
-        if let Some(dir) = test_env("SKYSHOT_CHECKNOW_TEST") {
-            let dir = std::path::PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            later(1.0, open_panel);
-            later(2.0, || flyout::test_click(crate::ui::panel::Item::CheckNow));
-            let d = dir.clone();
-            later(2.4, move || {
-                log(&format!("check now: panel open {}, checking {}, says {:?}", flyout::is_open(), crate::update::checking(), crate::update::status()));
-                snap_to(&d, "checking.png");
-            });
-            later(8.0, move || {
-                log(&format!("check now: panel open {}, checking {}, says {:?}", flyout::is_open(), crate::update::checking(), crate::update::status()));
-                snap_to(&dir, "answer.png");
-                flyout::close();
-            });
-        }
         // `skyshot --shot`: opens the overlay right away (for trying it out).
         if args.len() == 2 && args[1] == "--shot" {
             later(0.3, || overlay::open(false));

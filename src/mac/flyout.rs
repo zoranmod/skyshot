@@ -4,7 +4,7 @@ use super::capture;
 use super::surface::{Ev, KeyEv, Kind, Surface, LEVEL_FLOAT};
 use crate::draw::set_theme;
 use crate::glass;
-use crate::ui::panel::{self, capturing, folder, layout, Item, CAPTURING, M, W};
+use crate::ui::panel::{self, folder, layout, Item, CAPTURING, M, W};
 use crate::{config, output};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -79,7 +79,9 @@ pub fn open(x: f64, y: f64) {
     });
 }
 
-/// Stops waiting for a new shortcut and puts the hotkeys back.
+/// Stops waiting for a new shortcut and puts the hotkeys back. (The shortcuts are changed in
+/// Settings, which waits for the keys; they are kept here, with `set_key`, beside the panel's
+/// other clicks that Settings shares.)
 pub fn end_capture() {
     if CAPTURING.with(|c| c.take()).is_some() {
         crate::register_hotkeys();
@@ -101,9 +103,7 @@ fn close_with(fade: bool) {
     end_capture();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         panel::closed();
-        if !crate::update::checking() {
-            super::stop_timer(super::Timer::Panel);
-        }
+        super::stop_timer(super::Timer::Panel);
         if fade {
             super::fade::fade_out(f.surface);
         } else {
@@ -122,11 +122,9 @@ pub fn refresh() {
     rerender();
 }
 
-/// The turning mark while an update look is under way, and the frames while something on the
-/// panel moves; stops when neither is left, or with the panel.
+/// The frames while something on the panel moves; stops when nothing does, or with the panel.
 pub fn tick() {
-    let moving = panel::animating();
-    if !is_open() || (!crate::update::checking() && !moving) {
+    if !is_open() || !panel::animating() {
         super::stop_timer(super::Timer::Panel);
         FLY.with(|c| {
             if let Ok(mut g) = c.try_borrow_mut() {
@@ -155,9 +153,6 @@ enum Act {
     /// Closed because the keyboard went to another window.
     Lost,
     Click(Item),
-    /// New keys for the shortcut that was waiting.
-    SetKey(config::Hotkey),
-    CancelKey,
 }
 
 pub fn set_key(h: config::Hotkey) {
@@ -169,7 +164,6 @@ pub fn set_key(h: config::Hotkey) {
         crate::register_hotkeys();
         crate::notify("Skyshot", "That shortcut is already in use. The old one stays.");
     }
-    rerender();
 }
 
 pub fn event(ev: Ev) {
@@ -186,11 +180,6 @@ pub fn event(ev: Ev) {
             CLOSED.with(|c| c.set(Some(Instant::now())));
         }
         Some(Act::Click(item)) => click(item),
-        Some(Act::SetKey(h)) => set_key(h),
-        Some(Act::CancelKey) => {
-            end_capture();
-            rerender();
-        }
         _ => {}
     }
 }
@@ -222,7 +211,6 @@ pub fn click(item: Item) {
         Item::Theme(i) => {
             config::update(|c| c.theme = i as u8);
             set_theme(i as u8);
-            rerender();
         }
         Item::Toggle(i) => {
             match i {
@@ -233,16 +221,8 @@ pub fn click(item: Item) {
                 4 => config::update(|c| c.check_updates = !c.check_updates),
                 _ => crate::set_autostart(!crate::autostart_on()),
             }
-            rerender();
         }
-        Item::CheckNow => {
-            // (the panel stays open: its update row shows the look and then the answer)
-            super::update::check(true);
-            if crate::update::checking() {
-                super::start_timer(super::Timer::Panel, 0.04);
-            }
-            rerender();
-        }
+        Item::CheckNow => super::update::check(true),
         Item::Quit => {
             close();
             super::quit();
@@ -257,11 +237,10 @@ pub fn click(item: Item) {
         }
         Item::Install | Item::Uninstall => {}
         Item::Key(i) => {
-            // The hotkeys are off while waiting, so the keys reach this panel.
+            // The hotkeys are off while waiting, so the keys reach the Settings window.
             end_capture();
             crate::unregister_hotkeys();
             CAPTURING.with(|c| c.set(Some(i)));
-            rerender();
         }
         Item::Folder(i) => {
             close();
@@ -315,18 +294,6 @@ impl Flyout {
                 panel::release();
                 self.render();
                 panel::item_at(self.scale, x, y).map(Act::Click).unwrap_or(Act::None)
-            }
-            // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
-            // held.
-            Ev::Key(k) if capturing().is_some() => {
-                if k.code == 53 && !(k.cmd || k.ctrl || k.opt || k.shift) {
-                    Act::CancelKey
-                } else if matches!(k.code, 51 | 117) && !(k.cmd || k.ctrl || k.opt || k.shift) {
-                    // (Backspace or Delete: the shortcut is cleared and takes no key)
-                    Act::SetKey(config::Hotkey::NONE)
-                } else {
-                    Act::SetKey(config::Hotkey { mods: carbon_mods(&k), vk: k.code as u32 })
-                }
             }
             Ev::Key(k) if k.code == 53 => Act::Close,
             // (Cmd+, opens Settings, as in any Mac app)

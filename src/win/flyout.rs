@@ -2,7 +2,7 @@
 
 use crate::draw::set_theme;
 use crate::glass::{self, Layer};
-use crate::ui::panel::{self, capturing, folder, layout, Item, CAPTURING, M, W};
+use crate::ui::panel::{self, folder, layout, Item, CAPTURING, M, W};
 use crate::{capture, config, output, overlay, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -113,10 +113,6 @@ pub fn open() {
 /// Renders the panel to a PNG without showing it (`skyshot --selftest-menu file.png`).
 #[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
-    // (a test may show the panel while an update look is under way)
-    if crate::test_env("SKYSHOT_SELFTEST_CHECKING").is_some() {
-        crate::update::begin();
-    }
     unsafe {
         let s = crate::selftest_scale();
         let (_, ph) = layout(s);
@@ -133,7 +129,9 @@ pub fn selftest(path: &str) {
     }
 }
 
-/// Stops waiting for a new shortcut and puts the hotkeys back.
+/// Stops waiting for a new shortcut and puts the hotkeys back. (The shortcuts are changed in
+/// Settings, which waits for the keys; they are kept here, with `set_key`, beside the panel's
+/// other clicks that Settings shares.)
 pub fn end_capture() {
     if CAPTURING.with(|c| c.take()).is_some() {
         crate::register_hotkeys();
@@ -194,9 +192,6 @@ enum Act {
     None,
     Close,
     Click(Item),
-    /// New keys for the shortcut that was waiting.
-    SetKey(config::Hotkey),
-    CancelKey,
 }
 
 pub fn set_key(h: config::Hotkey) {
@@ -208,7 +203,6 @@ pub fn set_key(h: config::Hotkey) {
         crate::register_hotkeys();
         crate::notify("Skyshot", "That shortcut is already in use. The old one stays.");
     }
-    rerender();
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -227,11 +221,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     dismiss()
                 }
                 Act::Click(item) => click(item),
-                Act::SetKey(h) => set_key(h),
-                Act::CancelKey => {
-                    end_capture();
-                    rerender();
-                }
             }
             0
         }
@@ -267,7 +256,6 @@ pub fn click(item: Item) {
             Item::Theme(i) => {
                 config::update(|c| c.theme = i as u8);
                 set_theme(i as u8);
-                rerender();
             }
             Item::Toggle(i) => {
                 match i {
@@ -278,18 +266,8 @@ pub fn click(item: Item) {
                     4 => config::update(|c| c.check_updates = !c.check_updates),
                     _ => crate::set_autostart(!crate::autostart_on()),
                 }
-                rerender();
             }
-            Item::CheckNow => {
-                // (the panel stays open: its update row shows the look and then the answer)
-                crate::check_updates(true);
-                FLY.with(|c| {
-                    if let Some(f) = c.borrow().as_ref() {
-                        SetTimer(f.hwnd, 7, 40, None);
-                    }
-                });
-                rerender();
-            }
+            Item::CheckNow => crate::check_updates(true),
             Item::Quit => {
                 close();
                 DestroyWindow(crate::tray_hwnd());
@@ -303,11 +281,10 @@ pub fn click(item: Item) {
                 crate::uninstall();
             }
             Item::Key(i) => {
-                // The hotkeys are off while waiting, so the keys reach this panel.
+                // The hotkeys are off while waiting, so the keys reach the Settings window.
                 end_capture();
                 crate::unregister_hotkeys();
                 CAPTURING.with(|c| c.set(Some(i)));
-                rerender();
             }
             Item::Folder(i) => {
                 close();
@@ -426,40 +403,9 @@ impl Flyout {
                         Some(Act::None)
                     }
                 }
-                // Waiting for a shortcut: the first key that is not a modifier, with the
-                // modifiers held. Print Screen only ever sends a key-up.
-                WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if capturing().is_some() => {
-                    let vk = wp as u32;
-                    let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-                    let modifier = matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
-                    if up != (vk == 0x2C) || modifier {
-                        Some(Act::None)
-                    } else if vk == VK_ESCAPE as u32 {
-                        Some(Act::CancelKey)
-                    } else if vk == VK_BACK as u32 || vk == VK_DELETE as u32 {
-                        // (Backspace or Delete: the shortcut is cleared and takes no key)
-                        Some(Act::SetKey(config::Hotkey::NONE))
-                    } else {
-                        let down = |k: u16| GetKeyState(k as i32) < 0;
-                        let mut mods = 0;
-                        if down(VK_MENU) {
-                            mods |= 1;
-                        }
-                        if down(VK_CONTROL) {
-                            mods |= 2;
-                        }
-                        if down(VK_SHIFT) {
-                            mods |= 4;
-                        }
-                        if down(VK_LWIN) || down(VK_RWIN) {
-                            mods |= 8;
-                        }
-                        Some(Act::SetKey(config::Hotkey { mods, vk }))
-                    }
-                }
                 WM_KEYDOWN if wp as u16 == VK_ESCAPE => Some(Act::Close),
                 WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE => Some(Act::Close),
-                // (the turning mark while an update look is under way)
+                // (a frame of its arrival: it fades in and rises)
                 WM_TIMER if wp == super::fade::T_FADE => {
                     self.render();
                     Some(Act::None)
@@ -473,13 +419,6 @@ impl Flyout {
                     if let Some((s, layer, x, y)) = super::layer::rescaled(self.hwnd, wp, lp, self.scale, size_at) {
                         self.rescale(s, layer, x, y);
                     }
-                    Some(Act::None)
-                }
-                WM_TIMER if wp == 7 => {
-                    if !crate::update::checking() {
-                        KillTimer(self.hwnd, 7);
-                    }
-                    self.render();
                     Some(Act::None)
                 }
                 _ => None,
