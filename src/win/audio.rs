@@ -186,6 +186,10 @@ pub static FAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 #[cfg(test)]
 pub static FUTURE: AtomicBool = AtomicBool::new(false);
 
+/// How many made-up sources are capturing now: a test sees that a recording left none behind.
+#[cfg(test)]
+pub static FAKE_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Whether the made-up screen and sound flash at `at` (100 ns of the performance counter): at
 /// 0.3 s past each second from `FAKE_EPOCH`, for 0.1 s.
 pub fn fake_flash(at: u64) -> bool {
@@ -342,7 +346,13 @@ impl Capture {
             let stop = Arc::new(AtomicBool::new(false));
             let src = Source::new(SYSTEM);
             let (s, st) = (src.clone(), stop.clone());
-            let t = std::thread::spawn(move || fake(&s, &st));
+            #[cfg(test)]
+            FAKE_RUNNING.fetch_add(1, Ordering::SeqCst);
+            let t = std::thread::spawn(move || {
+                fake(&s, &st);
+                #[cfg(test)]
+                FAKE_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            });
             return Some(Capture { sources: vec![src], stop, threads: vec![t] });
         }
         if !system && !mic {
@@ -375,11 +385,49 @@ impl Capture {
         Some(c)
     }
 
+    /// Stops the sources and waits for them, at most `STOP_WAIT`. (Dropping the capture does the
+    /// same, so a recording that fails halfway leaves no device open.)
     pub fn stop(self) {
+        drop(self)
+    }
+
+    fn halt(&mut self, limit: std::time::Duration) {
         self.stop.store(true, Ordering::SeqCst);
-        for t in self.threads {
-            let _ = t.join();
+        let threads = std::mem::take(&mut self.threads);
+        let gone = wait_for(|| threads.iter().all(|t| t.is_finished()), limit);
+        if gone {
+            for t in threads {
+                let _ = t.join();
+            }
         }
+        // (else a driver holds a thread up: it is let go, the recording is not held with it)
+    }
+}
+
+/// How long stopping waits for the sources' threads: a driver that hangs must not hold the
+/// recording's file up (nor the end of a session).
+pub const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Drop for Capture {
+    // A recording that fails halfway (a full disk, a lost graphics device) returns at once and
+    // drops its capture: without this its threads ran on, the microphone open, the privacy
+    // light on, and the packets piling up unread (some 384 KB a second for each source).
+    fn drop(&mut self) {
+        self.halt(STOP_WAIT);
+    }
+}
+
+/// Waits until `done` is true, at most `limit`; whether it came true.
+pub fn wait_for(done: impl Fn() -> bool, limit: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -744,6 +792,39 @@ mod tests {
         // (a packet far from where the last ended, after a silence of loopback: its own moment)
         assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
         assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
+    }
+
+    /// A recording that fails halfway drops its capture without stopping it: the sources stop
+    /// all the same (the microphone is not left open), and one whose driver hangs holds the
+    /// recording up no longer than `STOP_WAIT`.
+    #[test]
+    fn a_dropped_capture_stops_its_sources_and_a_hung_one_is_let_go() {
+        use std::sync::atomic::AtomicUsize;
+        let running = Arc::new(AtomicUsize::new(0));
+        let make = |hangs: bool, release: Arc<AtomicBool>| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (st, run) = (stop.clone(), running.clone());
+            run.fetch_add(1, Ordering::SeqCst);
+            let t = std::thread::spawn(move || {
+                while !(if hangs { release.load(Ordering::SeqCst) } else { st.load(Ordering::SeqCst) }) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                run.fetch_sub(1, Ordering::SeqCst);
+            });
+            Capture { sources: vec![Source::new(MIC)], stop, threads: vec![t] }
+        };
+        let release = Arc::new(AtomicBool::new(false));
+        // (dropped, as by a `?` in the recorder)
+        drop(make(false, release.clone()));
+        assert_eq!(running.load(Ordering::SeqCst), 0, "a source still running");
+        // (a driver that never returns: stopping gives up after `STOP_WAIT`)
+        let hung = make(true, release.clone());
+        let t0 = std::time::Instant::now();
+        hung.stop();
+        let took = t0.elapsed();
+        assert!(took >= STOP_WAIT && took < STOP_WAIT + std::time::Duration::from_millis(500), "{took:?}");
+        release.store(true, Ordering::SeqCst);
+        assert!(wait_for(|| running.load(Ordering::SeqCst) == 0, std::time::Duration::from_secs(1)));
     }
 
     #[test]
