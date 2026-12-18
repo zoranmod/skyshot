@@ -82,12 +82,21 @@ pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32
 /// by its own moment again.
 pub const JOIN: i64 = RATE as i64 / 50;
 
+/// How far (frames) a packet's own moment may lie *before* where the last one ended and still
+/// be joined on: 1 s. Sound runs on, never back: a packet stamped earlier than the end of the one
+/// before is the next piece of the same sound, whatever its stamp says. Some systems hand several
+/// packets over at once with about the same moment (or none, so the moment it was read); placed
+/// by those, each lay over the one before, and the sound was heard twice, some 30 ms apart, as an
+/// echo (GitHub issue #10). Only a moment far back (a clock that started again) goes by itself.
+pub const BEHIND: i64 = RATE as i64;
+
 /// Where a packet of `len` frames goes whose own moment falls on frame `at`: straight after the
-/// one before (`next`, where that one ended) when it is within `JOIN` of it, else at `at`.
-/// `next` becomes where this one ends.
+/// one before (`next`, where that one ended) when it is up to `JOIN` after it or up to `BEHIND`
+/// before it, else at `at` (a gap: the sound stopped for a while). `next` becomes where this one
+/// ends.
 pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
     let at = match *next {
-        Some(n) if (at - n).abs() <= JOIN => n,
+        Some(n) if at - n <= JOIN && n - at <= BEHIND => n,
         _ => at,
     };
     *next = Some(at + len);
@@ -552,6 +561,30 @@ mod tests {
         // (a packet far from where the last ended, after a silence of loopback: its own moment)
         assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
         assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
+    }
+
+    /// Packets handed over several at once, all with about the moment they were read: they follow
+    /// one another and none lies over another, so nothing is heard twice (the echo of issue #10).
+    #[test]
+    fn packets_handed_over_at_once_are_not_heard_twice() {
+        let mut next = None;
+        let mut q = VecDeque::new();
+        let mut want = 0i64;
+        // (five bursts of six 10 ms packets, each burst stamped as read: 60 ms of sound a time)
+        for burst in 0..5i64 {
+            let read = burst * 6 * 480;
+            for _ in 0..6 {
+                let at = join(&mut next, read + (burst % 2) * 7, 480);
+                assert_eq!(at, want, "a packet out of its place");
+                want += 480;
+                q.push_back(piece(at, 480, 0.25));
+            }
+        }
+        let mut out = vec![0.0; 5 * 6 * 480 * CHANNELS];
+        place(&mut q, 0, &mut out, 1.0);
+        assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-6), "a gap, or a part heard twice");
+        // (a clock that started again, far back: that packet goes by its own moment)
+        assert_eq!(join(&mut next, want - 2 * RATE as i64, 480), want - 2 * RATE as i64);
     }
 
     /// The computer's sound without Skyshot's own opens on this Windows, and its packets come
