@@ -143,6 +143,109 @@ pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
     at
 }
 
+/// How far (frames) the joined sound may come off its moments, either way, before it is brought
+/// back: 10 ms. A device's clock is never quite the computer's: 50 to 100 parts in a million
+/// fast or slow, 180 to 360 ms an hour. Joined on and on (`join`), a fast one's sound fell
+/// behind its picture until it was a second off and jumped back; a slow one's went ahead and
+/// jumped forward by a gap of 20 ms (`JOIN`) every few minutes. Kept under `JOIN`, so drift
+/// never reaches the jump.
+pub const SLIP: i64 = RATE as i64 / 100;
+
+/// Brought back to within this: 2 ms.
+pub const SETTLED: i64 = RATE as i64 / 500;
+
+/// While it is brought back, one frame in this many is doubled or left out: 0.1 %, a change of
+/// pitch under two cents, not heard; ten times what the worst clock drifts.
+pub const BEND: i64 = 1000;
+
+/// How much sound (frames) the drift is judged over: half a second.
+const WINDOW: i64 = RATE as i64 / 2;
+
+/// One source's sound on its way into the film: packets joined on (`join`), and kept on their
+/// moments over a long recording, gently (`SLIP`).
+///
+/// How far the sound is off is judged by the packet of a window whose moment lies furthest
+/// after its place: moments come too early when several packets are handed over at once with
+/// one moment (the echo of issue #10, see `BEHIND`), never too late, so that one is the truest.
+#[derive(Default)]
+pub struct Track {
+    /// Where the last packet ended (`join`).
+    pub next: Option<i64>,
+    /// The window's furthest lead of a moment over its place, and how much sound it has seen.
+    most: Option<i64>,
+    seen: i64,
+    /// How far the moments lie after the places now (frames; above zero the sound is early):
+    /// as last judged, less what was put in since.
+    off: i64,
+    bending: bool,
+    /// Frames joined since the last one put in or left out (towards `BEND`).
+    owed: i64,
+    /// Frames put in (above zero) or left out over the recording, for the note.
+    pub bent: i64,
+}
+
+impl Track {
+    /// Where a packet of `len` frames whose own moment falls on frame `at` goes, and how many
+    /// frames are to be put into it (above zero) or left out (`bend`).
+    pub fn join(&mut self, at: i64, len: i64) -> (i64, i64) {
+        let was = self.next;
+        let place = join(&mut self.next, at, len);
+        if was != Some(place) {
+            // (placed by its own moment: on its moments again)
+            *self = Track { next: self.next, bent: self.bent, ..Default::default() };
+            return (place, 0);
+        }
+        let lead = at - place;
+        self.most = Some(self.most.map_or(lead, |m| m.max(lead)));
+        self.seen += len;
+        if self.seen >= WINDOW {
+            self.off = self.most.take().unwrap_or(0);
+            self.seen = 0;
+        }
+        if self.off.abs() > SLIP {
+            self.bending = true;
+        } else if self.off.abs() <= SETTLED {
+            self.bending = false;
+            self.owed = 0;
+        }
+        // (a packet too short to bend unheard waits for the next)
+        if !self.bending || len < 16 {
+            return (place, 0);
+        }
+        self.owed += len;
+        let k = (self.owed / BEND).min(len / 4);
+        self.owed -= k * BEND;
+        let k = if self.off > 0 { k } else { -k };
+        // (frames put in move every later packet that much later: their moments lead less)
+        self.off -= k;
+        self.bent += k;
+        self.next = Some(place + len + k);
+        (place, k)
+    }
+}
+
+/// `samples` (frames of two channels) with `k` frames doubled or, below zero, left out, each
+/// where the sound changes least from the frame before to the one after (a peak of a wave,
+/// a silence): there neither is heard. A packet keeps at least half its frames.
+pub fn bend(mut samples: Vec<f32>, k: i64) -> Vec<f32> {
+    for _ in 0..k.unsigned_abs() {
+        let n = samples.len() / CHANNELS;
+        if n < 3 {
+            break;
+        }
+        let change = |i: usize| (0..CHANNELS).map(|c| (samples[(i + 1) * CHANNELS + c] - samples[(i - 1) * CHANNELS + c]).abs()).sum::<f32>();
+        let i = (1..n - 1).min_by(|a, b| change(*a).total_cmp(&change(*b))).unwrap_or(1);
+        let at = i * CHANNELS;
+        if k > 0 {
+            let frame: Vec<f32> = samples[at..at + CHANNELS].to_vec();
+            samples.splice(at..at, frame);
+        } else {
+            samples.drain(at..at + CHANNELS);
+        }
+    }
+    samples
+}
+
 /// Whether the computer's sound is every app but Skyshot (`all_but_skyshot`) instead of what the
 /// default speakers play. Off since 2.6.1: the process loopback takes each app's sound on its
 /// way to *every* device, so on a PC where the same sound also goes a second way (a virtual
@@ -185,6 +288,10 @@ pub static FAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 #[cfg(test)]
 pub static FUTURE: AtomicBool = AtomicBool::new(false);
+
+/// How many made-up sources are capturing now: a test sees that a recording left none behind.
+#[cfg(test)]
+pub static FAKE_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether the made-up screen and sound flash at `at` (100 ns of the performance counter): at
 /// 0.3 s past each second from `FAKE_EPOCH`, for 0.1 s.
@@ -301,14 +408,20 @@ pub struct Seen {
     /// What the speakers say of themselves (100 ns): the latency of a stream played on them
     /// and how often Windows mixes for them (`Source::delay` comes of the two, `delay_of`).
     pub speakers: (i64, i64),
+    /// How often its device changed during the recording (another default, or the one it had
+    /// gone) and the source was opened again on the new one.
+    pub changes: u64,
 }
 
 /// One source being captured: its packets wait here for the recorder.
 pub struct Source {
     pub which: usize,
     pub packets: Mutex<Vec<Packet>>,
-    /// Set when the device could not be opened or stopped giving sound.
+    /// Set when the device could not be opened at the start.
     pub failed: AtomicBool,
+    /// Set while the device it had is gone (unplugged, or the default changed) and no other
+    /// could be opened in its place.
+    pub lost: AtomicBool,
     pub seen: Mutex<Seen>,
     /// How long after the moment its packets are stamped with the sound is heard (100 ns): for
     /// the computer's sound the speakers' latency (`speakers_delay`), else nothing.
@@ -317,7 +430,7 @@ pub struct Source {
 
 impl Source {
     fn new(which: usize) -> Arc<Source> {
-        Arc::new(Source { which, packets: Mutex::new(Vec::new()), failed: AtomicBool::new(false), seen: Mutex::new(Seen { sizes: (u64::MAX, 0), ..Default::default() }), delay: AtomicU64::new(0) })
+        Arc::new(Source { which, packets: Mutex::new(Vec::new()), failed: AtomicBool::new(false), lost: AtomicBool::new(false), seen: Mutex::new(Seen { sizes: (u64::MAX, 0), ..Default::default() }), delay: AtomicU64::new(0) })
     }
 
     /// The packets heard so far, taken out.
@@ -342,7 +455,13 @@ impl Capture {
             let stop = Arc::new(AtomicBool::new(false));
             let src = Source::new(SYSTEM);
             let (s, st) = (src.clone(), stop.clone());
-            let t = std::thread::spawn(move || fake(&s, &st));
+            #[cfg(test)]
+            FAKE_RUNNING.fetch_add(1, Ordering::SeqCst);
+            let t = std::thread::spawn(move || {
+                fake(&s, &st);
+                #[cfg(test)]
+                FAKE_RUNNING.fetch_sub(1, Ordering::SeqCst);
+            });
             return Some(Capture { sources: vec![src], stop, threads: vec![t] });
         }
         if !system && !mic {
@@ -375,11 +494,49 @@ impl Capture {
         Some(c)
     }
 
+    /// Stops the sources and waits for them, at most `STOP_WAIT`. (Dropping the capture does the
+    /// same, so a recording that fails halfway leaves no device open.)
     pub fn stop(self) {
+        drop(self)
+    }
+
+    fn halt(&mut self, limit: std::time::Duration) {
         self.stop.store(true, Ordering::SeqCst);
-        for t in self.threads {
-            let _ = t.join();
+        let threads = std::mem::take(&mut self.threads);
+        let gone = wait_for(|| threads.iter().all(|t| t.is_finished()), limit);
+        if gone {
+            for t in threads {
+                let _ = t.join();
+            }
         }
+        // (else a driver holds a thread up: it is let go, the recording is not held with it)
+    }
+}
+
+/// How long stopping waits for the sources' threads: a driver that hangs must not hold the
+/// recording's file up (nor the end of a session).
+pub const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Drop for Capture {
+    // A recording that fails halfway (a full disk, a lost graphics device) returns at once and
+    // drops its capture: without this its threads ran on, the microphone open, the privacy
+    // light on, and the packets piling up unread (some 384 KB a second for each source).
+    fn drop(&mut self) {
+        self.halt(STOP_WAIT);
+    }
+}
+
+/// Waits until `done` is true, at most `limit`; whether it came true.
+pub fn wait_for(done: impl Fn() -> bool, limit: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -513,27 +670,110 @@ unsafe fn speakers_delay(device: &windows::Win32::Media::Audio::IMMDevice) -> Op
     Some((client.GetStreamLatency().ok()?, period))
 }
 
-/// Captures one source until `stop`: packets with their moment into `src`.
-unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option<std::sync::mpsc::Sender<()>>) -> windows::core::Result<()> {
+/// Tells a source's capture that the default device it follows changed: a headset plugged in
+/// takes the speakers' sound with it, and loopback on the old device recorded silence.
+#[windows::core::implement(windows::Win32::Media::Audio::IMMNotificationClient)]
+struct Watch {
+    flow: windows::Win32::Media::Audio::EDataFlow,
+    moved: Arc<AtomicBool>,
+}
+
+impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for Watch_Impl {
+    fn OnDefaultDeviceChanged(&self, flow: windows::Win32::Media::Audio::EDataFlow, role: windows::Win32::Media::Audio::ERole, _id: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        if concerns(self.flow, flow, role) {
+            self.moved.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    fn OnDeviceStateChanged(&self, _id: &windows::core::PCWSTR, _state: windows::Win32::Media::Audio::DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _id: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _id: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _id: &windows::core::PCWSTR, _key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether a change of the default device (`flow`, `role`) is one a source of `watched` follows:
+/// the console role, the one it opens (Windows tells each role apart).
+fn concerns(watched: windows::Win32::Media::Audio::EDataFlow, flow: windows::Win32::Media::Audio::EDataFlow, role: windows::Win32::Media::Audio::ERole) -> bool {
+    flow == watched && role == windows::Win32::Media::Audio::eConsole
+}
+
+/// A device opened for capture: its client, where its packets are read, the event they come
+/// by (process loopback only), its id (empty when it has none) and whether it is the default
+/// one, which is followed when it changes.
+struct Opened {
+    client: windows::Win32::Media::Audio::IAudioClient,
+    cap: windows::Win32::Media::Audio::IAudioCaptureClient,
+    event: Option<windows_sys::Win32::Foundation::HANDLE>,
+    id: String,
+    follows: bool,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+            if let Some(e) = self.event {
+                windows_sys::Win32::Foundation::CloseHandle(e);
+            }
+        }
+    }
+}
+
+/// Why reading a device ended.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gone {
+    /// The recording stopped.
+    Stopped,
+    /// The default device it followed is another one now.
+    Moved,
+    /// The device stopped giving sound (unplugged, disabled: AUDCLNT_E_DEVICE_INVALIDATED).
+    Lost,
+}
+
+/// A device's id, as Windows names it.
+unsafe fn id_of(d: &windows::Win32::Media::Audio::IMMDevice) -> String {
+    d.GetId().ok().map(|p| {
+        let s = p.to_string().unwrap_or_default();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }).unwrap_or_default()
+}
+
+/// The default device of `which` now.
+unsafe fn default_of(en: &windows::Win32::Media::Audio::IMMDeviceEnumerator, which: usize) -> windows::core::Result<windows::Win32::Media::Audio::IMMDevice> {
+    use windows::Win32::Media::Audio::*;
+    en.GetDefaultAudioEndpoint(if which == SYSTEM { eRender } else { eCapture }, eConsole)
+}
+
+/// Opens `src`'s device (the chosen microphone `mic_id`, else the default one) and starts it.
+unsafe fn open(src: &Source, en: &windows::Win32::Media::Audio::IMMDeviceEnumerator, mic_id: &str) -> windows::core::Result<Opened> {
     use windows::core::HSTRING;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::CLSCTX_ALL;
-    let en = enumerator()?;
     // (the computer's sound: what the speakers play, see `PROCESS_LOOPBACK`)
     let own_left_out = if src.which == SYSTEM && PROCESS_LOOPBACK { all_but_skyshot() } else { None };
     let event = own_left_out.as_ref().map(|_| windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())).filter(|e| !e.is_null());
     let mut device_name = if own_left_out.is_some() { "every app but Skyshot (process loopback)".to_string() } else { String::new() };
+    let (mut id, mut follows) = (String::new(), false);
     let client: IAudioClient = match &own_left_out {
         Some(c) => c.clone(),
         None => {
-            let device = if src.which == SYSTEM {
-                en.GetDefaultAudioEndpoint(eRender, eConsole)?
-            } else if mic_id.is_empty() {
-                en.GetDefaultAudioEndpoint(eCapture, eConsole)?
-            } else {
-                // (the chosen microphone; gone, the default one)
-                en.GetDevice(&HSTRING::from(mic_id)).or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))?
+            // (the chosen microphone; gone, the default one, followed from then on)
+            let chosen = if src.which == MIC && !mic_id.is_empty() { en.GetDevice(&HSTRING::from(mic_id)).ok().filter(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE)) } else { None };
+            follows = chosen.is_none();
+            let device = match chosen {
+                Some(d) => d,
+                None => default_of(en, src.which)?,
             };
+            id = id_of(&device);
             {
                 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
                 const FRIENDLY: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
@@ -557,7 +797,6 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
             windows::Win32::System::Com::CoTaskMemFree(Some(m as *const _));
         }
     }
-    src.seen.lock().unwrap_or_else(|e| e.into_inner()).device = device_name;
     // (Windows converts whatever the device has to this: 48 kHz stereo float)
     let fmt = WAVEFORMATEX {
         wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -576,20 +815,45 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
     if event.is_some() {
         flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     }
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)?;
-    if let Some(e) = event {
-        client.SetEventHandle(windows::Win32::Foundation::HANDLE(e))?;
+    let opened = |client: IAudioClient| -> windows::core::Result<Opened> {
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)?;
+        if let Some(e) = event {
+            client.SetEventHandle(windows::Win32::Foundation::HANDLE(e))?;
+        }
+        let cap: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+        Ok(Opened { client, cap, event: None, id: id.clone(), follows })
+    };
+    match opened(client) {
+        Ok(mut o) => {
+            o.event = event;
+            // (a device opened again in the place of another is added to the note's line)
+            let mut s = src.seen.lock().unwrap_or_else(|e| e.into_inner());
+            s.device = if s.device.is_empty() { device_name } else { format!("{}; then {device_name}", s.device) };
+            Ok(o)
+        }
+        Err(e) => {
+            if let Some(e) = event {
+                windows_sys::Win32::Foundation::CloseHandle(e);
+            }
+            Err(e)
+        }
     }
-    let cap: IAudioCaptureClient = client.GetService()?;
-    client.Start()?;
+}
+
+/// Reads an opened device's packets into `src` until the recording stops, the default device
+/// it follows changes (`moved`), or the device stops giving sound.
+unsafe fn read(src: &Source, en: &windows::Win32::Media::Audio::IMMDeviceEnumerator, o: &Opened, stop: &AtomicBool, moved: &AtomicBool, started: &mut Option<std::sync::mpsc::Sender<()>>) -> Gone {
+    use windows::Win32::Media::Audio::*;
     // Start may return several periods before the first useful sound. Give a
     // playing source time to fill the queue. A silent endpoint may never send data.
-    let mut started = started;
     let opened = std::time::Instant::now();
     let mut batch = Vec::new();
+    // (a clock of its own for each device: another one's packets come on another)
     let mut clock = PacketClock::default();
-    while !stop.load(Ordering::SeqCst) {
-        match event {
+    let mut gone = Gone::Stopped;
+    'reading: while !stop.load(Ordering::SeqCst) {
+        match o.event {
             Some(e) => {
                 windows_sys::Win32::System::Threading::WaitForSingleObject(e, 50);
             }
@@ -598,20 +862,36 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
         if started.is_some() && opened.elapsed() >= std::time::Duration::from_millis(80) {
             started.take();
         }
+        // (told the default changed: only another device is a change; Windows also says so
+        // when the same one is chosen again)
+        if moved.swap(false, Ordering::SeqCst) && o.follows && default_of(en, src.which).map(|d| id_of(&d)).ok().as_deref() != Some(o.id.as_str()) {
+            gone = Gone::Moved;
+            break;
+        }
         loop {
-            let n = cap.GetNextPacketSize()?;
+            // (any failure here is the device's: unplugged, disabled, its driver started again)
+            let Ok(n) = o.cap.GetNextPacketSize() else {
+                gone = Gone::Lost;
+                break 'reading;
+            };
             if n == 0 {
                 break;
             }
             let (mut data, mut frames, mut fl, mut qpc) = (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64);
-            cap.GetBuffer(&mut data, &mut frames, &mut fl, None, Some(&mut qpc))?;
+            if o.cap.GetBuffer(&mut data, &mut frames, &mut fl, None, Some(&mut qpc)).is_err() {
+                gone = Gone::Lost;
+                break 'reading;
+            }
             let count = frames as usize * CHANNELS;
             let samples = if fl & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
                 vec![0.0; count]
             } else {
                 std::slice::from_raw_parts(data as *const f32, count).to_vec()
             };
-            cap.ReleaseBuffer(frames)?;
+            if o.cap.ReleaseBuffer(frames).is_err() {
+                gone = Gone::Lost;
+                break 'reading;
+            }
             if fl & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
                 qpc = 0;
             }
@@ -644,10 +924,62 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
             src.packets.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
         }
     }
-    src.seen.lock().unwrap_or_else(|e| e.into_inner()).adjusted = clock.adjusted;
-    let _ = client.Stop();
-    if let Some(e) = event {
-        windows_sys::Win32::Foundation::CloseHandle(e);
+    // (what was read before the device went still counts)
+    if !batch.is_empty() {
+        clock.align(&mut batch, now_100ns());
+        src.packets.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
+    }
+    src.seen.lock().unwrap_or_else(|e| e.into_inner()).adjusted += clock.adjusted;
+    gone
+}
+
+/// Captures one source until `stop`: packets with their moment into `src`. When its device
+/// goes (unplugged) or the default one it follows changes (a headset plugged in), it is opened
+/// again on the default one: the recording goes on with the new device's sound, each packet
+/// on the film's timeline by its moment as before. With none to be had it waits for one.
+unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option<std::sync::mpsc::Sender<()>>) -> windows::core::Result<()> {
+    use windows::Win32::Media::Audio::*;
+    let en = enumerator()?;
+    let moved = Arc::new(AtomicBool::new(false));
+    let watch: IMMNotificationClient = Watch { flow: if src.which == SYSTEM { eRender } else { eCapture }, moved: moved.clone() }.into();
+    let watching = en.RegisterEndpointNotificationCallback(&watch).is_ok();
+    let mut started = started;
+    // (the first device must open: one that does not is said as before, privacy and all)
+    let mut device = Some(open(src, &en, mic_id)?);
+    let mut tried = std::time::Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        let Some(o) = device.take() else {
+            // (none to be had: tried again when the default changes, and each second)
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if moved.swap(false, Ordering::SeqCst) || tried.elapsed() >= std::time::Duration::from_secs(1) {
+                tried = std::time::Instant::now();
+                if let Ok(o) = open(src, &en, "") {
+                    src.lost.store(false, Ordering::SeqCst);
+                    src.seen.lock().unwrap_or_else(|e| e.into_inner()).changes += 1;
+                    device = Some(o);
+                }
+            }
+            continue;
+        };
+        match read(src, &en, &o, stop, &moved, &mut started) {
+            Gone::Stopped => break,
+            gone => {
+                drop(o);
+                // (a microphone chosen in Settings that went: the default one in its place)
+                let again = if gone == Gone::Moved { open(src, &en, mic_id) } else { open(src, &en, "") };
+                tried = std::time::Instant::now();
+                match again {
+                    Ok(o) => {
+                        src.seen.lock().unwrap_or_else(|e| e.into_inner()).changes += 1;
+                        device = Some(o);
+                    }
+                    Err(_) => src.lost.store(true, Ordering::SeqCst),
+                }
+            }
+        }
+    }
+    if watching {
+        let _ = en.UnregisterEndpointNotificationCallback(&watch);
     }
     Ok(())
 }
@@ -744,6 +1076,132 @@ mod tests {
         // (a packet far from where the last ended, after a silence of loopback: its own moment)
         assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
         assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
+    }
+
+    /// Two hours of 10 ms packets from a device whose clock runs fast or slow (up to 100 parts
+    /// in a million, moments jittering by a millisecond): the sound stays within `SLIP` and a
+    /// little of its moments throughout, with no packet placed by its own moment (a jump: a
+    /// gap or a second gone). Joined on alone, a fast clock was soon 40 ms and more behind.
+    #[test]
+    fn a_device_clock_that_drifts_stays_on_its_moments_for_hours() {
+        let packets = 2 * 3600 * 100;
+        for ppm in [100.0, -100.0, 50.0, -30.0, 0.0] {
+            let mut track = Track::default();
+            let mut old = None;
+            let (mut worst, mut worst_old) = (0i64, 0i64);
+            let mut held = 0i64;
+            for k in 0..packets as i64 {
+                // (the device's 480 frames take a little less or more than 10 ms of the computer's)
+                let at = (k as f64 * 480.0 / (1.0 + ppm * 1e-6)).round() as i64 + (k * 7919 % 97 - 48);
+                let was = track.next;
+                let (place, bent) = track.join(at, 480);
+                assert!(k == 0 || was == Some(place), "{ppm} ppm: packet {k} placed by its own moment");
+                assert!(bent.abs() <= 1);
+                held += bent;
+                worst = worst.max((at - place).abs());
+                worst_old = worst_old.max((at - join(&mut old, at, 480)).abs());
+            }
+            assert!(worst <= SLIP + 120, "{ppm} ppm: {:.1} ms off", worst as f64 / 48.0);
+            assert_eq!(held, track.bent);
+            if ppm == 100.0 {
+                assert!(worst_old > 2 * RATE as i64 / 50, "joined alone it drifted {:.1} ms", worst_old as f64 / 48.0);
+                // (left out: about the frames the fast clock gave too many, 0.72 s of two hours)
+                assert!((-36_000..=-33_000).contains(&track.bent), "{}", track.bent);
+            }
+            if ppm == 0.0 {
+                assert_eq!(track.bent, 0, "a true clock is left alone");
+            }
+        }
+    }
+
+    /// The echo's packets (issue #10) and a jittering device of packets of uneven length, ten
+    /// minutes of each: nothing is bent, every packet follows the one before.
+    #[test]
+    fn packets_handed_over_at_once_or_jittering_are_never_bent() {
+        let mut track = Track::default();
+        let mut want = 0i64;
+        for burst in 0..10 * 60 * 100 / 6i64 {
+            let read = burst * 6 * 480;
+            for _ in 0..6 {
+                let (at, bent) = track.join(read + (burst % 2) * 7, 480);
+                assert_eq!((at, bent), (want, 0), "burst {burst}");
+                want += 480;
+            }
+        }
+        let mut track = Track::default();
+        let (mut frame, mut k) = (0i64, 0i64);
+        while frame < 10 * 60 * RATE as i64 {
+            let len = 440 + (k * 37 % 80);
+            // (the first one on its moment: the rest follow it)
+            let jitter = if k == 0 { 0 } else { (k * 7919 % 31) * 48 / 10 - 72 };
+            assert_eq!(track.join(frame + jitter, len), (frame, 0), "packet {k}");
+            frame += len;
+            k += 1;
+        }
+    }
+
+    /// A frame doubled or left out of a loud tone, where it changes least: the packet is that
+    /// much longer or shorter and no step in it is larger than the tone's own (no click).
+    #[test]
+    fn a_bent_packet_has_no_click() {
+        let tone: Vec<f32> = (0..480).flat_map(|n| {
+            let v = 0.4 * (std::f64::consts::TAU * 440.0 * n as f64 / RATE as f64).sin() as f32;
+            [v, v]
+        }).collect();
+        let step = |s: &[f32]| s.chunks_exact(CHANNELS).collect::<Vec<_>>().windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0f32, f32::max);
+        let own = step(&tone);
+        for k in [1i64, -1, 3, -3] {
+            let b = bend(tone.clone(), k);
+            assert_eq!(b.len() as i64, (480 + k) * CHANNELS as i64);
+            assert!(step(&b) <= own * 1.05, "{k}: a step of {} in a tone of {own}", step(&b));
+        }
+        assert_eq!(bend(vec![0.0; 480 * CHANNELS], -2).len(), 478 * CHANNELS);
+    }
+
+    /// A source follows the default device of its own kind, in the role it opened it in: a
+    /// headset plugged in as the speakers moves the computer's sound, not the microphone's, and
+    /// not when it becomes only the device for calls.
+    #[test]
+    fn a_source_follows_its_own_default_device() {
+        use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eMultimedia, eRender};
+        assert!(concerns(eRender, eRender, eConsole));
+        assert!(!concerns(eRender, eRender, eCommunications));
+        assert!(!concerns(eRender, eRender, eMultimedia));
+        assert!(!concerns(eRender, eCapture, eConsole));
+        assert!(concerns(eCapture, eCapture, eConsole));
+    }
+
+    /// A recording that fails halfway drops its capture without stopping it: the sources stop
+    /// all the same (the microphone is not left open), and one whose driver hangs holds the
+    /// recording up no longer than `STOP_WAIT`.
+    #[test]
+    fn a_dropped_capture_stops_its_sources_and_a_hung_one_is_let_go() {
+        use std::sync::atomic::AtomicUsize;
+        let running = Arc::new(AtomicUsize::new(0));
+        let make = |hangs: bool, release: Arc<AtomicBool>| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (st, run) = (stop.clone(), running.clone());
+            run.fetch_add(1, Ordering::SeqCst);
+            let t = std::thread::spawn(move || {
+                while !(if hangs { release.load(Ordering::SeqCst) } else { st.load(Ordering::SeqCst) }) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                run.fetch_sub(1, Ordering::SeqCst);
+            });
+            Capture { sources: vec![Source::new(MIC)], stop, threads: vec![t] }
+        };
+        let release = Arc::new(AtomicBool::new(false));
+        // (dropped, as by a `?` in the recorder)
+        drop(make(false, release.clone()));
+        assert_eq!(running.load(Ordering::SeqCst), 0, "a source still running");
+        // (a driver that never returns: stopping gives up after `STOP_WAIT`)
+        let hung = make(true, release.clone());
+        let t0 = std::time::Instant::now();
+        hung.stop();
+        let took = t0.elapsed();
+        assert!(took >= STOP_WAIT && took < STOP_WAIT + std::time::Duration::from_millis(500), "{took:?}");
+        release.store(true, Ordering::SeqCst);
+        assert!(wait_for(|| running.load(Ordering::SeqCst) == 0, std::time::Duration::from_secs(1)));
     }
 
     #[test]

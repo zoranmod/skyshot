@@ -113,6 +113,18 @@ pub const SOUND_SYSTEM_FAILED: (&str, &str) = (
     "Recorded without the computer's sound",
     if cfg!(target_os = "macos") { "macOS did not give Skyshot the sound. Try again; if it stays, restart Skyshot." } else { "Windows did not give Skyshot the sound. Try again; if it stays, restart Skyshot." },
 );
+/// A device that went during the recording (unplugged) with none to take its place. Where the
+/// default one changed, the recording goes on with the new one's sound and says nothing.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // (Windows only, so far)
+pub const SOUND_SYSTEM_LOST: (&str, &str) = (
+    "Recorded without part of the computer's sound",
+    "The speakers changed during the recording, and no others could be recorded from then on. Check that speakers or headphones are connected.",
+);
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const SOUND_MIC_LOST: (&str, &str) = (
+    "Recorded without part of the microphone",
+    "The microphone was disconnected during the recording, and no other could be recorded from then on.",
+);
 pub const SOUND_MIC_SILENT: (&str, &str) = (
     "The microphone was silent",
     if cfg!(target_os = "macos") { "It gave no sound at all. Check that it is not muted, in macOS or on the microphone itself." } else { "It gave no sound at all. Check that it is not muted, in Windows or on the microphone itself." },

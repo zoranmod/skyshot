@@ -814,9 +814,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // folder; nothing is asked or said on the way out)
                 rec::finished_quietly(wp != 0);
                 DestroyWindow(hwnd);
+            } else if rec::session_quiet() {
+                // (the session is ending: saved, with nothing asked or said)
+                rec::finished_quietly(wp != 0);
             } else {
-                rec::finished(wp != 0);
+                rec::finished(wp != 0, lp);
             }
+            0
+        }
+        // Logging off, shutting down, a restart for an update: a recording is stopped and its
+        // file finished before Windows ends the program (rec::SessionEnd).
+        WM_QUERYENDSESSION => {
+            rec::session_query(hwnd);
+            1
+        }
+        WM_ENDSESSION => {
+            rec::session_end(hwnd, wp != 0);
             0
         }
         // Asked to leave (an installer is about to replace this program): a recording is
