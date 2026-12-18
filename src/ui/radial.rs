@@ -1325,7 +1325,7 @@ impl Ring {
     /// moment one of them is, anew for each; none with less motion asked for.
     fn beat_on(&mut self, anim: bool, now: Instant) {
         let on = match (self.hover, self.opts.as_ref()) {
-            (Some(Slot::Opt(j)), Some(o)) if anim && o.segs.get(j).map_or(false, |s| matches!(s.0, Btn::Now | Btn::Secs(_))) => Some(j),
+            (Some(Slot::Opt(j)), Some(o)) if anim && o.segs.get(j).is_some_and(|s| matches!(s.0, Btn::Now | Btn::Secs(_))) => Some(j),
             _ => None,
         };
         self.pulse = on.map(|j| self.pulse.filter(|p| p.0 == j).unwrap_or((j, now)));
@@ -1913,7 +1913,7 @@ impl Overlay {
             // neighbour (a third as far out as along, or more), or along the band.
             let anchor = r.anchor;
             let steep = |inward: bool| {
-                anchor.map_or(true, |(aa, ad)| {
+                anchor.is_none_or(|(aa, ad)| {
                     let t = turn(aa, ang).abs().to_radians() * d;
                     t <= 2.0 || if inward { ad - d } else { d - ad } >= 0.35 * t
                 })
@@ -2073,7 +2073,7 @@ impl Overlay {
             };
             if own.is_none() {
                 r.anchor = None;
-            } else if hover != before || own.map_or(false, |(a, wide)| turn(a, ang).abs() <= wide / 2.0) {
+            } else if hover != before || own.is_some_and(|(a, wide)| turn(a, ang).abs() <= wide / 2.0) {
                 r.anchor = Some((ang, d));
             }
         }

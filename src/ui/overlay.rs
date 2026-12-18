@@ -3898,7 +3898,7 @@ impl Overlay {
             Drag::Slider => return Cursor::Hand,
             Drag::None => {}
         }
-        if matches!(self.pal_drag, Some(_)) {
+        if self.pal_drag.is_some() {
             return Cursor::Hand;
         }
         if let Some(p) = self.palette_parts() {
