@@ -601,6 +601,18 @@ pub fn reserve(dir: &std::path::Path, prefix: &str, ext: &str) -> PathBuf {
     dir.join(format!("{prefix} {secs}-{:016x}.{ext}", u64::from_le_bytes(crate::sync::proto::random())))
 }
 
+/// Writes a picture's file (`data`, None when it could not be packed) to `path`, whole or not
+/// at all. False when it was not written: then the empty file that `reserve` made to hold the
+/// name goes again, or every failed save left an empty "Screenshot 7.png" behind. (Only an
+/// empty one: a file the save dialog chose keeps whatever it held.)
+pub fn write_file(path: &std::path::Path, data: Option<&[u8]>) -> bool {
+    let ok = data.map(|d| crate::config::write_safely(path, d)).unwrap_or(false);
+    if !ok && std::fs::metadata(path).map(|m| m.is_file() && m.len() == 0).unwrap_or(false) {
+        let _ = std::fs::remove_file(path);
+    }
+    ok
+}
+
 /// What the save dialog came to.
 pub enum Saved {
     To(PathBuf),
@@ -811,6 +823,26 @@ fn place_of(chosen_dir: &str, videos: bool) -> Result<PathBuf, PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save that fails leaves no empty "Screenshot N.png" behind: the file `reserve` made to
+    /// hold the name goes again. A save that works writes the file whole, and a file that
+    /// already held something keeps it when the save fails.
+    #[test]
+    fn a_failed_save_leaves_no_empty_file() {
+        let d = std::env::temp_dir().join(format!("skyshot-reserve-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = reserve(&d, "Screenshot", "png");
+        assert!(p.exists(), "reserve holds the name with an empty file");
+        assert!(!write_file(&p, None));
+        assert!(!p.exists(), "a failed save left the empty file behind");
+        let p = reserve(&d, "Screenshot", "png");
+        assert!(write_file(&p, Some(b"picture")));
+        assert_eq!(std::fs::read(&p).unwrap(), b"picture");
+        assert!(!write_file(&p, None));
+        assert_eq!(std::fs::read(&p).unwrap(), b"picture", "a file with something in it was taken away");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// File names: numbered (the example), by the date, or by the app and the date; an app's
     /// name made safe for a file, and the prefix when the app is not known.

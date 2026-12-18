@@ -137,22 +137,13 @@ impl Entry {
 }
 
 /// Puts the list in its order: the pinned entries first (the last pinned on top), then the
-/// rest, newest first; and keeps no more of either than there is room for.
+/// rest, newest first; and keeps no more of the rest than there is room for.
+///
+/// A pinned entry is never unpinned here: only the user unpins (here or on another computer).
+/// The limit of `MAX_PINNED` is kept where a pin comes in (`pin`, `apply_pin`, the merges):
+/// cut here instead, pins from another computer pushed this one's own out of the list.
 fn order(l: &mut Vec<Entry>) {
     l.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(if a.pinned { b.pin_at.cmp(&a.pin_at) } else { b.at.cmp(&a.at) }));
-    let mut pinned = 0;
-    for e in l.iter_mut() {
-        if e.pinned {
-            pinned += 1;
-            // (more than can be pinned: the ones pinned longest ago go back among the rest)
-            if pinned > MAX_PINNED {
-                e.pinned = false;
-            }
-        }
-    }
-    if pinned > MAX_PINNED {
-        l.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(if a.pinned { b.pin_at.cmp(&a.pin_at) } else { b.at.cmp(&a.at) }));
-    }
     let keep = l.iter().filter(|e| e.pinned).count() + max_items();
     l.truncate(keep);
     // The pictures held in memory together, and those about to be taken there from the disk
@@ -198,18 +189,7 @@ fn file() -> std::path::PathBuf {
 
 fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     LIST.get_or_init(|| {
-        let mut l: Vec<Entry> = match std::fs::read_to_string(file()) {
-            Ok(s) => match serde_json::from_str(&s) {
-                Ok(l) => l,
-                // (not a list: kept aside, not written over with an empty one)
-                Err(_) if !s.trim().is_empty() => {
-                    crate::config::set_aside(&file());
-                    Vec::new()
-                }
-                Err(_) => Vec::new(),
-            },
-            Err(_) => Vec::new(),
-        };
+        let mut l = read_list(&file());
         // (the file may have been restored or edited: a picture's name has to be one of this
         // folder's own, never a path to somewhere else; and no more entries than are kept)
         l.retain(|e| e.image.is_empty() || own_name(&e.image));
@@ -234,6 +214,33 @@ fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     })
     .lock()
     .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The list in its file `p`, as it was written. Empty when there is none, or when it cannot
+/// be read: then it is kept aside (not a list) or left alone for this run (it would not open;
+/// see `config::hold`), and never written over with the empty one, pinned entries and all.
+fn read_list(p: &std::path::Path) -> Vec<Entry> {
+    use crate::config::Found;
+    match crate::config::read_own(p) {
+        Found::Text(s) => match serde_json::from_str(&s) {
+            Ok(l) => l,
+            // (not a list: kept aside, not written over with an empty one)
+            Err(_) if !s.trim().is_empty() => {
+                crate::config::set_aside(p);
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        },
+        Found::NotText => {
+            crate::config::set_aside(p);
+            Vec::new()
+        }
+        Found::Unreadable => {
+            crate::config::hold(p);
+            Vec::new()
+        }
+        Found::Missing => Vec::new(),
+    }
 }
 
 fn folder() -> std::path::PathBuf {
@@ -467,7 +474,7 @@ pub fn set_pin(pic: bool, id: &str, on: bool) -> Option<Entry> {
 /// is now (to tell the other computers), or why it was not pinned.
 pub fn pin(pic: bool, id: &str, on: bool) -> Result<Entry, Refused> {
     let mut l = list();
-    if on && l.iter().filter(|e| e.pinned).count() >= MAX_PINNED {
+    if on && full(&l) {
         return Err(Refused::Full);
     }
     let i = l.iter().position(|e| is(e, pic, id)).ok_or(Refused::Gone)?;
@@ -493,6 +500,12 @@ pub fn pin(pic: bool, id: &str, on: bool) -> Result<Entry, Refused> {
     Ok(e)
 }
 
+/// Whether `MAX_PINNED` entries are pinned already: no more are pinned, by hand or from
+/// another computer.
+fn full(l: &[Entry]) -> bool {
+    l.iter().filter(|e| e.pinned).count() >= MAX_PINNED
+}
+
 /// Another computer says this entry was pinned or unpinned at `at`: the later choice counts.
 /// (An entry this history does not hold: an unpinning is remembered all the same, so that it
 /// is not taken as pinned from a third computer that has not heard yet.)
@@ -505,8 +518,9 @@ pub fn apply_pin(pic: bool, id: &str, on: bool, at: u64) {
         // (the later choice; made in the same second, the unpin counts, on every computer)
         Some(i) if l[i].pinned != on && (l[i].pin_at < at || (l[i].pin_at == at && !on)) => {
             // (pinned here too only with its picture on the disk, as by hand; if it cannot be
-            // written it stays as it is, and the pin is heard again at the next connection)
-            if on && !put_on_disk(&l[i]) {
+            // written it stays as it is, and the pin is heard again at the next connection.
+            // Nor past the limit: as by hand, the user's own pins are not pushed out)
+            if on && (full(&l) || !put_on_disk(&l[i])) {
                 return;
             }
             l[i].pinned = on;
@@ -550,6 +564,10 @@ pub fn merge_pinned_text(text: &str, at: u64, pin_at: u64, from: &str) -> bool {
     let mut l = list();
     match l.iter().position(|e| !e.is_image() && same(&e.text, text)) {
         Some(i) if l[i].pin_at >= pin_at => return false,
+        // (no more than can be pinned: refused as by hand, and heard again at the next
+        // connection, once one was unpinned here)
+        Some(i) if !l[i].pinned && full(&l) => return false,
+        None if full(&l) => return false,
         Some(i) => {
             l[i].pinned = true;
             l[i].pin_at = pin_at;
@@ -577,6 +595,10 @@ pub fn merge_pinned_image(png: &[u8], at: u64, pin_at: u64, from: &str, unpack: 
     if let Some(done) = pin_held(&mut list(), &name, pin_at) {
         return done;
     }
+    // (not unpacked when it would be refused: no more than can be pinned)
+    if full(&list()) {
+        return false;
+    }
     // (unpacked, and its thumbnail made, while the list is free: the window and the clipboard
     // do not wait for it)
     let Some(img) = unpack().filter(|i| i.w > 0 && i.h > 0) else { return false };
@@ -585,6 +607,10 @@ pub fn merge_pinned_image(png: &[u8], at: u64, pin_at: u64, from: &str, unpack: 
     // (the same picture may have come from another computer meanwhile)
     if let Some(done) = pin_held(&mut l, &name, pin_at) {
         return done;
+    }
+    // (no more than can be pinned: see `merge_pinned_text`)
+    if full(&l) {
+        return false;
     }
     let e = Entry { at: at.min(now()), from: from.chars().take(64).collect(), image: name, size: (img.w, img.h), pinned: true, pin_at, ..Default::default() };
     if !keep_image(&e, png, small) {
@@ -603,8 +629,8 @@ pub fn merge_pinned_image(png: &[u8], at: u64, pin_at: u64, from: &str, unpack: 
 /// pinned here too when that is the later choice. None when it is not held.
 fn pin_held(l: &mut Vec<Entry>, name: &str, pin_at: u64) -> Option<bool> {
     let i = l.iter().position(|e| e.image == name)?;
-    // (pinned only with its picture on the disk: see `pin`)
-    if l[i].pin_at >= pin_at || (!l[i].pinned && !put_on_disk(&l[i])) {
+    // (pinned only with its picture on the disk, and not past the limit: see `pin`)
+    if l[i].pin_at >= pin_at || (!l[i].pinned && (full(l) || !put_on_disk(&l[i]))) {
         return Some(false);
     }
     l[i].pinned = true;
@@ -741,10 +767,12 @@ fn keep_image(e: &Entry, png: &[u8], small: Vec<u8>) -> bool {
     write_image(e, png, &small)
 }
 
-/// Writes a picture entry's PNG and its thumbnail into the history's folder.
+/// Writes a picture entry's PNG and its thumbnail into the history's folder, each whole or
+/// not at all (a full disk halfway left a pinned picture cut short, in place of a whole one
+/// written before).
 fn write_image(e: &Entry, png: &[u8], small: &[u8]) -> bool {
     let _ = std::fs::create_dir_all(folder());
-    let ok = std::fs::write(image_path(e).unwrap(), png).is_ok() && std::fs::write(thumb_path(e), small).is_ok();
+    let ok = crate::config::write_safely(&image_path(e).unwrap(), png) && crate::config::write_safely(&thumb_path(e), small);
     if !ok {
         return false;
     }
@@ -968,9 +996,20 @@ fn to_json(l: &[Entry]) -> Option<(String, std::collections::HashSet<String>)> {
 
 /// Writes the list's file.
 fn write_list(json: &str) -> bool {
-    let _ = std::fs::create_dir_all(crate::config::dir());
+    write_list_to(&file(), json)
+}
+
+fn write_list_to(p: &std::path::Path, json: &str) -> bool {
+    // (a list that could not be read at the start is not written over in this run: false, as
+    // for any write that failed, so that nothing it names loses its picture either)
+    if crate::config::held(p) {
+        return false;
+    }
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
     // (written beside and put in place: a write that fails halfway leaves the list as it was)
-    let ok = crate::config::write_safely(&file(), json.as_bytes());
+    let ok = crate::config::write_safely(p, json.as_bytes());
     #[cfg(test)]
     if ok {
         tests::WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -980,7 +1019,7 @@ fn write_list(json: &str) -> bool {
     #[cfg(unix)]
     if ok {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(file(), std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
     }
     ok
 }
@@ -1311,6 +1350,74 @@ mod tests {
     fn files_of(name: &str) -> (bool, bool) {
         flush();
         (folder().join(format!("{name}.png")).exists(), folder().join(format!("{name}-t.png")).exists())
+    }
+
+    /// A list that is there but will not open (in use, a OneDrive file not downloaded) is
+    /// taken as empty for this run and never written over: its pinned entries are there at the
+    /// next start. A list that is not text is kept aside. Both used to be taken for no list,
+    /// and the empty one was written over them.
+    #[test]
+    fn a_list_that_will_not_open_is_never_written_over() {
+        let d = std::env::temp_dir().join(format!("skyshot-history-read-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("history.json");
+        let pinned = r#"[{"text":"pinned long ago","at":1,"pinned":true,"pin_at":2}]"#;
+        std::fs::write(&f, pinned).unwrap();
+        assert_eq!(read_list(&f).len(), 1);
+        let lock = crate::config::locked(&f);
+        assert!(read_list(&f).is_empty());
+        drop(lock);
+        assert!(!write_list_to(&f, "[]"), "a list that would not open was written over");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), pinned);
+        let g = d.join("not-text.json");
+        std::fs::write(&g, b"[{\"text\":\"\xff\"}]").unwrap();
+        assert!(read_list(&g).is_empty());
+        assert!(!g.exists() && d.join("not-text.json.bad").exists(), "a list that is not text was not kept aside");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Pins from another computer never push this one's own out: once `MAX_PINNED` are pinned,
+    /// a pin that comes from elsewhere (a text, a picture, an entry held here) is refused, as
+    /// one by hand is, and the own pins all stay pinned and in the list.
+    #[test]
+    fn pins_from_another_computer_never_push_the_own_ones_out() {
+        let _one = one();
+        keep(true);
+        // (what other tests left pinned is unpinned first: the limit counts every pin)
+        for e in entries().into_iter().filter(|e| e.pinned) {
+            let (pic, id) = e.id();
+            set_pin(pic, &id, false).expect("unpinned");
+        }
+        let base = now() - 100_000;
+        let mine: Vec<String> = (0..MAX_PINNED).map(|i| format!("full pins: mine {i}")).collect();
+        for t in &mine {
+            add(t, None);
+            set_pin(false, &text_id(t), true).expect("pinned");
+        }
+        // (an unpinned entry held here, and a few entries' room only)
+        add("full pins: held here", None);
+        limit(5);
+        // Pinned on the other computer later than any of these: all refused.
+        for i in 0..MAX_PINNED {
+            assert!(!merge_pinned_text(&format!("full pins: theirs {i}"), base, now() + 10 + i as u64, "Other"), "a pin from another computer past the limit was taken");
+        }
+        let (_, png) = picture(31);
+        assert!(!merge_pinned_image(&png, base, now() + 100, "Other", || Some(picture(31).0)), "a pinned picture past the limit was taken");
+        apply_pin(false, &text_id("full pins: held here"), true, now() + 200);
+        let l = entries();
+        assert_eq!(l.iter().filter(|e| e.text.starts_with("full pins: mine") && e.pinned).count(), MAX_PINNED, "own pins were unpinned by pins from another computer");
+        assert!(l.iter().all(|e| !e.text.starts_with("full pins: theirs")));
+        assert!(l.iter().all(|e| e.image != id_of(&png)));
+        assert!(l.iter().any(|e| e.text == "full pins: held here" && !e.pinned), "an entry held here was pinned past the limit");
+        // (with room again, the same pin is taken)
+        set_pin(false, &text_id(&mine[0]), false).expect("unpinned");
+        assert!(merge_pinned_text("full pins: theirs 0", base, now() + 300, "Other"));
+        for e in entries().into_iter().filter(|e| e.pinned) {
+            let (pic, id) = e.id();
+            set_pin(pic, &id, false).expect("unpinned");
+        }
+        limit(MAX_ITEMS);
     }
 
     #[test]
