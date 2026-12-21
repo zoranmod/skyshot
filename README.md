@@ -16,7 +16,7 @@
   <a href="../../releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/zoranmod/skyshot/total?label=downloads"></a>
   <a href="LICENSE"><img alt="License: GPL v3" src="https://img.shields.io/badge/license-GPLv3-blue"></a>
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4">
-  <img alt="macOS 26 or later" src="https://img.shields.io/badge/macOS-26%2B-555555">
+  <img alt="macOS 14 Sonoma or later" src="https://img.shields.io/badge/macOS-14%2B-555555">
 </p>
 
 <p align="center">
@@ -65,7 +65,7 @@ give Skyshot other shortcuts in Settings > Shortcuts.
 
 Download **Skyshot-mac.zip** from the [latest release](https://github.com/zoranmod/skyshot/releases/latest),
 and open **Skyshot** from it: it offers to install itself into Applications. It needs an Apple
-Silicon Mac with macOS 26 or later.
+Silicon Mac with macOS 14 Sonoma or later.
 
 The app is not signed with an Apple Developer ID, so the first time macOS refuses to open it:
 open System Settings > Privacy & Security, scroll down, and choose **Open Anyway**. The welcome
@@ -159,7 +159,7 @@ Draw an arrow and the icon ring returns beside the mark. Copy the selection, pin
 | **Blur a shape** | The hide tool's third kind: draw around a face or a signature by hand and only that shape is blurred; it moves and resizes as any blur. |
 | **Backdrop** | Ctrl+B (Cmd+B on a Mac) on a selection, or the Backdrop command: six soft gradients, a plain colour or a transparent ground around the picture, three margins, rounded corners and a shadow, shown live before you copy or save. Pointing at it shows the choices. |
 | **Shadow on clicked windows** | A switch in Settings > Capture, off until you turn it on: a window you capture with a click keeps its rounded corners and gets a soft shadow on a see-through background, ready to paste into a document or a slide. |
-| **Hide private details** | Ctrl+H (Cmd+H on a Mac) on a selection, or the struck-through eye beside Undo: every e-mail address, phone number, card number and IBAN in it gets a strong blur. Each blur can be moved, resized or deleted; the same button (now an open eye) shows them all again. The text is read on your computer; nothing is sent. |
+| **Hide private details** | Ctrl+H (Cmd+H on a Mac) on a selection, or the struck-through eye beside Undo: the e-mail addresses, phone numbers, card numbers and IBANs found in it get a strong blur. Text recognition can miss some, so look before you share. Each blur can be moved, resized or deleted; the same button (now an open eye) shows them all again. The text is read on your computer; nothing is sent. |
 | **Freeform area** | Hold Alt (Option on a Mac) while you drag, or choose **Freeform area** in the panel (Ctrl+Alt+Print Screen, Option+Shift+F on a Mac), and draw around what you want. Outside the line the picture is see-through: a PNG keeps it so, programs that take only a plain picture get white there, and so do a PDF and paper. The shape moves and resizes like any selection; take hold of its line and pull to change the shape (the line bends smoothly around where you pull). Hold Shift while drawing for a straight piece; each press of Shift begins the next corner. Pinned, and on the card in the corner, it stays see-through. The right-click menu gives it an edge: none, a white line, or the line and a soft shadow, like a sticker. Everything on the toolbar works on it. |
 | **Copy text** | Ctrl+Shift+Print Screen (Option+Shift+T on a Mac), or Ctrl+T on a selection: drag over an area and the text in it is read; a thin line marks each word read. Drag over the words you want (or take them all), then Copy or Enter. It is read on your computer; nothing is sent.<br>On Windows, **Sharper text recognition** (Settings > Capture) reads with the Snipping Tool's engine when it is on the PC. |
 | **Pin a screenshot** | Ctrl+F on a selection: it stays above the other windows where it was taken, with its marks. Drag it to move it, drag a corner, turn the wheel or pinch on a touchpad or trackpad to make it larger or smaller (smoothly, sharp again a moment after), double-click or middle-click to close it; its buttons mark it up, print, copy and save it, and one more pins the same picture on another computer of your group. While the pointer is elsewhere it is a little see-through, so you see what lies under it. |

@@ -74,8 +74,10 @@ pub fn pages() -> &'static [Page] {
 }
 
 /// The permission rows (Mac): name, what it is for, whether Skyshot works without it.
+/// The screen's permission, as `ACCESS` names it (shown as `View::screen_name`).
+pub const SCREEN: &str = "Screen Recording";
 pub const ACCESS: &[(&str, &str, bool)] = &[
-    ("Screen Recording", "Needed: without it nothing can be captured", true),
+    (SCREEN, "Needed: without it nothing can be captured", true),
     ("Paste from Other Apps", "For sharing what you copy with your computers", false),
     ("Microphone", "For your voice in recordings, when you turn it on", false),
 ];
@@ -149,6 +151,9 @@ pub struct View {
     pub devices: bool,
     /// The permissions (Mac), and how far each one's check mark has popped, 0 to 1.
     pub access: [Access; 3],
+    /// What macOS calls the screen's permission (Mac): "Screen & System Audio Recording" from
+    /// macOS 14.4 on, "Screen Recording" before.
+    pub screen_name: &'static str,
     pub pop: [f32; 3],
     /// Next was pressed on the permissions step without Screen Recording: the line that says
     /// so shows.
@@ -159,7 +164,7 @@ pub struct View {
 
 impl View {
     pub fn new() -> View {
-        View { page: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 3], pop: [0.0; 3], warn: false, focus: None }
+        View { page: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 3], screen_name: "Screen Recording", pop: [0.0; 3], warn: false, focus: None }
     }
 
     pub fn current(&self) -> Page {
@@ -629,6 +634,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 // all three: the screen, the pasteboard, the microphone)
                 card(&mut pm, 92.0, ACCESS.len() as f32 * AROW);
                 for (i, (name, what, _)) in ACCESS.iter().enumerate() {
+                    let name = if i == 0 { &v.screen_name } else { name };
                     let row = 92.0 + i as f32 * AROW;
                     if i > 0 {
                         line(&mut pm, row);
@@ -667,7 +673,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                 }
                 if v.warn {
-                    labels.push(("Skyshot cannot capture without Screen Recording. Press Next again to go on anyway.".into(), P + dx + 2.0, 92.0 + ACCESS.len() as f32 * AROW + 12.0, Font::Small, 0xff9f0a, 255));
+                    labels.push((format!("Skyshot cannot capture without {}. Press Next again to go on anyway.", v.screen_name), P + dx + 2.0, 92.0 + ACCESS.len() as f32 * AROW + 12.0, Font::Small, 0xff9f0a, 255));
                 }
             }
             Page::Menu => {

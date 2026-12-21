@@ -301,6 +301,7 @@ pub fn open(page: usize) {
     view.page = page.min(pages().len() - 1);
     view.dot = view.page as f32;
     view.access = access_now();
+    view.screen_name = capture::permission_name();
     for i in 0..2 {
         view.pop[i] = if view.access[i] == Access::Needs { 0.0 } else { 1.0 };
     }
@@ -469,7 +470,7 @@ fn perform(act: Act) {
 /// asked), and opens the page.
 fn open_access(i: usize) {
     let page = match crate::ui::welcome::ACCESS.get(i).map(|a| a.0) {
-        Some("Screen Recording") => {
+        Some(crate::ui::welcome::SCREEN) => {
             capture::ask();
             "Privacy_ScreenCapture"
         }

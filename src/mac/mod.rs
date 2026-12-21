@@ -12,6 +12,7 @@ pub mod ffi;
 pub mod files;
 pub mod history;
 pub mod markup;
+pub mod mic;
 pub mod fly;
 pub mod flyout;
 pub mod overlay;
@@ -736,7 +737,7 @@ pub fn ensure_allowed() -> bool {
     if capture::allowed() {
         return true;
     }
-    notify("Skyshot needs permission", "Allow it under Screen Recording, then start it again");
+    notify("Skyshot needs permission", &format!("Allow it under {}, then start it again", capture::permission_name()));
     false
 }
 
@@ -1703,6 +1704,10 @@ fn tests(args: &[String]) {
         if test_env("SKYSHOT_SOUND_SYNC_TEST").is_some() {
             later(0.5, soundtest::run);
         }
+        // `SKYSHOT_GIF_FPS_TEST=WxH`: a GIF recording's frames a second (soundtest.rs).
+        if test_env("SKYSHOT_GIF_FPS_TEST").is_some() {
+            later(0.5, soundtest::gif_fps);
+        }
         if test_env("SKYSHOT_NOTICE_TEST").is_some() {
             later(0.5, signal::notice_test);
         }
@@ -1822,8 +1827,13 @@ fn tests(args: &[String]) {
         // `SKYSHOT_OCR_TEST=1` (with `SKYSHOT_OCR_OUT=file`): the overlay opens, the middle of
         // the screen is selected, its text is read into the file; then the same selection is
         // pinned and the pinned picture closed.
-        // (`SKYSHOT_OCR_TEST=pin`: the selection is pinned instead; `all`: "Copy all text")
+        // (`SKYSHOT_OCR_TEST=pin`: the selection is pinned instead; `all`: "Copy all text"; `copyall`, `oneline`: Copy text's choices)
         if let Some(what) = test_env("SKYSHOT_OCR_TEST") {
+            // (Copy text's choices are tried on the toolbar; `SKYSHOT_OCR_RING=1|2`: on a ring)
+            if what == "copyall" || what == "oneline" {
+                let menu = test_env("SKYSHOT_OCR_RING").and_then(|v| v.parse().ok()).unwrap_or(0u8);
+                crate::config::update(|c| c.capture_menu = menu);
+            }
             later(1.0, move || {
                 overlay::open(false);
                 overlay::test_select(&std::env::temp_dir().join("skyshot-test-crop.png"));
@@ -1840,6 +1850,14 @@ fn tests(args: &[String]) {
                     fn wait(pick: bool, n: u32) {
                         if overlay::test_words() > 0 {
                             log(&format!("ocr test: {} words shown", overlay::test_words()));
+                            log(&format!("ocr test: {:?}", overlay::test_bar()));
+                            // (`SKYSHOT_OCR_BTN=line|copy`: the words' bar's One line or Copy
+                            // clicked instead of Enter)
+                            if let Some(b) = test_env("SKYSHOT_OCR_BTN") {
+                                let b = if b == "line" { crate::ui::overlay::Btn::WordsLine } else { crate::ui::overlay::Btn::Copy };
+                                later(0.3, move || overlay::test_click_btn(b));
+                                return;
+                            }
                             // (`SKYSHOT_OCR_HOLD=seconds`: the words stay shown that long first)
                             let hold = test_env("SKYSHOT_OCR_HOLD").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                             later(hold, move || overlay::test_pick_and_copy(pick));
@@ -1851,6 +1869,23 @@ fn tests(args: &[String]) {
                     }
                     let pick = what == "pick";
                     later(0.1, move || wait(pick, 0));
+                } else if what == "copyall" || what == "oneline" {
+                    // (Copy text's Copy all or One line on the toolbar: the words go to the file
+                    // at once, laid out or as one line)
+                    // (the mouse rests on Copy text until its row is open, then the choice)
+                    overlay::test_hover_btn(crate::ui::overlay::Btn::Ocr);
+                    let line = what == "oneline";
+                    later(1.5, move || overlay::test_click_btn(if line { crate::ui::overlay::Btn::TextLine } else { crate::ui::overlay::Btn::TextAll }));
+                    fn wait(n: u32) {
+                        if !overlay::is_open() || n >= 600 {
+                            let out = test_env("SKYSHOT_OCR_OUT").map(|f| std::fs::read_to_string(f).unwrap_or_default()).unwrap_or_default();
+                            log(&format!("ocr test: copied {} characters in {} lines; overlay open {}", out.chars().count(), out.lines().count(), overlay::is_open()));
+                            later(0.5, quit);
+                        } else {
+                            later(0.1, move || wait(n + 1));
+                        }
+                    }
+                    later(1.7, || wait(0));
                 } else if what == "all" {
                     // ("Copy all text": the words go to the file at once, the overlay closes)
                     overlay::close_for_test();

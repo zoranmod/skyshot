@@ -111,6 +111,12 @@ pub fn tick() {
     if last == -1 || n == last || n == OURS.with(|o| o.get()) {
         return;
     }
+    // (with the history off and nothing shared, what was copied is not read at all: nor does
+    // macOS ask about it; the change count above is still followed, so that turning either on
+    // takes only what is copied after)
+    if !crate::history::copies_wanted() {
+        return;
+    }
     // (what a password manager marks as private is neither shared nor kept in the history)
     if private(&pb) {
         return;

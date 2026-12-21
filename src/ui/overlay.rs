@@ -216,6 +216,12 @@ pub enum Btn {
     /// each turned on or off by a click (the same as the switches in Settings > Capture). They
     /// light blue, never red: they start nothing.
     Sound(u8),
+    /// With the words read (Copy text's Select): every word copied at once, as the screen
+    /// lays them out, whatever is picked (the small toolbar under the area, `words_groups`).
+    WordsAll,
+    /// With the words read: every word copied at once as one line (`Words::one_line`), as
+    /// Shift+Enter does.
+    WordsLine,
     /// Opens the palette with more colours.
     Palette,
     /// On a screen too small for the whole toolbar: opens the list of the commands that have
@@ -312,6 +318,8 @@ impl Btn {
             Btn::BackPad => "Margin: small, medium or large",
             Btn::Sound(0) => "Computer sound in the recording: click to turn it on or off",
             Btn::Sound(_) => "Microphone in the recording: click to turn it on or off",
+            Btn::WordsAll => "Copy all the text, as it's laid out",
+            Btn::WordsLine => "Copy all the text in one line, without line breaks (Shift+Enter)",
             Btn::Palette => "More colours",
             Btn::More => "More commands",
             Btn::Close => "Close (Esc)",
@@ -993,6 +1001,20 @@ pub fn pulled(orig: &[(f32, f32)], at: usize, dx: f32, dy: f32, reach: f32) -> V
 /// How near to the spot the overlay was opened from a click counts as the same spot, in units.
 const SAME_SPOT: f32 = 8.0;
 
+/// The mouse down on the words read (`Overlay::pick_from`).
+#[derive(Clone, Copy)]
+struct PickDrag {
+    /// Where it went down.
+    x: i32,
+    y: i32,
+    /// Whether it has left that spot since.
+    moved: bool,
+    /// Whether it took hold of an end of what was picked already (or Shift held it).
+    held: bool,
+    /// What was picked before it went down: a drag over no word leaves it so.
+    before: Option<(usize, usize)>,
+}
+
 pub struct Overlay {
     pub shot: Shot,
     pub scale: f32,
@@ -1010,17 +1032,19 @@ pub struct Overlay {
     /// done, closes the overlay: the first click was a mistake.
     pub opened_at: Option<(i32, i32)>,
     /// The words read in the selection, and where the selection's picture began when they
-    /// were read. While they are there, there is no toolbar and no ring: the mouse picks words
-    /// inside the selection, a drag from one word to another takes everything between them,
-    /// as in a document, and letting go copies them at once (`Action::TextPicked`). A plain
-    /// click, or a drag over no word, does nothing. Enter (or Ctrl+C) copies all of them,
-    /// Esc closes.
+    /// were read. While they are there, the ring gives way to a small toolbar under the area,
+    /// the same in every kind of menu (`words_groups`: Copy, Copy all, One line, Close), and
+    /// the mouse picks words inside the selection: a drag from one word to another takes
+    /// everything between them, as in a document, and a click takes one word. What is picked
+    /// stays picked, to be put right (issue #11: nothing is copied, and nothing let go, as a
+    /// drag ends): a drag that starts on its first or last word moves that end, one with Shift
+    /// held moves its far end, and one over no word changes nothing. Copy, Enter or Ctrl+C
+    /// copy it (`Action::TextPicked`); with nothing picked, all of it.
     pub words: Option<(crate::ui::words::Words, (i32, i32))>,
     /// The words picked: where the pick began and where it reaches (in either order).
     pub pick: Option<(usize, usize)>,
-    /// While the mouse is down on the words: where it went down, and whether it has left
-    /// that spot since.
-    pick_from: Option<(i32, i32, bool)>,
+    /// While the mouse is down on the words (`PickDrag`).
+    pick_from: Option<PickDrag>,
     /// The text that was picked.
     pub picked: String,
     /// Opened to record: the Record button is the main one and Enter starts recording.
@@ -1688,7 +1712,12 @@ impl Overlay {
         if let Some(img) = self.laid_picture(marks) {
             return Some(img);
         }
-        let mut img = crate::output::crop(&self.shot, s.l, s.t, s.r, s.b, if marks { &self.marks } else { &[] })?;
+        let on: &[Mark] = if marks { &self.marks } else { &[] };
+        // (a freeform area: what lies outside its outline is blank for the marks that read the
+        // picture, so that a lens or a blur brings none of it inside)
+        let reads = on.iter().any(|m| matches!(m, Mark::Lens { .. } | Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. }));
+        let blank = self.outline().filter(|_| reads).map(|pts| crate::output::blank_outside(&self.shot, s.l, s.t, s.r, s.b, &pts));
+        let mut img = crate::output::crop(blank.as_ref().unwrap_or(&self.shot), s.l, s.t, s.r, s.b, on)?;
         if let Some(pts) = self.outline() {
             let (ox, oy) = (s.l.clamp(0, self.shot.w) as f32, s.t.clamp(0, self.shot.h) as f32);
             let local: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x - ox, y - oy)).collect();
@@ -1894,15 +1923,35 @@ impl Overlay {
             self.palette = false;
             self.ring_back = aside;
         }
-        // With words read: inside the selection the mouse picks words, from the word nearest
-        // to where it went down (nothing shows as picked until it moves); anywhere else the
-        // words go, and the click does what it always does (a new area, in the first place).
+        // With words read: the small toolbar's buttons and its grip are its own; inside the
+        // selection the mouse picks words; anywhere else the words go, and the click does what
+        // it always does (a new area, in the first place).
         if self.words.is_some() && self.menu.is_none() {
+            if self.bar_hit(x, y).1 {
+                self.pending = self.down(x, y);
+                self.refresh();
+                return;
+            }
             if self.sel.map(|s| s.has(x, y)).unwrap_or(false) {
                 let (fx, fy) = self.word_point(x, y);
-                let i = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy));
-                self.pick = i.map(|i| (i, i));
-                self.pick_from = Some((x, y, false));
+                let room = self.px(3.0) as f32;
+                let hit = self.words.as_ref().and_then(|(w, _)| w.at(fx, fy, room));
+                // With Shift held, what is picked reaches from where it began to the word
+                // nearest to the press (and on as the mouse goes). On the first or the last
+                // word of what is picked: that end is taken hold of, and the other one stays.
+                // Anywhere else a new pick begins, from the word nearest to it (nothing shows
+                // as picked until the mouse moves).
+                let before = self.pick;
+                let near = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy));
+                let ends = before.map(|(a, b)| (a.min(b), a.max(b)));
+                let held = match (ends, hit) {
+                    _ if self.shift && before.is_some() => before.map(|(a, b)| (a, near.unwrap_or(b))),
+                    (Some((lo, hi)), Some(i)) if i == hi => Some((lo, hi)),
+                    (Some((lo, hi)), Some(i)) if i == lo => Some((hi, lo)),
+                    _ => None,
+                };
+                self.pick = held.or(near.map(|i| (i, i)));
+                self.pick_from = Some(PickDrag { x, y, moved: false, held: held.is_some(), before });
                 self.refresh();
                 return;
             }
@@ -2004,8 +2053,19 @@ impl Overlay {
         self.pick_from = None;
         self.tool = Tool::None;
         self.selected = None;
-        // (nothing to choose with words read: the ring goes too, as the toolbar does)
+        // (the ring gives way to the small toolbar of the words; the toolbar's row and its
+        // tooltip go, and the small toolbar grows in as a toolbar comes into being)
         self.close_ring();
+        self.row_cmd = None;
+        self.cmd_sticky = false;
+        self.cmd_dwell = None;
+        self.row_peek = None;
+        self.bar_dwell = None;
+        self.chip_focus = None;
+        self.warned = None;
+        self.bar_from = None;
+        self.bar_was = false;
+        self.bar_shift = 0;
         self.refresh();
         true
     }
@@ -2116,15 +2176,15 @@ impl Overlay {
             self.refresh();
             return;
         }
-        if let (Some((px, py, moved)), Some((a, b0))) = (self.pick_from, self.pick) {
+        if let (Some(d), Some((a, b0))) = (self.pick_from, self.pick) {
             // Picking words: up to the word nearest to the mouse (once it has left its spot).
-            let far = moved || (x - px).abs() > self.px(3.0) || (y - py).abs() > self.px(3.0);
+            let far = d.moved || (x - d.x).abs() > self.px(3.0) || (y - d.y).abs() > self.px(3.0);
             if far {
                 let (fx, fy) = self.word_point(x, y);
                 let b = self.words.as_ref().and_then(|(w, _)| w.nearest(fx, fy)).unwrap_or(b0);
                 self.pick = Some((a, b));
             }
-            self.pick_from = Some((px, py, far));
+            self.pick_from = Some(PickDrag { moved: far, ..d });
             self.refresh();
             return;
         }
@@ -2161,16 +2221,23 @@ impl Overlay {
         }
         self.mouse = (x, y);
         self.moved(x, y);
-        if let Some((px, py, moved)) = self.pick_from.take() {
-            // Let go after a drag over words: the words between its two ends are copied at
-            // once. A plain click, or a drag that met no word on its way (in the room
-            // between the lines, say), does nothing.
-            let (a, b) = (self.word_point(px, py), self.word_point(x, y));
-            let met = self.words.as_ref().is_some_and(|(w, _)| w.meets(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1), self.px(3.0) as f32));
-            if moved && met && self.take_picked() {
-                return Action::TextPicked;
+        if let Some(d) = self.pick_from.take() {
+            // Let go: the words between the two ends stay picked, and nothing is copied yet
+            // (Copy, Enter or Ctrl+C do that). A plain click picks the word under it (on an
+            // end of what is picked it changes nothing) and beside every word it picks
+            // nothing; a new drag that met no word on its way (in the room between the
+            // lines, say) leaves what was picked before.
+            let room = self.px(3.0) as f32;
+            if !d.moved && !d.held {
+                let (fx, fy) = self.word_point(d.x, d.y);
+                self.pick = self.words.as_ref().and_then(|(w, _)| w.at(fx, fy, room)).map(|i| (i, i));
+            } else if d.moved && !d.held {
+                let (a, b) = (self.word_point(d.x, d.y), self.word_point(x, y));
+                let met = self.words.as_ref().is_some_and(|(w, _)| w.meets(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1), room));
+                if !met {
+                    self.pick = d.before;
+                }
             }
-            self.pick = None;
             self.refresh();
             return Action::None;
         }
@@ -2394,16 +2461,15 @@ impl Overlay {
                 return Action::CopyColor;
             }
         }
-        // With words read: Enter and the copy key copy all of them (a drag copies some as it
-        // is let go); the select-all key shows them all picked (then Enter or the copy key, as
-        // ever); Esc gives the words up (opened to copy text, it closes as always).
-        // (Shift+Enter: all of them as one line, as Copy text's One line)
+        // With words read: Enter and the copy key copy what is picked (all of it when nothing
+        // is), as the small toolbar's Copy does; the select-all key picks everything; Esc
+        // gives the words up (opened to copy text, it closes as always).
+        // (Shift+Enter: all of them as one line, as the toolbar's One line)
         if let Some(n) = self.words.as_ref().map(|(w, _)| w.list.len()) {
             if k == Key::Enter && shift && !cmd {
                 return self.copy_one_line();
             }
             if k == Key::Enter || letter(b'C') {
-                self.pick = None;
                 return if self.take_picked() { Action::TextPicked } else { Action::None };
             }
             if letter(b'A') {
@@ -2492,7 +2558,8 @@ impl Overlay {
             }
             self.refresh();
             Action::None
-        } else if letter(b'Z') {
+        } else if letter(b'Z') && !shift {
+            // (Ctrl+Shift+Z is Redo elsewhere: never one more step back here)
             self.undo();
             self.refresh();
             Action::None
@@ -2633,7 +2700,9 @@ impl Overlay {
             // screen is the one it opens on, under the pointer: a selection mostly on a large
             // screen, let go on a small one beside it, opened a ring sized for the large one
             // that ran off the small one.
-            Some(_) if self.ring_kind.is_some() => {
+            // (with the words read, the small toolbar of the words stands in for the ring, at
+            // the toolbar's size, whatever the kind of menu)
+            Some(_) if self.ring_kind.is_some() && self.words.is_none() => {
                 let m = self.ring_monitor();
                 let need = 2.0 * radial::reach_units(self.ring_kind.unwrap_or(radial::Kind::One), self.look.grad) + 16.0;
                 let room = (m.w().min(m.h()) as f32 - 16.0 * self.scale).max(1.0);
@@ -2753,6 +2822,12 @@ impl Overlay {
             Btn::Var(v) => self.row_shown.var(v).1,
             Btn::Slider if self.row_style == 2 => "Strength (drag, or use the mouse wheel)",
             Btn::Private if self.private_hidden() => "Show the hidden private details again (Ctrl+H)",
+            // (with the words read: Copy takes what is picked, or all of it with nothing picked;
+            // Close closes, where Esc only gives the words up when they were asked for from
+            // the toolbar or a ring)
+            Btn::Copy if self.words.is_some() && self.pick.is_some() => "Copy the selected text (Enter)",
+            Btn::Copy if self.words.is_some() => "Copy all the text, or select some first (Enter)",
+            Btn::Close if self.words.is_some() && !self.text => "Close",
             // ("Now" says what it does under the command whose choice it is: Delay capture takes
             // the area again at once, Record and GIF begin at once)
             Btn::Now => match self.chips_of() {
@@ -3435,7 +3510,8 @@ impl Overlay {
         let shown = self.layout_target();
         match &shown {
             Some(bar) if !self.bar_was => {
-                if self.look.fav && self.bar_pos.is_none() {
+                // (not the small toolbar of the words read: it stands centred under the area)
+                if self.look.fav && self.bar_pos.is_none() && self.words.is_none() {
                     let rank = radial::ranked();
                     let fav = rank.iter().find_map(|n| bar.items.iter().find(|(b, _)| radial::use_name(*b) == Some(n.as_str()) && !matches!(b, Btn::Tool(_))));
                     if let Some((_, fr)) = fav {
@@ -3800,7 +3876,7 @@ impl Overlay {
     }
 
     pub fn menu_pick(&mut self, m: Mi) -> Action {
-        // (with words read, Copy copies all of them, as Enter does)
+        // (with words read, Copy copies the words picked, as the toolbar's Copy and Enter do)
         if m == Mi::Copy && self.words.is_some() {
             return if self.take_picked() { Action::TextPicked } else { Action::None };
         }
@@ -3853,7 +3929,7 @@ impl Overlay {
             let on = items.iter().any(|(m, r)| r.has(x, y) && self.menu_enabled(*m));
             return if on { Cursor::Hand } else { Cursor::Arrow };
         }
-        if self.words.is_some() && (self.pick_from.is_some() || self.sel.map(|s| s.has(x, y)).unwrap_or(false)) {
+        if self.words.is_some() && (self.pick_from.is_some() || (self.sel.map(|s| s.has(x, y)).unwrap_or(false) && !self.bar_hit(x, y).1)) {
             return Cursor::IBeam;
         }
         if self.ring_live() && matches!(self.drag, Drag::None) && (self.on_ring(x, y) || self.ring.as_ref().map(|r| r.pressed).unwrap_or(false)) {
@@ -4405,7 +4481,8 @@ impl Overlay {
 
     pub fn click(&mut self, b: Btn) -> Action {
         // (what is used most can come first: "Most used nearest the pointer")
-        if !matches!(b, Btn::Var(_) | Btn::Color(_) | Btn::Slider | Btn::Palette | Btn::Close) && !(matches!(b, Btn::Tool(t) if t == self.tool)) {
+        // (not the small toolbar of the words read: its Copy is not the picture's)
+        if !matches!(b, Btn::Var(_) | Btn::Color(_) | Btn::Slider | Btn::Palette | Btn::Close) && !(matches!(b, Btn::Tool(t) if t == self.tool)) && self.words.is_none() {
             self.count_use(b);
         }
         match b {
@@ -4460,6 +4537,14 @@ impl Overlay {
                 self.moved(x, y);
             }
             Btn::Undo => self.undo(),
+            // (with words read, the toolbar's Copy copies the words picked, all of them with
+            // none picked; Copy all and One line all of them, whatever is picked)
+            Btn::Copy if self.words.is_some() => return if self.take_picked() { Action::TextPicked } else { Action::None },
+            Btn::WordsAll => {
+                self.picked = self.words.as_ref().map(|(w, _)| w.all()).unwrap_or_default();
+                return if self.picked.is_empty() { Action::None } else { Action::TextPicked };
+            }
+            Btn::WordsLine => return self.copy_one_line(),
             Btn::Copy => return Action::Copy,
             Btn::Save => return Action::Save,
             Btn::Print => return Action::Print,
@@ -4853,8 +4938,17 @@ impl Overlay {
         need > m.w() as f32 && need > m.h() as f32
     }
 
+    /// The small toolbar under the words read (issue #11): Copy what is picked, Copy all,
+    /// One line, and Close. The same in every kind of menu: the rings give way to it.
+    pub fn words_groups() -> Vec<Vec<Btn>> {
+        vec![vec![Btn::Copy, Btn::WordsAll, Btn::WordsLine], vec![Btn::Close]]
+    }
+
     /// Every group of the toolbar, as it is where there is room for all of it.
     fn groups_all(&self) -> Vec<Vec<Btn>> {
+        if self.words.is_some() {
+            return Self::words_groups();
+        }
         let mut out = if EXTRAS {
             vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Backdrop, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif]
         } else {
@@ -4913,9 +5007,9 @@ impl Overlay {
         if self.ring_mode() {
             return None;
         }
-        // (opened to copy text: nothing to choose until the words are read, so no toolbar; and
-        // with words read, none either: a drag over them copies them, Enter copies all)
-        if self.text || self.words.is_some() {
+        // (opened to copy text: nothing to choose until the words are read, so no toolbar;
+        // once they are, the small one of the words, as with every kind of menu)
+        if self.text && self.words.is_none() {
             return None;
         }
         if matches!(self.drag, Drag::New { .. } | Drag::Lasso | Drag::Reshape { .. } | Drag::Move { .. } | Drag::Resize { .. }) {
@@ -4999,7 +5093,7 @@ impl Overlay {
     /// top-left corner, or just inside it at the top of the screen.
     pub fn label_rect(&self, s: R) -> (R, String) {
         let txt = if self.words.is_some() {
-            "Drag over the text to copy it · Enter copies all".to_string()
+            "Drag over the text you want, then Copy (Enter)".to_string()
         } else if self.text {
             format!("Text in {} × {}", s.w(), s.h())
         } else {
@@ -5505,6 +5599,8 @@ impl Overlay {
                 draw_icon(pm, Icon::Undo, cx, cy, isz, c)
             }
             Btn::Copy => draw_icon(pm, Icon::Copy, cx, cy, isz, fg),
+            Btn::WordsAll => draw_icon(pm, Icon::Lines, cx, cy, isz, fg),
+            Btn::WordsLine => draw_icon(pm, Icon::OneLine, cx, cy, isz, fg),
             Btn::Save => draw_icon(pm, Icon::Save, cx, cy, isz, fg),
             Btn::Print => draw_icon(pm, Icon::Print, cx, cy, isz, fg),
             Btn::Private => draw_icon(pm, if self.private_hidden() { Icon::Eye } else { Icon::Private }, cx, cy, isz, fg),
@@ -5696,12 +5792,12 @@ impl Overlay {
                     }
                 }
             }
-            for (i, m) in self.marks.iter().enumerate().filter(|_| !whole) {
-                let pop = match born {
+            if !whole {
+                let pop = |i: usize| match born {
                     Some((bi, t)) if bi == i => crate::ui::anim::spring(t),
                     _ => 1.0,
                 };
-                draw_mark_in(&mut pm, m, 0.0, 0.0, pop, within);
+                draw_marks_in(&mut pm, &self.marks, 0.0, 0.0, pop, within);
             }
             // The marks that were just removed fade away, each its own way.
             for (m, since) in self.dying.iter().filter(|_| !whole) {
@@ -5961,6 +6057,8 @@ impl Overlay {
                     let mut hs = std::collections::hash_map::DefaultHasher::new();
                     (shown.l, shown.t, shown.r, shown.b, self.marks_key()).hash(&mut hs);
                     (self.sel.map(|s| (s.l, s.t, s.r, s.b)), theme(), (sc * 100.0) as i32, self.privates.len(), born.is_none()).hash(&mut hs);
+                    // (the words picked: the small toolbar of the words may lie over them)
+                    (self.words.is_some(), self.pick).hash(&mut hs);
                     hs.finish()
                 };
                 let bd = {

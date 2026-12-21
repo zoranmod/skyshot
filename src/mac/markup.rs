@@ -34,7 +34,8 @@ impl Refused {
     pub fn words(self) -> &'static str {
         match self {
             Refused::Busy => "Finish the capture in progress first, then try again.",
-            Refused::NotAllowed => "Skyshot may not see the screen. Allow it under Privacy & Security > Screen Recording, then try again.",
+            Refused::NotAllowed if super::capture::permission_name() == "Screen Recording" => "Skyshot may not see the screen. Allow it under Privacy & Security > Screen Recording, then try again.",
+            Refused::NotAllowed => "Skyshot may not see the screen. Allow it under Privacy & Security > Screen & System Audio Recording, then try again.",
             _ => "That screenshot could not be opened. Try again.",
         }
     }
@@ -311,7 +312,7 @@ mod tests {
     #[test]
     fn a_refusal_says_one_plain_note() {
         assert!(Refused::Busy.words().starts_with("Finish the capture"));
-        assert!(Refused::NotAllowed.words().contains("Screen Recording"));
+        assert!(Refused::NotAllowed.words().contains(super::super::capture::permission_name()));
         for why in [Refused::Empty, Refused::Screen, Refused::Window] {
             assert_eq!(why.words(), "That screenshot could not be opened. Try again.");
         }

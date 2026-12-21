@@ -112,6 +112,11 @@ impl Words {
         back.next() == Some('-') && back.next().is_some_and(char::is_alphabetic) && next.chars().next().is_some_and(char::is_lowercase)
     }
 
+    /// The word at a point (with a little room around it): what a plain click picks.
+    pub fn at(&self, x: f32, y: f32, room: f32) -> Option<usize> {
+        self.list.iter().position(|w| x >= w.x - room && x < w.x + w.w + room && y >= w.y - room && y < w.y + w.h + room)
+    }
+
     /// Whether any word meets the rectangle from (l, t) to (r, b) (with a little room around
     /// each word): what a drag from one corner to the other went over.
     pub fn meets(&self, l: f32, t: f32, r: f32, b: f32, room: f32) -> bool {
@@ -151,6 +156,8 @@ mod tests {
         assert_eq!(words.text(3, 3), "build");
         // (a drag over the first line meets it; one in the room between the lines, or below
         // everything, meets nothing)
+        assert_eq!(words.at(85.0, 20.0, 2.0), Some(1));
+        assert_eq!(words.at(300.0, 300.0, 2.0), None);
         assert!(words.meets(0.0, 15.0, 500.0, 16.0, 2.0));
         assert!(words.meets(85.0, 0.0, 86.0, 100.0, 0.0));
         assert!(!words.meets(75.0, 0.0, 76.0, 100.0, 0.0));

@@ -960,16 +960,105 @@ fn pixelate(pm: &mut PixmapMut, l: f32, t: f32, r: f32, b: f32, cell: f32, clip:
     }
 }
 
+/// The square of pixels a lens of radius `rad` reads around (sx, sy): its top left corner and
+/// side, before `clip`.
+fn lens_square(sx: f32, sy: f32, rad: f32) -> (i32, i32, i32) {
+    let sr = rad / LENS_ZOOM;
+    ((sx - sr).floor() as i32 - 1, (sy - sr).floor() as i32 - 1, (2.0 * sr).ceil() as i32 + 3)
+}
+
+/// The marks that hide what is under them (blur, pixels, cover).
+fn hides(m: &Mark) -> bool {
+    matches!(m, Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Cover { .. })
+}
+
+/// Draws the marks in their order, each as `draw_mark_in` does (`pop`: how far each is, by its
+/// place in the list). A lens reads its place with the blurs, pixels and covers put over that
+/// place after the lens already on it: what they hide in the picture is hidden in the lens
+/// too, on the screen as in what is copied or saved.
+pub fn draw_marks_in(pm: &mut PixmapMut, marks: &[Mark], ox: f32, oy: f32, pop: impl Fn(usize) -> f32, clip: Option<(i32, i32, i32, i32)>) {
+    for (i, m) in marks.iter().enumerate() {
+        let later = &marks[i + 1..];
+        match m {
+            Mark::Lens { l, t, r, b, sx, sy } if later.iter().any(hides) => {
+                let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+                let c = clip.map(|c| (c.0.clamp(0, pw), c.1.clamp(0, ph), c.2.clamp(0, pw), c.3.clamp(0, ph))).unwrap_or((0, 0, pw, ph));
+                if c.2 <= c.0 || c.3 <= c.1 {
+                    continue;
+                }
+                let (cx, cy, rad) = lens_circle(*l, *t, *r, *b);
+                let (sx, sy) = (sx - ox, sy - oy);
+                let hidden = hidden_place(pm, later, ox, oy, sx, sy, rad, c);
+                draw_lens(pm, cx - ox, cy - oy, rad, sx, sy, pop(i), c, hidden.as_ref().map(|(px, a)| (px.as_slice(), *a)));
+            }
+            _ => draw_mark_in(pm, m, ox, oy, pop(i), clip),
+        }
+    }
+}
+
+/// The place a lens reads (around (sx, sy), in the picture's pixels), as it will be once the
+/// hiding marks among `later` are drawn: a copy of a part of the picture (left, top, right,
+/// bottom) with those marks drawn on it, each whole (as in the picture), or None when none
+/// reaches the place.
+#[allow(clippy::too_many_arguments)]
+fn hidden_place(pm: &PixmapMut, later: &[Mark], ox: f32, oy: f32, sx: f32, sy: f32, rad: f32, c: (i32, i32, i32, i32)) -> Option<(Vec<u8>, (i32, i32, i32, i32))> {
+    let (x0, y0, n) = lens_square(sx, sy, rad);
+    // (what it reads: the square, kept to `clip` as `draw_lens` keeps it)
+    let mut area = (x0.clamp(c.0, c.2 - 1), y0.clamp(c.1, c.3 - 1), (x0 + n - 1).clamp(c.0, c.2 - 1) + 1, (y0 + n - 1).clamp(c.1, c.3 - 1) + 1);
+    let boxes: Vec<(i32, i32, i32, i32)> = later
+        .iter()
+        .filter(|m| hides(m))
+        .map(|m| {
+            let (l, t, r, b) = m.bbox();
+            (((l - ox).floor() as i32 - 1).max(c.0), ((t - oy).floor() as i32 - 1).max(c.1), ((r - ox).ceil() as i32 + 1).min(c.2), ((b - oy).ceil() as i32 + 1).min(c.3))
+        })
+        .collect();
+    // (grown to the whole of each hiding mark that reaches it, so that each is drawn on the copy
+    // as it is in the picture)
+    let meets = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
+    let mut any = false;
+    loop {
+        let mut grown = area;
+        for &b in boxes.iter().filter(|&&b| meets(b, area)) {
+            any = true;
+            grown = (grown.0.min(b.0), grown.1.min(b.1), grown.2.max(b.2), grown.3.max(b.3));
+        }
+        if grown == area {
+            break;
+        }
+        area = grown;
+    }
+    if !any {
+        return None;
+    }
+    let (w, h) = ((area.2 - area.0) as usize, (area.3 - area.1) as usize);
+    let (pw, data) = (pm.width() as usize, pm.as_ref().data());
+    let mut px = Vec::with_capacity(w * h * 4);
+    for y in area.1 as usize..area.3 as usize {
+        let at = (y * pw + area.0 as usize) * 4;
+        px.extend_from_slice(&data[at..at + w * 4]);
+    }
+    {
+        let mut part = PixmapMut::from_bytes(&mut px, w as u32, h as u32)?;
+        for m in later.iter().filter(|m| hides(m)) {
+            draw_mark_in(&mut part, m, ox + area.0 as f32, oy + area.1 as f32, 1.0, None);
+        }
+    }
+    Some((px, area))
+}
+
 /// A round lens around (cx, cy) that shows the place around (sx, sy), `LENS_ZOOM` times
 /// larger; when that place lies outside the lens, a ring marks it and a line ties the two.
-fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, pop: f32, clip: (i32, i32, i32, i32)) {
+/// `hidden`: the place as the hiding marks drawn after the lens leave it (`hidden_place`),
+/// read instead of the picture where it reaches.
+#[allow(clippy::too_many_arguments)]
+fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, pop: f32, clip: (i32, i32, i32, i32), hidden: Option<(&[u8], (i32, i32, i32, i32))>) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let sr = rad / LENS_ZOOM;
     let ring = (rad * 0.05).clamp(2.0, 4.0);
-    let rad = rad * (0.9 + 0.1 * pop);
     // The place it shows, as it is now (before the lens itself is drawn over anything).
-    let (x0, y0) = ((sx - sr).floor() as i32 - 1, (sy - sr).floor() as i32 - 1);
-    let n = (2.0 * sr).ceil() as i32 + 3;
+    let (x0, y0, n) = lens_square(sx, sy, rad);
+    let rad = rad * (0.9 + 0.1 * pop);
     let mut src = vec![0u8; (n * n * 4) as usize];
     {
         let data = pm.data_mut();
@@ -977,8 +1066,12 @@ fn draw_lens(pm: &mut PixmapMut, cx: f32, cy: f32, rad: f32, sx: f32, sy: f32, p
             for i in 0..n {
                 // (beyond `clip` there is nothing to show: its edge repeats)
                 let (x, y) = ((x0 + i).clamp(clip.0, (clip.2 - 1).max(clip.0)), (y0 + j).clamp(clip.1, (clip.3 - 1).max(clip.1)));
-                let (a, b) = (((y * w + x) * 4) as usize, ((j * n + i) * 4) as usize);
-                src[b..b + 4].copy_from_slice(&data[a..a + 4]);
+                let to = ((j * n + i) * 4) as usize;
+                let from = match hidden {
+                    Some((hp, a)) if x >= a.0 && x < a.2 && y >= a.1 && y < a.3 => &hp[(((y - a.1) * (a.2 - a.0) + x - a.0) * 4) as usize..][..4],
+                    _ => &data[((y * w + x) * 4) as usize..][..4],
+                };
+                src[to..to + 4].copy_from_slice(from);
             }
         }
     }
@@ -1180,7 +1273,7 @@ pub fn draw_mark_in(pm: &mut PixmapMut, m: &Mark, ox: f32, oy: f32, pop: f32, cl
         Mark::Spot { .. } => {}
         Mark::Lens { l, t, r, b, sx, sy } => {
             let (cx, cy, rad) = lens_circle(*l, *t, *r, *b);
-            draw_lens(pm, cx - ox, cy - oy, rad, sx - ox, sy - oy, pop, clip)
+            draw_lens(pm, cx - ox, cy - oy, rad, sx - ox, sy - oy, pop, clip, None)
         }
         Mark::Pen { pts, color, width, marker } => {
             if pts.len() < 2 {

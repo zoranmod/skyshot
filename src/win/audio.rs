@@ -293,6 +293,11 @@ pub static FUTURE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub static FAKE_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The sources the last capture was started with (the computer's sound, the microphone): a
+/// test sees that the choice made at Record reaches the recording.
+#[cfg(test)]
+pub static STARTED_WITH: std::sync::Mutex<Option<(bool, bool)>> = std::sync::Mutex::new(None);
+
 /// Whether the made-up screen and sound flash at `at` (100 ns of the performance counter): at
 /// 0.3 s past each second from `FAKE_EPOCH`, for 0.1 s.
 pub fn fake_flash(at: u64) -> bool {
@@ -451,6 +456,10 @@ impl Capture {
     /// empty for the default one). None when nothing is chosen.
     pub fn start(system: bool, mic: bool, mic_id: &str) -> Option<Capture> {
         SOUNDS.reset([system, mic]);
+        #[cfg(test)]
+        {
+            *STARTED_WITH.lock().unwrap_or_else(|e| e.into_inner()) = Some((system, mic));
+        }
         if crate::test_env("SKYSHOT_REC_FAKE").is_some() {
             let stop = Arc::new(AtomicBool::new(false));
             let src = Source::new(SYSTEM);

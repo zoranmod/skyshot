@@ -485,8 +485,30 @@ fn capture_points_plain(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec
     got
 }
 
+/// What macOS calls the permission to see the screen, as System Settings shows it: "Screen &
+/// System Audio Recording" from macOS 14.4 on (seen on 14.6.1 in a VM, 19 Dec 2026, beside its
+/// new "System Audio Recording Only"), "Screen Recording" before.
+pub fn permission_name() -> &'static str {
+    let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    if (v.majorVersion, v.minorVersion) >= (14, 4) { "Screen & System Audio Recording" } else { "Screen Recording" }
+}
+
+/// Whether this macOS takes a rectangle of the screen straight away (`captureImageInRect`,
+/// 15.2 and later). Before, the same rectangle is taken through a filter of its display
+/// (`filter_without` with nothing left out), a little slower. For the tests,
+/// `SKYSHOT_OLD_CAPTURE` takes that way on a newer system too.
+fn in_rect() -> bool {
+    use std::sync::OnceLock;
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| super::test_env("SKYSHOT_OLD_CAPTURE").is_none() && unsafe { msg_send![class!(SCScreenshotManager), respondsToSelector: objc2::sel!(captureImageInRect:completionHandler:)] })
+}
+
 /// The same, as the system's image.
 fn plain_image(x: f64, y: f64, w: f64, h: f64) -> Option<Owned> {
+    if !in_rect() {
+        let (filter, cfg, _) = filter_without(x, y, w, h, &[], false)?;
+        return shoot_image(&filter, &cfg);
+    }
     let (tx, rx) = mpsc::channel::<Option<Owned>>();
     let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
         // (the picture is only lent for the length of this call: keep it; when nobody waits

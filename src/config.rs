@@ -186,6 +186,9 @@ pub struct Config {
     /// The round menu was hidden by a click in its middle once, and the hint that a right-click
     /// brings it back was shown: it is shown that once and never again.
     pub ring_hint_seen: bool,
+    /// The recording control was shown in a recording once (Windows could not keep it out of
+    /// captures), and the note that says so was shown: that once and never again.
+    pub rec_in_film_seen: bool,
     /// The backdrop used last (ui/backdrop.rs): its ground (`backdrop::NAMES`) and its margin
     /// (0 small, 1 medium, 2 large). A click on Backdrop puts this one on.
     pub backdrop: u8,
@@ -557,6 +560,7 @@ impl Default for Config {
             desktop_menu: false,
             recent_colors: Vec::new(),
             ring_hint_seen: false,
+            rec_in_film_seen: false,
             backdrop: 0,
             backdrop_pad: 1,
             window_shadow: false,

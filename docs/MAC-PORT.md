@@ -158,6 +158,6 @@ The updater is tried on a copy of the app in a test folder: `SKYSHOT_UPDATE_URL=
 certificate as the copies people run ("Skyshot Local Signing" on the owner's Mac), or those
 copies refuse the update.
 
-Decided with the owner: shortcuts Option+Shift+4 / 3 / 5; macOS 26 or later; no Developer ID yet
+Decided with the owner: shortcuts Option+Shift+4 / 3 / 5; macOS 26 or later at first; since 19 Dec 2026 macOS 14 Sonoma or later on Apple silicon, from 2.6.3 (the owner's wish, so more people can use it): the microphone through its own capture session before 15 (mic.rs), the plain capture through a display filter before 15.2 (`capture::in_rect`), the screen permission named as each macOS names it (`capture::permission_name`, "Screen & System Audio Recording" from 14.4); tried in macOS 14.6.1 and 15.1.1 virtual machines. macOS 15.0 and 15.1 ask now and then to let Skyshot "bypass the system private window picker": the user allows it; no Developer ID yet
 (ad hoc signature: after every rebuild macOS wants the Screen Recording permission given again).
 On a Mac the overlay covers the screen the mouse is on, not all screens at once.

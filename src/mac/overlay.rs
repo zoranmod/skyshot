@@ -2106,7 +2106,9 @@ pub fn test_text_drag() {
         let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
         let Some(h) = g.as_mut() else { return Action::None };
         let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
-        let s = R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 };
+        // (`SKYSHOT_OCR_LOW=1`: an area at the bottom of the screen, where the words' bar has
+        // no room under it)
+        let s = if super::test_env("SKYSHOT_OCR_LOW").is_some() { R { l: w / 4, t: hh * 3 / 4, r: w * 3 / 4, b: hh - 4 } } else { R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 } };
         h.ov.lbutton_down(s.l, s.t);
         h.ov.mouse_move(s.r, s.b);
         let a = h.ov.lbutton_up(s.r, s.b);
@@ -2133,6 +2135,52 @@ pub fn test_alltext_drag() {
         a
     });
     super::log(&format!("ocr test: all text: letting go asked for Ocr: {}", act == Action::Ocr));
+    perform(act);
+}
+
+/// For the tests: where the bar is against the selection (points of the overlay's picture),
+/// and its buttons.
+pub fn test_bar() -> Option<String> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let bar = h.ov.layout()?;
+        let sel = h.ov.sel?;
+        let (t, b) = bar.items.iter().fold((i32::MAX, i32::MIN), |(t, b), i| (t.min(i.1.t), b.max(i.1.b)));
+        Some(format!("bar {t}..{b}, selection {}..{} of {}: {}; buttons {:?}", sel.t, sel.b, h.ov.shot.h, if b <= sel.t { "above" } else if t >= sel.b { "below" } else { "over it" }, bar.items.iter().map(|i| i.0).collect::<Vec<_>>()))
+    })
+}
+
+/// For the tests: the mouse on a toolbar button, as a user would rest it there (Copy text's
+/// row of choices opens after a moment).
+pub fn test_hover_btn(b: crate::ui::overlay::Btn) {
+    OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return };
+        let Some(h) = g.as_mut() else { return };
+        let r = h.ov.layout().and_then(|bar| bar.items.iter().find(|(x, _)| *x == b).map(|i| i.1));
+        super::log(&format!("ocr test: {b:?} on the toolbar at {r:?}; tool {:?}", h.ov.tool));
+        if let Some(r) = r {
+            h.ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+        }
+        h.invalidate();
+        // (as after a real move: the frames go on while the rest counts)
+        if h.ov.animating() && !h.ticking {
+            super::start_timer(super::Timer::OverlayFrame, 0.015);
+        }
+    });
+}
+
+/// For the tests: a toolbar button clicked as a user would (Copy text's Copy all or One line).
+pub fn test_click_btn(b: crate::ui::overlay::Btn) {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
+        let Some(h) = g.as_mut() else { return Action::None };
+        super::log(&format!("ocr test: before the click the row has {:?} items", h.ov.row_layout().map(|r| r.items.iter().map(|i| i.0).collect::<Vec<_>>())));
+        let a = h.ov.click(b);
+        h.invalidate();
+        a
+    });
+    super::log(&format!("ocr test: {b:?} asked for Ocr: {}", act == Action::Ocr));
     perform(act);
 }
 
@@ -2245,20 +2293,20 @@ pub fn test_words() -> usize {
     OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.words.as_ref().map(|(w, _)| w.list.len())).unwrap_or(0))
 }
 
-/// For the tests: the first two words dragged over with the mouse (`pick`: letting go copies
-/// them), or Enter (all of them); what that asks for is then done (Copy).
+/// For the tests: the first two words dragged over with the mouse (`pick`: letting go only
+/// picks them, issue #11), then Enter, which copies what is picked (all of it with nothing
+/// picked); what that asks for is then done (Copy).
 pub fn test_pick_and_copy(pick: bool) {
-    let act = OV.with(|o| {
-        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
-        let Some(h) = g.as_mut() else { return Action::None };
-        // (a drag over them copies them as it is let go)
+    let (dragged, act) = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return (Action::None, Action::None) };
+        let Some(h) = g.as_mut() else { return (Action::None, Action::None) };
         let at = h.ov.words.as_ref().filter(|_| pick).and_then(|(w, (ox, oy))| {
             let a = w.list.first()?;
             let b = w.list.get(1).unwrap_or(a);
             let mid = |x: &crate::ui::words::Word| (ox + (x.x + x.w / 2.0) as i32, oy + (x.y + x.h / 2.0) as i32);
             Some((mid(a), mid(b)))
         });
-        let a = match at {
+        let dragged = match at {
             Some(((ax, ay), (bx, by))) => {
                 h.ov.mouse_move(ax, ay);
                 h.ov.lbutton_down(ax, ay);
@@ -2266,12 +2314,16 @@ pub fn test_pick_and_copy(pick: bool) {
                 h.ov.mouse_move(bx, by);
                 h.ov.lbutton_up(bx, by)
             }
-            None => h.ov.key_down(crate::ui::overlay::Key::Enter, false, false),
+            None => Action::None,
         };
+        let a = h.ov.key_down(crate::ui::overlay::Key::Enter, false, false);
         h.invalidate();
-        a
+        (dragged, a)
     });
-    super::log(&format!("ocr test: {} asked for TextPicked: {}", if pick { "letting go of the drag" } else { "Enter" }, act == Action::TextPicked));
+    if pick {
+        super::log(&format!("ocr test: letting go of the drag copied nothing: {}", dragged == Action::None));
+    }
+    super::log(&format!("ocr test: Enter asked for TextPicked: {}", act == Action::TextPicked));
     perform(act);
 }
 

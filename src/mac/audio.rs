@@ -201,6 +201,7 @@ unsafe extern "C" {
     fn CMBlockBufferReplaceDataBytes(src: *const c_void, dest: Ref, offset: usize, len: usize) -> i32;
     fn CMAudioSampleBufferCreateReadyWithPacketDescriptions(a: Ref, data: Ref, fmt: Ref, n: isize, pts: CMTime, packets: *const c_void, out: *mut Ref) -> i32;
     fn CMClockGetHostTimeClock() -> Ref;
+    fn CMSyncConvertTime(t: CMTime, from: Ref, to: Ref) -> CMTime;
     fn CMClockGetTime(clock: Ref) -> CMTime;
 }
 
@@ -217,6 +218,16 @@ pub fn host_now() -> f64 {
 /// When a buffer of the stream was taken (seconds on the host clock).
 pub unsafe fn heard_at(buf: *mut CMSampleBuffer) -> Option<f64> {
     secs(CMSampleBufferGetPresentationTimeStamp(buf))
+}
+
+/// When a buffer was taken whose moment is told on `clock` (a capture session's own, mic.rs),
+/// brought to the host clock (seconds). A null clock is the host clock.
+pub unsafe fn heard_on(buf: *mut CMSampleBuffer, clock: Ref) -> Option<f64> {
+    let t = CMSampleBufferGetPresentationTimeStamp(buf);
+    if clock.is_null() {
+        return secs(t);
+    }
+    secs(CMSyncConvertTime(t, clock, CMClockGetHostTimeClock()))
 }
 
 /// The samples of a buffer of sound, made two channels at `RATE` (float, interleaved). None

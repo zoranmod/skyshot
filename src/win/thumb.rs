@@ -55,6 +55,8 @@ struct Thumb {
     /// The button went down here (on the screen), and whether on the picture: a move far
     /// enough from it is a swipe or a drag (`thumb::gesture`).
     press: Option<((i32, i32), bool)>,
+    /// Its picture is being dragged out (`drag_out`): it stays, whatever its time says.
+    dragging: bool,
     /// The card is being swiped to the right.
     swipe: Option<Swipe>,
     /// Let go after a swipe: when, from how far to the right (pixels), and whether it goes.
@@ -284,8 +286,9 @@ impl Thumb {
             self.arrive();
             return true;
         }
-        // (under the pointer, or while it is swiped, it stays: its time starts again later)
-        if (self.inside || self.swipe.is_some() || self.settle.is_some()) && self.start.elapsed().as_millis() > note::FADE_IN {
+        // (under the pointer, while it is swiped, or while its picture is dragged out, it
+        // stays: its time starts again later)
+        if (self.inside || self.dragging || self.swipe.is_some() || self.settle.is_some()) && self.start.elapsed().as_millis() > note::FADE_IN {
             self.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
         }
         let mut off = self.swipe.as_ref().map(|w| w.dx).unwrap_or(0.0);
@@ -429,7 +432,7 @@ fn show_of(label: &str, img: Arc<Image>, kind: Kind, file: Option<std::path::Pat
         let path = thumb::flight_at(from, (img.w, img.h), to, anim::reduced() || crate::test_env("SKYSHOT_FLIGHT_REDUCED").is_some(), Some(([at.x as f32, at.y as f32], s)));
         let fly = path.filter(|_| excluded).and_then(|path| fly_window(hinst, hwnd, path, thumb::Sprite::new(full, small.width(), clear), s));
         let flies = fly.is_some();
-        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0, enter: None, fly, grown: if flies { 0.0 } else { 1.0 }, excluded, hidden: false, pulse: None, from: None, slide: None, lit: crate::ui::pin::Lit::still(true, None), easing: false, alpha: 0 };
+        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, dragging: false, swipe: None, settle: None, shown: 0, enter: None, fly, grown: if flies { 0.0 } else { 1.0 }, excluded, hidden: false, pulse: None, from: None, slide: None, lit: crate::ui::pin::Lit::still(true, None), easing: false, alpha: 0 };
         t.render();
         t.layer.present(hwnd, x, y, 0);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -724,15 +727,24 @@ fn mark_up(can: bool, open: impl FnOnce(Image) -> Result<(), (super::overlay::Re
     }
 }
 
-/// Drags the card's picture out into another program, as a file: the recording or the PDF it
-/// tells of, or, for a screenshot, a PNG written for it into Skyshot's own temporary folder.
-/// Windows runs the drag (`SHDoDragDrop`) until the button is let go; the card stays.
-fn drag_out(hwnd: HWND) {
-    let Some((file, img, clear)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone(), t.clear)))) else { return };
-    let path = match file {
-        Some(f) if f.exists() => f,
+/// Drags the card's picture out into another program: a recording or a PDF as its own file;
+/// a screenshot as a PNG written for it into Skyshot's own temporary folder and as the
+/// picture itself (`drag_data`), so that what takes only pictures (a chat's box, a document,
+/// an image editor) takes it as well as what takes files. `grab`: where on the card's picture
+/// it was taken hold of (it hangs from the pointer there, `drag_image`).
+///
+/// Windows runs the drag (`SHDoDragDrop`) until the button is let go or Escape is pressed,
+/// as `Source` reads them from the mouse and the keyboard themselves: the card never has the
+/// keyboard and its thread is never the one in front, so the button let go over another
+/// program and Escape never reach its messages, and the drag Windows runs on them alone stuck
+/// (the owner, 19 Dec 2026: let go over a text field that took nothing, it would not end).
+/// The card stays all the while, and its time starts again after.
+fn drag_out(hwnd: HWND, grab: (i32, i32)) {
+    let Some((file, img, clear, small)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone(), t.clear, t.small.clone())))) else { return };
+    let (path, png) = match file {
+        Some(f) if f.exists() => (f, None),
         _ => match drag_file(&img, clear) {
-            Some(p) => p,
+            Some((p, png)) => (p, Some(png)),
             None => {
                 // (the card stays, and can still be copied, saved or pinned)
                 said("Could not drag");
@@ -740,47 +752,260 @@ fn drag_out(hwnd: HWND) {
             }
         },
     };
-    unsafe {
-        use windows::core::HSTRING;
-        use windows::Win32::System::Com::IDataObject;
-        use windows::Win32::System::Ole::{OleInitialize, DROPEFFECT_COPY};
-        use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SHDoDragDrop, BHID_DataObject};
-        let _ = OleInitialize(None);
-        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path.as_os_str()), None) else { return };
-        let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else { return };
-        // (the card stays while it is dragged: its time starts again afterwards)
-        let _ = SHDoDragDrop(windows::Win32::Foundation::HWND(hwnd as *mut _), &data, None, DROPEFFECT_COPY);
+    drag_begins(hwnd);
+    let ran = unsafe { run_drag(hwnd, &path, png.as_deref().map(|p| (&*img, p, clear)), &small, grab) };
+    drag_ends(hwnd, unsafe { under_pointer(hwnd) });
+    if !ran {
+        said("Could not drag");
     }
+}
+
+/// The card's picture is being dragged out: it stays, whatever its time says (`place`).
+fn drag_begins(hwnd: HWND) {
     THUMB.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
-            if let Some(t) = g.as_mut() {
+            if let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) {
+                t.dragging = true;
+            }
+        }
+    });
+}
+
+/// The drag is over (dropped, refused or given up): the card is where it was, its time starts
+/// again, and it knows afresh whether the pointer is on it (`inside`: its leaving may have
+/// gone unsaid while Windows had the mouse).
+fn drag_ends(hwnd: HWND, inside: bool) {
+    THUMB.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) {
+                t.dragging = false;
+                t.inside = inside;
+                t.tracking = false;
                 t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
             }
         }
     });
 }
 
+/// Whether the pointer is on this window now.
+unsafe fn under_pointer(hwnd: HWND) -> bool {
+    let mut at: POINT = zeroed();
+    GetCursorPos(&mut at) != 0 && WindowFromPoint(at) == hwnd
+}
+
+/// Runs the drag of `path` (with the picture: `drag_data`) from the card `hwnd` until it is
+/// over; false when it could not begin.
+unsafe fn run_drag(hwnd: HWND, path: &std::path::Path, picture: Option<(&Image, &[u8], bool)>, small: &Pixmap, grab: (i32, i32)) -> bool {
+    use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY};
+    use windows::Win32::UI::Shell::SHDoDragDrop;
+    if !ole_ready() {
+        return false;
+    }
+    let Some(data) = drag_data(path, picture) else { return false };
+    drag_image(&data, small, grab);
+    // (the drag's own loop wakes on this thread's messages: with this it wakes at least every
+    // 50 ms, so that a button let go or Escape pressed elsewhere is seen at once, even after
+    // the card has gone)
+    let tick = SetTimer(null_mut(), 0, 50, Some(drag_tick));
+    let source: IDropSource = Source { felt: button_down(true) }.into();
+    let _ = SHDoDragDrop(windows::Win32::Foundation::HWND(hwnd as *mut _), &data, &source, DROPEFFECT_COPY);
+    if tick != 0 {
+        KillTimer(null_mut(), tick);
+    }
+    true
+}
+
+unsafe extern "system" fn drag_tick(_: HWND, _: u32, _: usize, _: u32) {}
+
+/// OLE on this thread (a drag and its data need it), once.
+fn ole_ready() -> bool {
+    thread_local! {
+        static OLE: Cell<bool> = const { Cell::new(false) };
+    }
+    OLE.with(|o| {
+        if !o.get() {
+            o.set(unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok());
+        }
+        o.get()
+    })
+}
+
+/// What a drag of the card does next.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DragNext {
+    /// It goes on.
+    Go,
+    /// It ends where the pointer is: dropped, or given up if what is under it takes nothing.
+    Drop,
+    /// It is given up.
+    Cancel,
+}
+
+/// What a drag does next from what is held now: `escape`, Escape pressed (as the drag's own
+/// loop saw it, or held now); `seen`, the button that drags still down as the drag's loop saw
+/// it; `felt`, as the mouse itself says it is now (None when that cannot be read); `other`,
+/// the other button pressed as well. Escape or the other button gives it up; the button let
+/// go, whichever saw it first, ends it.
+fn drag_next(escape: bool, seen: bool, felt: Option<bool>, other: bool) -> DragNext {
+    if escape || other {
+        DragNext::Cancel
+    } else if !seen || felt == Some(false) {
+        DragNext::Drop
+    } else {
+        DragNext::Go
+    }
+}
+
+/// Whether the left (`left`) or the right mouse button is down now, as the mouse itself says
+/// (with the buttons swapped in Windows' settings, the other one of the mouse).
+fn button_down(left: bool) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    unsafe {
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let vk = if left != swapped { VK_LBUTTON } else { VK_RBUTTON };
+        GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0
+    }
+}
+
+/// What tells Windows whether a drag of the card goes on (`drag_next`), from what the drag's
+/// own loop saw and from the mouse and the keyboard themselves.
+#[windows::core::implement(windows::Win32::System::Ole::IDropSource)]
+struct Source {
+    /// The mouse itself said the button was down as the drag began: what it says can be gone by.
+    felt: bool,
+}
+
+impl windows::Win32::System::Ole::IDropSource_Impl for Source_Impl {
+    fn QueryContinueDrag(&self, escape: windows::Win32::Foundation::BOOL, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
+        use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK};
+        use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+        let esc = escape.as_bool() || unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } as u16 & 0x8000 != 0;
+        let other = keys.0 & MK_RBUTTON.0 != 0 || (self.felt && button_down(false));
+        match drag_next(esc, keys.0 & MK_LBUTTON.0 != 0, self.felt.then(|| button_down(true)), other) {
+            DragNext::Go => S_OK,
+            DragNext::Drop => DRAGDROP_S_DROP,
+            DragNext::Cancel => DRAGDROP_S_CANCEL,
+        }
+    }
+
+    fn GiveFeedback(&self, _effect: windows::Win32::System::Ole::DROPEFFECT) -> windows::core::HRESULT {
+        windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// The clipboard's number for a PNG ("PNG", as the clipboard has it after Copy).
+fn png_format() -> u16 {
+    let name = wide("PNG");
+    unsafe { windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(name.as_ptr()) as u16 }
+}
+
+const CF_HDROP: u16 = 15;
+const CF_DIB: u16 = 8;
+
+fn format_of(cf: u16) -> windows::Win32::System::Com::FORMATETC {
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    FORMATETC { cfFormat: cf, ptd: null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+
+/// What a drag of the card carries: the file as Explorer's own drag of it does (the shell's
+/// item and the dropped file, CF_HDROP: whatever takes files takes it); and with a picture
+/// (`picture`: it, its PNG, and whether it has see-through parts) the picture itself as Copy
+/// puts it on the clipboard: a bitmap (CF_DIB; laid on white when it has see-through parts)
+/// and the PNG ("PNG", with them). None when the file cannot be carried.
+unsafe fn drag_data(path: &std::path::Path, picture: Option<(&Image, &[u8], bool)>) -> Option<windows::Win32::System::Com::IDataObject> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
+    let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+    let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).ok()?;
+    if let Some((img, png, clear)) = picture {
+        let flat;
+        let img = if clear {
+            flat = output::on_white(img);
+            &flat
+        } else {
+            img
+        };
+        put(&data, CF_DIB, super::files::dib(img));
+        put(&data, png_format(), super::files::global(png));
+    }
+    Some(data)
+}
+
+/// Hands a block of memory to the data as the format `cf`; it is the data's from then on (or
+/// freed, when it would not take it).
+unsafe fn put(data: &windows::Win32::System::Com::IDataObject, cf: u16, mem: windows_sys::Win32::Foundation::HGLOBAL) -> bool {
+    use windows::Win32::System::Com::{STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
+    if mem.is_null() {
+        return false;
+    }
+    let medium = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: windows::Win32::Foundation::HGLOBAL(mem) }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
+    if data.SetData(&format_of(cf), &medium, true).is_ok() {
+        true
+    } else {
+        GlobalFree(mem);
+        false
+    }
+}
+
+/// How solid the picture that hangs from the pointer is.
+const DRAG_SOLID: f32 = 0.8;
+
+/// The card's picture as the drag shows it under the pointer: Windows' order of colours
+/// (blue, green, red, alpha, premultiplied, as the card's own), a little see-through.
+fn drag_pixels(small: &Pixmap) -> Vec<u8> {
+    let k = DRAG_SOLID;
+    small.data().as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]].map(|v| (v as f32 * k).round() as u8)).collect()
+}
+
+/// The card's picture hangs from the pointer as it is dragged, held where it was taken hold
+/// of (`grab`, in its pixels), in every program it passes over. False when Windows would not
+/// show it (the drag goes on with the usual pointer).
+unsafe fn drag_image(data: &windows::Win32::System::Com::IDataObject, small: &Pixmap, grab: (i32, i32)) -> bool {
+    use windows::Win32::Foundation::{COLORREF, POINT as WPOINT, SIZE as WSIZE};
+    use windows::Win32::Graphics::Gdi::HBITMAP as WBITMAP;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE};
+    let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) else { return false };
+    let (w, h) = (small.width() as i32, small.height() as i32);
+    let mut bi: BITMAPINFO = zeroed();
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w;
+    // (top-down, as the pixels are)
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    let mut bits = null_mut();
+    let hbm = CreateDIBSection(null_mut(), &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if hbm.is_null() || bits.is_null() {
+        return false;
+    }
+    let px = drag_pixels(small);
+    std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
+    let image = SHDRAGIMAGE { sizeDragImage: WSIZE { cx: w, cy: h }, ptOffset: WPOINT { x: grab.0.clamp(0, w - 1), y: grab.1.clamp(0, h - 1) }, hbmpDragImage: WBITMAP(hbm), crColorKey: COLORREF(0xFFFF_FFFF) };
+    // (taken, the bitmap is Windows' own; refused, it is still this one's)
+    if helper.InitializeFromBitmap(&image, data).is_err() {
+        DeleteObject(hbm);
+        return false;
+    }
+    true
+}
+
 /// For the tests (`--selftest-drag picture.png out.txt`): what a drag of a card with this
-/// picture would carry, read back from the data Windows makes of it (the file dropped), with
-/// no drag made.
+/// picture would carry, read back from the data made for it, with no drag made.
 pub fn selftest_drag(picture: &str, out: &str) {
     let Some(img) = std::fs::read(picture).ok().and_then(|d| output::decode_png(&d)) else { return };
     let said = (|| unsafe {
-        use windows::core::HSTRING;
-        use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
-        use windows::Win32::System::Ole::OleInitialize;
-        use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, BHID_DataObject};
-        let _ = OleInitialize(None);
-        let path = drag_file(&img, false)?;
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
-        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).ok()?;
-        let fmt = FORMATETC { cfFormat: 15 /* CF_HDROP */, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
-        // (it carries the file as a dropped file, CF_HDROP, which every program that takes
-        // files takes)
-        let carries = data.QueryGetData(&fmt).is_ok();
-        Some(format!("{}
-carries a dropped file: {carries}
-{} bytes", path.display(), std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)))
+        if !ole_ready() {
+            return None;
+        }
+        let (path, png) = drag_file(&img, false)?;
+        let data = drag_data(&path, Some((&img, &png, false)))?;
+        let has = |cf: u16| data.QueryGetData(&format_of(cf)).is_ok();
+        // (the file as a dropped file, CF_HDROP, which every program that takes files takes;
+        // the picture as a bitmap and a PNG, which programs that take pictures take)
+        Some(format!("{}\ncarries a dropped file: {}\ncarries a bitmap: {}\ncarries a PNG: {}\n{} bytes", path.display(), has(CF_HDROP), has(CF_DIB), has(png_format()), std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)))
     })();
     let _ = std::fs::write(out, said.unwrap_or_else(|| "(none)".into()));
 }
@@ -961,20 +1186,20 @@ fn drag_sweep(dir: &std::path::Path, age: u64) {
     }
 }
 
-/// A PNG of the picture for a drag, named as a screenshot is, in `drag_dir`; the ones of
-/// earlier drags older than a day are taken away first. None when it cannot be written (the
-/// card stays as it is).
-fn drag_file(img: &Image, clear: bool) -> Option<std::path::PathBuf> {
+/// A PNG of the picture for a drag, named as a screenshot is, in `drag_dir`, and its bytes; the
+/// ones of earlier drags older than a day are taken away first. None when it cannot be written
+/// (the card stays as it is).
+fn drag_file(img: &Image, clear: bool) -> Option<(std::path::PathBuf, Vec<u8>)> {
     drag_file_in(&drag_dir(), img, clear)
 }
 
-fn drag_file_in(dir: &std::path::Path, img: &Image, clear: bool) -> Option<std::path::PathBuf> {
+fn drag_file_in(dir: &std::path::Path, img: &Image, clear: bool) -> Option<(std::path::PathBuf, Vec<u8>)> {
     std::fs::create_dir_all(dir).ok()?;
     drag_sweep(dir, 86_400);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let path = dir.join(format!("Screenshot {stamp}.png"));
     let png = output::encode_cut(img, "png", clear)?;
-    crate::config::write_safely(&path, &png).then_some(path)
+    crate::config::write_safely(&path, &png).then_some((path, png))
 }
 
 /// The card says what was just done, and stays a few seconds more.
@@ -1054,8 +1279,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // it (a swipe); any other way from the picture, the picture is dragged out of the
             // card, as a file, into whatever takes it.
             let (dragging, swiping) = THUMB.with(|c| {
-                let Ok(mut g) = c.try_borrow_mut() else { return (false, false) };
-                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return (false, false) };
+                let Ok(mut g) = c.try_borrow_mut() else { return (None, false) };
+                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return (None, false) };
                 let (sx, sy) = t.on_screen(mx, my);
                 if let Some(w) = t.swipe.as_mut() {
                     let dx = (sx - w.from).max(0) as f32;
@@ -1066,16 +1291,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     w.dx = dx;
                     t.place();
-                    return (false, true);
+                    return (None, true);
                 }
-                let Some(((px, py), pic)) = t.press else { return (false, false) };
+                let Some(((px, py), pic)) = t.press else { return (None, false) };
                 if wp & 0x0001 == 0 {
                     t.press = None;
                     t.let_go();
-                    return (false, false);
+                    return (None, false);
                 }
                 match thumb::gesture((sx - px) as f32 / t.s, (sy - py) as f32 / t.s, pic) {
-                    None => (false, false),
+                    None => (None, false),
                     Some(Gesture::Swipe) => {
                         t.press = None;
                         t.let_go();
@@ -1084,23 +1309,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             t.render();
                         }
                         t.place();
-                        (false, true)
+                        (None, true)
                     }
                     Some(Gesture::Drag) => {
                         t.press = None;
                         t.let_go();
-                        (true, false)
+                        // (where on the picture it was taken hold of: it hangs from the
+                        // pointer there)
+                        let (sx, sy) = thumb::slot(t.small.width(), t.small.height(), t.s);
+                        (Some((px - (t.pos.0 + t.shown + sx), py - (t.pos.1 + sy))), false)
                     }
                     Some(Gesture::Nothing) => {
                         t.press = None;
                         t.let_go();
-                        (false, false)
+                        (None, false)
                     }
                 }
             });
-            if dragging {
+            if let Some(grab) = dragging {
                 ReleaseCapture();
-                drag_out(hwnd);
+                drag_out(hwnd, grab);
                 return 0;
             }
             if swiping {
@@ -1245,7 +1473,7 @@ mod tests {
 
     /// A card with no window on the screen (its window handle is none: nothing is shown).
     fn card(excluded: bool) {
-        let t = Thumb { hwnd: null_mut(), layer: Layer::new(20, 20).unwrap(), bd: None, s: 1.0, pos: (0, 0), area: unsafe { zeroed() }, img: pic().into(), clear: false, small: Pixmap::new(8, 5).unwrap(), view: View { label: "Copied".into(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind: Kind::Shot, file: None, press: None, swipe: None, settle: None, shown: 0, enter: None, fly: None, grown: 1.0, excluded, hidden: false, pulse: None, from: None, slide: None, lit: crate::ui::pin::Lit::still(true, None), easing: false, alpha: 0 };
+        let t = Thumb { hwnd: null_mut(), layer: Layer::new(20, 20).unwrap(), bd: None, s: 1.0, pos: (0, 0), area: unsafe { zeroed() }, img: pic().into(), clear: false, small: Pixmap::new(8, 5).unwrap(), view: View { label: "Copied".into(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind: Kind::Shot, file: None, press: None, dragging: false, swipe: None, settle: None, shown: 0, enter: None, fly: None, grown: 1.0, excluded, hidden: false, pulse: None, from: None, slide: None, lit: crate::ui::pin::Lit::still(true, None), easing: false, alpha: 0 };
         THUMB.with(|c| *c.borrow_mut() = Some(t));
     }
 
@@ -1336,7 +1564,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = Some(data.clone()));
         assert_eq!(drag_dir(), data.join("Drag"));
-        let path = drag_file(&pic(), false).expect("a drag file");
+        let (path, _) = drag_file(&pic(), false).expect("a drag file");
         assert!(path.starts_with(data.join("Drag")) && drag_owned(path.file_name().unwrap().to_str().unwrap()));
         assert!(output::decode_png(&std::fs::read(&path).unwrap()).is_some_and(|i| (i.w, i.h) == (64, 40)));
         crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = None);
@@ -1359,4 +1587,139 @@ mod tests {
         assert!(drag_file_in(&blocked.join("Drag"), &pic(), false).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// A drag of the card goes on while the button is held, and ends the moment it is let go,
+    /// whether the drag's own loop saw that or only the mouse itself did (the button let go over
+    /// another program, which the card's thread never hears of: the drag the owner could not
+    /// end, 19 Dec 2026); Escape or the other button gives it up at once, also with the button
+    /// let go at the same moment. Where the mouse cannot be read, what the loop saw decides.
+    #[test]
+    fn a_drag_ends_when_let_go_and_gives_up_on_escape() {
+        use DragNext::*;
+        assert_eq!(drag_next(false, true, Some(true), false), Go);
+        assert_eq!(drag_next(false, false, Some(false), false), Drop);
+        assert_eq!(drag_next(false, true, Some(false), false), Drop, "let go over another program");
+        assert_eq!(drag_next(false, false, Some(true), false), Drop);
+        assert_eq!(drag_next(false, true, None, false), Go);
+        assert_eq!(drag_next(false, false, None, false), Drop);
+        assert_eq!(drag_next(true, true, Some(true), false), Cancel);
+        assert_eq!(drag_next(true, false, Some(false), false), Cancel, "Escape with the button let go");
+        assert_eq!(drag_next(true, true, None, false), Cancel);
+        assert_eq!(drag_next(false, true, Some(true), true), Cancel, "the other button");
+    }
+
+    /// While its picture is dragged out the card stays, however long the drag takes; after it,
+    /// its time starts again from the start and it goes as it would have.
+    #[test]
+    fn the_card_stays_while_its_picture_is_dragged() {
+        let long_ago = || Instant::now() - std::time::Duration::from_secs(120);
+        let place = || THUMB.with(|c| c.borrow_mut().as_mut().map(|t| t.place()));
+        card(true);
+        drag_begins(null_mut());
+        THUMB.with(|c| c.borrow_mut().as_mut().unwrap().start = long_ago());
+        assert_eq!(place(), Some(true), "the card went in the middle of a drag");
+        assert!(THUMB.with(|c| c.borrow().as_ref().unwrap().start.elapsed().as_secs() < 5), "its time did not start again");
+        THUMB.with(|c| c.borrow_mut().as_mut().unwrap().start = long_ago());
+        drag_ends(null_mut(), false);
+        assert!(THUMB.with(|c| c.borrow().as_ref().is_some_and(|t| !t.dragging && !t.inside)));
+        assert_eq!(place(), Some(true), "after the drag its time starts again");
+        THUMB.with(|c| c.borrow_mut().as_mut().unwrap().start = long_ago());
+        assert_eq!(place(), Some(false), "after the drag it still goes in time");
+        // (let go on the card: it knows the pointer is there and stays)
+        drag_ends(null_mut(), true);
+        THUMB.with(|c| c.borrow_mut().as_mut().unwrap().start = long_ago());
+        assert_eq!(place(), Some(true));
+        close();
+    }
+
+    /// The bytes of one format the data offers; None when it does not offer it.
+    unsafe fn offered(data: &windows::Win32::System::Com::IDataObject, cf: u16) -> Option<Vec<u8>> {
+        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        data.QueryGetData(&format_of(cf)).ok().ok()?;
+        let mut m = data.GetData(&format_of(cf)).ok()?;
+        let h = m.u.hGlobal.0;
+        let p = GlobalLock(h) as *const u8;
+        let bytes = (!p.is_null()).then(|| std::slice::from_raw_parts(p, GlobalSize(h)).to_vec());
+        GlobalUnlock(h);
+        windows::Win32::System::Ole::ReleaseStgMedium(&mut m);
+        bytes
+    }
+
+    /// Every format the data lists.
+    unsafe fn listed(data: &windows::Win32::System::Com::IDataObject) -> Vec<u16> {
+        let list = data.EnumFormatEtc(windows::Win32::System::Com::DATADIR_GET.0 as u32).unwrap();
+        let mut out = Vec::new();
+        let mut one = [format_of(0)];
+        while list.Next(&mut one, None).0 == 0 {
+            out.push(one[0].cfFormat);
+        }
+        out
+    }
+
+    /// A screenshot's drag carries its PNG file as a dropped file and the picture itself as a
+    /// bitmap and a PNG, so that what takes only pictures (a chat's box, a document) takes it
+    /// too; a freeform area's bitmap is laid on white, its PNG keeps what is see-through; a
+    /// recording's or a PDF's drag carries only its file. The picture hangs from the pointer.
+    #[test]
+    fn a_drag_carries_the_file_and_the_picture() {
+        let dir = std::env::temp_dir().join(format!("skyshot-drag-data-{}", std::process::id()));
+        assert!(ole_ready());
+        unsafe {
+            let img = pic();
+            let (path, png) = drag_file_in(&dir, &img, false).expect("a drag file");
+            let data = drag_data(&path, Some((&img, &png, false))).expect("the drag's data");
+            // (the file: what Explorer, a mail or a chat that takes files takes)
+            assert!(offered(&data, CF_HDROP).is_some(), "no dropped file");
+            let mut name = [0u16; 1024];
+            let m = data.GetData(&format_of(CF_HDROP)).unwrap();
+            let n = windows_sys::Win32::UI::Shell::DragQueryFileW(m.u.hGlobal.0, 0, name.as_mut_ptr(), name.len() as u32);
+            assert_eq!(String::from_utf16_lossy(&name[..n as usize]), path.to_string_lossy());
+            let mut m = m;
+            windows::Win32::System::Ole::ReleaseStgMedium(&mut m);
+            // (the bitmap, as Copy puts it on the clipboard: 64 x 40, bottom row first)
+            let dib = offered(&data, CF_DIB).expect("no bitmap");
+            let head = |at: usize| i32::from_le_bytes(dib[at..at + 4].try_into().unwrap());
+            assert_eq!((head(4), head(8), u16::from_le_bytes([dib[14], dib[15]])), (64, 40, 24));
+            let last_row = &img.px[39 * 64 * 4..];
+            assert_eq!(&dib[40..43], &last_row[..3]);
+            // (the PNG, byte for byte the file's)
+            assert_eq!(offered(&data, png_format()).expect("no PNG"), png);
+            let all = listed(&data);
+            assert!([CF_HDROP, CF_DIB, png_format()].iter().all(|f| all.contains(f)), "not all listed: {all:?}");
+            // (the picture under the pointer, held where it was taken hold of)
+            let small = Pixmap::new(8, 5).unwrap();
+            assert!(drag_image(&data, &small, (3, 2)));
+            let bits = wide("DragImageBits");
+            assert!(offered(&data, windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(bits.as_ptr()) as u16).is_some());
+
+            // A freeform area: the bitmap on white, the PNG as it is.
+            let mut cut = pic();
+            cut.px[39 * 64 * 4 + 3] = 0;
+            let (path, png) = drag_file_in(&dir, &cut, true).expect("a drag file");
+            let data = drag_data(&path, Some((&cut, &png, true))).unwrap();
+            let dib = offered(&data, CF_DIB).unwrap();
+            assert_eq!(&dib[40..43], &output::on_white(&cut).px[39 * 64 * 4..39 * 64 * 4 + 3]);
+            assert_eq!(offered(&data, png_format()).unwrap(), png);
+
+            // A recording's (or a PDF's) own file: only the file.
+            let film = dir.join("Recording 1.mp4");
+            std::fs::write(&film, b"not really a film").unwrap();
+            let data = drag_data(&film, None).unwrap();
+            assert!(offered(&data, CF_HDROP).is_some());
+            assert!(offered(&data, CF_DIB).is_none() && offered(&data, png_format()).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The picture under the pointer is the card's, in Windows' order of colours and a little
+    /// see-through.
+    #[test]
+    fn the_dragged_picture_is_the_cards_a_little_see_through() {
+        let mut small = Pixmap::new(2, 1).unwrap();
+        small.data_mut().copy_from_slice(&[200, 100, 50, 255, 0, 0, 0, 0]);
+        let k = |v: u8| (v as f32 * DRAG_SOLID).round() as u8;
+        assert_eq!(drag_pixels(&small), [k(50), k(100), k(200), k(255), 0, 0, 0, 0]);
+        const { assert!(DRAG_SOLID > 0.5 && DRAG_SOLID < 1.0) };
+    }
+
 }

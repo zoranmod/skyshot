@@ -81,9 +81,7 @@ pub(super) fn draw_marks(img: &mut Image, on: &[Mark], clear: bool) {
     let draw = |px: &mut [u8]| {
         if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(px, w, h) {
             crate::draw::draw_spots(&mut pm, on, (0.0, 0.0, w as f32, h as f32), 0.0, 0.0, 1.0);
-            for m in on {
-                crate::draw::draw_mark_in(&mut pm, m, 0.0, 0.0, 1.0, None);
-            }
+            crate::draw::draw_marks_in(&mut pm, on, 0.0, 0.0, |_| 1.0, None);
         }
     };
     if !clear {

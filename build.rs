@@ -21,6 +21,13 @@ fn main() {
     res.set_icon("assets/skyshot.ico");
     res.set("ProductName", "Skyshot");
     res.set("FileDescription", "Skyshot");
+    // An application manifest that says Skyshot runs at the caller's level. Without one,
+    // Windows' installer detection sees "Setup" in "Skyshot-Setup.exe" and asks for
+    // administrator rights before the program even starts: a consent prompt that no one
+    // answers in winget's unattended checks, which failed again and again ("failed to install
+    // without user input", "elevatesSelf"). Where administrator rights are needed, Skyshot
+    // asks for them itself (setup.rs, `elevated`).
+    res.set_manifest(MANIFEST);
     if let Err(e) = res.compile() {
         if release {
             panic!("the icon and version details could not be put into the program: {e}");
@@ -28,3 +35,16 @@ fn main() {
         println!("cargo:warning=icon not embedded: {e}");
     }
 }
+
+/// Only the execution level: nothing else changes how Windows treats the program.
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+"#;

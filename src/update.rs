@@ -185,7 +185,7 @@ pub fn checking() -> bool {
 /// is still there, also after Skyshot was closed and opened again: the line under "Check for
 /// updates" says so instead of "Up to date").
 pub fn note_found(version: Option<&str>) {
-    let v = version.filter(|v| newer(v, current())).unwrap_or("").to_string();
+    let v = version.filter(|v| update_for(v, current())).unwrap_or("").to_string();
     if crate::config::get().update_available != v {
         crate::config::update(|c| c.update_available = v);
     }
@@ -194,7 +194,7 @@ pub fn note_found(version: Option<&str>) {
 /// The newer version the last look found, if there is one (a version this program has
 /// reached since is none).
 pub fn available() -> Option<String> {
-    Some(crate::config::get().update_available).filter(|v| newer(v, current()))
+    Some(crate::config::get().update_available).filter(|v| update_for(v, current()))
 }
 
 /// What the panel says under "Check for updates".
@@ -270,10 +270,16 @@ pub fn newer(found: &str, have: &str) -> bool {
     }
 }
 
-/// Whether to offer a release: it is newer than this program and, when Skyshot looked by
+/// Whether version `found` is an update for this program: newer, and of the same major
+/// version (a 2.x copy is offered 2.x releases only, never a 3.x as an ordinary update).
+fn update_for(found: &str, have: &str) -> bool {
+    newer(found, have) && numbers(found).map(|v| v[0]) == numbers(have).map(|v| v[0])
+}
+
+/// Whether to offer a release: it is an update for this program and, when Skyshot looked by
 /// itself, it is not the one the user put off with "Later" (asked by hand, it is offered again).
 pub fn worth_offering(found: &str, manual: bool) -> bool {
-    newer(found, current()) && (manual || crate::config::get().skipped_version != found)
+    update_for(found, current()) && (manual || crate::config::get().skipped_version != found)
 }
 
 #[cfg(test)]
@@ -286,13 +292,32 @@ mod tests {
     #[test]
     fn a_found_version_is_still_known_after_a_restart() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        note_found(Some("999.0.0"));
+        let same = format!("{}.999.0", current().split('.').next().unwrap());
+        note_found(Some(&same));
         done(true);
         // (a restart keeps nothing but the settings: the answer is read from them)
-        assert_eq!(crate::config::get().update_available, "999.0.0");
-        assert!(status().starts_with("Version 999.0.0 is available"), "{}", status());
+        assert_eq!(crate::config::get().update_available, same);
+        assert!(status().starts_with(&format!("Version {same} is available")), "{}", status());
         note_found(None);
         assert!(status().starts_with("Up to date"), "{}", status());
+    }
+
+    /// A 2.x copy is offered only 2.x releases: a release of another major version, if one
+    /// ever were the latest, is not offered as an ordinary update, nor said to be available.
+    #[test]
+    fn only_releases_of_this_major_version_are_offered() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let major = current().split('.').next().unwrap().parse::<u32>().unwrap();
+        let next = format!("{}.0.0", major + 1);
+        let same = format!("{major}.999.0");
+        assert!(!worth_offering(&next, true));
+        assert!(!worth_offering(&next, false));
+        assert!(worth_offering(&same, true));
+        note_found(Some(&next));
+        assert_eq!(available(), None);
+        note_found(Some(&same));
+        assert_eq!(available(), Some(same.clone()));
+        note_found(None);
     }
 
     #[test]

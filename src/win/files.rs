@@ -17,7 +17,7 @@ pub fn copy_to_clipboard(owner: HWND, img: &Image) -> bool {
 }
 
 /// A block of memory for the clipboard holding these bytes.
-unsafe fn global(bytes: &[u8]) -> windows_sys::Win32::Foundation::HGLOBAL {
+pub(crate) unsafe fn global(bytes: &[u8]) -> windows_sys::Win32::Foundation::HGLOBAL {
     let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
     if hmem.is_null() {
         return null_mut();
@@ -34,7 +34,7 @@ unsafe fn global(bytes: &[u8]) -> windows_sys::Win32::Foundation::HGLOBAL {
 
 /// The picture as a plain bitmap for the clipboard (what every program can paste); null when
 /// it is too large for one.
-unsafe fn dib(img: &Image) -> windows_sys::Win32::Foundation::HGLOBAL {
+pub(crate) unsafe fn dib(img: &Image) -> windows_sys::Win32::Foundation::HGLOBAL {
         let (w, h) = (img.w as usize, img.h as usize);
         let stride = (w * 3 + 3) & !3;
         // (the bitmap's own size field is 32 bits)

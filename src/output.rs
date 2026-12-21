@@ -61,9 +61,7 @@ pub fn crop(shot: &Shot, l: i32, t: i32, r: i32, b: i32, arrows: &[Mark]) -> Opt
         if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut marked, gw as u32, gh as u32) {
             // (the spotlights dim the rest of the picture, under everything else drawn on it)
             crate::draw::draw_spots(&mut pm, arrows, (l as f32, t as f32, r as f32, b as f32), 0.0, 0.0, 1.0);
-            for a in arrows {
-                crate::draw::draw_mark_in(&mut pm, a, 0.0, 0.0, 1.0, Some((l, t, r, b)));
-            }
+            crate::draw::draw_marks_in(&mut pm, arrows, 0.0, 0.0, |_| 1.0, Some((l, t, r, b)));
         }
     }
     let from: &[u8] = if marked.is_empty() { &shot.px } else { &marked };
@@ -113,6 +111,28 @@ fn marked_part(sw: i32, sh: i32, r: i32, b: i32, marks: &[Mark]) -> (usize, usiz
 /// see-through: alpha 0 and white there, so that whatever ignores the alpha shows white; along
 /// the edge the alpha is how much of the pixel is inside, for a smooth edge. Every other pixel
 /// is made fully opaque.
+/// The shot with what lies outside a freeform outline (`pts`, in the shot's pixels) inside
+/// the rectangle (l, t, r, b) around it made plain white: what the marks that read the picture
+/// (a lens, a blur, pixels) read there, so that nothing of it comes back inside the area.
+pub fn blank_outside(shot: &Shot, l: i32, t: i32, r: i32, b: i32, pts: &[(f32, f32)]) -> Shot {
+    let mut px = shot.px.clone();
+    let (l, t, r, b) = (l.clamp(0, shot.w), t.clamp(0, shot.h), r.clamp(0, shot.w), b.clamp(0, shot.h));
+    if r > l && b > t {
+        let local: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x - l as f32, y - t as f32)).collect();
+        if let Some(cover) = crate::draw::outline_cover(&local, 0.0, 0.0, (r - l) as u32, (b - t) as u32) {
+            for y in t..b {
+                for x in l..r {
+                    if cover[((y - t) * (r - l) + x - l) as usize] == 0 {
+                        let i = ((y * shot.w + x) * 4) as usize;
+                        px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    }
+                }
+            }
+        }
+    }
+    Shot { x: shot.x, y: shot.y, w: shot.w, h: shot.h, px }
+}
+
 pub fn cut_out(img: &mut Image, pts: &[(f32, f32)]) {
     let Some(cover) = crate::draw::outline_cover(pts, 0.0, 0.0, img.w, img.h) else { return };
     for (p, &c) in img.px.chunks_exact_mut(4).zip(&cover) {
@@ -1055,6 +1075,48 @@ mod tests {
         }
     }
 
+    /// A lens shows nothing that a blur, pixels or a cover put later over the place it looks
+    /// at hides: two pictures that differ only under a later cover come out the same, and
+    /// under a later blur the lens shows the place blurred (as a lens put after the blur does).
+    #[test]
+    fn a_lens_keeps_nothing_that_a_later_cover_or_blur_hides() {
+        let (sw, sh) = (400, 300);
+        let picture = |secret: bool| {
+            let mut px = screen_like(sw as u32, sh as u32).px;
+            if secret {
+                // (the detail to hide: a few bright strokes at the place the lens looks at)
+                for y in (90..110).step_by(4) {
+                    for x in 80..120 {
+                        px[((y * sw + x) * 4) as usize..((y * sw + x) * 4 + 3) as usize].fill(255);
+                    }
+                }
+            }
+            Shot { x: 0, y: 0, w: sw, h: sh, px }
+        };
+        let lens = Mark::Lens { l: 200.0, t: 40.0, r: 340.0, b: 180.0, sx: 100.0, sy: 100.0 };
+        let marks = [lens.clone(), Mark::Cover { l: 70.0, t: 80.0, r: 130.0, b: 120.0 }];
+        let (a, b) = (crop(&picture(false), 0, 0, sw, sh, &marks).unwrap(), crop(&picture(true), 0, 0, sw, sh, &marks).unwrap());
+        let differ = a.px.chunks(4).zip(b.px.chunks(4)).filter(|(x, y)| x != y).count();
+        assert_eq!(differ, 0, "{differ} pixels tell what the cover hides");
+        // (under a blur: the lens's pixels are those of a lens that looks at the blurred place)
+        let blur = Mark::Blur { l: 70.0, t: 80.0, r: 130.0, b: 120.0, k: 4.0 };
+        let shot = picture(true);
+        let after = crop(&shot, 0, 0, sw, sh, &[lens.clone(), blur.clone()]).unwrap();
+        let before = crop(&shot, 0, 0, sw, sh, &[blur, lens]).unwrap();
+        let (cx, cy, rad) = crate::draw::lens_circle(200.0, 40.0, 340.0, 180.0);
+        let mut differ = 0;
+        for y in 0..sh {
+            for x in 0..sw {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                if dx * dx + dy * dy < (rad - 8.0) * (rad - 8.0) {
+                    let i = ((y * sw + x) * 4) as usize;
+                    differ += (after.px[i..i + 3] != before.px[i..i + 3]) as usize;
+                }
+            }
+        }
+        assert_eq!(differ, 0, "{differ} pixels of the lens are not blurred");
+    }
+
     /// The picture with its marks as `crop` made it before `marked_part`: drawn on a copy of the
     /// whole screen.
     fn crop_on_whole(shot: &Shot, l: i32, t: i32, r: i32, b: i32, marks: &[Mark]) -> Image {
@@ -1062,9 +1124,7 @@ mod tests {
         {
             let mut pm = tiny_skia::PixmapMut::from_bytes(&mut marked, shot.w as u32, shot.h as u32).unwrap();
             crate::draw::draw_spots(&mut pm, marks, (l as f32, t as f32, r as f32, b as f32), 0.0, 0.0, 1.0);
-            for a in marks {
-                crate::draw::draw_mark_in(&mut pm, a, 0.0, 0.0, 1.0, Some((l, t, r, b)));
-            }
+            crate::draw::draw_marks_in(&mut pm, marks, 0.0, 0.0, |_| 1.0, Some((l, t, r, b)));
         }
         let whole = Shot { x: 0, y: 0, w: shot.w, h: shot.h, px: marked };
         crop(&whole, l, t, r, b, &[]).unwrap()

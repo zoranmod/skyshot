@@ -2103,28 +2103,38 @@ fn no_words_leave_the_overlay_as_it_is() {
 }
 
 #[test]
-fn with_words_read_there_is_no_toolbar_nor_ring() {
+fn with_words_read_a_small_toolbar_stands_under_the_area() {
     let mut o = ov();
     make(&mut o, Tool::Arrow, 0);
     assert!(o.set_words(words()));
-    assert!(o.layout().is_none(), "no toolbar: a drag over the words copies them");
+    let bar = o.layout().expect("the small toolbar of the words");
+    assert_eq!(bar.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), vec![Btn::Copy, Btn::WordsAll, Btn::WordsLine, Btn::Close]);
+    assert_eq!(bar.seps.len(), 1, "Close stands apart, as on the toolbar");
+    assert!(!bar.vertical && bar.rect.t >= SEL.b, "under the area");
+    assert_eq!((bar.rect.l + bar.rect.r) / 2, (SEL.l + SEL.r) / 2, "centred under it");
     assert!(o.row_layout().is_none() && o.tool == Tool::None);
     frame(&o);
     // (the label says what to do)
-    assert_eq!(o.label_rect(SEL).1, "Drag over the text to copy it · Enter copies all");
-    // (opened to copy text: no toolbar before the words, nor after them)
-    let mut o = ov();
-    o.text = true;
-    assert!(o.layout().is_none());
-    o.set_words(words());
-    assert!(o.layout().is_none());
-    // (with a ring: it goes once the words are read, and does not come back for a drag)
+    assert_eq!(o.label_rect(SEL).1, "Drag over the text you want, then Copy (Enter)");
+    // (opened to copy text: no toolbar before the words; the small one once they are read)
+    let mut t = ov();
+    t.text = true;
+    assert!(t.layout().is_none());
+    t.set_words(words());
+    assert_eq!(t.layout().map(|b| b.rect), Some(bar.rect));
+    // (with a ring: the ring goes once the words are read, and the same small toolbar stands
+    // where it stands with the toolbar; a drag over the words does not bring the ring back)
     for kind in [radial::Kind::One, radial::Kind::Two] {
         let mut o = ring_ov(kind);
         assert!(o.ring_live());
         o.set_words(words());
-        assert!(!o.ring_live() && o.layout().is_none());
-        assert!(drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 330, SEL.t + 72)) == Action::TextPicked);
+        assert!(!o.ring_live());
+        let ring_bar = o.layout().expect("the small toolbar, with a ring too");
+        assert_eq!(ring_bar.rect, bar.rect, "{kind:?}");
+        assert_eq!(ring_bar.items, bar.items, "{kind:?}");
+        assert!(drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 330, SEL.t + 72)) == Action::None);
+        assert_eq!(o.pick, Some((1, 2)));
+        assert!(press(&mut o, Btn::Copy) == Action::TextPicked);
         assert_eq!(o.picked, "reads these");
         assert!(!o.ring_live());
         frame(&o);
@@ -2139,40 +2149,97 @@ fn enter_copies_all_the_words_when_none_is_picked() {
     assert_eq!(o.picked, "Skyshot reads these words");
 }
 
+/// Issue #11: a drag over words only picks them; nothing is copied and nothing goes as it is
+/// let go. Copy, Enter or Ctrl+C copy what is picked.
 #[test]
-fn letting_go_of_a_drag_over_words_copies_only_those_at_once() {
+fn a_drag_over_words_picks_them_and_copies_nothing() {
     let mut o = ov();
     o.set_words(words());
-    // (while the mouse is down they show as picked)
+    // (while the mouse is down they show as picked; let go, they stay so)
     o.mouse_move(SEL.l + 170, SEL.t + 70);
     o.lbutton_down(SEL.l + 170, SEL.t + 70);
     o.mouse_move(SEL.l + 330, SEL.t + 72);
     assert_eq!(o.pick, Some((1, 2)));
     frame(&o);
-    assert!(o.lbutton_up(SEL.l + 330, SEL.t + 72) == Action::TextPicked);
-    assert_eq!(o.picked, "reads these");
-    // (from the margin before the first word to past the last: all of them)
+    assert!(o.lbutton_up(SEL.l + 330, SEL.t + 72) == Action::None);
+    assert_eq!(o.pick, Some((1, 2)));
+    assert!(o.picked.is_empty() && o.words.is_some());
+    // (Enter, Ctrl+C and Copy each copy only those, and leave them picked)
+    for how in 0..3 {
+        let a = match how {
+            0 => o.key_down(Key::Enter, false, false),
+            1 => ctrl(&mut o, b'C'),
+            _ => press(&mut o, Btn::Copy),
+        };
+        assert!(a == Action::TextPicked, "{how}");
+        assert_eq!(o.picked, "reads these", "{how}");
+        assert_eq!(o.pick, Some((1, 2)));
+        o.picked.clear();
+    }
+    // (from the margin before the first word to past the last: all of them, still not copied)
     let mut o = ov();
     o.set_words(words());
-    assert!(drag(&mut o, (SEL.l + 10, SEL.t + 64), (SEL.l + 600, SEL.t + 80)) == Action::TextPicked);
+    assert!(drag(&mut o, (SEL.l + 10, SEL.t + 64), (SEL.l + 600, SEL.t + 80)) == Action::None);
+    assert_eq!(o.pick, Some((0, 3)));
+    assert!(o.key_down(Key::Enter, false, false) == Action::TextPicked);
     assert_eq!(o.picked, "Skyshot reads these words");
 }
 
 #[test]
-fn a_plain_click_or_a_drag_over_no_word_does_nothing() {
+fn a_click_picks_a_word_beside_every_word_nothing_and_a_drag_over_no_word_keeps_the_pick() {
     let mut o = ov();
     o.set_words(words());
-    // (a click on a word, and one beside every word)
-    for at in [(SEL.l + 200, SEL.t + 70), (SEL.l + 300, SEL.t + 300)] {
-        assert!(click(&mut o, at.0, at.1) == Action::None);
-        assert!(o.pick.is_none() && o.words.is_some() && o.picked.is_empty());
-    }
-    // (a drag below the words, and one above them: inside the area, over no word)
+    // (a click on a word picks it; one beside every word picks nothing)
+    assert!(click(&mut o, SEL.l + 200, SEL.t + 70) == Action::None);
+    assert_eq!(o.pick, Some((1, 1)));
+    assert!(click(&mut o, SEL.l + 300, SEL.t + 300) == Action::None);
+    assert!(o.pick.is_none() && o.words.is_some() && o.picked.is_empty());
+    // (a drag below the words, and one above them: inside the area, over no word; what was
+    // picked stays picked)
+    drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 330, SEL.t + 72));
     for (a, b) in [((SEL.l + 40, SEL.t + 200), (SEL.l + 500, SEL.t + 260)), ((SEL.l + 40, SEL.t + 10), (SEL.l + 500, SEL.t + 40))] {
         assert!(drag(&mut o, a, b) == Action::None);
-        assert!(o.pick.is_none() && o.words.is_some() && o.picked.is_empty());
+        assert_eq!(o.pick, Some((1, 2)));
+        assert!(o.words.is_some() && o.picked.is_empty());
     }
     frame(&o);
+}
+
+/// What is picked is put right with another drag, not begun again: a drag from its first or
+/// last word moves that end; with Shift held a click or a drag moves its far end; a drag
+/// elsewhere begins a new pick.
+#[test]
+fn another_drag_puts_the_pick_right() {
+    let mid = |i: i32| (SEL.l + 40 + i * 120 + 50, SEL.t + 72);
+    let mut o = ov();
+    o.set_words(words());
+    drag(&mut o, mid(1), mid(2));
+    assert_eq!(o.pick, Some((1, 2)));
+    // (its last word taken to the fourth: "reads these words")
+    assert!(drag(&mut o, mid(2), mid(3)) == Action::None);
+    assert_eq!(o.pick.map(|(a, b)| (a.min(b), a.max(b))), Some((1, 3)));
+    // (its first word taken back to the first)
+    drag(&mut o, mid(1), mid(0));
+    assert_eq!(o.pick.map(|(a, b)| (a.min(b), a.max(b))), Some((0, 3)));
+    // (a click on an end changes nothing)
+    click(&mut o, mid(3).0, mid(3).1);
+    assert_eq!(o.pick.map(|(a, b)| (a.min(b), a.max(b))), Some((0, 3)));
+    // (Shift and a click: from where it began to the word clicked)
+    let mut o = ov();
+    o.set_words(words());
+    click(&mut o, mid(0).0, mid(0).1);
+    o.shift = true;
+    click(&mut o, mid(2).0, mid(2).1);
+    o.shift = false;
+    assert_eq!(o.pick, Some((0, 2)));
+    assert!(press(&mut o, Btn::Copy) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot reads these");
+    // (a drag from a word inside it, not an end: a new pick)
+    let mut o = ov();
+    o.set_words(words());
+    drag(&mut o, mid(0), mid(3));
+    drag(&mut o, mid(1), mid(2));
+    assert_eq!(o.pick, Some((1, 2)));
 }
 
 #[test]
@@ -2206,6 +2273,13 @@ fn with_words_enter_copies_all_and_shift_enter_all_as_one_line() {
     o.set_words(two_lines());
     assert!(o.key_down(Key::Enter, false, true) == Action::TextPicked);
     assert_eq!(o.picked, "Skyshot copies paragraphs whole");
+    // (as the toolbar's One line: all of it, whatever is picked)
+    let mut o = ov();
+    o.set_words(two_lines());
+    drag(&mut o, (SEL.l + 90, SEL.t + 72), (SEL.l + 210, SEL.t + 72));
+    assert!(o.pick.is_some());
+    assert!(o.key_down(Key::Enter, false, true) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot copies paragraphs whole");
     // (Esc gives the words up; opened to copy text, it closes)
     let mut o = ov();
     o.set_words(two_lines());
@@ -2217,8 +2291,105 @@ fn with_words_enter_copies_all_and_shift_enter_all_as_one_line() {
     assert!(o.key_down(Key::Esc, false, false) == Action::Close);
 }
 
-/// The words shown have nothing under the selection: the capsule with Copy all and One line
-/// that stood there is gone, its two now Copy text's own choices (`chips(Btn::Ocr)`).
+/// The small toolbar's buttons: Copy what is picked (all of it with none), Copy all and One
+/// line whatever is picked, Close. Each is as large to press as the toolbar's, a press on
+/// any of them or on its grip keeps the words and what is picked, the pointer is an arrow
+/// there (an I-beam over the words), and each has its tooltip.
+#[test]
+fn the_small_toolbars_buttons_copy_and_close() {
+    let pick_two = |o: &mut Overlay| {
+        o.set_words(two_lines());
+        drag(o, (SEL.l + 90, SEL.t + 72), (SEL.l + 210, SEL.t + 72));
+        assert_eq!(o.pick, Some((0, 1)));
+    };
+    let mut o = ov();
+    pick_two(&mut o);
+    assert!(press(&mut o, Btn::Copy) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot copies");
+    let mut o = ov();
+    o.set_words(two_lines());
+    assert!(press(&mut o, Btn::Copy) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot copies para-\ngraphs whole", "nothing picked: all of it");
+    let mut o = ov();
+    pick_two(&mut o);
+    assert!(press(&mut o, Btn::WordsAll) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot copies para-\ngraphs whole");
+    let mut o = ov();
+    pick_two(&mut o);
+    assert!(press(&mut o, Btn::WordsLine) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot copies paragraphs whole");
+    let mut o = ov();
+    pick_two(&mut o);
+    assert!(press(&mut o, Btn::Close) == Action::Close);
+    // Hit areas: each button is a toolbar button, and what is pressed is the one under it.
+    let mut o = ov();
+    pick_two(&mut o);
+    let bar = o.layout().unwrap();
+    for (b, r) in &bar.items {
+        assert!(r.w() >= o.px(CELL_MIN) && r.h() >= o.px(CELL_MIN) && r.w() == o.cell(), "{b:?}");
+        assert!(inside(*r, bar.rect));
+        for (x, y) in [(r.l + 1, r.t + 1), (r.r - 2, r.b - 2), ((r.l + r.r) / 2, (r.t + r.b) / 2)] {
+            assert_eq!(o.bar_hit(x, y), (Some(*b), true), "{b:?}");
+        }
+        assert!(!o.tip(*b).is_empty(), "{b:?}");
+        o.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+        assert!(o.cursor() != Cursor::IBeam, "{b:?}");
+    }
+    // (a press on the grip, at the near end: the words and the pick stay)
+    let g = (bar.rect.l + o.ux(10.0), (bar.rect.t + bar.rect.b) / 2);
+    assert_eq!(o.bar_hit(g.0, g.1), (None, true));
+    assert!(click(&mut o, g.0, g.1) == Action::None);
+    assert!(o.words.is_some() && o.pick == Some((0, 1)));
+    o.mouse_move(SEL.l + 150, SEL.t + 70);
+    assert!(o.cursor() == Cursor::IBeam);
+    // (the tooltips say what each does)
+    assert_eq!(o.tip(Btn::Copy), "Copy the selected text (Enter)");
+    o.pick = None;
+    assert_eq!(o.tip(Btn::Copy), "Copy all the text, or select some first (Enter)");
+    assert!(o.tip(Btn::WordsLine).contains("Shift+Enter"));
+    // (pointed at, the tooltip shows beside the small toolbar, off it)
+    let p = spot(&o, Btn::WordsAll);
+    o.mouse_move(p.0, p.1);
+    let (txt, r) = o.bar_tip().expect("a tooltip");
+    assert_eq!(txt, crate::ui::keys(Btn::WordsAll.tip()));
+    assert!(apart(r, o.layout().unwrap().rect));
+}
+
+/// The small toolbar stays on the screen wherever the area is: under it, above it when the
+/// area reaches the bottom of the screen, beside it when it fills the screen from top to
+/// bottom, at 100 and 200 %, with every kind of menu.
+#[test]
+fn the_small_toolbar_stays_on_the_screen_near_its_edges() {
+    for sc in [1.0f32, 2.0] {
+        for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+            let u = |v: i32| (v as f32 * sc / 2.0) as i32 * 2;
+            let (w, h) = ((SW as f32 * sc / 2.0) as i32 * 2, (SH as f32 * sc / 2.0) as i32 * 2);
+            let shot = Shot { x: 0, y: 0, w, h, px: vec![80; (w * h * 4) as usize] };
+            for (s, side) in [
+                (R { l: u(200), t: u(150), r: u(1200), b: u(650) }, "below"),
+                (R { l: u(200), t: u(500), r: u(1200), b: h - u(6) }, "above"),
+                (R { l: u(100), t: u(4), r: u(1000), b: h - u(4) }, "right"),
+                (R { l: u(4), t: u(400), r: u(600), b: h - u(2) }, "above, at the left edge"),
+            ] {
+                let mut o = Overlay::new(Shot { x: 0, y: 0, w, h, px: shot.px.clone() }, sc, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+                o.ring_kind = kind;
+                select(&mut o, s);
+                assert!(o.set_words(words()));
+                let bar = o.layout().unwrap().rect;
+                let what = format!("{sc} {kind:?} {side}");
+                assert!(inside(bar, R { l: 0, t: 0, r: w, b: h }), "{what}: {bar:?}");
+                match side {
+                    "below" => assert!(bar.t >= s.b, "{what}"),
+                    "right" => assert!(bar.l >= s.r && o.layout().unwrap().vertical, "{what}"),
+                    _ => assert!(bar.b <= s.t && apart(bar, o.label_rect(s).0), "{what}"),
+                }
+            }
+        }
+    }
+}
+
+/// The words shown have nothing beside them but the small toolbar: the capsule with Copy all
+/// and One line that stood under the selection is gone (`chips(Btn::Ocr)`).
 #[test]
 fn the_words_have_no_capsule_under_them() {
     let mut o = ov();
@@ -2228,8 +2399,8 @@ fn the_words_have_no_capsule_under_them() {
     plain.set_words(two_lines());
     plain.words = None;
     let without = frame(&plain);
-    // (outside the selection, its label and the toolbar, with its shadow: the dimmed picture
-    // alone, where the capsule stood under the selection and everywhere else)
+    // (outside the selection, its label and the toolbars, with their shadows: the dimmed
+    // picture alone)
     let grow = |r: R| R { l: r.l - 40, t: r.t - 40, r: r.r + 40, b: r.b + 40 };
     let mut away = vec![grow(SEL), grow(o.label_rect(SEL).0)];
     away.extend([o.layout(), plain.layout()].into_iter().flatten().map(|b| grow(b.rect)));
@@ -2241,14 +2412,6 @@ fn the_words_have_no_capsule_under_them() {
         }
     }
     assert_eq!(differ, 0, "something is drawn beside the words");
-}
-
-#[test]
-fn a_drag_over_words_still_copies_them_as_it_is_let_go() {
-    let mut o = ov();
-    o.set_words(two_lines());
-    assert!(drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 400, SEL.t + 72)) == Action::TextPicked);
-    assert_eq!(o.picked, "copies para-");
 }
 
 #[test]
@@ -3824,6 +3987,20 @@ fn the_same_button_shows_hidden_private_details_again() {
     assert!(!o.private_hidden() && o.marks.is_empty());
 }
 
+/// Ctrl+Shift+Z (Cmd+Shift+Z on a Mac), the usual Redo elsewhere, does not take one more
+/// change back: only Ctrl+Z undoes.
+#[test]
+fn ctrl_shift_z_does_not_undo() {
+    let mut o = ov();
+    o.marks.push(Mark::Blur { l: 300.0, t: 300.0, r: 340.0, b: 320.0, k: 4.0 });
+    o.checkpoint();
+    o.marks.push(Mark::Blur { l: 400.0, t: 300.0, r: 440.0, b: 320.0, k: 4.0 });
+    assert!(o.key_down(Key::Letter(b'Z'), true, true) == Action::None);
+    assert_eq!(o.marks.len(), 2, "Ctrl+Shift+Z took a change back");
+    o.key_down(Key::Letter(b'Z'), true, false);
+    assert_eq!(o.marks.len(), 1);
+}
+
 /// An oval drawn by hand around (700, 400), 200 wide each way and 150 high, with Alt held.
 fn lasso(o: &mut Overlay) {
     let pts: Vec<(i32, i32)> = (0..=72).map(|i| {
@@ -3843,6 +4020,33 @@ fn lasso(o: &mut Overlay) {
 
 fn near(a: R, b: R, by: i32) -> bool {
     (a.l - b.l).abs() <= by && (a.t - b.t).abs() <= by && (a.r - b.r).abs() <= by && (a.b - b.b).abs() <= by
+}
+
+/// A lens in a freeform area shows nothing of what lies outside the outline (in a notch of
+/// the area, inside the rectangle around it): two screens that differ only there give the
+/// same picture.
+#[test]
+fn a_lens_in_a_freeform_area_shows_nothing_outside_its_outline() {
+    let picture = |secret: bool| {
+        let mut o = ov();
+        if secret {
+            for y in 370..430 {
+                for x in 850..950 {
+                    let i = ((y * SW + x) * 4) as usize;
+                    o.shot.px[i..i + 3].fill(if (x / 3 + y / 3) % 2 == 0 { 255 } else { 0 });
+                }
+            }
+        }
+        // (a "C": the notch on the right, between a third and two thirds down, is outside)
+        o.shape = Some(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 0.35), (0.4, 0.35), (0.4, 0.65), (1.0, 0.65), (1.0, 1.0), (0.0, 1.0)]);
+        o.marks.push(Mark::Lens { l: 720.0, t: 160.0, r: 880.0, b: 310.0, sx: 900.0, sy: 400.0 });
+        o.marks.push(Mark::Blur { l: 560.0, t: 250.0, r: 640.0, b: 550.0, k: 4.0 });
+        o.picture(true).unwrap()
+    };
+    let (a, b) = (picture(false), picture(true));
+    assert_eq!((a.w, a.h), (b.w, b.h));
+    let differ = a.px.chunks(4).zip(b.px.chunks(4)).filter(|(x, y)| x != y).count();
+    assert_eq!(differ, 0, "{differ} pixels show what lies outside the outline");
 }
 
 #[test]
@@ -9771,6 +9975,186 @@ fn copy_text_row_pictures() {
             let b = grow(o.ring_extent().unwrap(), (20.0 * sc) as i32);
             keep(&format!("{kn}-{tn}-{}x-{side}", sc as i32), cut(&o, b));
         }
+    }
+    set_theme(before);
+    set_film_time(None);
+    // The sheet: every picture under its name, in rows.
+    let (gap, cap, most) = (40i32, 44i32, 3400i32);
+    let mut at = Vec::new();
+    let (mut x, mut y, mut row_h, mut wide) = (gap, gap, 0i32, 0i32);
+    for (_, img) in &sheet {
+        let (w, h) = (img.w as i32, img.h as i32);
+        if x > gap && x + w > most {
+            (x, y, row_h) = (gap, y + row_h + cap + gap, 0);
+        }
+        at.push((x, y));
+        x += w + gap;
+        row_h = row_h.max(h);
+        wide = wide.max(x);
+    }
+    let (sw, sh) = (wide, y + row_h + cap + gap);
+    let mut px: Vec<u8> = (0..sw * sh).flat_map(|_| [0x52u8, 0x4c, 0x48, 255]).collect();
+    for ((name, img), (x, y)) in sheet.iter().zip(&at) {
+        write(&mut px, sw, sh, *x, *y + 6, name, Font::Strong, 0xffffff, 255, 1.5);
+        for r in 0..img.h as i32 {
+            let a = (((y + cap + r) * sw + x) * 4) as usize;
+            let b = (r * img.w as i32 * 4) as usize;
+            px[a..a + img.w as usize * 4].copy_from_slice(&img.px[b..b + img.w as usize * 4]);
+        }
+    }
+    if let Some(d) = output::encode_png(&output::Image { w: sw as u32, h: sh as u32, px }) {
+        let _ = std::fs::write(format!("{dir}/contact-sheet.png"), d);
+    }
+}
+
+/// Pictures of the small toolbar of the words read (issue #11), to be looked at before it is
+/// finished (run alone: `SKYSHOT_PICS_DIR=folder cargo test --release copy_text_bar_pictures --
+/// --ignored`): over a made-up desktop with a page of text, the words shown after Select, with
+/// nothing picked and with a drag's words picked (Copy all pointed at, its tooltip showing),
+/// in every theme at 200 % and 100 %, with each kind of menu, and with the area at the bottom
+/// of the screen (the toolbar above it); and all of them on one sheet.
+#[test]
+#[ignore]
+fn copy_text_bar_pictures() {
+    let Ok(dir) = std::env::var("SKYSHOT_PICS_DIR") else { return };
+    use crate::text::{draw as write, measure, Font};
+    use crate::ui::anim::test_clock as set_film_time;
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = theme();
+    let mut t = 0u64;
+    let mut step = |o: &mut Overlay, to: Option<(i32, i32)>| {
+        t += 16_667;
+        set_film_time(Some(t));
+        if let Some(p) = to {
+            o.mouse_move(p.0, p.1);
+        }
+        o.tick();
+    };
+    // (a desktop, and on it a window with a page of text `top` units down; the words on it, as
+    // a reader would give them, in the screen's pixels)
+    let screen = |sc: f32, top: f32| {
+        let (w, h) = ((1600.0 * sc) as i32, (1000.0 * sc) as i32);
+        let mut px: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+                [(150.0 + 70.0 * x) as u8, (90.0 + 50.0 * y) as u8, (40.0 + 60.0 * (1.0 - y)) as u8, 255]
+            })
+            .collect();
+        let win = R { l: (160.0 * sc) as i32, t: (top * sc) as i32, r: (1440.0 * sc) as i32, b: ((top + 380.0) * sc) as i32 };
+        for y in win.t..win.b.min(h) {
+            for x in win.l..win.r {
+                let i = ((y * w + x) * 4) as usize;
+                let bar = y < win.t + (36.0 * sc) as i32;
+                px[i..i + 3].copy_from_slice(if bar { &[236, 233, 230] } else { &[252, 251, 250] });
+            }
+        }
+        let lines = [
+            "Release notes",
+            "",
+            "Skyshot reads the text in any part of the screen: a dialog that",
+            "cannot be selected, a picture of a page, a video paused at the",
+            "right moment. Pick the words with the mouse, or copy all of it",
+            "at once, as the screen lays it out or joined into one line.",
+            "",
+            "Everything happens on this computer; nothing is sent anywhere.",
+        ];
+        let mut found = Vec::new();
+        for (k, l) in lines.iter().enumerate() {
+            let font = if k == 0 { Font::Title } else { Font::Body };
+            let (x0, y0) = (win.l + (48.0 * sc) as i32, win.t + ((70.0 + 30.0 * k as f32) * sc) as i32);
+            write(&mut px, w, h, x0, y0, l, font, 0x202124, 255, sc);
+            let lh = measure("Hg", font, sc).1;
+            let mut at = 0usize;
+            for word in l.split(' ').filter(|s| !s.is_empty()) {
+                let from = at + l[at..].find(word).unwrap();
+                let x = x0 + measure(&l[..from], font, sc).0;
+                found.push((x, y0, measure(word, font, sc).0, lh, word.to_string()));
+                at = from + word.len();
+            }
+        }
+        (Shot { x: 0, y: 0, w, h, px }, found)
+    };
+    let cut = |o: &Overlay, b: R| {
+        let mut f = vec![0u8; (o.shot.w * o.shot.h * 4) as usize];
+        o.compose(&mut f, o.bounds());
+        let full = Shot { x: 0, y: 0, w: o.shot.w, h: o.shot.h, px: f };
+        let b = R { l: b.l.max(0), t: b.t.max(0), r: b.r.min(o.shot.w), b: b.b.min(o.shot.h) };
+        output::crop(&full, b.l, b.t, b.r, b.b, &[]).expect("a picture")
+    };
+    let grow = |r: R, m: i32| R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m };
+    let join = |a: R, b: R| R { l: a.l.min(b.l), t: a.t.min(b.t), r: a.r.max(b.r), b: a.b.max(b.b) };
+    let mut sheet: Vec<(String, output::Image)> = Vec::new();
+    let mut keep = |name: &str, img: output::Image| {
+        if let Some(d) = output::encode_png(&img) {
+            let _ = std::fs::write(format!("{dir}/{name}.png"), d);
+        }
+        sheet.push((name.to_string(), img));
+    };
+    set_film_time(Some(0));
+    let kinds: [(Option<radial::Kind>, &str); 3] = [(None, "toolbar"), (Some(radial::Kind::One), "ring-with-tools"), (Some(radial::Kind::Two), "compact-ring")];
+    let mut shots: Vec<(u8, &str, f32, usize, bool, bool)> = Vec::new();
+    for (th, tn) in [(0u8, "dark"), (1, "light"), (2, "oled")] {
+        for sc in [2.0f32, 1.0] {
+            shots.push((th, tn, sc, 0, false, false));
+            shots.push((th, tn, sc, 0, true, false));
+        }
+    }
+    // (each kind of menu, with words picked; and at the bottom of the screen)
+    for k in 1..3 {
+        shots.push((0, "dark", 2.0, k, true, false));
+    }
+    for k in 0..3 {
+        shots.push((0, "dark", 2.0, k, true, true));
+    }
+    shots.push((1, "light", 1.0, 0, false, true));
+    for (th, tn, sc, kind, picked, low) in shots {
+        set_theme(th);
+        let top = if low { 590.0 } else { 90.0 };
+        let (shot, found) = screen(sc, top);
+        let (w, h) = (shot.w, shot.h);
+        let mut o = Overlay::new(shot, sc, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+        o.animate = true;
+        o.ring_kind = kinds[kind].0;
+        let u = |v: f32| (v * sc) as i32;
+        let s = if low { R { l: u(180.0), t: u(top + 46.0), r: u(1300.0), b: u(985.0) } } else { R { l: u(180.0), t: u(top + 46.0), r: u(1300.0), b: u(top + 330.0) } };
+        select(&mut o, s);
+        for _ in 0..30 {
+            step(&mut o, None);
+        }
+        assert_eq!(o.menu_pick(Mi::Ocr), Action::Ocr);
+        let raw = found.iter().filter(|(x, y, ww, hh, _)| *x >= s.l && *y >= s.t && x + ww <= s.r && y + hh <= s.b).map(|(x, y, ww, hh, t)| crate::ui::words::Word { x: (x - s.l) as f32, y: (y - s.t) as f32, w: *ww as f32, h: *hh as f32, text: t.clone() }).collect();
+        assert!(o.set_words(raw));
+        for _ in 0..40 {
+            step(&mut o, None);
+        }
+        let bar = o.layout().expect("the small toolbar");
+        assert_eq!(bar.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), vec![Btn::Copy, Btn::WordsAll, Btn::WordsLine, Btn::Close], "{tn} {sc}");
+        if low {
+            assert!(bar.rect.b <= s.t, "at the bottom of the screen the toolbar stands above the area");
+        }
+        if picked {
+            // (a drag from "reads" on the first line of text to "picture" on the second)
+            let word = |t: &str| found.iter().find(|f| f.4 == t).map(|(x, y, ww, hh, _)| (x + ww / 2, y + hh / 2)).unwrap();
+            let (a, b) = (word("reads"), word("picture"));
+            o.mouse_move(a.0, a.1);
+            o.lbutton_down(a.0, a.1);
+            for k in 1..=6 {
+                step(&mut o, Some((a.0 + (b.0 - a.0) * k / 6, a.1 + (b.1 - a.1) * k / 6)));
+            }
+            assert_eq!(o.lbutton_up(b.0, b.1), Action::None, "letting go copies nothing");
+            assert!(o.pick.is_some());
+        }
+        // (Copy all pointed at, its tooltip showing)
+        let p = spot(&o, Btn::WordsAll);
+        for _ in 0..30 {
+            step(&mut o, Some(p));
+        }
+        let mut b = join(join(bar.rect, s), o.label_rect(s).0);
+        if let Some((_, r)) = o.bar_tip() {
+            b = join(b, r);
+        }
+        let name = format!("{}-{tn}-{}x-{}{}", kinds[kind].1, sc as i32, if picked { "picked" } else { "none" }, if low { "-bottom" } else { "" });
+        keep(&name, cut(&o, grow(b, (24.0 * sc) as i32)));
     }
     set_theme(before);
     set_film_time(None);

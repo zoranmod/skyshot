@@ -147,6 +147,10 @@ pub fn changed() {
     if unsafe { GetClipboardSequenceNumber() } == OURS.load(Ordering::SeqCst) {
         return;
     }
+    // (with the history off and nothing shared, what was copied is not read at all)
+    if !crate::history::copies_wanted() {
+        return;
+    }
     if let Some(t) = read_text() {
         copied(&t);
     }

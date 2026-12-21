@@ -7,8 +7,6 @@ Limits are Partner Center's own.
 
 Fast screenshots and screen recording in one small program that sits in the tray. Press Print Screen, drag over what you want, mark it up, and copy or save.
 
-Free for a limited time. Skyshot will later cost 2.99 USD: get it now and it stays yours.
-
 No account, no upload. Your pictures and recordings are files in a folder you choose; Skyshot has no server to send them to. No telemetry, no analytics, no ads. The whole source is open on GitHub under GPLv3.
 
 CAPTURE
@@ -28,10 +26,10 @@ MARK IT UP
 • Mark up again later: open any picture from the clipboard history, the corner card or a pin and keep drawing.
 • Backdrop (Ctrl+B): a soft gradient, a margin, rounded corners and a shadow, ready to share.
 • Shadow on clicked windows: a window captured with a click keeps its rounded corners and a soft shadow.
-• Hide private details: one key blurs every e-mail address, phone number, card number and IBAN in the picture. The text is read on your computer.
+• Hide private details: one key finds e-mail addresses, phone numbers, card numbers and IBANs in the picture and blurs them. Text recognition can miss some, so look before you share. The text is read on your computer.
 
 COPY, SAVE, SHARE
-• Ctrl+C copies, Ctrl+S saves a lossless PNG. Save as PDF, or print with a preview.
+• Ctrl+C copies, Ctrl+S saves a lossless PNG (or JPEG, or Auto: your choice in Settings). Save as PDF, or print with a preview.
 • Copy text: drag over an area and copy the words in it (read on your computer, nothing is sent).
 • Pin a screenshot above your windows: move it, zoom it with the wheel or a pinch, and see through it while the pointer is elsewhere.
 
@@ -51,15 +49,15 @@ If another screenshot tool already uses Print Screen, close it or give Skyshot o
 
 Fast screenshots and screen recording from the tray: press Print Screen, drag, mark it up, copy or save. No account, no upload.
 
-## What’s new in 2.5.0
+## What’s new in 2.6.3
 
-Delay capture: start a screenshot, a video or a GIF now or after 3, 5 or 10 seconds, with a countdown that follows your menu. Whole page By hand: scroll at your own pace. Search the clipboard history for words in your screenshots, and open Mark up from the history, the corner card or a pin. Backdrop adds a gradient, rounded corners and a shadow. Presets, a live preview in Settings, menus that keep their own settings, optional sounds and sharper text recognition.
+Paste `dist/store-2.6.3/whats-new.txt` (Copy text in three ways with its own small toolbar, Copy all text, faster text reading, smoother GIFs, recordings and settings that are safer, and the fixes of 2.6.3).
 
 ## Product features (up to 20, max 200 characters each)
 
 1. Capture an area with Print Screen, or the window under the mouse with one click
 2. Arrow, rectangle, text, numbered steps and blur, all editable after you place them
-3. Hide private details: blur every e-mail, phone, card number and IBAN with one key
+3. Hide private details: one key finds and blurs e-mails, phone and card numbers and IBANs; look before you share
 4. Freeform area capture that keeps the outside see-through
 5. Scrolling capture of a whole page into one tall picture
 6. Copy the text in any area (read on your computer)
@@ -91,33 +89,14 @@ screenshot, screen recorder, snipping tool, screen capture, annotate, gif record
 - Copyright: © 2026 Adaptiva
 - System requirements: Windows 10 version 1809 or later, x64
 
-## Trailer (2.5.0: replace the 2.4 trailer)
+## Trailer (2.6)
 
-For 2.5.0: video `dist/store-2.5.0/skyshot-store.mp4` (1920 x 1080, 38.4 s, scored), thumbnail
-`dist/store-2.5.0/skyshot-store-thumbnail.png` (1920 x 1080), title "Skyshot 2.5".
+Keep the 2.6 trailer already in the listing: video `dist/store-2.6.0/trailer-skyshot-2.6.mp4`,
+thumbnail `dist/store-2.6.0/trailer-thumbnail.png`.
 
-Earlier (2.4.0):
+## Screenshots (PNG, 1920 x 1080, all of made-up content; the 2.6 set)
 
-Partner Center > Store listing > Trailers: the wide promo film and its thumbnail.
-- Video: `marketing/promo-video/out/skyshot-16x9.mp4` (1920 x 1080, 60 fps, H.264 with AAC
-  music, 60 s, 13.6 MB). A copy is in `dist/store-trailer/skyshot-trailer.mp4`.
-- Thumbnail: `dist/store-trailer/skyshot-trailer-thumbnail.png` (1920 x 1080 PNG, the film's
-  poster `marketing/promo-video/posters/video-wide.webp`).
-- Title: Skyshot 2.4
-
-## Screenshots (PNG, 1920 x 1080, all of made-up content; 2.5.0 set, replaces the 2.4.0 cards)
-
-From Codex's 2.5.0 package (`dist/store-2.5.0/`), the same fictional Merrow Sound chart. Captions are on the cards.
-
-1. `01-speed.png`: **Speed.** Press Print Screen and drag; Copy is one move away.
-2. `02-intuitiveness.png`: **Intuitiveness.** Point at a tool to see its choices.
-3. `03-fluidity.png`: **Fluidity.** The menu folds into a countdown, and your marks come back on the new picture.
-4. `04-stability.png`: **Stability.** Nothing gets lost; your picture stays until you copy or save it.
-5. `05-delay.png`: **Set a timer.** Delay capture, Record video or Record GIF, now or in 3, 5 or 10 seconds.
-6. `06-whole-page.png`: **Go at your own pace.** Whole page By hand.
-7. `07-history.png`: **Find the words.** Search screenshots by the words on them.
-8. `08-card.png`: **Mark up again.** From the glass card or a pin.
-9. `09-backdrop.png`: **Give it room.** Gradient, margin, corners and shadow.
-10. `10-settings.png`: **See it live.** Each menu keeps its own settings.
+Keep the 2.6 set already in the listing: `dist/store-2.6.0/slike/` (01-sound, 02-redact,
+03-files, 04-blurred, 05-shadows, 06-tools).
 
 Older 2.4.0 cards are kept in `packaging/msix/store-pictures/` for reference.

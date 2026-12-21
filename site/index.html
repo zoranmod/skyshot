@@ -99,7 +99,7 @@
           <a class="btn btn-ghost" href="https://github.com/zoranmod/skyshot/releases/latest/download/Skyshot-mac.zip"><svg aria-hidden="true"><use href="#i-download"/></svg>Download for Mac</a>
           <a class="btn btn-ghost" href="https://apps.microsoft.com/detail/9PN854VZW66S">Microsoft Store</a>
         </div>
-        <p class="fine">GPLv3, <a href="https://github.com/zoranmod/skyshot">source on GitHub</a>. Windows 10 or 11; an Apple Silicon Mac with macOS 26 or later.</p>
+        <p class="fine">GPLv3, <a href="https://github.com/zoranmod/skyshot">source on GitHub</a>. Windows 10 or 11; an Apple Silicon Mac with macOS 14 Sonoma or later.</p>
       </div>
       <figure class="hero-shot">
         <img class="win" src="assets/panel.webp" width="784" height="1144" alt="The Skyshot tray panel: Capture area, Full screen, Freeform area, Record video, Copy text and Clipboard history with their shortcuts, Devices, Settings and Quit.">
@@ -178,7 +178,7 @@
             <li><span class="tb-ico" style="background-position:-128px 0" aria-hidden="true"></span><span><b>Numbered steps</b><br>Each click places the next number: 1, 2, 3...</span></li>
             <li><span class="tb-ico" style="background-position:-160px 0" aria-hidden="true"></span><span><b>Blur</b><br>Blur or pixelate an area, or a shape you draw by hand.</span></li>
             <li><span class="tb-ico" style="background-position:-192px 0" aria-hidden="true"></span><span><b>Spotlight</b><br>Dims everything else, or shows a detail larger through a lens.</span></li>
-            <li><span class="tb-ico" style="background-position:-233px 0" aria-hidden="true"></span><span><b>Hide private details</b> <kbd>Ctrl</kbd>+<kbd>H</kbd><br>Blurs every e-mail, phone and card number and IBAN at once.</span></li>
+            <li><span class="tb-ico" style="background-position:-233px 0" aria-hidden="true"></span><span><b>Hide private details</b> <kbd>Ctrl</kbd>+<kbd>H</kbd><br>Finds and blurs e-mails, phone and card numbers and IBANs at once.</span></li>
             <li><span class="tb-ico" style="background-position:-264px 0" aria-hidden="true"></span><span><b>Undo</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd><br>Takes back the last change.</span></li>
             </ul>
           </div>
@@ -472,7 +472,7 @@
         <div class="extra"><span class="ico amber"><svg aria-hidden="true"><use href="#i-pdf"/></svg></span><h3>Print and PDF</h3><p>Skyshot's own print window shows the sheet as it will print: fit the page, fill it, or keep the actual size. Or save a one-page PDF, for the places that want a document. The PDF holds the picture, not its text: for the words, use Copy text.</p></div>
         <div class="extra"><span class="ico violet"><svg aria-hidden="true"><use href="#i-screen"/></svg></span><h3>Full screen in one key</h3><p>Shift+Print Screen (Option+Shift+3 on a Mac) saves the whole screen straight into your folder, with nothing to click.</p></div>
         <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-window"/></svg></span><h3>A window in one click</h3><p>Click without dragging and the window under the pointer is selected, exactly to its edges. Alt+Print Screen (Option+Shift+W on a Mac) copies the window in front with no click at all.</p></div>
-        <div class="extra"><span class="ico pink"><svg aria-hidden="true"><use href="#i-text"/></svg></span><h3>Hide private details</h3><p>One button (<kbd>Ctrl</kbd>+<kbd>H</kbd>, <kbd>Cmd</kbd>+<kbd>H</kbd> on a Mac) blurs every e-mail address, phone number, card number and IBAN in the selection. Each blur can be moved or taken away, and the same button shows them all again.</p></div>
+        <div class="extra"><span class="ico pink"><svg aria-hidden="true"><use href="#i-text"/></svg></span><h3>Hide private details</h3><p>One button (<kbd>Ctrl</kbd>+<kbd>H</kbd>, <kbd>Cmd</kbd>+<kbd>H</kbd> on a Mac) finds e-mail addresses, phone numbers, card numbers and IBANs in the selection and blurs them. Text recognition can miss some, so look before you share. Each blur can be moved or taken away, and the same button shows them all again.</p></div>
         <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-guides"/></svg></span><h3>Guide lines and a magnifier</h3><p>Dashed lines through the pointer and a magnifier beside it, for selections that start on the pixel. C copies the colour under the pointer.</p></div>
         <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-update"/></svg></span><h3>Updates itself</h3><p>Shows what is new in every version since yours, and updates with one click. The download is checked against its published checksum first.</p></div>
         <div class="extra"><span class="ico"><svg aria-hidden="true"><use href="#i-feather"/></svg></span><h3>Small and quick</h3><p>A single small program, written in Rust with no UI toolkit. It starts at once and waits in the tray.</p></div>
@@ -509,7 +509,7 @@
         <div><h3>No account, no upload</h3><p>Screenshots and recordings are files in a folder you choose. Skyshot has no server and no place to upload them to.</p></div>
         <div><h3>What it asks the network</h3><p>When it starts and once a day, Skyshot asks GitHub whether there is a newer version, and when there is, what is new in it. Nothing about you is sent, and Settings has a switch for it.</p></div>
         <div><h3>Your own computers only</h3><p>If you put your computers in a group, they talk to each other directly and sealed, on the network they share (at home or at the office; a company VPN that joins them counts as one). Without a group nothing is shared, and Skyshot looks for other computers only while its Devices window is open.</p></div>
-        <div><h3>Open to read</h3><p>No telemetry, no analytics, no crash reporting. The whole source is on GitHub under GPLv3, and the releases are built from it. This website (not the program) counts visits with GoatCounter: no cookies, nothing that identifies you.</p></div>
+        <div><h3>Open to read</h3><p>No telemetry, no analytics, no crash reporting. The whole source is on GitHub under GPLv3, and the releases are built from it. This website counts nothing either.</p></div>
       </div>
     </div>
   </section>
@@ -539,7 +539,7 @@
         <details><summary>Why does Windows or macOS warn me when I open it?</summary><div><p>Signing certificates cost money every year and Skyshot is free. The source and the build are public, and each release lists the checksum of its files.</p></div></details>
         <details><summary>Does Skyshot send my screenshots anywhere?</summary><div><p>No. The only thing that can leave the computer is what you copy, and only to your own computers, and only after you put them in a group yourself.</p></div></details>
         <details><summary>Does sharing between computers work over the internet?</summary><div><p>No. Your computers have to reach each other directly: on the same home or office network, or on a private network that joins them, such as a company VPN. That is on purpose: there is no server in the middle.</p><p><b>Tip:</b> to have your saved screenshots on your other computers wherever they are, set Skyshot's folder (Settings &gt; Capture) to one that Google Drive, OneDrive, iCloud Drive or Dropbox keeps in step. Each screenshot you save then turns up on your other computers by itself.</p></div></details>
-        <details><summary>Which Macs does it run on?</summary><div><p>Apple Silicon Macs with macOS 26 or later.</p></div></details>
+        <details><summary>Which Macs does it run on?</summary><div><p>Apple Silicon Macs (M1 or later) with macOS 14 Sonoma or later.</p></div></details>
         <details><summary>How do I remove it?</summary><div><p>On Windows: Settings &gt; Apps &gt; Installed apps &gt; Skyshot &gt; Uninstall, or <b>Uninstall</b> in Skyshot's Settings &gt; About. On a Mac: turn off <b>Start at login</b> in Settings &gt; General, quit Skyshot and move it from Applications to the Bin. Your screenshots and recordings stay where they are.</p></div></details>
         <details><summary>Where can I suggest something or ask a question?</summary><div><p><b>Send feedback</b> in Settings &gt; About opens Skyshot's discussions on GitHub: ideas, questions and problems are welcome there. A problem can also go straight into a <a href="https://github.com/zoranmod/skyshot/issues/new">report</a>.</p></div></details>
       </div>
@@ -618,6 +618,5 @@
     choose();
   })();
 </script>
-<script data-goatcounter="https://skyshot.goatcounter.com/count" async src="https://gc.zgo.at/count.js"></script>
 </body>
 </html>

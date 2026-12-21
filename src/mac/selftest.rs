@@ -270,6 +270,24 @@ fn overlay(path: &str, sc: f32) {
                 }
                 // (`brec`: the mouse on the toolbar's Record, `wait ms`: time passes (its
                 // choices open after a moment), `bsound i`: the mouse on Record's sound chip `i`)
+                // (`bocr`: the mouse on the toolbar's Copy text, `rocr d`: on the ring's Copy text,
+                // `d` units out from its middle: its row of choices opens after a moment)
+                Some("bocr") => {
+                    let r = ov.layout().and_then(|bar| bar.items.iter().find(|(b, _)| *b == crate::ui::overlay::Btn::Ocr).map(|i| i.1));
+                    if let Some(r) = r {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
+                Some("rocr") => {
+                    let at = ov.ring.as_ref().and_then(|r| {
+                        let i = r.acts.iter().position(|b| *b == crate::ui::overlay::Btn::Ocr)?;
+                        let ang = r.act_angle(i).to_radians();
+                        Some(((r.cx as f32 + ang.cos() * n(1) * ov.scale).round() as i32, (r.cy as f32 + ang.sin() * n(1) * ov.scale).round() as i32))
+                    });
+                    if let Some((px, py)) = at {
+                        ov.mouse_move(px, py);
+                    }
+                }
                 Some("brec") => {
                     let r = ov.layout().and_then(|bar| bar.items.iter().find(|(b, _)| *b == crate::ui::overlay::Btn::Record).map(|i| i.1));
                     if let Some(r) = r {
@@ -761,6 +779,8 @@ fn settings(path: &str, s: f32) {
 fn welcome(path: &str, s: f32) {
     use crate::ui::welcome::{draw, pages, Access, View, H, M, W};
     let mut view = View::new();
+    // (as macOS names the screen's permission; `SKYSHOT_WELCOME_OS14`: as macOS 14.0 to 14.3 do)
+    view.screen_name = if std::env::var_os("SKYSHOT_WELCOME_OS14").is_some() { "Screen Recording" } else { super::capture::permission_name() };
     view.page = std::env::var("SKYSHOT_WELCOME_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(pages().len() - 1);
     view.dot = view.page as f32;
     view.time = std::env::var("SKYSHOT_WELCOME_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(100.0);

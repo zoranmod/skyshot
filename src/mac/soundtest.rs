@@ -109,8 +109,11 @@ pub fn run() {
         BEEP.with(|b| *b.borrow_mut() = sound);
     }
     crate::config::update(|c| {
-        c.rec_sound = true;
-        c.rec_mic = false;
+        // (`mic`: the beeps reach the film only through the microphone, from the speakers;
+        // with `SKYSHOT_OLD_MIC`, through the microphone's own session as on macOS 14)
+        let mic = super::test_env("SKYSHOT_SOUND_SYNC_TEST").as_deref() == Some("mic");
+        c.rec_sound = !mic;
+        c.rec_mic = mic;
     });
     let scale = s.scale;
     later(0.6, move || {
@@ -239,6 +242,8 @@ fn read_back(path: &std::path::Path) {
         let _: () = msg_send![&*aset, setObject: &*no, forKey: &*NSString::from_str("AVLinearPCMIsBigEndianKey")];
         let mut beeps = Vec::new();
         let mut first: Option<f64> = None;
+        // (how loud a beep's start is: `SKYSHOT_BEEP_LEVEL`, for the quieter microphone)
+        let level: f32 = super::test_env("SKYSHOT_BEEP_LEVEL").and_then(|v| v.parse().ok()).unwrap_or(0.05);
         let (mut samples, mut quiet, mut loudest) = (0usize, 1_000_000usize, 0f32);
         let (mut prev, mut clicks, mut biggest): (Option<f32>, Vec<f64>, f32) = (None, Vec::new(), 0.0);
         let mut env: Vec<f32> = Vec::new();
@@ -279,7 +284,7 @@ fn read_back(path: &std::path::Path) {
                             }
                             env[k] = env[k].max(v);
                             loudest = loudest.max(v);
-                            if v > 0.05 {
+                            if v > level {
                                 if quiet > 2400 {
                                     beeps.push(t0 + i as f64 / super::audio::RATE as f64);
                                 }
@@ -306,4 +311,76 @@ fn read_back(path: &std::path::Path) {
         let gaps: Vec<i64> = flashes.iter().zip(&beeps).map(|(f, b)| ((b - f) * 1000.0).round() as i64).collect();
         super::log(&format!("sound test: each beep after its flash by {gaps:?} ms"));
     }
+}
+
+/// `SKYSHOT_GIF_FPS_TEST=WxH` (points; 960x540 by default, 1080p on a Retina screen; with
+/// `SKYSHOT_REC_OWN`): how many frames a second a GIF recording keeps of a picture that moves
+/// all the time. A window of the test's own is painted afresh every 16 ms (bands that slide and
+/// change colour), recorded as a GIF for 5 s, and the GIF read back: its frames and their time.
+/// (`SKYSHOT_GIF_FPS_TEST=paint`: only the moving window, 400x300, for another test to record)
+pub fn gif_fps() {
+    let paint_only = super::test_env("SKYSHOT_GIF_FPS_TEST").as_deref() == Some("paint");
+    let Some(s) = super::capture::screens().first().cloned() else { return super::log("gif fps test: no screen") };
+    let (w, h) = super::test_env("SKYSHOT_GIF_FPS_TEST").and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).unwrap_or(if paint_only { (400.0f64, 300.0f64) } else { (960.0, 540.0) });
+    let (x, y) = (s.x + (s.w - w) / 2.0, s.y + (s.h - h) / 2.0);
+    let Some(win) = Surface::new(Kind::TestPage, x, y, w, h, s.scale, LEVEL_FLOAT, false, true) else { return super::log("gif fps test: no window") };
+    win.show(false);
+    WIN.with(|c| *c.borrow_mut() = Some(win));
+    fn step(t: u32) {
+        let go = WIN.with(|w| {
+            let mut g = w.borrow_mut();
+            let Some(s) = g.as_mut() else { return false };
+            let pw = s.w.max(1) as usize;
+            for (i, p) in s.buf.chunks_exact_mut(4).enumerate() {
+                let (x, y) = ((i % pw) as u32, (i / pw) as u32);
+                let k = (x + t * 9) / 24 + y / 40;
+                let c = (k.wrapping_mul(2654435761) >> 8) as u8;
+                p.copy_from_slice(&[c, c.wrapping_add((t * 3) as u8), 255 - c, 255]);
+            }
+            s.invalidate(None);
+            true
+        });
+        if go && t < 1200 {
+            later(0.016, move || step(t + 1));
+        }
+    }
+    step(0);
+    if paint_only {
+        return;
+    }
+    let scale = s.scale;
+    later(0.8, move || {
+        super::rec::start(x, y, w, h, scale, true);
+        super::log(&format!("gif fps test: recording {} of {}x{} points", super::rec::active(), w, h));
+    });
+    later(5.8, super::rec::stop);
+    // (the card says where the GIF went; it is read once written, the card still there)
+    later(7.5, || {
+        let file = super::thumb::test_card().and_then(|(_, f)| f);
+        let read = file.as_ref().and_then(|f| {
+            let mut o = gif::DecodeOptions::new();
+            o.set_color_output(gif::ColorOutput::Indexed);
+            let mut d = o.read_info(std::fs::File::open(f).ok()?).ok()?;
+            let (gw, gh) = (d.width(), d.height());
+            let (mut n, mut cs, mut part) = (0u32, 0u32, 0u32);
+            while let Ok(Some(fr)) = d.read_next_frame() {
+                n += 1;
+                cs += fr.delay as u32;
+                if fr.width != gw || fr.height != gh {
+                    part += 1;
+                }
+            }
+            Some((gw, gh, n, cs, part, std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)))
+        });
+        match read {
+            Some((gw, gh, n, cs, part, bytes)) => super::log(&format!("gif fps test: {gw}x{gh} px, {n} frames ({part} of them only a changed part) over {:.2} s = {:.1} frames a second; {bytes} bytes", cs as f64 / 100.0, n as f64 / (cs as f64 / 100.0).max(0.01))),
+            None => super::log(&format!("gif fps test: no GIF read ({file:?})")),
+        }
+        WIN.with(|w| {
+            if let Some(s) = w.borrow_mut().take() {
+                s.close();
+            }
+        });
+        later(0.5, super::quit);
+    });
 }

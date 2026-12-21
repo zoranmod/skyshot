@@ -55,6 +55,17 @@ pub fn on() -> bool {
     ON.get_or_init(|| std::sync::atomic::AtomicBool::new(crate::config::get().history_on)).load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Whether text copied on this computer is wanted by anything: the history, or Devices
+/// sharing copied text with the group. When neither is, the clipboard's contents are not read
+/// at all (only its change count is followed).
+pub fn copies_wanted() -> bool {
+    copies_wanted_by(on(), crate::config::get().share_clip, crate::sync::active())
+}
+
+fn copies_wanted_by(history: bool, share_clip: bool, group: bool) -> bool {
+    history || (share_clip && group)
+}
+
 fn set_on(v: bool) {
     on();
     ON.get().unwrap().store(v, std::sync::atomic::Ordering::SeqCst);
@@ -1309,6 +1320,18 @@ pub fn age(at: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copied text is read only when the history keeps it or Devices shares it with a group:
+    /// with the history off and nothing shared, nothing of the clipboard is read.
+    #[test]
+    fn copied_text_is_read_only_when_something_wants_it() {
+        assert!(!copies_wanted_by(false, false, false));
+        assert!(!copies_wanted_by(false, true, false));
+        assert!(!copies_wanted_by(false, false, true));
+        assert!(copies_wanted_by(false, true, true));
+        assert!(copies_wanted_by(true, false, false));
+        assert!(copies_wanted_by(true, true, true));
+    }
 
     /// (the tests here share one list and its settings: one at a time)
     static ONE: Mutex<()> = Mutex::new(());

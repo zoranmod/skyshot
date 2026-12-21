@@ -190,6 +190,31 @@ pub fn render_frame(buf: &mut [u8], lw: i32, lh: i32, g: i32, w: i32, h: i32, s:
     }
 }
 
+/// The note shown once above a recording's control that Windows cannot keep out of captures.
+#[cfg_attr(not(windows), allow(dead_code))] // (the Mac always keeps its control out)
+pub const IN_FILM: &str = "Shown in the recording on this Windows";
+
+/// The size of the window (pixels) for a note `text` in a capsule as the control's, its shadow's
+/// margin round it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn note_size(text: &str, s: f32) -> (i32, i32) {
+    let (tw, _) = text::measure(text, Font::Body, s);
+    (((tw as f32 / s + 32.0 + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32)
+}
+
+/// That note: `text` in the middle of the control's glass capsule.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn render_note(buf: &mut [u8], lw: i32, lh: i32, s: f32, text: &str) {
+    buf.fill(0);
+    let o = (PM * s).round();
+    let pw = (lw as f32 - 2.0 * o) / s;
+    if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
+        capsule(&mut pm, o, pw, s);
+    }
+    let (tw, th) = text::measure(text, Font::Body, s);
+    text::draw(buf, lw, lh, (lw - tw) / 2, (o + PH * s / 2.0).round() as i32 - th / 2, text, Font::Body, ink(), 255, s);
+}
+
 /// The body of such a control: a glass capsule `pw` units long and `PH` high with its soft
 /// shadow, `o` pixels in from the window's corner. (Scrolling by hand has the same: ui/hand.rs.)
 pub fn capsule(pm: &mut PixmapMut, o: f32, pw: f32, s: f32) {

@@ -1,9 +1,9 @@
 //! Screen recording: the selected area to an H.264 MP4 (Media Foundation), with a frame around
 //! the area and a small stop control while it runs. Both are hidden from the recording itself
 //! where the system can leave windows out of captures (`count::left_out`); where it cannot,
-//! the frame lies outside the area, the control is put beside the area where there is room,
-//! and a control that could only lie over the area does not show while it records: the tray
-//! icon or any Skyshot shortcut stops it then (the tray icon's tip says so).
+//! the frame lies outside the area and the control is put beside the area where there is room.
+//! With no room it stands over the area all the same and is in the recording (issue #12: the
+//! timer and Stop always show); the first time, a note above it says so.
 
 use crate::glass::Layer;
 use super::overlay::Again;
@@ -53,9 +53,9 @@ struct Rec {
     swap: f32,
     /// When the control was last drawn (its easing goes by the time between frames).
     last: Instant,
-    /// The control could only lie over the area and is in captures: it does not show while it
-    /// records (the tray icon or a shortcut stops it).
-    unseen: bool,
+    /// The note above the control that it is in the recording, and since when (shown once,
+    /// `IN_FILM_S`).
+    note: Option<(super::count::Pane, Instant)>,
     stopping: bool,
     /// Tells the recording thread to hold on.
     paused: Arc<AtomicBool>,
@@ -96,29 +96,33 @@ const T_INTRO: usize = 2;
 const T_LEAVE: usize = 3;
 const T_EASE: usize = 4;
 
-/// How the stop control starts: where it stands, whether it shows at all while it records, and
-/// whether it may flow out of the countdown's shape on its way there.
+/// How the stop control starts: where it stands, whether it is in the recording (over the
+/// area and in captures), and whether it may flow out of the countdown's shape on its way there.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Plan {
     pos: (i32, i32),
-    shown: bool,
+    in_film: bool,
     intro: bool,
 }
 
 /// Where the control (`ww` by `wh`) for a recording of the area (l, t, r, b) on the screen `m`
 /// goes, as `hand::place` puts the control of scrolling by hand: under the area, else above it,
-/// else inside it at its bottom; but where the control is in captures (`left_out` false) never
-/// inside: beside the area, and with no room anywhere else not at all: every frame of the
-/// recording would have it (the audit's R04). The tray icon and the shortcuts stop it then. A
-/// control in captures does not flow out of the countdown either: on its way it crossed the
-/// area while it was being recorded.
+/// else inside it at its bottom; but where the control is in captures (`left_out` false)
+/// beside the area, and with no room anywhere else inside at its bottom all the same, in the
+/// recording: the timer and Stop always show (issue #12). A control in captures does not flow
+/// out of the countdown either: on its way it crossed the area while it was being recorded.
 fn plan(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), ww: i32, wh: i32, left_out: bool, after_count: bool) -> Plan {
     let (x, y, spot) = crate::ui::hand::place(area, m, ww, wh, left_out);
-    Plan { pos: (x, y), shown: spot != crate::ui::hand::Spot::Aside, intro: after_count && left_out }
+    Plan { pos: (x, y), in_film: spot == crate::ui::hand::Spot::Aside, intro: after_count && left_out }
 }
 
-/// What the tray icon says while a recording runs whose control cannot show.
-pub const UNSEEN_TIP: &str = "Skyshot is recording: click here or press a Skyshot shortcut to stop";
+/// The plan for the control's own window `pill`, asked first whether it is left out of captures.
+fn pill_plan(pill: HWND, area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), ww: i32, wh: i32, after_count: bool) -> Plan {
+    plan(area, m, ww, wh, super::count::left_out(pill), after_count)
+}
+
+/// How long the note that the control is in the recording stays (s).
+const IN_FILM_S: u64 = 4;
 
 /// The control on its way out: its window and picture, where it stands, its scale, since when.
 struct Leaving {
@@ -333,9 +337,9 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             null_mut(),
         );
         // (where it goes depends on whether it is in captures: asked first, and looked at)
-        let shy = plan((l, t, r, b), (m.left, m.top, m.right, m.bottom), ww, wh, super::count::left_out(pill), from.is_some());
+        let shy = pill_plan(pill, (l, t, r, b), (m.left, m.top, m.right, m.bottom), ww, wh, from.is_some());
         let (px, py) = shy.pos;
-        let from = from.filter(|_| shy.intro && shy.shown);
+        let from = from.filter(|_| shy.intro);
         // (with no way in from the countdown the frame stands at once, as after none)
         if from.is_none() && !frame.is_null() {
             ShowWindow(frame, SW_SHOWNOACTIVATE);
@@ -362,6 +366,8 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         let (stop2, paused2, first2, path2, tray) = (stop.clone(), paused.clone(), first.clone(), path.clone(), crate::tray_hwnd() as isize);
         let done = Arc::new(std::sync::Mutex::new(None));
         let done2 = done.clone();
+        // (the sound chosen now, chips included: the film's thread does not see the settings)
+        let sources = mf::Sources::chosen();
         let thread = std::thread::spawn(move || {
             let (ok, why) = if gif {
                 match gif_rec::record(l, t, w, h, &path2, &stop2, &paused2, &first2) {
@@ -370,13 +376,13 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
                 }
             } else {
                 let made = match ready {
-                    Some(r) => r.record(l, t, &path2, stop2.clone(), paused2.clone(), first2.clone()),
-                    None => mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2),
+                    Some(r) => r.record(l, t, &path2, stop2.clone(), paused2.clone(), first2.clone(), sources),
+                    None => mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2, sources),
                 };
                 match made {
                     Ok(()) => (true, Why::Fine),
                     // (what was recorded until it broke stays when it can be played)
-                    Err(e) => (e.kept && super::film::clip(&path2).is_some(), e.why),
+                    Err(e) => (e.kept && super::film::clip(&mf::landed_at(&path2)).is_some(), e.why),
                 }
             };
             // (over, with or without a frame: whatever waits for the first need not)
@@ -403,7 +409,7 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             press: crate::ui::anim::Press::new(),
             swap: 1.0,
             last: Instant::now(),
-            unseen: !shy.shown,
+            note: None,
             stopping: false,
             paused,
             paused_since: None,
@@ -423,13 +429,12 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         REC.with(|c| *c.borrow_mut() = Some(rec));
         if gif || !c.rec_sound { crate::sound::play(crate::sound::Sound::RecordStart); }
         if !pill.is_null() {
-            // (a control that is in captures and could only lie over the area never shows
-            // while it records: not in the first frame, nor in any after it. The tray icon
-            // says how to stop)
-            if shy.shown {
-                ShowWindow(pill, SW_SHOWNOACTIVATE);
-            } else {
-                super::tray_tip(UNSEEN_TIP);
+            // (always shown, also where it is in the recording: never a recording without its
+            // timer and Stop. The first time it is in one, a note above it says so)
+            ShowWindow(pill, SW_SHOWNOACTIVATE);
+            if shy.in_film && !c.rec_in_film_seen {
+                crate::config::update(|c| c.rec_in_film_seen = true);
+                REC.with(|r| r.borrow_mut().as_mut().map(|r| r.in_film_note((m.left, m.right))));
             }
             SetTimer(pill, T_CLOCK, 250, None);
             if arriving {
@@ -591,7 +596,7 @@ pub fn selftest_record(path: &std::path::Path, ms: u64) {
     if crate::trim::is_gif(path) {
         let _ = gif_rec::record(0, 0, 480, 320, path, &stop, &paused, &first);
     } else {
-        let _ = mf::record(0, 0, 480, 320, path, &stop, &paused, &first);
+        let _ = mf::record(0, 0, 480, 320, path, &stop, &paused, &first, mf::Sources::chosen());
     }
 }
 
@@ -617,15 +622,11 @@ fn finish(ok: bool, why: Why, quiet: bool) {
         if !rec.busy.is_null() {
             CloseHandle(rec.busy);
         }
-        if rec.unseen {
-            super::tray_tip("Skyshot");
-        }
         if !rec.pill.is_null() {
             KillTimer(rec.pill, T_CLOCK);
             KillTimer(rec.pill, T_INTRO);
             KillTimer(rec.pill, T_EASE);
-            // (one that never showed has no way out to show)
-            if quiet || rec.unseen {
+            if quiet {
                 DestroyWindow(rec.pill);
             }
         }
@@ -634,9 +635,14 @@ fn finish(ok: bool, why: Why, quiet: bool) {
         }
     }
     rec.intro = None;
+    // (the film could not go under its own name: it is where it landed, and the note says so)
+    let landed = mf::LANDED.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(to, _)| *to == rec.path).map(|(_, at)| at);
+    if let Some(at) = &landed {
+        rec.path = at.clone();
+    }
     // The control leaves as the note that follows comes in: it shrinks a little into its own
     // middle and fades (with less motion it only fades).
-    if !quiet && !rec.unseen && !rec.pill.is_null() {
+    if !quiet && !rec.pill.is_null() {
         let (pill, pos, scale) = (rec.pill, rec.pos, rec.scale);
         if let Some(layer) = Layer::new(rec.layer.w, rec.layer.h) {
             leave_now();
@@ -658,6 +664,10 @@ fn finish(ok: bool, why: Why, quiet: bool) {
             let _ = std::fs::remove_file(&rec.path);
         }
         return;
+    }
+    if let (true, Some(at)) = (ok, &landed) {
+        let name = at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        crate::notify("Recording saved under another name", &format!("Another program held its name. It is {name}."));
     }
     wrap_up(ok, why, std::mem::take(&mut rec.path), rec.again.take());
 }
@@ -1026,6 +1036,22 @@ impl Rec {
         if !self.pill.is_null() {
             self.layer.present(self.pill, self.pos.0, self.pos.1, 255);
         }
+        // (the note goes after its seconds, or once it is stopped)
+        if self.note.as_ref().is_some_and(|(_, t0)| stopping || t0.elapsed().as_secs() >= IN_FILM_S) {
+            self.note = None;
+        }
+    }
+
+    /// Shows the note above the control that it is in the recording, kept within the screen's
+    /// left and right edges `mx`.
+    fn in_film_note(&mut self, mx: (i32, i32)) {
+        let s = self.scale;
+        let (nw, nh) = recpill::note_size(recpill::IN_FILM, s);
+        let x = (self.pos.0 + self.layer.w / 2 - nw / 2).min(mx.1 - nw).max(mx.0);
+        let y = self.pos.1 - nh + (PM * s).round() as i32;
+        let mut pane = super::count::Pane::new(true);
+        pane.show(x, y, nw, nh, 255, |b| recpill::render_note(b, nw, nh, s, recpill::IN_FILM));
+        self.note = Some((pane, Instant::now()));
     }
 
     /// Eases the glyph and the buttons by the time since the last frame, and keeps frames
@@ -1280,12 +1306,13 @@ mod mf {
     }
 
     /// Records the area into `path` on this thread, the film's writer made first.
-    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> std::result::Result<(), Ended> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool, sources: Sources) -> std::result::Result<(), Ended> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 Ok(()) => {
-                    let r = run(open(path, w, h), x, y, w, h, path, stop, paused, first);
+                    let r = run(open(path, w, h, sources.any()), x, y, w, h, path, stop, paused, first, &sources);
                     let _ = MFShutdown();
                     r
                 }
@@ -1299,8 +1326,29 @@ mod mf {
     /// Whether a film's sound stream is made for the sound chosen now (a test's made-up
     /// recording always has one).
     pub fn wants_sound() -> bool {
-        let c = crate::config::get();
-        crate::test_env("SKYSHOT_REC_FAKE").is_some() || c.rec_sound || c.rec_mic
+        Sources::chosen().any()
+    }
+
+    /// The sound a film records: the computer's, the microphone's (which one: empty for the
+    /// default). Taken when Record is pressed, on the thread that holds the settings, and
+    /// handed to the film's thread: that thread has its own copy of the settings, from when it
+    /// was made, which a chip clicked since does not reach.
+    pub struct Sources {
+        pub system: bool,
+        pub mic: bool,
+        pub mic_id: String,
+    }
+
+    impl Sources {
+        pub fn chosen() -> Sources {
+            let c = crate::config::get();
+            Sources { system: c.rec_sound, mic: c.rec_mic, mic_id: c.rec_mic_id }
+        }
+
+        /// A sound stream is wanted (a test's made-up recording always has one).
+        fn any(&self) -> bool {
+            crate::test_env("SKYSHOT_REC_FAKE").is_some() || self.system || self.mic
+        }
     }
 
     /// The prepared writers' threads still running (for the tests: a cancelled one ends).
@@ -1332,6 +1380,7 @@ mod mf {
         stop: std::sync::Arc<AtomicBool>,
         paused: std::sync::Arc<AtomicBool>,
         first: std::sync::Arc<AtomicBool>,
+        sources: Sources,
     }
 
     /// What the hidden file of a film made ready is called: a dot first and ".part" last, so
@@ -1349,13 +1398,17 @@ mod mf {
         dir.join(format!("{PART_HEAD}{}-{}{PART_TAIL}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)))
     }
 
-    /// Takes away the hidden files of films made ready in `dir` that are older than `age`.
+    /// Takes away the hidden files of films made ready in `dir` that are older than `age` and
+    /// empty. (One made ready and never recorded into is empty; one that holds a recording,
+    /// whose renaming failed, may be the only copy of that film, and stays.)
     pub fn sweep_parts(dir: &Path, age: Duration) {
         let Ok(list) = std::fs::read_dir(dir) else { return };
         for e in list.flatten() {
             let ours = e.file_name().to_str().is_some_and(is_part) && e.file_type().is_ok_and(|t| t.is_file());
-            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d >= age);
-            if ours && old {
+            let meta = e.metadata().ok();
+            let old = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d >= age);
+            let empty = meta.is_some_and(|m| m.len() == 0);
+            if ours && old && empty {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -1373,23 +1426,49 @@ mod mf {
     /// that reserved the name). Media Foundation holds the file open, without leave to rename
     /// it, until the writer is let go: so only now. Waits a little for a virus scanner that
     /// looks at the new file; copies it when it cannot be moved.
-    fn settle(part: &Path, to: &Path) {
+    pub(super) fn settle(part: &Path, to: &Path) -> std::path::PathBuf {
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
         if !part.exists() {
-            return;
+            return to.to_path_buf();
         }
         set_hidden(part, false);
         let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
         let (from, into) = (wide(part), wide(to));
         for _ in 0..20 {
             if unsafe { MoveFileExW(from.as_ptr(), into.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
-                return;
+                return to.to_path_buf();
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        if std::fs::copy(part, to).is_ok() {
+        // (a copy counts only when it is whole)
+        let len = std::fs::metadata(part).map(|m| m.len()).ok();
+        if std::fs::copy(part, to).ok().is_some_and(|n| Some(n) == len) {
             let _ = std::fs::remove_file(part);
+            return to.to_path_buf();
         }
+        // Neither: another program holds the name. The film goes whole under another name
+        // beside it ("Recording 5 (2).mp4"; never over a file that is there), and the file that
+        // held the name goes if it can: it is not the film. Failing that too, the film stays
+        // where it is, no longer hidden, and that is where it is said to be.
+        let (dir, stem) = (to.parent().unwrap_or(Path::new(".")), to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+        let ext = to.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "mp4".into());
+        for n in 2..50 {
+            let other = dir.join(format!("{stem} ({n}).{ext}"));
+            if unsafe { MoveFileExW(from.as_ptr(), wide(&other).as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+                let _ = std::fs::remove_file(to);
+                return other;
+            }
+        }
+        part.to_path_buf()
+    }
+
+    /// Where a film landed when it could not go under the name reserved for it: (that name,
+    /// where it is). Set by the film's thread, taken when the recording is finished.
+    pub(super) static LANDED: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+
+    /// Where the film meant for `to` is: there, or where it landed instead.
+    pub(super) fn landed_at(to: &Path) -> std::path::PathBuf {
+        LANDED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(t, _)| t == to).map(|(_, at)| at.clone()).unwrap_or_else(|| to.to_path_buf())
     }
 
     /// Starts making the writer of a `w` x `h` film, into a hidden file of its own in `dir`.
@@ -1397,20 +1476,24 @@ mod mf {
         let (go, wait) = std::sync::mpsc::channel::<Go>();
         let path = part_name(dir);
         let path2 = path.clone();
+        let sound = wants_sound();
         READY_THREADS.fetch_add(1, Ordering::SeqCst);
         let thread = std::thread::Builder::new().name("film".into()).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 Ok(()) => {
-                    let opened = open(&path2, w, h);
+                    let opened = open(&path2, w, h, sound);
                     // (hidden once it is made: Media Foundation makes the file anew, which a
                     // hidden one already there would refuse)
                     set_hidden(&path2, true);
                     let r = match wait.recv() {
                         Ok(g) => {
                             // (the writer is let go inside `run`: the file can then be renamed)
-                            let r = run(opened, g.x, g.y, w, h, &path2, &g.stop, &g.paused, &g.first);
-                            settle(&path2, &g.to);
+                            let r = run(opened, g.x, g.y, w, h, &path2, &g.stop, &g.paused, &g.first, &g.sources);
+                            let at = settle(&path2, &g.to);
+                            if at != g.to {
+                                *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some((g.to.clone(), at));
+                            }
                             Some(r)
                         }
                         // Not recorded after all: the writer goes unfinished, and its file
@@ -1439,7 +1522,7 @@ mod mf {
             r
         });
         match thread {
-            Ok(t) => Some(Ready { w, h, sound: wants_sound(), part: path, go: Some(go), thread: Some(t) }),
+            Ok(t) => Some(Ready { w, h, sound, part: path, go: Some(go), thread: Some(t) }),
             Err(_) => {
                 READY_THREADS.fetch_sub(1, Ordering::SeqCst);
                 let _ = std::fs::remove_file(&path);
@@ -1451,10 +1534,11 @@ mod mf {
     impl Ready {
         /// Records the area at (x, y) with the writer made ready, until `stop`, into `to` (a
         /// name already reserved); on the writer's own thread, waited for here.
-        pub fn record(mut self, x: i32, y: i32, to: &Path, stop: std::sync::Arc<AtomicBool>, paused: std::sync::Arc<AtomicBool>, first: std::sync::Arc<AtomicBool>) -> std::result::Result<(), Ended> {
+        #[allow(clippy::too_many_arguments)]
+        pub fn record(mut self, x: i32, y: i32, to: &Path, stop: std::sync::Arc<AtomicBool>, paused: std::sync::Arc<AtomicBool>, first: std::sync::Arc<AtomicBool>, sources: Sources) -> std::result::Result<(), Ended> {
             let go = self.go.take().expect("not sent before");
             let thread = self.thread.take().expect("not taken before");
-            let _ = go.send(Go { x, y, to: to.to_path_buf(), stop, paused, first });
+            let _ = go.send(Go { x, y, to: to.to_path_buf(), stop, paused, first, sources });
             thread.join().unwrap_or_else(|_| Err(Ended { why: super::Why::Setup, kept: false }))
         }
     }
@@ -1768,7 +1852,7 @@ mod mf {
 
     /// The sink writer for the film, its picture's stream and its sound's (when it has sound);
     /// and whether sound was chosen but could not be had (no AAC encoder).
-    unsafe fn open(path: &Path, w: i32, h: i32) -> Result<(IMFSinkWriter, u32, Option<u32>, bool)> {
+    unsafe fn open(path: &Path, w: i32, h: i32, want: bool) -> Result<(IMFSinkWriter, u32, Option<u32>, bool)> {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 2)?;
         let attrs = attrs.unwrap();
@@ -1797,15 +1881,14 @@ mod mf {
         writer.SetInputMediaType(stream, &inp, &enc)?;
         // The sound, when it is chosen: its own stream beside the picture's. (No AAC encoder,
         // as on Windows "N" without its media pack: the film is made without sound.)
-        let c = crate::config::get();
         // (tests: a made-up screen and sound, see audio::fake_flash)
-        let sound = if wants_sound() { sound_stream(&writer).ok() } else { None };
+        let sound = if want { sound_stream(&writer).ok() } else { None };
         writer.BeginWriting()?;
-        Ok((writer, stream, sound, (c.rec_sound || c.rec_mic) && sound.is_none()))
+        Ok((writer, stream, sound, want && sound.is_none()))
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn run(opened: Result<(IMFSinkWriter, u32, Option<u32>, bool)>, x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> std::result::Result<(), Ended> {
+    unsafe fn run(opened: Result<(IMFSinkWriter, u32, Option<u32>, bool)>, x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool, sources: &Sources) -> std::result::Result<(), Ended> {
         let (writer, stream, sound, no_aac) = opened.map_err(|e| ended(&e, path, false))?;
         // (said when this recording starts: a writer made ahead must not touch the note of
         // the recording before it)
@@ -1813,7 +1896,6 @@ mod mf {
         if no_aac {
             super::sound_note(crate::ui::recpill::SOUND_NO_AAC);
         }
-        let c = crate::config::get();
         let fake = crate::test_env("SKYSHOT_REC_FAKE").is_some();
         let fake_pc = crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("pc");
 
@@ -1838,7 +1920,7 @@ mod mf {
             if fake {
                 super::super::audio::FAKE_EPOCH.store(super::super::audio::now_100ns(), Ordering::SeqCst);
             }
-            let capture = sound.and_then(|_| super::super::audio::Capture::start(c.rec_sound, c.rec_mic, &c.rec_mic_id));
+            let capture = sound.and_then(|_| super::super::audio::Capture::start(sources.system, sources.mic, &sources.mic_id));
             use super::super::audio::{frame_of, now_100ns, RATE};
             let mut ear = Ear::default();
             let t0q = now_100ns();
@@ -2046,8 +2128,8 @@ mod tests {
                     took
                 });
                 let _ = match ready {
-                    Some(r) => r.record(0, 0, &path, stop.clone(), paused.clone(), first.clone()),
-                    None => mf::record(0, 0, w, h, &path, &stop, &paused, &first),
+                    Some(r) => r.record(0, 0, &path, stop.clone(), paused.clone(), first.clone(), mf::Sources::chosen()),
+                    None => mf::record(0, 0, w, h, &path, &stop, &paused, &first, mf::Sources::chosen()),
                 };
                 waiter.join().unwrap()
             });
@@ -2107,7 +2189,7 @@ mod tests {
                 stop.store(true, Ordering::SeqCst);
                 seen.then_some(took)
             });
-            let made = ready.record(0, 0, &path, stop.clone(), paused.clone(), first.clone());
+            let made = ready.record(0, 0, &path, stop.clone(), paused.clone(), first.clone(), mf::Sources::chosen());
             (made, waiter.join().unwrap())
         });
         std::env::remove_var("SKYSHOT_REC_FAKE");
@@ -2122,6 +2204,41 @@ mod tests {
         assert!(clip.expect("it plays").len_ms >= 400);
         assert_eq!(after, [path.file_name().unwrap().to_string_lossy().into_owned()]);
         assert!(!film_hidden, "the film is hidden");
+        assert!(ready_threads_end(), "the writer's thread did not end");
+    }
+
+    /// The sound chosen when Record is pressed is the sound recorded, even with a writer made
+    /// ready before: switching the microphone off with its chip after the area was chosen
+    /// keeps it out of the film (and the other way round).
+    #[test]
+    fn the_sound_chosen_at_record_is_recorded_by_a_film_made_ready() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        let dir = folder("chosen");
+        let mut seen = Vec::new();
+        for (before, after) in [((true, true), (true, false)), ((true, false), (false, true))] {
+            crate::config::update(|c| (c.rec_sound, c.rec_mic) = before);
+            let ready = mf::prepare(&dir, 320, 240).expect("made ready");
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            crate::config::update(|c| (c.rec_sound, c.rec_mic) = after);
+            *super::super::audio::STARTED_WITH.lock().unwrap() = None;
+            let path = output::reserve(&dir, "Recording", "mp4");
+            let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let made = std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    super::super::audio::wait_for(|| first.load(Ordering::SeqCst), std::time::Duration::from_secs(5));
+                    stop.store(true, Ordering::SeqCst);
+                });
+                ready.record(0, 0, &path, stop.clone(), paused.clone(), first.clone(), mf::Sources::chosen())
+            });
+            assert!(made.is_ok(), "{made:?}");
+            seen.push(*super::super::audio::STARTED_WITH.lock().unwrap());
+        }
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        crate::config::update(|c| (c.rec_sound, c.rec_mic) = (false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(seen, [Some((true, false)), Some((false, true))]);
         assert!(ready_threads_end(), "the writer's thread did not end");
     }
 
@@ -2165,6 +2282,47 @@ mod tests {
         let left = names(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left, [".Skyshot film 2-0.part", ".Skyshot film 3-0.part.txt", ".other.part", "Recording 1.mp4"]);
+    }
+
+    /// A hidden film file that holds a recording (its renaming failed when it was done) is
+    /// the only copy of that film: the sweep at start-up never takes it away, however old.
+    /// Only empty ones, made ready and never recorded into, go.
+    #[test]
+    fn a_film_file_that_holds_a_recording_is_never_swept_away() {
+        let dir = folder("sweep-kept");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for (name, bytes) in [(".Skyshot film 1-0.part", 0usize), (".Skyshot film 2-0.part", 200_000)] {
+            let mut f = std::fs::File::create(dir.join(name)).unwrap();
+            std::io::Write::write_all(&mut f, &vec![7u8; bytes]).unwrap();
+            f.set_modified(old).unwrap();
+        }
+        mf::sweep_parts(&dir, std::time::Duration::from_secs(60));
+        let left = names(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, [".Skyshot film 2-0.part"]);
+    }
+
+    /// A finished film whose own name is held by another program (it cannot be moved or copied
+    /// there) is not lost: it lands whole under another name beside it, and that is where it is
+    /// said to be; the empty file that held the name is not left as if it were the film.
+    #[test]
+    fn a_film_whose_name_is_locked_lands_whole_under_another_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("locked");
+        let part = dir.join(".Skyshot film 9-0.part");
+        let film: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&part, &film).unwrap();
+        let to = dir.join("Recording 1.mp4");
+        let lock = std::fs::OpenOptions::new().write(true).create(true).share_mode(0).open(&to).unwrap();
+        let at = mf::settle(&part, &to);
+        drop(lock);
+        let whole = std::fs::read(&at).ok();
+        let left = names(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(at, to, "said to be where it could not go");
+        assert!(whole.as_deref() == Some(&film[..]), "the film is not whole at {at:?}");
+        assert!(at.file_name().unwrap().to_string_lossy().ends_with(".mp4"), "{at:?}");
+        assert!(!left.iter().any(|n| n.ends_with(".part")), "{left:?}");
     }
 
     /// The CPU time this process has used so far.
@@ -2239,7 +2397,7 @@ mod tests {
                 }
                 stop.store(true, Ordering::SeqCst);
             });
-            let made = mf::record(0, 0, 320, 240, &path, &stop, &paused, &first);
+            let made = mf::record(0, 0, 320, 240, &path, &stop, &paused, &first, mf::Sources::chosen());
             stop.store(true, Ordering::SeqCst);
             made
         });
@@ -2341,7 +2499,7 @@ mod tests {
                 ms(1100);
                 stop.store(true, Ordering::SeqCst);
             });
-            mf::record(0, 0, 320, 240, &path, &stop, &paused, &first).expect("recorded");
+            mf::record(0, 0, 320, 240, &path, &stop, &paused, &first, mf::Sources::chosen()).expect("recorded");
         });
         std::env::remove_var("SKYSHOT_REC_FAKE");
         let (samples, rate) = super::super::film::sound_samples(&path).expect("read back");
@@ -2372,7 +2530,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(3000));
             s2.store(true, Ordering::SeqCst);
         });
-        mf::record(0, 0, 320, 240, &path, &stop, &paused, &first).expect("recorded");
+        mf::record(0, 0, 320, 240, &path, &stop, &paused, &first, mf::Sources::chosen()).expect("recorded");
         t.join().unwrap();
         let (s, rate) = super::super::film::sound_samples(&path).expect("read back");
         let _ = std::fs::remove_file(&path);
@@ -2411,7 +2569,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_secs(60));
                 stop.store(true, Ordering::SeqCst);
             });
-            mf::record(0, 0, 320, 240, &path, &stop, &paused, &first).expect("recorded");
+            mf::record(0, 0, 320, 240, &path, &stop, &paused, &first, mf::Sources::chosen()).expect("recorded");
         });
         super::super::audio::FUTURE.store(false, Ordering::Relaxed);
         std::env::remove_var("SKYSHOT_REC_FAKE");
@@ -2446,7 +2604,7 @@ mod tests {
             ms(2600);
             s2.store(true, Ordering::SeqCst);
         });
-        mf::record(0, 0, 320, 240, &path, &stop, &paused, &first).expect("recorded");
+        mf::record(0, 0, 320, 240, &path, &stop, &paused, &first, mf::Sources::chosen()).expect("recorded");
         t.join().unwrap();
         let (flashes, beeps) = super::super::film::flashes_and_beeps(&path).expect("read back");
         eprintln!("flashes {flashes:?}\nbeeps   {beeps:?}");
@@ -2492,7 +2650,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(3600));
             s2.store(true, Ordering::SeqCst);
         });
-        let made = mf::record(0, 0, 320, 240, &path, &stop, &paused, &first);
+        let made = mf::record(0, 0, 320, 240, &path, &stop, &paused, &first, mf::Sources::chosen());
         std::env::remove_var("SKYSHOT_REC_FAKE");
         t.join().unwrap();
         made.expect("recorded");
@@ -2563,38 +2721,37 @@ mod tests {
 
     /// Where the system leaves the stop control out of captures it stands where it always did
     /// (under the area, above it, or inside at its bottom) and may flow out of the countdown.
-    /// Where it does not, it never lies in the area in any frame of the recording: beside the
-    /// area where there is room, and with none it does not show at all (R04: shown after the
-    /// first frame, it was in every later one); and it does not flow out of the countdown
-    /// across the area.
+    /// Where it does not, it lies in the area only where there is no room beside it, and then
+    /// it says it is in the recording (issue #12: it shows all the same); and it does not flow
+    /// out of the countdown across the area.
     #[test]
-    fn a_stop_control_in_captures_is_never_in_a_frame() {
+    fn a_stop_control_in_captures_is_in_a_frame_only_with_no_room_beside() {
         let m = (0, 0, 1920, 1080);
         let (ww, wh) = (300, 60);
         // room below
         let p = plan((400, 300, 1000, 700), m, ww, wh, true, true);
-        assert_eq!(p, Plan { pos: (550, 700), shown: true, intro: true });
-        assert_eq!(plan((400, 300, 1000, 700), m, ww, wh, false, true), Plan { pos: (550, 700), shown: true, intro: false });
+        assert_eq!(p, Plan { pos: (550, 700), in_film: false, intro: true });
+        assert_eq!(plan((400, 300, 1000, 700), m, ww, wh, false, true), Plan { pos: (550, 700), in_film: false, intro: false });
         // room above only
         assert_eq!(plan((400, 300, 1000, 1060), m, ww, wh, true, false).pos, (550, 240));
         // no room above or below: inside where left out; beside the area where not
         let tall = (400, 20, 1000, 1060);
-        assert_eq!(plan(tall, m, ww, wh, true, false), Plan { pos: (550, 1000), shown: true, intro: false });
+        assert_eq!(plan(tall, m, ww, wh, true, false), Plan { pos: (550, 1000), in_film: false, intro: false });
         let p = plan(tall, m, ww, wh, false, true);
-        assert!(p.shown && !p.intro && p.pos.0 >= 1000, "{p:?}");
+        assert!(!p.in_film && !p.intro && p.pos.0 >= 1000, "{p:?}");
         // the whole screen, left out: inside at its bottom, as always
-        assert!(plan((0, 0, 1920, 1080), m, ww, wh, true, true).shown);
-        // the whole screen, in captures: not shown at all while it records
+        assert!(!plan((0, 0, 1920, 1080), m, ww, wh, true, true).in_film);
+        // the whole screen, in captures: inside at its bottom too, and in the recording
         let p = plan((0, 0, 1920, 1080), m, ww, wh, false, true);
-        assert!(!p.shown && !p.intro, "{p:?}");
+        assert!(p.in_film && !p.intro && p.pos == (810, 1020), "{p:?}");
         let inside = |p: Plan, a: (i32, i32, i32, i32)| p.pos.0 < a.2 && p.pos.0 + ww > a.0 && p.pos.1 < a.3 && p.pos.1 + wh > a.1;
-        // never in a frame of an area where the control is in captures
+        // in a frame of an area where the control is in captures only when it says so, and
+        // always on the screen
         for a in [(400, 300, 1000, 700), tall, (0, 0, 1920, 1080), (1700, 10, 1910, 1070), (5, 5, 300, 1075), (2, 2, 1918, 1078)] {
             let p = plan(a, m, ww, wh, false, true);
-            assert!(!(p.shown && inside(p, a)), "{a:?}: {p:?}");
+            assert_eq!(inside(p, a), p.in_film, "{a:?}: {p:?}");
+            assert!(p.pos.0 >= m.0 && p.pos.0 + ww <= m.2 && p.pos.1 >= m.1 && p.pos.1 + wh <= m.3, "{a:?}: {p:?}");
         }
-        // the tip that says how to stop it fits the tray's 127 characters
-        assert!(UNSEEN_TIP.encode_utf16().count() < 128);
     }
 
     /// Pause held down is firmer than pointed at until it is let go, then eases back to its
@@ -2619,5 +2776,21 @@ mod tests {
         assert_eq!(swap, 1.0);
         test_reduced(None);
         test_clock(None);
+    }
+
+    /// Issue #12: where Windows will not leave the control out of captures (`count::REFUSE`),
+    /// recording the whole screen still shows the control, with its timer and Stop: on the
+    /// screen, in the recording, and the note that says so fits above it.
+    #[test]
+    fn the_whole_screen_recorded_in_captures_still_shows_the_control() {
+        use super::super::count::{Pane, REFUSE};
+        let pane = Pane::new(true);
+        REFUSE.with(|r| r.set(true));
+        let m = (0, 0, 1920, 1080);
+        let p = pill_plan(pane.hwnd, m, m, 300, 60, true);
+        REFUSE.with(|r| r.set(false));
+        assert!(p.in_film && p.pos.1 + 60 <= m.3, "{p:?}");
+        let (nw, nh) = recpill::note_size(recpill::IN_FILM, 1.0);
+        assert!(nw > 0 && nw <= m.2 && nh > 0 && nh < p.pos.1, "{nw}x{nh}");
     }
 }
