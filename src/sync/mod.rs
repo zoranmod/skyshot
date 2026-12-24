@@ -220,6 +220,27 @@ fn shows_pins() -> bool {
     TAKE_PINS.load(Ordering::SeqCst) && DELIVER_PIN.get().is_some()
 }
 
+/// Another computer was told nothing of the history, or of a pin in it, as it was off.
+static UNTOLD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the other computers are told of the history now: not while it is off. Only what is
+/// copied then goes to them.
+fn tells_history() -> bool {
+    let on = crate::history::on();
+    if !on {
+        UNTOLD.store(true, Ordering::SeqCst);
+    }
+    on
+}
+
+/// The history is kept, or kept again: computers that were told nothing of it are met anew, as
+/// the histories are brought up to date once for each connection.
+pub fn history_is_on() {
+    if UNTOLD.swap(false, Ordering::SeqCst) && active() {
+        drop_all();
+    }
+}
+
 /// Gives the function that pins a picture that came to be pinned.
 pub fn on_pin(f: fn(Vec<u8>, String)) {
     let _ = DELIVER_PIN.set(f);
@@ -426,17 +447,22 @@ fn computer_name() -> String {
     }
 }
 
+/// A switch of the test instances. What is given to people knows none of them (`FOR_TESTS`).
+fn test_var(name: &str) -> Option<String> {
+    if crate::FOR_TESTS { std::env::var(name).ok() } else { None }
+}
+
 fn port() -> u16 {
-    std::env::var("SKYSHOT_SYNC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT)
+    test_var("SKYSHOT_SYNC_PORT").and_then(|p| p.parse().ok()).unwrap_or(PORT)
 }
 
 /// Test instances (`SKYSHOT_SYNC_PORTS`, the ports of all of them) stay on this computer: they
 /// listen on 127.0.0.1 only and announce only there, so the firewall never asks about them.
 fn test_ports() -> Option<Vec<u16>> {
-    match std::env::var("SKYSHOT_SYNC_PORTS") {
-        Ok(s) => Some(s.split(',').filter_map(|p| p.trim().parse().ok()).collect()),
-        Err(_) if TEST_LOOPBACK.load(Ordering::SeqCst) => Some(vec![port()]),
-        Err(_) => None,
+    match test_var("SKYSHOT_SYNC_PORTS") {
+        Some(s) => Some(s.split(',').filter_map(|p| p.trim().parse().ok()).collect()),
+        None if TEST_LOOPBACK.load(Ordering::SeqCst) => Some(vec![port()]),
+        None => None,
     }
 }
 
@@ -444,7 +470,7 @@ fn test_ports() -> Option<Vec<u16>> {
 fn targets() -> Vec<SocketAddr> {
     if let Some(mut ports) = test_ports() {
         // (with no list of ports: this run's own, which the unit tests choose for themselves)
-        if std::env::var_os("SKYSHOT_SYNC_PORTS").is_none() {
+        if test_var("SKYSHOT_SYNC_PORTS").is_none() {
             ports = vec![lock().port];
         }
         return ports.into_iter().map(|p| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)).collect();
@@ -512,6 +538,16 @@ fn lock() -> std::sync::MutexGuard<'static, Inner> {
 pub fn note(n: &str) {
     log(n);
     lock().note = n.to_string();
+}
+
+/// This computer was taken out of the group; `cleared` is how clearing its history went, where the
+/// user asked for that.
+pub fn note_taken_out(cleared: Option<Result<(), crate::history::Uncleared>>) {
+    note(&match cleared {
+        None => "Taken out of the group".to_string(),
+        Some(Ok(())) => "Taken out of the group; the clipboard history was cleared".to_string(),
+        Some(Err(why)) => format!("Taken out of the group. {}", why.message()),
+    });
 }
 
 // ---- starting and stopping ----
@@ -1165,7 +1201,7 @@ fn session(mut s: TcpStream, initiator: bool, expect: Option<Id>, gen: u64) -> R
     // The clipboard histories are brought up to date with each other: each side says what it
     // holds, and gets what it lacks (an older Skyshot does not know this message and lets it be).
     let (takes_text, takes_pictures) = (TAKE_TEXT.load(Ordering::SeqCst), TAKE_PICTURES.load(Ordering::SeqCst));
-    if takes_text || takes_pictures {
+    if (takes_text || takes_pictures) && tells_history() {
         // (only of the kinds that are shared: with text switched off, the other computers
         // are not told which texts are here, when they were copied or which are pinned)
         let shared = |picture: bool| if picture { takes_pictures } else { takes_text };
@@ -1448,7 +1484,7 @@ fn received_picture(png: Vec<u8>, from: &Id) {
         }
     }
     let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(img) = crate::output::decode_png(&png) else {
+    let Some(img) = crate::output::decode_png_flat(&png) else {
         log("a picture came that is not one");
         return;
     };
@@ -1483,7 +1519,8 @@ fn send_past(conn: Arc<Link>, g: Group, gen: u64, wants: Wants, theirs: Vec<crat
     // The pinned entries first (they are the ones meant to be kept), then the rest.
     let pinned = if pins { crate::history::pinned_lacking(&theirs) } else { Vec::new() };
     for e in pinned.into_iter().chain(crate::history::lacking(&theirs, since, keeps)) {
-        if !alive(gen) || lock().group.as_ref() != Some(&g) {
+        // (switched off meanwhile, too: nothing more of it goes)
+        if !alive(gen) || lock().group.as_ref() != Some(&g) || !tells_history() {
             return;
         }
         let from = if e.from.is_empty() { my_name.clone() } else { e.from.clone() };
@@ -1543,15 +1580,16 @@ fn received_pinned_picture(png: Vec<u8>, at: u64, pin_at: u64, from: &str) {
     }
     // (unpacked only when the history does not hold it already: it knows it by its checksum)
     let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::history::merge_pinned_image(&png, at, pin_at, from, || crate::output::decode_png(&png)) {
+    if crate::history::merge_pinned_image(&png, at, pin_at, from, || crate::output::decode_png_flat(&png)) {
         log(&format!("a pinned screenshot came into the history ({} bytes)", png.len()));
     }
 }
 
 /// An entry was pinned or unpinned by hand on this computer: the connected computers of the
-/// group are told at once (those that are not connected learn it when they next connect).
+/// group are told at once (those that are not connected learn it when they next connect, and all
+/// of them once the history is on, where it is off now).
 pub fn pin_changed(e: &crate::history::Entry) {
-    if !active() || !takes(e.is_image()) {
+    if !active() || !takes(e.is_image()) || !tells_history() {
         return;
     }
     let e = e.clone();
@@ -1591,7 +1629,7 @@ fn received_past_picture(png: Vec<u8>, at: u64, from: &str) {
     // (unpacked only when it would be taken: a catch-up brings many a picture that is here
     // already, and the history knows it by its checksum)
     let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::history::merge_image(&png, at, from, || crate::output::decode_png(&png)) {
+    if crate::history::merge_image(&png, at, from, || crate::output::decode_png_flat(&png)) {
         log(&format!("an older screenshot came into the history ({} bytes)", png.len()));
     }
 }
@@ -1989,6 +2027,112 @@ mod tests {
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut buf = [0u8; 8];
         assert!(matches!(b.read(&mut buf), Ok(0)), "the connection was not ended");
+    }
+
+    /// Another computer of the group, as it is met over the network: it connects to the run on
+    /// `port`, says that it lacks everything, does `then`, and returns what it was sent until
+    /// nothing more came, and whether the connection was ended.
+    fn another_computer(port: u16, g: &Group, then: impl FnOnce()) -> (Vec<Msg>, bool) {
+        let (me, here): (Id, Id) = (random(), lock().me);
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+        s.write_all(b"S").unwrap();
+        let mine: [u8; 32] = random();
+        write_frame(&mut s, &[&me[..], &mine, &hmac(&g.key, &[b"hello 2", &g.id, &me, &mine])].concat()).unwrap();
+        let other = read_frame_max(&mut s, SMALL_FRAME).unwrap();
+        let theirs: [u8; 32] = other[16..48].try_into().unwrap();
+        let salt = if me < here { [mine, theirs] } else { [theirs, mine] }.concat();
+        let (up, down) = (hkdf(&g.key, &salt, b"skyshot lo->hi"), hkdf(&g.key, &salt, b"skyshot hi->lo"));
+        let (mut sealer, mut opener) = if me < here { (Sealer::new(&up), Sealer::new(&down)) } else { (Sealer::new(&down), Sealer::new(&up)) };
+        for m in [
+            Msg::Hello { name: "Another".into(), version: "2.6.3".into(), pictures: true, pin: true },
+            Msg::Have { text: true, pictures: true, since: 0, pins: true, keeps: 1000, items: Vec::new(), unpinned: Vec::new() },
+        ] {
+            write_frame(&mut s, &sealer.seal(&encode(&m))).unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while !lock().peers.get(&me).is_some_and(|p| p.connected) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        then();
+        let mut came = Vec::new();
+        let ended = loop {
+            match read_frame_max(&mut s, SESSION_FRAME) {
+                Ok(f) => came.extend(decode(&opener.open(&f).unwrap()).filter(|m| !matches!(m, Msg::Hello { .. } | Msg::Ping | Msg::Remove { .. }))),
+                Err(e) => break !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+            }
+        };
+        drop(s);
+        lock().peers.remove(&me);
+        (came, ended)
+    }
+
+    /// With the history off, no other computer learns anything of what it holds: not the list of
+    /// it, no text or picture, pinned or not, nor that one is pinned or unpinned here. What is
+    /// copied now goes to them as ever. On again, everything is as before, also for a computer
+    /// that connected meanwhile.
+    #[test]
+    fn a_history_that_is_off_is_told_to_no_one() {
+        use crate::history::tests as history;
+        // (the tests of Settings, which draw whether it is on and set how much is kept, wait)
+        let _settings = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_one, _history) = (one(), history::one());
+        let loopback = TEST_LOOPBACK.swap(true, Ordering::SeqCst);
+        let free = fixed_free_port();
+        let port = std::mem::replace(&mut lock().port, free);
+        let g = Group { id: random(), key: random() };
+        let group = lock().group.replace(g.clone());
+        assert!(start(), "{}", view().note);
+        let (old, names) = history::an_old_history();
+        let pinned = old.iter().find(|e| e.pinned && !e.is_image()).unwrap().clone();
+        let unpinned = crate::history::Entry { pinned: false, ..pinned.clone() };
+        let kinds = |came: &[Msg]| {
+            let kind = |m: &Msg| match m {
+                Msg::Have { items, unpinned, .. } => {
+                    let told: Vec<&String> = items.iter().map(|i| &i.1).chain(unpinned.iter().map(|u| &u.1)).collect();
+                    if names.iter().all(|n| told.contains(&n)) { "list" } else { "a part of the list" }
+                }
+                Msg::Past { text, .. } if text == "an old text" => "text",
+                Msg::PinnedText { .. } => "pinned text",
+                Msg::PastPicture { .. } => "picture",
+                Msg::PinnedPicture { .. } => "pinned picture",
+                Msg::Unpin { .. } => "unpinned",
+                Msg::Clip { .. } => "new text",
+                Msg::Picture { .. } => "new picture",
+                _ => "something else",
+            };
+            let mut v: Vec<&str> = came.iter().map(kind).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let all = ["list", "picture", "pinned picture", "pinned text", "text"];
+        let (on, stays) = another_computer(free, &g, history_is_on);
+        // (off: asked by a computer that lacks everything, pinned and unpinned by hand, and
+        // something new copied)
+        history::switch(false);
+        let (off, _) = another_computer(free, &g, || {
+            pin_changed(&pinned);
+            pin_changed(&unpinned);
+            assert!(send_text("a new text") && send_picture(history::a_picture(213)));
+        });
+        // (on again with that computer connected: it is met anew, and told)
+        let (_, met_anew) = another_computer(free, &g, || {
+            std::thread::sleep(Duration::from_millis(300));
+            history::switch(true);
+            history_is_on();
+        });
+        let (again, _) = another_computer(free, &g, || ());
+        stop();
+        history::switch(true);
+        history::no_old_history(&old);
+        lock().group = group;
+        lock().port = port;
+        TEST_LOOPBACK.store(loopback, Ordering::SeqCst);
+        assert_eq!((kinds(&on), stays), (all.to_vec(), false));
+        assert_eq!(kinds(&off), ["new picture", "new text"]);
+        assert!(met_anew, "a computer that connected meanwhile is never told");
+        assert_eq!(kinds(&again), all);
     }
 
     #[test]

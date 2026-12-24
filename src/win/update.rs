@@ -165,28 +165,18 @@ pub fn check(manual: bool) {
     std::thread::spawn(move || {
         let release = ask();
         *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found { manual, release });
-        unsafe {
-            PostMessageW(tray as HWND, WM_UPDATE_FOUND, 0, 0);
+        if !crate::post_sure(tray as HWND, WM_UPDATE_FOUND, 0, 0) {
+            // (nobody will take the answer: the next look is not kept from it)
+            FOUND.lock().unwrap_or_else(|e| e.into_inner()).take();
+            LOOKING.store(false, Ordering::SeqCst);
+            upd::done(false);
         }
     });
 }
 
-/// Plain requests for public pages: nothing about the user or this PC goes with them. The
-/// latest release; when it is newer than this program, also the list of releases, for what is
-/// new in every version since this one (without it, the latest one's notes are shown).
-/// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer, `SKYSHOT_RELEASES_URL` at a
-/// made-up list.)
+/// What the newest release is (see `update::ask`).
 fn ask() -> Option<Release> {
-    let url = crate::test_env("SKYSHOT_UPDATE_URL").unwrap_or_else(|| upd::LATEST.to_string());
-    let mut release = upd::parse(&get(&url)?, "Skyshot-Setup.exe")?;
-    if upd::newer(&release.version, upd::current()) {
-        let list = crate::test_env("SKYSHOT_RELEASES_URL").unwrap_or_else(|| upd::RELEASES.to_string());
-        let news = get(&list).map(|j| upd::news_since(&j, upd::current(), &release.version, upd::SYSTEM)).unwrap_or_default();
-        if !news.is_empty() {
-            release.news = news;
-        }
-    }
-    Some(release)
+    upd::ask(get, "Skyshot-Setup.exe")
 }
 
 /// Renders the window to a PNG without showing it (`skyshot --selftest-update releases.json
@@ -519,9 +509,7 @@ fn start_work() {
         let ok = fetch_and_run(&release);
         // (long enough to be seen, when the download takes a blink)
         std::thread::sleep(Duration::from_millis(900).saturating_sub(t0.elapsed()));
-        unsafe {
-            PostMessageW(tray as HWND, WM_UPDATE_DONE, ok as usize, 0);
-        }
+        crate::post_sure(tray as HWND, WM_UPDATE_DONE, ok as usize, 0);
     });
 }
 

@@ -83,16 +83,25 @@ fn take(l: i32, t: i32, r: i32, b: i32) {
         crate::notify("Skyshot", "That area is not on a screen now. Capture an area again.");
         return;
     };
+    deliver(img, [l, t, r - l, b - t]);
+}
+
+/// Copies the picture and shows its thumbnail, flying in from `from`, where it was taken (x, y,
+/// width, height on the screen).
+fn deliver(img: output::Image, [x, y, w, h]: [i32; 4]) {
     // (one picture for the clipboard history and the card: shared, not copied)
     let img = std::sync::Arc::new(img);
-    if !overlay::copy_out(img.clone()) {
+    let copied = overlay::copy_out(img.clone());
+    thumb::fly_from(x, y, w, h);
+    if !copied {
+        // (what was on the screen may be gone, a menu or a tooltip: the card keeps its picture,
+        // also with the notes off, as a whole page's does)
         crate::sound::play(crate::sound::Sound::Error);
-        crate::notify("Skyshot", "The screenshot could not be copied. Try again.");
+        thumb::show(crate::ui::thumb::NOT_COPIED, img);
         return;
     }
     config::count(config::Counted::Shot);
     crate::sound::play(crate::sound::Sound::Shutter);
-    thumb::fly_from(l, t, r - l, b - t);
     crate::shot_done("Copied", img);
 }
 
@@ -106,6 +115,25 @@ pub fn done(label: &str, img: impl Into<std::sync::Arc<output::Image>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A clipboard that another program never lets go does not lose the picture: its card
+    /// keeps it and says so, also with the notes off. (The card at once closed, never seen.)
+    #[test]
+    fn a_picture_the_clipboard_did_not_take_stays_on_its_card() {
+        thumb::test_blind(Some(1.0));
+        config::update(|c| c.toasts = false);
+        let pic = |c: u8| output::Image { w: 40, h: 30, px: [c, c, c, 255].repeat(40 * 30) };
+        deliver(pic(90), [100, 100, 40, 30]);
+        assert!(thumb::test_card().is_none(), "a card with the notes off");
+        super::super::files::test_held(u32::MAX);
+        deliver(pic(120), [100, 100, 40, 30]);
+        super::super::files::test_held(0);
+        let (said, kept) = thumb::test_card().expect("the picture is lost");
+        assert_eq!((said.as_str(), kept.px[0], crate::ui::thumb::failed(&said)), ("Could not copy", 120, true));
+        thumb::close();
+        config::update(|c| c.toasts = true);
+        thumb::test_blind(None);
+    }
 
     #[test]
     fn a_window_past_its_screen_is_cut_to_the_screen() {

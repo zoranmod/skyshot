@@ -108,9 +108,8 @@ fn make<W: Write + Send + 'static>(enc: gif::Encoder<W>, w: usize, h: usize, pic
     let mut broken = false;
     while let Ok((p, at)) = pictures.recv() {
         if p.is_empty() {
-            if let Some((mut f, from)) = pending.take() {
-                f.delay = (cs(at).saturating_sub(cs(from))).clamp(2, u16::MAX as u64) as u16;
-                broken |= to_writer.send(f).is_err();
+            if let Some((f, from)) = pending.take() {
+                broken |= !send(&to_writer, f, cs(at).saturating_sub(cs(from)));
             }
             break;
         }
@@ -119,9 +118,8 @@ fn make<W: Write + Send + 'static>(enc: gif::Encoder<W>, w: usize, h: usize, pic
             let _ = give_back.try_send(old);
         }
         let Some(frame) = frame else { continue };
-        if let Some((mut f, from)) = pending.take() {
-            f.delay = (cs(at).saturating_sub(cs(from))).clamp(2, u16::MAX as u64) as u16;
-            if to_writer.send(f).is_err() {
+        if let Some((f, from)) = pending.take() {
+            if !send(&to_writer, f, cs(at).saturating_sub(cs(from))) {
                 broken = true;
                 break;
             }
@@ -134,6 +132,29 @@ fn make<W: Write + Send + 'static>(enc: gif::Encoder<W>, w: usize, h: usize, pic
         return None;
     }
     out
+}
+
+/// The least and the most a frame shows, in hundredths of a second: players take less for a
+/// tenth of a second, and a GIF has no number for more (655.35 s).
+const SHOWS: (u64, u64) = (2, u16::MAX as u64);
+
+/// Hands a frame to the writer, to be shown for `long` hundredths of a second: what one frame
+/// cannot say goes into further ones of a single see-through pixel. False when the GIF can no
+/// longer be written.
+fn send(to_writer: &SyncSender<gif::Frame<'static>>, mut f: gif::Frame<'static>, mut long: u64) -> bool {
+    loop {
+        // (the rest is never less than a frame may show)
+        let now = if long > SHOWS.1 { (long - SHOWS.0).min(SHOWS.1) } else { long.max(SHOWS.0) };
+        f.delay = now as u16;
+        if to_writer.send(f).is_err() {
+            return false;
+        }
+        long = long.saturating_sub(now);
+        if long == 0 {
+            return true;
+        }
+        f = gif::Frame::from_palette_pixels(1, 1, vec![0], vec![0; 6], Some(0));
+    }
 }
 
 /// The writer's thread: compresses each frame and writes it; the file flushed at the end.
@@ -644,6 +665,31 @@ mod tests {
         let mut c = a.clone();
         c[47 * 64] ^= 1;
         assert_eq!(changed(&a, &c, 64), Some((0, 47, 1, 1)));
+    }
+
+    /// A picture that stands for longer than one frame can say (655.35 s) stands that long all
+    /// the same, in the middle of a GIF and at its end; nothing changes on the way.
+    #[test]
+    fn a_picture_that_stands_for_long_stands_all_of_it() {
+        let (w, h) = (32usize, 24usize);
+        let d = std::env::temp_dir().join(format!("skyshot-gif-long-{}.gif", std::process::id()));
+        for (second, end) in [(700_000, 2_100_000), (655_360, 1_310_730), (655_350, 1_000_000)] {
+            let mut rec = Recorder::new(std::fs::File::create(&d).unwrap(), w as u16, h as u16).unwrap();
+            for (c, at) in [(0x20_40_80u32, 0), (0xc0_30_10, second)] {
+                let mut p = rec.picture(true).unwrap();
+                p.fill(c);
+                assert!(rec.push(p, Duration::from_millis(at)));
+            }
+            rec.finish(Duration::from_millis(end)).unwrap();
+            let clip = crate::trim::gif_clip(&d).unwrap();
+            assert_eq!(clip.len_ms, end);
+            assert!(clip.keys.contains(&second), "the second at {second}: {:?}", clip.keys);
+            let shown = shown(&std::fs::read(&d).unwrap());
+            for (at, s) in clip.keys.iter().zip(&shown) {
+                assert!(s.iter().all(|c| *c == rgb(if *at < second { 0x20_40_80 } else { 0xc0_30_10 })), "at {at} ms");
+            }
+        }
+        let _ = std::fs::remove_file(&d);
     }
 
     /// Pictures with few colours (as most of a screen is) are written exactly, each frame only

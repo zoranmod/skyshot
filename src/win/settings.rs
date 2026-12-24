@@ -16,7 +16,7 @@ use crate::glass::{self, Layer};
 use crate::ui::anim;
 use crate::ui::panel::{capturing, Item as PItem};
 use crate::ui::setlive;
-use crate::ui::settings::{draw, items, switches, Item, View, DEVICES_TAB, H, HEAD, LINKS, LOOK_TAB, M, TABS, W};
+use crate::ui::settings::{draw, items, roll, switches, Item, View, CAPTURE_TAB, DEVICES_TAB, H, HEAD, LINKS, LOOK_TAB, M, TABS, W};
 use crate::{capture, config, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -77,6 +77,8 @@ struct Win {
     warm_timer: bool,
     /// The first frame is being drawn, before the window shows (`render_first`).
     first: bool,
+    /// The wheel's turn not yet a whole notch (high-resolution wheels send parts of one).
+    wheel: i32,
 }
 
 /// Who asks for frames: the Settings window (`own`: something of it moves) and its preview
@@ -244,6 +246,9 @@ impl Win {
     fn render(&mut self) {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
+        if !self.dragging {
+            self.look_room();
+        }
         let mut moving = false;
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
             moving |= anim::approach(k, t, dt, 0.14);
@@ -464,6 +469,13 @@ impl Win {
     fn rescale(&mut self, s: f32, layer: Layer, x: i32, y: i32) {
         let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
         (self.s, self.layer, self.x, self.y) = (s, layer, x, y);
+        // (as high as this screen has room for, and with all of that on the screen, as when the
+        // scale was changed under it: dragged, the pointer holds it by the header)
+        let free = self.look_room();
+        if !self.dragging {
+            self.y = kept_in(y, &free, s);
+        }
+        let y = self.y;
         self.bd = super::layer::glass_behind(self.hwnd, x + m, y + m, pw, ph).or(self.bd.take());
         // (what was in pixels of the old scale: the height, the picture a tab slides in over)
         self.view.height = 0.0;
@@ -471,12 +483,16 @@ impl Win {
         self.render();
     }
 
+    /// Tells how high the panel may be on the screen the window is on, and gives the part of
+    /// that screen that is free.
+    fn look_room(&self) -> RECT {
+        let free = unsafe { super::layer::room_of(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST)) };
+        roll::set_room((free.bottom - free.top) as f32 / self.s);
+        free
+    }
+
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
-        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
-        // (the content may still be sliding: its items are where they will be)
-        let mut v = self.view.clone();
-        v.slide = 0.0;
-        items(&v, self.s).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+        roll::item_at(&self.view, self.s, mx as f32 / self.s - M, my as f32 / self.s - M)
     }
 
     fn go(&mut self, tab: usize) {
@@ -484,6 +500,8 @@ impl Win {
             return;
         }
         crate::ui::settings::end_tool_capture();
+        // (a shortcut that was waited for keeps the keys it had)
+        flyout::end_capture();
         // (what Tab had reached belongs to the tab that goes)
         self.view.focus = None;
         // (the picture as it is now stays under the new tab while that comes in)
@@ -494,6 +512,9 @@ impl Win {
         self.cross = 0.0;
         self.view.tab = tab;
         self.view.hover = None;
+        if tab == CAPTURE_TAB {
+            crate::ui::mics::look();
+        }
         self.render();
     }
 }
@@ -505,6 +526,20 @@ pub fn is_open() -> bool {
 /// The window's size in pixels at a scale.
 fn size_at(s: f32) -> (i32, i32) {
     (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32)
+}
+
+/// Where the window goes on a screen whose part `wa` is free: with the tallest panel that has
+/// room there (told here: `roll::set_room`) in the middle of it.
+fn place(wa: &RECT, s: f32) -> (i32, i32) {
+    roll::set_room((wa.bottom - wa.top) as f32 / s);
+    ((wa.left + wa.right - size_at(s).0) / 2, (wa.top + wa.bottom - ((roll::room() + 2.0 * M) * s).round() as i32) / 2)
+}
+
+/// The window's top `y`, moved so far that the tallest panel lies in the part `wa` of the
+/// screen that is free.
+fn kept_in(y: i32, wa: &RECT, s: f32) -> i32 {
+    let (m, high) = ((M * s).round() as i32, (roll::room() * s).round() as i32);
+    y.min(wa.bottom - m - high).max(wa.top - m)
 }
 
 /// Opens the window in the middle of the screen the pointer is on, on `tab` (or the one it
@@ -540,7 +575,7 @@ pub fn open(tab: Option<usize>) {
         let s = crate::scale_at((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
         let (ww, wh) = size_at(s);
         let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
-        let (x, y) = ((wa.left + wa.right - ww) / 2, (wa.top + wa.bottom - wh) / 2);
+        let (x, y) = place(&wa, s);
         let bd = capture::capture_rect(x + m, y + m, pw, ph, false).and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
 
         let hinst = GetModuleHandleW(null_mut());
@@ -558,8 +593,10 @@ pub fn open(tab: Option<usize>) {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Settings").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
+        // (the microphones for the Capture tab's row, looked at on a thread of their own)
+        crate::ui::mics::look();
         let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false, first: false };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false, first: false, wheel: 0 };
         w.render_first();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_WATCH, 500, None);
@@ -573,9 +610,7 @@ pub fn close() {
         LAST_TAB.with(|t| t.set(w.view.tab));
         crate::ui::settings::end_slide();
         crate::ui::settings::closed();
-        if capturing().is_some() {
-            flyout::end_capture();
-        }
+        flyout::end_capture();
         unsafe {
             KillTimer(w.hwnd, T_WATCH);
         }
@@ -667,6 +702,8 @@ fn perform(act: Act) {
                 Item::MarkShadow => {}
                 Item::ShadowLvl(i) => crate::ui::settings::pick_mark_shadow(i),
                 Item::RecSound(i) => crate::ui::settings::toggle_rec_sound(i),
+                Item::Mic => crate::ui::settings::drop_toggle(item),
+                Item::MicRow => {}
                 Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
                 Item::SaveQ => crate::ui::settings::next_quality(),
                 Item::SaveRow | Item::NameRow => {}
@@ -691,24 +728,7 @@ fn perform(act: Act) {
                     crate::ui::settings::end_tool_capture();
                     config::reset_tool_shortcuts();
                 }
-                Item::ResetKeys => {
-                    flyout::end_capture();
-                    // (all together: if another app holds one of the defaults, the shortcuts
-                    // that worked come back, and the note says so)
-                    let old = config::hotkeys();
-                    config::reset_hotkeys();
-                    if !crate::register_hotkeys() {
-                        for (i, h) in old.iter().enumerate() {
-                            config::set_hotkey(i, *h);
-                        }
-                        // (said as it is: the old ones are back only if Windows took them all)
-                        if crate::register_hotkeys() {
-                            crate::notify("A default shortcut is taken", "Another app uses one of them. Your shortcuts stay as they were.");
-                        } else {
-                            crate::notify("A shortcut is taken", "Another app uses one of your shortcuts. Check them in Settings > Shortcuts.");
-                        }
-                    }
-                }
+                Item::ResetKeys => crate::ui::settings::reset_keys(),
                 Item::ShareClip => {
                     config::update(|c| c.share_clip = !c.share_clip);
                     // (off: text from the others is refused here too)
@@ -747,7 +767,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             // The slider: pressed anywhere on its track it goes there, and follows the pointer
             // until the button is let go (then the setting is written).
-            WM_LBUTTONDOWN if w.item_at(mx, my).map(crate::ui::settings::is_slider).unwrap_or(false) => {
+            WM_LBUTTONDOWN if !crate::ui::settings::drop_shown() && w.item_at(mx, my).map(crate::ui::settings::is_slider).unwrap_or(false) => {
                 w.sliding = true;
                 SetCapture(hwnd);
                 if let Some(i) = w.item_at(mx, my) {
@@ -783,6 +803,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TrackMouseEvent(&mut t);
                     w.tracking = true;
                 }
+                // (an open drop-down list takes the pointer: nothing under it lights)
+                if let Some(changed) = crate::ui::settings::drop_point(&w.view, w.s, mx as f32 / w.s - M, my as f32 / w.s - M) {
+                    if w.view.hover.take().is_some() || changed {
+                        w.render();
+                    }
+                    return Some(Act::None);
+                }
                 let h = w.item_at(mx, my);
                 if h != w.view.hover {
                     w.view.hover = h;
@@ -804,12 +831,55 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW }));
                 Some(Act::None)
             }
+            // (an open drop-down list takes the click: an entry is picked, a click outside
+            // it closes it and does nothing else)
+            WM_LBUTTONUP if crate::ui::settings::drop_click(&w.view, w.s, mx as f32 / w.s - M, my as f32 / w.s - M) => {
+                w.render();
+                Some(Act::None)
+            }
             WM_LBUTTONUP => Some(match w.item_at(mx, my) {
                 Some(Item::Close) => Act::Close,
                 Some(Item::Tab(t)) => Act::Tab(t),
                 Some(i) => Act::Do(i),
                 None => Act::None,
             }),
+            // An open drop-down list takes the keys: the arrows, Home, End and the page keys
+            // move through it, Enter or Space picks, Esc or Tab closes it.
+            WM_KEYDOWN if crate::ui::settings::drop_shown() => {
+                use crate::ui::settings::DropKey as K;
+                let k = match wp as u16 {
+                    VK_UP => Some(K::Up),
+                    VK_DOWN => Some(K::Down),
+                    VK_HOME => Some(K::Home),
+                    VK_END => Some(K::End),
+                    VK_PRIOR => Some(K::PageUp),
+                    VK_NEXT => Some(K::PageDown),
+                    VK_RETURN | VK_SPACE => Some(K::Pick),
+                    VK_ESCAPE | VK_TAB => Some(K::Close),
+                    _ => None,
+                };
+                if let Some(k) = k {
+                    crate::ui::settings::drop_key(&w.view, w.s, k);
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            // (and the wheel, a notch an entry)
+            WM_MOUSEWHEEL if crate::ui::settings::drop_shown() => {
+                w.wheel += ((wp >> 16) & 0xffff) as u16 as i16 as i32;
+                let steps = w.wheel / WHEEL_DELTA as i32;
+                w.wheel -= steps * WHEEL_DELTA as i32;
+                if steps != 0 && crate::ui::settings::drop_wheel(&w.view, w.s, steps) {
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            // (the window no longer in front: an open list closes; Windows' own handling goes on)
+            WM_ACTIVATE if wp & 0xffff == 0 && crate::ui::settings::drop_shown() => {
+                crate::ui::settings::drop_close();
+                w.render();
+                None
+            }
             // Waiting for an annotation tool shortcut: Esc cancels, Backspace/Delete clears,
             // unmodified A-Z or Space sets the shortcut.
             WM_KEYDOWN if crate::ui::settings::capturing_tool().is_some() => {
@@ -827,13 +897,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(Act::None)
                 }
             }
+            // (a tab that does not fit the screen rolls; what comes under the pointer lights)
+            WM_MOUSEWHEEL => {
+                let delta = ((wp >> 16) & 0xffff) as u16 as i16;
+                if roll::turn(&w.view, w.s, -(delta as f32) / WHEEL_DELTA as f32 * roll::NOTCH, true) {
+                    w.view.hover = w.item_at(mx - w.x, my - w.y);
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            // (the window no longer in front: a shortcut that was waited for keeps its keys: all
+            // of them are off meanwhile; Windows' own handling goes on)
+            WM_ACTIVATE if wp & 0xffff == 0 && capturing().is_some() => {
+                flyout::end_capture();
+                w.render();
+                None
+            }
             // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
             // held. Print Screen only ever sends a key-up.
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if capturing().is_some() => {
                 let vk = wp as u32;
                 let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
                 let modifier = matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
-                if up != (vk == 0x2C) || modifier {
+                // (a key held down since before repeats itself: Enter began the waiting)
+                let again = !up && lp & (1 << 30) != 0;
+                if up != (vk == 0x2C) || modifier || again {
                     Some(Act::None)
                 } else if vk == VK_ESCAPE as u32 {
                     Some(Act::CancelKey)
@@ -855,14 +943,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if down(VK_LWIN) || down(VK_RWIN) {
                         mods |= 8;
                     }
-                    Some(Act::SetKey(config::Hotkey { mods, vk }))
+                    // (a key that types or moves something is not taken alone: still waiting)
+                    let h = config::Hotkey { mods, vk };
+                    Some(if h.may_be_global() { Act::SetKey(h) } else { Act::None })
                 }
             }
             // Esc closes; Ctrl+Tab and the arrows go through the tabs.
             WM_KEYDOWN => match wp as u16 {
                 VK_ESCAPE => Some(Act::Close),
+                // (a drop-down that Tab has reached: the arrows open its list)
+                VK_DOWN | VK_UP if w.view.focus.map(crate::ui::settings::is_drop).unwrap_or(false) => w.view.focus.map(Act::Do),
                 VK_DOWN | VK_TAB if (wp as u16 == VK_DOWN) || GetKeyState(VK_CONTROL as i32) < 0 => Some(Act::Tab((w.view.tab + 1) % TABS.len())),
                 VK_UP => Some(Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len())),
+                // (the page keys roll a tab that does not fit the screen)
+                VK_PRIOR | VK_NEXT => {
+                    if roll::page(&w.view, w.s, wp as u16 == VK_NEXT) {
+                        w.view.hover = None;
+                        w.render();
+                    }
+                    Some(Act::None)
+                }
                 // Tab (Shift+Tab back) goes through the switches, choices and buttons; Space or
                 // Enter works the one reached.
                 VK_TAB => {
@@ -903,7 +1003,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // (let go: the preview finds its place for where the window now stands)
             EXIT_MOVE => {
                 w.dragging = false;
-                w.render_side();
+                // (on a lower or a higher screen the panel's height goes with it)
+                let was = roll::room();
+                w.look_room();
+                if roll::room() != was {
+                    w.render();
+                } else {
+                    w.render_side();
+                }
                 None
             }
             // Onto a screen of another scale: drawn anew at it, where Windows puts it.
@@ -924,7 +1031,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER => {
                 // (the slow look only draws when the devices or an update check may show
                 // something new; the other is for what is made ahead)
-                if wp == T_WARM || w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() {
+                // (and on the Capture tab, the microphones looked at now and then: one plugged
+                // in or out shows in its row)
+                if w.view.tab == CAPTURE_TAB {
+                    crate::ui::mics::look_now_and_then();
+                }
+                if wp == T_WARM || w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() || crate::ui::mics::changed() {
                     w.render();
                 }
                 Some(Act::None)
@@ -1071,6 +1183,31 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
+    /// The window opens inside the free part of its screen, whatever the screen and its
+    /// scaling; where the tallest tab fits, in the middle, where it always was.
+    #[test]
+    fn the_window_opens_inside_the_free_part_of_its_screen() {
+        for (wide, high) in [(1366, 768), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for s in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let wa = RECT { left: 100, top: 30, right: 100 + wide, bottom: 30 + high - (48.0 * s) as i32 };
+                let (x, y) = place(&wa, s);
+                let (ww, wh) = size_at(s);
+                let (top, foot) = (y as f32 + M * s, y as f32 + (M + roll::room()) * s);
+                assert!(top >= wa.top as f32 - 1.0 && foot <= wa.bottom as f32 + 1.0, "{wide} x {high} at {s}: {top} to {foot} of {} to {}", wa.top, wa.bottom);
+                assert_eq!(x, (wa.left + wa.right - ww) / 2);
+                if (wa.bottom - wa.top) as f32 >= H * s {
+                    assert_eq!(y, (wa.top + wa.bottom - wh) / 2, "{wide} x {high} at {s}: as it was");
+                }
+                // (and when its scale changes under it, wherever it then would stand)
+                for y in [-2000, y, 2000] {
+                    let y = kept_in(y, &wa, s) as f32 + M * s;
+                    assert!(y >= wa.top as f32 - 1.0 && y + roll::room() * s <= wa.bottom as f32 + 1.5, "{wide} x {high} at {s}: {y}");
+                }
+            }
+        }
+        roll::set_room(H);
+    }
+
     /// The window, hidden (never shown), as `open` makes it at scale `s` at (x, y), with glass
     /// from a made-up picture.
     pub(crate) fn hidden(s: f32, x: i32, y: i32) -> HWND {
@@ -1089,7 +1226,7 @@ mod tests {
             let m = (M * s).round() as i32;
             let bd = super::super::layer::glass_behind(hwnd, x + m, y + m, (W * s) as i32, (H * s) as i32);
             let view = View { tab: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false, first: false };
+            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false, first: false, wheel: 0 };
             w.render();
             WIN.with(|c| *c.borrow_mut() = Some(w));
             hwnd
@@ -1115,7 +1252,10 @@ mod tests {
             let (s, lw, lh, x, y, bd) = state();
             assert_eq!((s, lw, lh), (2.0, size_at(2.0).0, size_at(2.0).1));
             assert!((lw - 2 * w1).abs() <= 1 && (lh - 2 * h1).abs() <= 1, "not as large to the eye");
-            assert_eq!((x, y), dpi_place(Some(sug), old, lw, lh, |r| on_dpi(r, 192)));
+            let (px, py) = dpi_place(Some(sug), old, lw, lh, |r| on_dpi(r, 192));
+            // (and all of it that has room there on the screen: it had its header above it)
+            let free = WIN.with(|c| c.borrow().as_ref().map(|w| w.look_room())).unwrap();
+            assert_eq!((x, y), (px, kept_in(py, &free, 2.0)));
             // (the glass, a quarter of the panel's size, for the new size)
             assert_eq!(bd, Some((((W * 2.0) as u32).div_ceil(4), ((H * 2.0) as u32).div_ceil(4))));
             // (what it shows is what the new scale draws)
@@ -1147,6 +1287,30 @@ mod tests {
             }
             assert_eq!(state().0, 1.5);
         }
+        close();
+    }
+
+    /// A shortcut that is waited for is given up when another tab is opened and when the window
+    /// loses the keyboard: all of Skyshot's shortcuts are off meanwhile.
+    #[test]
+    fn a_shortcut_is_waited_for_only_while_the_window_has_the_keyboard() {
+        use crate::ui::panel::CAPTURING;
+        // (every shortcut cleared: nothing is taken from this computer as they come back)
+        (0..config::HOTKEYS).for_each(|i| config::set_hotkey(i, config::Hotkey::NONE));
+        let hwnd = hidden(1.0, 200, 100);
+        CAPTURING.with(|c| c.set(Some(1)));
+        WIN.with(|c| c.borrow_mut().as_mut().unwrap().go(crate::ui::settings::LOOK_TAB));
+        assert_eq!(capturing(), None, "still waited for on another tab");
+        CAPTURING.with(|c| c.set(Some(1)));
+        // (and while it is waited for, a letter alone and a key held since before are not it)
+        let press = |vk: u16, was: bool| unsafe { SendMessageW(hwnd, WM_KEYDOWN, vk as WPARAM, 1 | (was as isize) << 30) };
+        press(0x53, false);
+        press(VK_RETURN, false);
+        press(VK_F9, true);
+        assert_eq!(capturing(), Some(1));
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, 0, 0) };
+        assert_eq!(capturing(), None, "still waited for in the background");
+        assert!(config::hotkeys().iter().all(|h| h.is_none()));
         close();
     }
 

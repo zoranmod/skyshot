@@ -30,8 +30,7 @@ pub fn hush() -> bool {
     any |= super::pin::hush();
     any |= close_chip();
     if any {
-        // (a moment for the window server to show the screen without them)
-        std::thread::sleep(std::time::Duration::from_millis(34));
+        super::fade::let_go();
     }
     any
 }
@@ -252,6 +251,12 @@ pub fn test_drive() {
             }
         });
     }
+    // (the screen the pointer is on, without its menu bar)
+    fn the_screen() -> Option<Vec<u8>> {
+        let (mx, my) = capture::mouse();
+        let (x, y, w, h) = capture::screen_at(mx, my)?.visible;
+        capture::capture_points(x, y, w, h).map(|p| p.2)
+    }
     later(8.6, || {
         super::thumb::close();
         // (the way out: Settings opened and closed, its opacity while it goes)
@@ -268,10 +273,16 @@ pub fn test_drive() {
                 later(0.6, || {
                     super::settings::close();
                     let before = super::fade::going();
-                    let _ = super::capture::capture_points(0.0, 0.0, 10.0, 10.0);
+                    let at_once = the_screen();
                     log(&format!("sign test: closed, then the screen taken: going out {before} before, {} after", super::fade::going()));
-                    log("sign test: done");
-                    later(0.3, super::quit);
+                    // (nor is it in that picture: the same as one taken half a second later)
+                    later(0.5, move || {
+                        let (a, b) = (at_once.unwrap_or_default(), the_screen().unwrap_or_default());
+                        let other = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2)).count();
+                        log(&format!("sign test: {other} of its {} pixels were other than once it was gone", a.len() / 4));
+                        log("sign test: done");
+                        later(0.3, super::quit);
+                    });
                 });
             });
         });

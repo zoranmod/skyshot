@@ -39,6 +39,7 @@ pub mod update;
 #[cfg(any(test, feature = "measure"))]
 pub mod weigh;
 pub mod welcome;
+mod writer;
 
 use crate::{config, draw, icon, output};
 use std::cell::Cell;
@@ -104,8 +105,8 @@ fn other_answers() -> bool {
     }
 }
 
-/// (Re)registers the global shortcuts from the settings. False when one is taken.
-pub fn register_hotkeys() -> bool {
+/// (Re)registers the global shortcuts from the settings. Says which ones another program has.
+pub fn register_hotkeys() -> Vec<usize> {
     unsafe {
         let hwnd = tray_hwnd();
         // (all let go first, then all taken: let go and taken one at a time, a shortcut that is
@@ -113,12 +114,9 @@ pub fn register_hotkeys() -> bool {
         for id in 1..=config::HOTKEYS as i32 {
             UnregisterHotKey(hwnd, id);
         }
-        let mut ok = true;
         // (a cleared shortcut takes no key, and is no failure)
-        for (i, h) in config::hotkeys().iter().enumerate().filter(|(_, h)| !h.is_none()) {
-            ok &= RegisterHotKey(hwnd, i as i32 + 1, h.mods | MOD_NOREPEAT, h.vk) != 0;
-        }
-        ok
+        let all = config::hotkeys();
+        (0..all.len()).filter(|&i| !all[i].is_none() && RegisterHotKey(hwnd, i as i32 + 1, all[i].mods | MOD_NOREPEAT, all[i].vk) == 0).collect()
     }
 }
 
@@ -554,8 +552,16 @@ pub fn selftest_save(path: &str, behind: &[u8], layer: &[u8], w: i32, h: i32) {
     }
 }
 
+/// Whether this build has what only tests ask for: the switches below, the renders of the look
+/// (`--selftest...`: `for_tests`), `--sync-test`. A debug build has it, a measuring one and one
+/// made with `--features selftest`. What is given to people does not carry it.
+pub const FOR_TESTS: bool = cfg!(any(test, debug_assertions, feature = "selftest", feature = "measure"));
+
+/// The switches for trying a build without anyone at the mouse (`SKYSHOT_...`) work only when
+/// Skyshot is also started with `SKYSHOT_TESTS=1`: an ordinary run ignores them all.
+#[inline(always)]
 pub fn test_mode() -> bool {
-    std::env::var("SKYSHOT_TESTS").map(|v| v == "1").unwrap_or(false)
+    FOR_TESTS && std::env::var("SKYSHOT_TESTS").map(|v| v == "1").unwrap_or(false)
 }
 
 /// A test switch's value, in test mode only.
@@ -567,8 +573,38 @@ pub fn test_env(name: &str) -> Option<String> {
     }
 }
 
+/// Posts what a window waits for (a job is over), from the job's own thread: a queue that is
+/// full takes it a little later, and a window that is gone does not want it. Whether it went.
+pub fn post_sure(to: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    unsafe { post_until(|| PostMessageW(to, msg, wp, lp) != 0, || IsWindow(to) != 0) }
+}
+
+/// How long a message is tried again, and how often.
+const POST_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+const POST_AGAIN: std::time::Duration = std::time::Duration::from_millis(15);
+
+fn post_until(post: impl Fn() -> bool, there: impl Fn() -> bool) -> bool {
+    let begun = std::time::Instant::now();
+    loop {
+        if post() {
+            return true;
+        }
+        if !there() || begun.elapsed() >= POST_FOR {
+            return false;
+        }
+        std::thread::sleep(POST_AGAIN);
+    }
+}
+
 pub fn tray_hwnd() -> HWND {
     TRAY.with(|t| t.get())
+}
+
+/// Whether Skyshot is on its way out: its tray icon is gone, and only a dialog still open holds
+/// it up.
+pub fn quitting() -> bool {
+    let tray = tray_hwnd();
+    !tray.is_null() && unsafe { IsWindow(tray) } == 0
 }
 
 fn copy_w(dst: &mut [u16], s: &str) {
@@ -709,21 +745,27 @@ pub fn set_autostart(on: bool) {
 /// The whole screen straight to a file (Shift+PrtSc).
 pub fn full_save() {
     let cfg = config::get();
-    let Some(shot) = capture::capture(cfg.capture_cursor) else { return };
-    let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
+    let taken = capture::capture(cfg.capture_cursor).and_then(|shot| Some((output::crop(&shot, 0, 0, shot.w, shot.h, &[])?, shot)));
+    let Some((img, shot)) = taken else {
+        // (an administrator's prompt, a remote session just left: said, as the overlay says it)
+        crate::sound::play(crate::sound::Sound::Error);
+        notify("Skyshot", "The screen could not be captured.");
+        return;
+    };
     // (packed first: the format in Settings decides the file's kind)
     let (ext, data) = output::encode_for_file(&img, false);
     let path = match output::place(false, "Screenshot", ext, 0) {
         Ok(path) => path,
-        // (a portable copy whose own folder cannot be made: said, and the picture stays on its
-        // card, to copy or to save once a folder is chosen)
-        Err(output::Unplaced::Unavailable(dir)) => {
-            crate::sound::play(crate::sound::Sound::Error);
-            output::unavailable(&dir);
-            thumb::show("Could not save", img);
+        // (no save window, or a portable copy whose own folder cannot be made: said, and the
+        // picture stays on its card, to copy or to save again)
+        Err(why) => {
+            if let Some((title, words)) = output::no_place(&why) {
+                crate::sound::play(crate::sound::Sound::Error);
+                notify(title, &words);
+                thumb::show(crate::ui::thumb::NOT_SAVED, img);
+            }
             return;
         }
-        Err(_) => return,
     };
     // (written whole or not at all: a picture that is replaced survives a full disk)
     let ok = output::write_file(&path, data.as_deref());
@@ -792,17 +834,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        rec::WM_REC_FOUND => {
+            rec::found();
+            0
+        }
         rec::WM_REC_DONE => {
             if LEAVING.with(|l| l.get()) {
                 // (asked to leave while recording: the file is whole now and stays in its
                 // folder; nothing is asked or said on the way out)
-                rec::finished_quietly(wp != 0);
+                rec::finished_quietly(rec::Outcome::from_code(wp));
                 DestroyWindow(hwnd);
             } else if rec::session_quiet() {
                 // (the session is ending: saved, with nothing asked or said)
-                rec::finished_quietly(wp != 0);
+                rec::finished_quietly(rec::Outcome::from_code(wp));
             } else {
-                rec::finished(wp != 0, lp);
+                rec::finished(rec::Outcome::from_code(wp), lp);
             }
             0
         }
@@ -867,6 +913,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             update::timer(wp);
             0
         }
+        WM_TIMER if wp == rec::T_SCREENS => {
+            rec::screens_settled();
+            0
+        }
         // One-shot mode: quit when the overlay, a recording, the last note and the pinned
         // pictures are all gone.
         WM_TIMER if wp == 99 => {
@@ -888,8 +938,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         // The scale or the screens changed: the tray icon is drawn again at the size it should
-        // have now.
+        // have now. (A recording's own screen may have gone.)
         layer::WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if msg == WM_DISPLAYCHANGE {
+                rec::screens_changed();
+            }
             if !ICON.with(|i| i.get()).is_null() {
                 icon_again(true);
             }
@@ -912,24 +965,264 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// The commands that only tests and the look's own checks give (`--selftest...`, a window by
+/// itself in test mode, `--make-ico`). True when `args` was one, and it is done.
+unsafe fn for_tests(args: &[String]) -> bool {
+    // (the test renders can ask for a theme: SKYSHOT_THEME=0, 1 or 2)
+    if let Some(t) = std::env::var("SKYSHOT_THEME").ok().and_then(|v| v.parse().ok()) {
+        draw::set_theme(t);
+    }
+    // Renders for checking the look: `--selftest file.png`, `--selftest-menu file.png`.
+    if args.len() == 3 && args[1] == "--selftest" {
+        overlay::selftest(&args[2]);
+        return true;
+    }
+    // (`--selftest-film folder`: a film of the overlay, frame by frame, see `overlay::film`)
+    if args.len() == 3 && args[1] == "--selftest-film" {
+        overlay::film(&args[2]);
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-setup" {
+        setupwin::selftest(&args[2]);
+        return true;
+    }
+    // `skyshot --devices`: only the Devices window, for tests (with SKYSHOT_CONFIG_DIR).
+    if args.len() == 2 && args[1] == "--devices" {
+        devices::open();
+        let mut msg: MSG = zeroed();
+        while devices::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        crate::sync::stop();
+        return true;
+    }
+    // `skyshot --history`: only the history window, for tests (SKYSHOT_TESTS=1 with its own
+    // SKYSHOT_CONFIG_DIR); SKYSHOT_HISTORY_ADD is text that "arrives" while it is open.
+    if args.len() == 2 && args[1] == "--history" && test_mode() {
+        // (SKYSHOT_HISTORY_IMAGE: a PNG that goes in as a copied screenshot first)
+        if let Some(img) = test_env("SKYSHOT_HISTORY_IMAGE").and_then(|p| std::fs::read(p).ok()) {
+            if let Some(pic) = crate::output::decode_png(&img) {
+                crate::history::add_image(&pic, &img, None);
+            }
+        }
+        if let Some(t) = test_env("SKYSHOT_HISTORY_ADD") {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                crate::history::add(&t, Some("TEST-MAC"));
+            });
+        }
+        history::open();
+        let mut msg: MSG = zeroed();
+        while history::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-settings" {
+        settings::selftest(&args[2]);
+        return true;
+    }
+    // `skyshot --settings`: only the Settings window, for tests (test mode, with its own
+    // SKYSHOT_CONFIG_DIR).
+    if args.len() == 2 && args[1] == "--settings" && test_mode() {
+        settings::open(test_env("SKYSHOT_SETTINGS_TAB").and_then(|t| t.parse().ok()));
+        let mut msg: MSG = zeroed();
+        while settings::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-welcome" {
+        welcome::selftest(&args[2]);
+        return true;
+    }
+    // `skyshot --welcome`: only the welcome, for tests (test mode, with its own
+    // SKYSHOT_CONFIG_DIR). "Try it now" does nothing here.
+    if args.len() == 2 && args[1] == "--welcome" && test_mode() {
+        welcome::open(test_env("SKYSHOT_WELCOME_PAGE").and_then(|t| t.parse().ok()).unwrap_or(0));
+        let mut msg: MSG = zeroed();
+        while welcome::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-history" {
+        history::selftest(&args[2]);
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-devices" {
+        devices::selftest(&args[2]);
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--make-ico" {
+        icon::make_ico(&args[2]);
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-icon" {
+        icon::selftest(&args[2]);
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-menu" {
+        flyout::selftest(&args[2]);
+        return true;
+    }
+    // `--selftest-ocr picture.png text.txt`: the text read from a picture, into a file
+    // (the clipboard is not touched). `--selftest-pin picture.png out.png`: the picture as
+    // it looks pinned, with the pointer on it.
+    // `--selftest-private picture.png out.txt`: the private details found in a picture's
+    // text, one a line (kind and box), with nothing shown and nothing copied.
+    if args.len() == 4 && args[1] == "--selftest-private" {
+        let out = match std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)).map(ocr::read) {
+            Some(ocr::Read::Words(w)) => crate::ui::private::find(&w).iter().map(|f| format!("{:?} {:?}", f.kind, f.rect)).collect::<Vec<_>>().join("
+"),
+            Some(ocr::Read::Nothing) => "(nothing read)".into(),
+            Some(ocr::Read::Unavailable) => "(unavailable)".into(),
+            None => "(no picture)".into(),
+        };
+        let _ = std::fs::write(&args[3], out);
+        return true;
+    }
+    if args.len() == 4 && args[1] == "--selftest-ocr" {
+        let out = match std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)).map(ocr::read) {
+            Some(ocr::Read::Words(w)) => crate::ui::words::Words::arrange(w).all(),
+            Some(ocr::Read::Nothing) => "(nothing)".into(),
+            Some(ocr::Read::Unavailable) => "(unavailable)".into(),
+            None => "(no picture)".into(),
+        };
+        let _ = std::fs::write(&args[3], out);
+        return true;
+    }
+    // For trying the trimming of a recording, on files of the test's own:
+    // `--selftest-film-make out.mp4|out.gif ms`: records the top left of the screen for
+    // that long. `--selftest-film-info film out.txt`: its length, size and stops.
+    // `--selftest-film-frame film ms out.png`: its picture at a moment.
+    // `--selftest-film-cut film out start_ms end_ms`: the part between, as a new file.
+    if args.len() == 4 && args[1] == "--selftest-film-make" {
+        rec::selftest_record(std::path::Path::new(&args[2]), args[3].parse().unwrap_or(3000));
+        return true;
+    }
+    if args.len() == 4 && args[1] == "--selftest-film-info" {
+        let p = std::path::Path::new(&args[2]);
+        let c = if crate::trim::is_gif(p) { crate::trim::gif_clip(p) } else { film::clip(p) };
+        let _ = std::fs::write(&args[3], match c {
+            Some(c) => format!("{} ms, {} x {}, {} stops: {:?}", c.len_ms, c.w, c.h, c.stops().len(), c.stops()),
+            None => "(not read)".to_string(),
+        });
+        return true;
+    }
+    if args.len() == 5 && args[1] == "--selftest-film-frame" {
+        let p = std::path::Path::new(&args[2]);
+        let ms = args[3].parse().unwrap_or(0);
+        let img = if crate::trim::is_gif(p) { crate::trim::gif_frame(p, ms) } else { film::frame(p, ms) };
+        if let Some(d) = img.and_then(|i| output::encode_png(&i)) {
+            let _ = std::fs::write(&args[4], d);
+        }
+        return true;
+    }
+    if args.len() == 6 && args[1] == "--selftest-film-cut" {
+        let (p, to) = (std::path::Path::new(&args[2]), std::path::Path::new(&args[3]));
+        let (a, b) = (args[4].parse().unwrap_or(0), args[5].parse().unwrap_or(u64::MAX));
+        let ok = if crate::trim::is_gif(p) { crate::trim::gif_cut(p, to, a, b) } else { film::cut(p, to, a, b) };
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if args.len() == 4 && args[1] == "--selftest-update" {
+        update::selftest(&args[2], &args[3]);
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-swipe" {
+        thumb::selftest_swipe(&args[2]);
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-flight" {
+        thumb::selftest_flight(&args[2]);
+        return true;
+    }
+    if args.len() == 4 && args[1] == "--selftest-drag" {
+        thumb::selftest_drag(&args[2], &args[3]);
+        return true;
+    }
+    if args.len() == 4 && args[1] == "--selftest-thumb" {
+        thumb::selftest(&args[2], &args[3]);
+        return true;
+    }
+    if args.len() == 4 && args[1] == "--selftest-pin" {
+        pin::selftest(&args[2], &args[3]);
+        return true;
+    }
+    // `--selftest-trim film out.png`: the trim window for that film, as a picture
+    // (`SKYSHOT_TRIM_STATE`: saving, failed, whole). `--trim film` (test mode): the
+    // window itself, until it is closed; `--trim-note film`: the note with its button.
+    // The print window for a picture, as a picture (`--selftest-print picture.png
+    // out.png`); the picture printed into a PDF file with no window (`--selftest-print-file
+    // picture.png out.pdf`); `--print picture.png` (test mode): the window itself.
+    if args.len() == 4 && args[1] == "--selftest-print" {
+        print::selftest(&args[2], &args[3]);
+        return true;
+    }
+    if args.len() == 4 && args[1] == "--selftest-print-file" {
+        std::process::exit(if print::selftest_file(&args[2], &args[3]) { 0 } else { 1 });
+    }
+    if args.len() == 3 && args[1] == "--print" && test_mode() {
+        let Some(img) = std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)) else { return true };
+        if !print::open(img) {
+            return true;
+        }
+        let mut msg: MSG = zeroed();
+        while (print::is_open() || toast::is_open()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return true;
+    }
+    if args.len() == 3 && args[1] == "--selftest-pick" {
+        pick::selftest(&args[2]);
+        return true;
+    }
+    if args.len() == 4 && args[1] == "--selftest-trim" {
+        trim::selftest(&args[2], &args[3]);
+        return true;
+    }
+    if args.len() == 3 && (args[1] == "--trim" || args[1] == "--trim-note") && test_mode() {
+        if args[1] == "--trim" {
+            if !trim::open(std::path::Path::new(&args[2])) {
+                return true;
+            }
+        } else {
+            rec::selftest_saved(std::path::Path::new(&args[2]));
+        }
+        let mut msg: MSG = zeroed();
+        while (trim::is_open() || toast::is_open() || thumb::is_open()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return true;
+    }
+    // `--pin picture.png` (test mode): the picture pinned on the screen, until it is closed.
+    if args.len() == 3 && args[1] == "--pin" && test_mode() {
+        let Some(img) = std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)) else { return true };
+        if !pin::open(img, 240, 180) {
+            return true;
+        }
+        let mut msg: MSG = zeroed();
+        while pin::count() > 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        return true;
+    }
+    false
+}
+
 pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         draw::set_theme(config::get().theme);
-        // (the test renders can ask for a theme: SKYSHOT_THEME=0, 1 or 2)
-        if let Some(t) = std::env::var("SKYSHOT_THEME").ok().and_then(|v| v.parse().ok()) {
-            draw::set_theme(t);
-        }
-
-        // Renders for checking the look: `--selftest file.png`, `--selftest-menu file.png`.
         let args: Vec<String> = std::env::args().collect();
-        if args.len() == 3 && args[1] == "--selftest" {
-            overlay::selftest(&args[2]);
-            return;
-        }
-        // (`--selftest-film folder`: a film of the overlay, frame by frame, see `overlay::film`)
-        if args.len() == 3 && args[1] == "--selftest-film" {
-            overlay::film(&args[2]);
+        if FOR_TESTS && for_tests(&args) {
             return;
         }
         // Installing and removing (see setup.rs). The elevated halves end with an exit code.
@@ -960,238 +1253,6 @@ pub fn run() {
         // (the same for a portable copy: it is replaced where it is, and nothing is installed)
         if args.len() == 3 && args[1] == "--update-portable" && setup::is_setup_name() {
             setup::run_update_portable(std::path::Path::new(&args[2]));
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-setup" {
-            setupwin::selftest(&args[2]);
-            return;
-        }
-        // `skyshot --devices`: only the Devices window, for tests (with SKYSHOT_CONFIG_DIR).
-        if args.len() == 2 && args[1] == "--devices" {
-            devices::open();
-            let mut msg: MSG = zeroed();
-            while devices::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            crate::sync::stop();
-            return;
-        }
-        // `skyshot --history`: only the history window, for tests (SKYSHOT_TESTS=1 with its own
-        // SKYSHOT_CONFIG_DIR); SKYSHOT_HISTORY_ADD is text that "arrives" while it is open.
-        if args.len() == 2 && args[1] == "--history" && test_mode() {
-            // (SKYSHOT_HISTORY_IMAGE: a PNG that goes in as a copied screenshot first)
-            if let Some(img) = test_env("SKYSHOT_HISTORY_IMAGE").and_then(|p| std::fs::read(p).ok()) {
-                if let Some(pic) = crate::output::decode_png(&img) {
-                    crate::history::add_image(&pic, &img, None);
-                }
-            }
-            if let Some(t) = test_env("SKYSHOT_HISTORY_ADD") {
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                    crate::history::add(&t, Some("TEST-MAC"));
-                });
-            }
-            history::open();
-            let mut msg: MSG = zeroed();
-            while history::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-settings" {
-            settings::selftest(&args[2]);
-            return;
-        }
-        // `skyshot --settings`: only the Settings window, for tests (test mode, with its own
-        // SKYSHOT_CONFIG_DIR).
-        if args.len() == 2 && args[1] == "--settings" && test_mode() {
-            settings::open(test_env("SKYSHOT_SETTINGS_TAB").and_then(|t| t.parse().ok()));
-            let mut msg: MSG = zeroed();
-            while settings::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-welcome" {
-            welcome::selftest(&args[2]);
-            return;
-        }
-        // `skyshot --welcome`: only the welcome, for tests (test mode, with its own
-        // SKYSHOT_CONFIG_DIR). "Try it now" does nothing here.
-        if args.len() == 2 && args[1] == "--welcome" && test_mode() {
-            welcome::open(test_env("SKYSHOT_WELCOME_PAGE").and_then(|t| t.parse().ok()).unwrap_or(0));
-            let mut msg: MSG = zeroed();
-            while welcome::is_open() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-history" {
-            history::selftest(&args[2]);
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-devices" {
-            devices::selftest(&args[2]);
-            return;
-        }
-        if args.len() == 3 && args[1] == "--make-ico" {
-            icon::make_ico(&args[2]);
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-icon" {
-            icon::selftest(&args[2]);
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-menu" {
-            flyout::selftest(&args[2]);
-            return;
-        }
-        // `--selftest-ocr picture.png text.txt`: the text read from a picture, into a file
-        // (the clipboard is not touched). `--selftest-pin picture.png out.png`: the picture as
-        // it looks pinned, with the pointer on it.
-        // `--selftest-private picture.png out.txt`: the private details found in a picture's
-        // text, one a line (kind and box), with nothing shown and nothing copied.
-        if args.len() == 4 && args[1] == "--selftest-private" {
-            let out = match std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)).map(ocr::read) {
-                Some(ocr::Read::Words(w)) => crate::ui::private::find(&w).iter().map(|f| format!("{:?} {:?}", f.kind, f.rect)).collect::<Vec<_>>().join("
-"),
-                Some(ocr::Read::Nothing) => "(nothing read)".into(),
-                Some(ocr::Read::Unavailable) => "(unavailable)".into(),
-                None => "(no picture)".into(),
-            };
-            let _ = std::fs::write(&args[3], out);
-            return;
-        }
-        if args.len() == 4 && args[1] == "--selftest-ocr" {
-            let out = match std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)).map(ocr::read) {
-                Some(ocr::Read::Words(w)) => crate::ui::words::Words::arrange(w).all(),
-                Some(ocr::Read::Nothing) => "(nothing)".into(),
-                Some(ocr::Read::Unavailable) => "(unavailable)".into(),
-                None => "(no picture)".into(),
-            };
-            let _ = std::fs::write(&args[3], out);
-            return;
-        }
-        // For trying the trimming of a recording, on files of the test's own:
-        // `--selftest-film-make out.mp4|out.gif ms`: records the top left of the screen for
-        // that long. `--selftest-film-info film out.txt`: its length, size and stops.
-        // `--selftest-film-frame film ms out.png`: its picture at a moment.
-        // `--selftest-film-cut film out start_ms end_ms`: the part between, as a new file.
-        if args.len() == 4 && args[1] == "--selftest-film-make" {
-            rec::selftest_record(std::path::Path::new(&args[2]), args[3].parse().unwrap_or(3000));
-            return;
-        }
-        if args.len() == 4 && args[1] == "--selftest-film-info" {
-            let p = std::path::Path::new(&args[2]);
-            let c = if crate::trim::is_gif(p) { crate::trim::gif_clip(p) } else { film::clip(p) };
-            let _ = std::fs::write(&args[3], match c {
-                Some(c) => format!("{} ms, {} x {}, {} stops: {:?}", c.len_ms, c.w, c.h, c.stops().len(), c.stops()),
-                None => "(not read)".to_string(),
-            });
-            return;
-        }
-        if args.len() == 5 && args[1] == "--selftest-film-frame" {
-            let p = std::path::Path::new(&args[2]);
-            let ms = args[3].parse().unwrap_or(0);
-            let img = if crate::trim::is_gif(p) { crate::trim::gif_frame(p, ms) } else { film::frame(p, ms) };
-            if let Some(d) = img.and_then(|i| output::encode_png(&i)) {
-                let _ = std::fs::write(&args[4], d);
-            }
-            return;
-        }
-        if args.len() == 6 && args[1] == "--selftest-film-cut" {
-            let (p, to) = (std::path::Path::new(&args[2]), std::path::Path::new(&args[3]));
-            let (a, b) = (args[4].parse().unwrap_or(0), args[5].parse().unwrap_or(u64::MAX));
-            let ok = if crate::trim::is_gif(p) { crate::trim::gif_cut(p, to, a, b) } else { film::cut(p, to, a, b) };
-            std::process::exit(if ok { 0 } else { 1 });
-        }
-        if args.len() == 4 && args[1] == "--selftest-update" {
-            update::selftest(&args[2], &args[3]);
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-swipe" {
-            thumb::selftest_swipe(&args[2]);
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-flight" {
-            thumb::selftest_flight(&args[2]);
-            return;
-        }
-        if args.len() == 4 && args[1] == "--selftest-drag" {
-            thumb::selftest_drag(&args[2], &args[3]);
-            return;
-        }
-        if args.len() == 4 && args[1] == "--selftest-thumb" {
-            thumb::selftest(&args[2], &args[3]);
-            return;
-        }
-        if args.len() == 4 && args[1] == "--selftest-pin" {
-            pin::selftest(&args[2], &args[3]);
-            return;
-        }
-        // `--selftest-trim film out.png`: the trim window for that film, as a picture
-        // (`SKYSHOT_TRIM_STATE`: saving, failed, whole). `--trim film` (test mode): the
-        // window itself, until it is closed; `--trim-note film`: the note with its button.
-        // The print window for a picture, as a picture (`--selftest-print picture.png
-        // out.png`); the picture printed into a PDF file with no window (`--selftest-print-file
-        // picture.png out.pdf`); `--print picture.png` (test mode): the window itself.
-        if args.len() == 4 && args[1] == "--selftest-print" {
-            print::selftest(&args[2], &args[3]);
-            return;
-        }
-        if args.len() == 4 && args[1] == "--selftest-print-file" {
-            std::process::exit(if print::selftest_file(&args[2], &args[3]) { 0 } else { 1 });
-        }
-        if args.len() == 3 && args[1] == "--print" && test_mode() {
-            let Some(img) = std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)) else { return };
-            if !print::open(img) {
-                return;
-            }
-            let mut msg: MSG = zeroed();
-            while (print::is_open() || toast::is_open()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            return;
-        }
-        if args.len() == 3 && args[1] == "--selftest-pick" {
-            pick::selftest(&args[2]);
-            return;
-        }
-        if args.len() == 4 && args[1] == "--selftest-trim" {
-            trim::selftest(&args[2], &args[3]);
-            return;
-        }
-        if args.len() == 3 && (args[1] == "--trim" || args[1] == "--trim-note") && test_mode() {
-            if args[1] == "--trim" {
-                if !trim::open(std::path::Path::new(&args[2])) {
-                    return;
-                }
-            } else {
-                rec::selftest_saved(std::path::Path::new(&args[2]));
-            }
-            let mut msg: MSG = zeroed();
-            while (trim::is_open() || toast::is_open() || thumb::is_open()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            return;
-        }
-        // `--pin picture.png` (test mode): the picture pinned on the screen, until it is closed.
-        if args.len() == 3 && args[1] == "--pin" && test_mode() {
-            let Some(img) = std::fs::read(&args[2]).ok().and_then(|d| output::decode_png(&d)) else { return };
-            if !pin::open(img, 240, 180) {
-                return;
-            }
-            let mut msg: MSG = zeroed();
-            while pin::count() > 0 && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
             return;
         }
 
@@ -1355,7 +1416,7 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             if crate::sync::view().in_group {
                 crate::sync::start();
             }
-            if !register_hotkeys() {
+            if !register_hotkeys().is_empty() {
                 notify(
                     "A shortcut is taken",
                     "Another app (Lightshot, for example) already uses one of Skyshot's shortcuts. Close it and start Skyshot again, or change the shortcut in Settings.",
@@ -1443,6 +1504,20 @@ mod tests {
         assert!(desktop_menu_wanted(true, false, true) && desktop_menu_wanted(true, true, true));
     }
 
+    /// A message that is refused while its window is there is tried again until it goes; once the
+    /// window is gone it is given up, and in the end it is with the window there too.
+    #[test]
+    fn a_message_that_is_waited_for_is_not_lost() {
+        let (tries, there) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let count = |c: &std::cell::Cell<i32>| c.replace(c.get() + 1);
+        assert!(post_until(|| count(&tries) == 3, || true));
+        assert_eq!(tries.replace(0), 4);
+        assert!(!post_until(|| { count(&tries); false }, || count(&there) < 2));
+        assert_eq!(tries.replace(0), 3, "nothing is waited for once it is gone");
+        let t = std::time::Instant::now();
+        assert!(!post_until(|| false, || true) && t.elapsed() >= POST_FOR && t.elapsed() < POST_FOR * 3);
+    }
+
     #[test]
     fn the_desktop_menus_capture_waits_out_the_fade_counted_from_its_start() {
         // just started: the whole fade; half way: the rest; started slowly: nothing more
@@ -1454,9 +1529,12 @@ mod tests {
         // with the fade switched off the wait is the short one
         assert_eq!(menu_wait_left(0, false), MENU_PLAIN_MS);
         assert!(MENU_PLAIN_MS < MENU_FADE_MS);
-        // and Windows tells how old this process is: not long
-        let age = since_started().expect("the process's age");
-        assert!(age < 600_000, "{age}");
+        // and Windows tells how old this process is: it grows as the clock does (how old the
+        // tests are is their computer's affair)
+        let (t, age) = (std::time::Instant::now(), since_started().expect("the process's age"));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let grown = since_started().expect("the process's age") - age;
+        assert!((40..=t.elapsed().as_millis() as u64 + 40).contains(&(grown as u64)), "{grown}");
     }
 
     #[test]

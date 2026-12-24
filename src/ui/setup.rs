@@ -279,7 +279,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 fading = labels.len();
                 let t = "Skyshot could not be installed";
                 labels.push((t, mid - tw(t, Font::Strong) / 2.0, CARD_Y + 68.0, Font::Strong, ink()));
-                let t = if BUSY.load(std::sync::atomic::Ordering::SeqCst) { "A recording is still being written. Stop it, then try again." } else { sys("Program Files could not be written to", "Applications could not be written to") };
+                let t = if BUSY.load(std::sync::atomic::Ordering::SeqCst) { RECORDING } else { sys("Program Files could not be written to", "Applications could not be written to") };
                 labels.push((t, mid - tw(t, Font::Small) / 2.0, CARD_Y + 94.0, Font::Small, muted()));
             }
         }
@@ -329,6 +329,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     text::draw_px(buf, lw, lh, (o + (P + 70.0) * s).round() as i32, (o + (P + 8.0) * s).round() as i32, title, 22.0 * s, ink());
 }
 
+/// What is said when nothing was installed or removed because a recording goes on.
+pub const RECORDING: &str = "A recording is still being written. Stop it, then try again.";
 
 /// Set by a system's installer when it gave up because a recording was still being written:
 /// the failure page then says that, and not that the folder could not be written to.

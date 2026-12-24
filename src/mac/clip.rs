@@ -179,7 +179,7 @@ pub fn copy_again(text: &str) -> bool {
 /// the top of the history again. (Pictures are not sent to the other computers.)
 pub fn copy_image_again(e: &crate::history::Entry) -> bool {
     let Some(png) = crate::history::image_png(e) else { return false };
-    let Some(img) = crate::output::decode_png(&png) else { return false };
+    let Some(img) = crate::output::decode_png_flat(&png) else { return false };
     let pb = pasteboard();
     let ok: bool = unsafe {
         let _: isize = msg_send![&*pb, clearContents];
@@ -216,7 +216,7 @@ fn tell_once() {
     if ASKED.with(|a| a.replace(true)) {
         return;
     }
-    let _ = std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Pasteboard").spawn();
+    super::open_privacy("Privacy_Pasteboard");
     super::notify("Allow Skyshot to read what you copy", "Paste from Other Apps: Allow, then quit and open Skyshot");
 }
 
@@ -272,7 +272,7 @@ pub fn put_picture(_ptr: usize) {
     SEEN.with(|s| s.set(n));
     super::log(&format!("sharing: a screenshot of {} KB put on the pasteboard", png.len() / 1024));
     if config::get().toasts && super::signal::may_show() {
-        if let Some(img) = crate::output::decode_png(&png) {
+        if let Some(img) = crate::output::decode_png_flat(&png) {
             crate::sound::play(crate::sound::Sound::TextCopied);
             super::thumb::show_from(img, &from);
         }

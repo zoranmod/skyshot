@@ -89,7 +89,7 @@ pub fn deliver_picture() {
     if !config::get().share_pictures || !sync::active() {
         return;
     }
-    if let Some(img) = crate::output::decode_png(&png) {
+    if let Some(img) = crate::output::decode_png_flat(&png) {
         let tray = TRAY.load(Ordering::SeqCst) as HWND;
         // (what came from the group stays with the group, as with text: Windows' cloud
         // clipboard is told not to take it further, in the same opening of the clipboard
@@ -102,6 +102,10 @@ pub fn deliver_picture() {
                 crate::sound::play(crate::sound::Sound::TextCopied);
                 super::thumb::show_from(img, &from);
             }
+        } else if super::signal::may_show() {
+            // (the clipboard stayed held: its card keeps it, with Copy to try again)
+            crate::sound::play(crate::sound::Sound::Error);
+            super::thumb::show(crate::ui::thumb::NOT_COPIED, img);
         }
     }
 }
@@ -174,13 +178,24 @@ pub fn copy_again(text: &str) -> bool {
     ok
 }
 
-/// Another program may hold the clipboard for a moment: a few tries.
-unsafe fn open(owner: HWND) -> bool {
-    for _ in 0..8 {
-        if OpenClipboard(owner) != 0 {
+/// How often the clipboard is asked for, and how long after each time it was held: an eighth
+/// of a second in all, which holds nothing up that can be seen.
+const TRIES: u32 = 8;
+const TRY_AGAIN: std::time::Duration = std::time::Duration::from_millis(15);
+
+/// Another program may hold the clipboard for a moment: a few tries. For every write, of text
+/// and of pictures.
+pub(super) unsafe fn open(owner: HWND) -> bool {
+    tried(|| OpenClipboard(owner) != 0)
+}
+
+/// Whether `once` said yes in one of a few tries.
+pub(super) fn tried(mut once: impl FnMut() -> bool) -> bool {
+    for _ in 0..TRIES {
+        if once() {
             return true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::thread::sleep(TRY_AGAIN);
     }
     false
 }
@@ -244,6 +259,9 @@ fn read_text() -> Option<String> {
 /// Puts text on the clipboard. `ours` is text of this computer (from the history); text that
 /// came from the group is marked so that Windows' cloud clipboard does not take it further.
 fn set_text(text: &str, ours: bool) -> bool {
+    if let Some(wrote) = super::files::test_write() {
+        return wrote.is_some();
+    }
     let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);

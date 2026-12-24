@@ -16,6 +16,10 @@ use crate::ui::anim::{mix, Glide};
 use crate::ui::panel::{self, fit, fit_end, Item as PItem, THEMES, TOGGLES, UPDATES};
 use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
 
+/// A tab on a screen too low for it.
+#[path = "setroll.rs"]
+pub mod roll;
+
 // Design units (multiplied by the display scaling).
 pub const W: f32 = 700.0;
 /// The tallest the window is (its own window is this tall; a shorter tab leaves the rest
@@ -112,8 +116,13 @@ pub const REC_SOUND: bool = cfg!(any(windows, target_os = "macos"));
 /// The two rows of sound in recordings: what they say.
 pub const REC_SOUND_TEXT: [(&str, &str); 2] = [
     ("Computer sound in recordings", "What this computer plays: videos, calls, music. GIFs have no sound"),
-    ("Microphone in recordings", "Your voice, from the default microphone"),
+    ("Microphone in recordings", "Your voice, from the microphone chosen below"),
 ];
+/// The Capture tab, where the sound of recordings is chosen.
+pub const CAPTURE_TAB: usize = 1;
+/// The least the drop-down of the Microphone row is, and the widest it grows for a long name
+/// (design units).
+const MIC_WIDE: [f32; 2] = [124.0, 236.0];
 /// "Keep a clipboard history", on the General tab.
 pub const HISTORY_ON: usize = 20;
 /// "Shadow on clicked windows", on the Capture tab.
@@ -219,6 +228,10 @@ pub enum Item {
     ShadowLvl(u8),
     /// Sound in recordings: 0 the computer's, 1 the microphone.
     RecSound(u8),
+    /// "Microphone" under them: the row (it says which device is in use), and its drop-down
+    /// (`Dropdown::Mic`), whose list has the system's default and every input (ui/mics.rs).
+    MicRow,
+    Mic,
     /// "Save screenshots as": the row, its three kinds (0 PNG, 1 JPEG, 2 Auto) and the JPEG
     /// quality, which takes the next of `QUALITIES` at a click.
     SaveRow,
@@ -597,14 +610,17 @@ pub fn reveal_force(at: Option<(f32, f32)>) {
 /// True while something of the window itself moves by its own clock (options opening or
 /// shutting, a preset's picture playing): the window draws again for every frame.
 pub fn animating() -> bool {
-    LEFT.with(|l| l.borrow().0.busy()) || REVEAL.with(|r| r.borrow().as_ref().map(|r| r.far.busy() || r.ring.busy()).unwrap_or(false)) || crate::ui::preview::presets_moving()
+    roll::busy() || drop_busy() || LEFT.with(|l| l.borrow().0.busy()) || REVEAL.with(|r| r.borrow().as_ref().map(|r| r.far.busy() || r.ring.busy()).unwrap_or(false)) || crate::ui::preview::presets_moving()
 }
 
 /// The settings window was closed: nothing plays, and nothing is remembered for the next one.
 pub fn closed() {
     CAPTURING_TOOL.with(|c| c.set(None));
+    DROP.with(|d| *d.borrow_mut() = None);
+    DROP_GLASS.with(|g| *g.borrow_mut() = None);
     REVEAL.with(|r| *r.borrow_mut() = None);
     LEFT.with(|l| l.borrow_mut().0.clear());
+    roll::closed();
     HEIGHT.with(|h| h.set(None));
     GLASS.with(|g| *g.borrow_mut() = Vec::new());
     WARMED.with(|w| w.borrow_mut().clear());
@@ -963,6 +979,20 @@ pub fn end_slide() {
     commit_slide();
 }
 
+/// "Reset to defaults" under the shortcuts: all of them together. If another app holds one of
+/// the defaults, the shortcuts that worked come back, and a note says so. (The host draws the
+/// window anew after it.)
+pub fn reset_keys() {
+    crate::flyout::end_capture();
+    let (reset, refused) = crate::config::reset_hotkeys_with(crate::register_hotkeys);
+    // (said as it is: whichever they are now, only if the system took them all is none missing)
+    if !refused.is_empty() {
+        crate::notify("A shortcut is taken", "Another app uses one of your shortcuts. Check them in Settings > Shortcuts.");
+    } else if !reset {
+        crate::notify("A default shortcut is taken", "Another app uses one of them. Your shortcuts stay as they were.");
+    }
+}
+
 /// The switch "Keep the clipboard history after a restart" is clicked.
 /// "Keep a clipboard history" is clicked. Turned off, nothing new enters the history; what it
 /// holds stays until it is cleared, and a note says so.
@@ -971,7 +1001,7 @@ pub fn toggle_history_on() {
     crate::history::settings_changed();
     #[cfg(not(test))]
     if !crate::config::get().history_on {
-        crate::notify("Clipboard history is off", "Nothing new is kept. What it holds stays until you clear it in the history.");
+        crate::notify("Clipboard history is off", "Nothing new is kept, and what it holds goes to no other computer. It stays until you clear it in the history.");
     }
 }
 
@@ -1020,16 +1050,15 @@ pub fn focus_step(v: &View, s: f32, back: bool) -> Option<Item> {
         (Some(i), false) => (i + 1) % n,
         (Some(i), true) => (i + n - 1) % n,
     };
+    // (rolled into view, where the tab does not fit the screen)
+    roll::show(v, s, all[k]);
     Some(all[k])
 }
 
-/// The height a tab needs: down to its lowest card or part, with room under it, and never
-/// less than the column of tabs with the version under it needs.
+/// The height a tab needs (`roll::whole`), as far as the screen has room for it.
 pub fn tab_height(v: &View, s: f32) -> f32 {
     let (cards, its) = build(v, s);
-    let low = cards.iter().map(|c| c[0] + c[1]).chain(its.iter().map(|(_, r)| r[1] + r[3])).fold(0.0f32, f32::max);
-    let least = TOP + TABS.len() as f32 * 40.0 + 74.0;
-    (low + 26.0).max(least).min(H).round()
+    roll::whole(&cards, &its).min(roll::room()).round()
 }
 
 /// The least height the Appearance tab has with the kind of menu `menu` chosen (the options
@@ -1037,14 +1066,13 @@ pub fn tab_height(v: &View, s: f32) -> f32 {
 pub fn look_height(menu: u8) -> f32 {
     let (cx, cw) = content();
     let (cards, _, _) = look_tab(cx, cw, 0.0, (menu != 0) as u8 as f32);
-    let low = cards.iter().map(|c| c[0] + c[1]).fold(0.0f32, f32::max);
-    (low + 26.0).max(TOP + TABS.len() as f32 * 40.0 + 74.0).min(H).round()
+    roll::whole(&cards, &[]).min(roll::room()).round()
 }
 
 /// How high the panel is drawn now.
 pub fn shown_height(v: &View, s: f32) -> f32 {
     if v.height > 0.0 {
-        v.height.min(H)
+        v.height.min(roll::room())
     } else {
         tab_height(v, s)
     }
@@ -1219,10 +1247,16 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             let y = TOP + CAPTURE_ROWS * ROW + desk + GAP;
             // Sound in recordings: the computer's and the microphone's.
             if REC_SOUND {
-                cards.push([y, 2.0 * ROW]);
+                cards.push([y, 3.0 * ROW]);
                 for i in 0..2u8 {
                     it.push((Item::RecSound(i), [cx, y + i as f32 * ROW, cw, ROW]));
                 }
+                // Which microphone: its drop-down at the right, as wide as its name needs.
+                let ry = y + 2.0 * ROW;
+                let c = crate::config::get();
+                let wide = drop_width(&crate::ui::mics::label(&c.rec_mic_id, &c.rec_mic_name), true, s, MIC_WIDE);
+                it.push((Item::Mic, [cx + cw - 12.0 - wide, ry + (ROW - 26.0) / 2.0, wide, 26.0]));
+                it.push((Item::MicRow, [cx, ry, cw, ROW]));
             }
         }
         FILES_TAB => {
@@ -1435,6 +1469,9 @@ enum Op {
     /// The window's glass with its shadow, the darker column of tabs, and the logo: the
     /// ground everything else lies on, for a panel so high (design units).
     Ground(f32),
+    /// The same ground once more, only in this shape's own rows: over what was drawn there
+    /// (a tab that is rolled under the header, ui/setroll.rs).
+    Cover(f32),
     RRect([f32; 5], u32, u8),
     Stroke([f32; 6], u32, u8),
     Rect([f32; 4], u32, u8),
@@ -1445,6 +1482,12 @@ enum Op {
     Spinner([f32; 5], u32),
     /// A preset's picture (ui/preview.rs); `tick` differs from frame to frame while it plays.
     Preset(u8, crate::ui::overlay::radial::Look, [i32; 4], f32, u64),
+    /// A panel of glass with its shadow (`glass::panel`), as a drop-down list lies on the
+    /// window: its box, its corners, the scaling of its shadow, and how dense its tint is.
+    Glass([f32; 6], u8),
+    /// The chevron of a drop-down control: its middle, its half-width, how far it has turned
+    /// (0 pointing down, 1 up), and its colour.
+    Chevron([f32; 4], u32),
     /// A line of text in a font of the interface (`FONTS`), or in a size of its own.
     Text(String, i32, i32, u8, u32),
     Big(String, i32, i32, f32, u32),
@@ -1723,6 +1766,11 @@ fn play(buf: &mut [u8], c: &Ctx, ops: &[Laid], rows: Option<&[(i32, i32)]>) {
                     }
                 },
             },
+            Op::Cover(hh) => {
+                let px = ground(c, *hh);
+                let (a, b) = ((l.y0 * lw) as usize * 4, (l.y1 * lw) as usize * 4);
+                buf[a..b].copy_from_slice(&px[a..b]);
+            }
             Op::Text(t, x, y, font, rgb) => lay_text(buf, lw, lh, *x, *y, t, *font, None, *rgb, s),
             Op::Big(t, x, y, px, rgb) => lay_text(buf, lw, lh, *x, *y, t, 0, Some(*px), *rgb, s),
             op => {
@@ -1738,6 +1786,8 @@ fn play(buf: &mut [u8], c: &Ctx, ops: &[Laid], rows: Option<&[(i32, i32)]>) {
                     Op::Logo([x, y, size]) => crate::draw::draw_logo(pm, x, y, size),
                     Op::Spinner([x, y, r, a0, w], rgb) => crate::draw::draw_spinner(pm, x, y, r, a0, w, rgb),
                     Op::Preset(which, look, [x, y, w, h], r, _) => crate::ui::preview::show_preset(pm, which, look, x, y, w, h, r, s),
+                    Op::Glass([x, y, w, h, r, sc], tint) => drop_glass(pm, c.bd, [x, y, w, h, r, sc], tint),
+                    Op::Chevron([x, y, a, turn], rgb) => chevron(pm, x, y, a, turn, rgb),
                     _ => {}
                 }
             }
@@ -1752,6 +1802,8 @@ struct Lay {
     at: [i32; 4],
     k: u32,
     rows: i32,
+    /// How far up it is moved (pixels) in a tab that is rolled (ui/setroll.rs).
+    up: i32,
 }
 
 /// The frame last drawn: into which picture, for what, and from which lists.
@@ -1852,9 +1904,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
         left.track(v.hover, v.hover_a);
     });
-    let (cards, its) = build(v, s);
+    let (cards, mut its) = build(v, s);
     let mut lays: Vec<Lay> = Vec::new();
-    let ops = if v.tab != LOOK_TAB {
+    let mut ops = if v.tab != LOOK_TAB {
         record(lw, lh, s, v, &cards, &its, true)
     } else {
         // The Appearance tab: a group of options that is on its way open or shut is drawn
@@ -1876,10 +1928,14 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let mut whole = all_cards.clone();
             whole[grp.card][1] += (1.0 - grp.open) * grp.full;
             let rows = (y1 + 2).min(lh);
-            lays.push(Lay { ops: record(lw, rows, s, v, &whole, &mine, false), at: [x0, y0, x1, y1], k: (crate::ui::anim::ease_out(grp.open) * 256.0) as u32, rows });
+            lays.push(Lay { ops: record(lw, rows, s, v, &whole, &mine, false), at: [x0, y0, x1, y1], k: (crate::ui::anim::ease_out(grp.open) * 256.0) as u32, rows, up: 0 });
         }
         record(lw, lh, s, v, &cards, &plain, true)
     };
+    // (a tab that does not fit the screen is rolled under the header)
+    roll::rolled(&mut ops, &mut lays, v, &cards, &mut its, (lh, s));
+    // (an open drop-down list lies over all of it, as far as it has faded and grown in)
+    lays.extend(drop_lay(lw, lh, s, v));
     // What differs from the frame this buffer holds, if it holds one.
     let key = (lw, lh, s.to_bits(), theme(), sum_of(bd), buf.as_ptr() as usize);
     let last = LAST.with(|l| l.borrow_mut().take()).filter(|l| l.key == key && l.sum == sample(buf));
@@ -1937,11 +1993,11 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let mut tmp = SCRATCH.with(|t| std::mem::take(&mut *t.borrow_mut()));
         tmp.clear();
         tmp.resize((lw * lay.rows) as usize * 4, 0);
-        play(&mut tmp, &Ctx { lw, lh: lay.rows, s, bd: None }, &lay.ops, None);
+        play(&mut tmp, &Ctx { lw, lh: lay.rows, s, bd }, &lay.ops, None);
         let k = lay.k;
         for y in y0..y1 {
-            let row = (y * lw) as usize * 4;
-            for (d, t) in buf[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact_mut(4).zip(tmp[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact(4)) {
+            let (row, from) = ((y * lw) as usize * 4, ((y + lay.up) * lw) as usize * 4);
+            for (d, t) in buf[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact_mut(4).zip(tmp[from + x0 as usize * 4..from + x1 as usize * 4].chunks_exact(4)) {
                 // (laid over what is there, `k` of it: both are premultiplied)
                 let inv = 256 - ((t[3] as u32 * k) >> 8);
                 for c in 0..4 {
@@ -2061,7 +2117,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
     let (cards, its) = (cards.to_vec(), its.to_vec());
     let (cx, cw) = content();
     // Text is laid on afterwards: (text, x, y, font, colour), in design units.
-    let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
+    type Label = (String, f32, f32, Font, u32);
+    let mut labels: Vec<Label> = Vec::new();
     let mut big: Vec<(String, f32, f32, f32, u32)> = Vec::new();
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
     let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
@@ -2079,7 +2136,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
         pm.push(Op::Ground(hh), 0.0, lh as f32);
         labels.push(("Skyshot".into(), 56.0, 16.0, Font::Title, ink()));
         labels.push(("Settings".into(), 56.0, 35.0, Font::Small, muted()));
-        labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, hh - 30.0, Font::Small, quiet()));
+        labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, roll::side_foot(hh, &cards, &its) - 30.0, Font::Small, quiet()));
         for (i, (name, icon)) in TABS.iter().enumerate() {
             let [x, y, w, h] = [12.0, TOP + i as f32 * 40.0, SIDE - 24.0, 36.0];
             let chosen = v.tab == i;
@@ -2275,6 +2332,20 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
             let row_light = |pm: &mut Rec| {
                 hover_tile(pm, u(x + 4.0), u(y + ROW_PAD), (w - 8.0) * s, (h - 2.0 * ROW_PAD) * s, 7.0 * s, hot, false, false, s);
             };
+            // The drop-down's control (`Dropdown`): a button with what is chosen, after its icon
+            // if it has one, and a chevron at its right that turns to point up as the list
+            // opens; lit while its list is open.
+            let dropdown = |pm: &mut Rec, labels: &mut Vec<Label>, icon: Option<Icon>, says: &str, which: Dropdown| {
+                let open = drop_open_of(which);
+                button(pm, x, y, w, h, hot.max(open));
+                let left = if icon.is_some() { DROP_ICON } else { DROP_BARE };
+                if let Some(ic) = icon {
+                    draw_icon(pm, ic, u(x + 16.0), u(y + h / 2.0), 13.0 * s, muted());
+                }
+                labels.push((fit_end(says, w - left - DROP_CHEV, Font::Small, s), x + left, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
+                let (cx_, cy_) = (u(x + w - 14.0), u(y + h / 2.0));
+                pm.push(Op::Chevron([cx_, cy_, 3.5 * s, open], muted()), cy_ - 6.0 * s, cy_ + 6.0 * s);
+            };
             match item {
                 Item::P(PItem::Toggle(i)) => {
                     line(&mut pm, y);
@@ -2343,7 +2414,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     line(&mut pm, y);
                     row_light(&mut pm);
                     let (title, sub, k) = match item {
-                        Item::ShareClip => ("Share copied text", "What you copy here can be pasted on the others", v.knobs[SHARE_CLIP]),
+                        Item::ShareClip => ("Share copied text", crate::ui::devices::share_line(crate::history::on()), v.knobs[SHARE_CLIP]),
                         Item::SharePictures => ("Share copied screenshots", "Screenshots you copy go to the others too", v.knobs[SHARE_PICTURES]),
                         _ => ("Show pictures pinned from my other computers", "They can pin a picture on this screen", v.knobs[SHARE_PINS]),
                     };
@@ -2405,6 +2476,21 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
                     labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[if *i == 0 { REC_SOUND_SW } else { REC_MIC_SW }]);
+                }
+                Item::MicRow => {
+                    // (the line under the title ends before the button: which device is in
+                    // use, or, in the colour of something wrong, that the chosen one is gone)
+                    line(&mut pm, y);
+                    let c = crate::config::get();
+                    let (says, wrong) = crate::ui::mics::hint(crate::ui::mics::known().as_deref(), &c.rec_mic_id, &c.rec_mic_name);
+                    let room = its.iter().find(|(it, _)| *it == Item::Mic).map(|(_, r)| r[0] + dx - 8.0 - (x + 12.0)).unwrap_or(w);
+                    labels.push((crate::ui::mics::TITLE.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((fit_end(&says, room, Font::Small, s), x + 12.0, y + SUB_Y, Font::Small, if wrong { warn() } else { muted() }));
+                }
+                Item::Mic => {
+                    // (the drop-down: the microphone's icon, and the choice's name)
+                    let c = crate::config::get();
+                    dropdown(&mut pm, &mut labels, Some(Icon::Mic), &crate::ui::mics::label(&c.rec_mic_id, &c.rec_mic_name), Dropdown::Mic);
                 }
                 Item::MarkShadow => {
                     line(&mut pm, y);
@@ -2648,6 +2734,509 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
         pm.push(Op::Big(t, (o + x * s).round() as i32, y, px * s, rgb), y as f32 - px * s * 0.25, y as f32 + px * s * 1.75);
     }
     pm.ops
+}
+
+// The drop-down list: one control of Settings for every row that offers a choice from a list
+// (the microphone now; JPEG quality or any later row can be one). Its control is painted with
+// the other controls in `record` (`dropdown`); its list lies over the window as a small panel
+// of glass, drawn apart and laid in as far as it has faded and grown (`drop_lay`). While it is
+// open the hosts give it the pointer, the keys and the wheel first (`drop_point`, `drop_click`,
+// `drop_key`, `drop_wheel`); a click on its control opens it (`drop_toggle`). A new one is a
+// variant of `Dropdown` and its three arms: its control, its entries, what a pick does.
+
+/// Which control a drop-down list belongs to. One list is open at a time.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Dropdown {
+    /// Settings > Capture > Microphone (ui/mics.rs).
+    Mic,
+}
+
+/// What a list holds: its entries' names, in order, and which of them is chosen, if one is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropList {
+    pub names: Vec<String>,
+    pub chosen: Option<usize>,
+}
+
+impl Dropdown {
+    /// The drop-down whose control `item` is.
+    pub fn of(item: Item) -> Option<Dropdown> {
+        match item {
+            Item::Mic => Some(Dropdown::Mic),
+            _ => None,
+        }
+    }
+
+    /// Its control.
+    pub fn item(self) -> Item {
+        match self {
+            Dropdown::Mic => Item::Mic,
+        }
+    }
+
+    /// What its list holds now.
+    pub fn list(self) -> DropList {
+        match self {
+            Dropdown::Mic => {
+                let c = crate::config::get();
+                let (names, chosen) = crate::ui::mics::entries(&crate::ui::mics::known().unwrap_or_default(), &c.rec_mic_id, &c.rec_mic_name);
+                DropList { names, chosen }
+            }
+        }
+    }
+
+    /// Entry `i` of its list is picked.
+    fn pick(self, i: usize) {
+        match self {
+            Dropdown::Mic => crate::ui::mics::pick_entry(&crate::ui::mics::known().unwrap_or_default(), i),
+        }
+    }
+}
+
+/// Whether `item` is a drop-down's control (Space, Enter and the arrows open its list).
+pub fn is_drop(item: Item) -> bool {
+    Dropdown::of(item).is_some()
+}
+
+/// How high an entry is, the room above the first and under the last, and the most entries
+/// shown at once (a longer list scrolls).
+const DROP_ROW: f32 = 28.0;
+const DROP_PAD: f32 = 5.0;
+pub const DROP_ROWS: usize = 8;
+/// Between the control and its list.
+const DROP_GAP: f32 = 4.0;
+/// The widest a list grows for long names (longer ones end with an ellipsis).
+const DROP_MAX_W: f32 = 320.0;
+/// Where an entry's name begins (the check mark before it), and the room after it; the room
+/// the scroll bar takes.
+const DROP_TEXT: f32 = 30.0;
+const DROP_RIGHT: f32 = 14.0;
+const DROP_BAR: f32 = 6.0;
+/// Where the control's words begin after its icon, or without one, and the room its chevron
+/// takes at its right.
+const DROP_ICON: f32 = 28.0;
+const DROP_BARE: f32 = 10.0;
+const DROP_CHEV: f32 = 26.0;
+/// The list's corners, how dense its glass is, and how high it starts as it grows in (a part
+/// of its own height).
+const DROP_R: f32 = 9.0;
+const DROP_TINT: u8 = 176;
+const DROP_FROM: f32 = 0.82;
+
+/// How wide a drop-down's control is for `says`: as its words need, within `wide`.
+fn drop_width(says: &str, icon: bool, s: f32, wide: [f32; 2]) -> f32 {
+    (text::measure(says, Font::Small, s).0 as f32 / s + if icon { DROP_ICON } else { DROP_BARE } + DROP_CHEV).clamp(wide[0], wide[1])
+}
+
+/// Where a list lies (design units): its box, how many entries show at once, and whether it
+/// opens above its control.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropLaid {
+    pub rect: [f32; 4],
+    pub rows: usize,
+    pub up: bool,
+}
+
+impl DropLaid {
+    /// Where the `k`th entry shown lies.
+    pub fn entry(&self, k: usize) -> [f32; 4] {
+        let [x, y, w, _] = self.rect;
+        [x + 4.0, y + DROP_PAD + k as f32 * DROP_ROW, w - 8.0, DROP_ROW]
+    }
+}
+
+/// Lays out a list of `names` for the control `ctl`, in a panel whose content may go from
+/// `top` to `bottom`: right under the control, as wide as its longest name needs (at least as
+/// wide as the control, at most `DROP_MAX_W`), its right edge on the control's, with at most
+/// `DROP_ROWS` entries. Where there is not room under the control for them and there is more
+/// above it, above it; where neither side has room for all, fewer, and it scrolls.
+pub fn drop_laid(ctl: [f32; 4], names: &[String], top: f32, bottom: f32, s: f32) -> DropLaid {
+    let n = names.len().max(1);
+    let widest = names.iter().map(|t| text::measure(t, Font::Body, s).0 as f32 / s).fold(0.0, f32::max);
+    let bar = if n > DROP_ROWS { DROP_BAR } else { 0.0 };
+    let w = (widest + DROP_TEXT + DROP_RIGHT + bar).clamp(ctl[2], DROP_MAX_W.max(ctl[2]));
+    let fit = |room: f32| (((room - 2.0 * DROP_PAD) / DROP_ROW).floor().max(1.0) as usize).min(n.min(DROP_ROWS));
+    let (below, above) = (fit(bottom - (ctl[1] + ctl[3] + DROP_GAP)), fit(ctl[1] - DROP_GAP - top));
+    let up = below < n.min(DROP_ROWS) && above > below;
+    let rows = if up { above } else { below };
+    let h = rows as f32 * DROP_ROW + 2.0 * DROP_PAD;
+    let y = if up { ctl[1] - DROP_GAP - h } else { ctl[1] + ctl[3] + DROP_GAP };
+    DropLaid { rect: [ctl[0] + ctl[2] - w, y, w, h], rows, up }
+}
+
+/// An open list (or one on its way shut).
+struct DropOpen {
+    which: Dropdown,
+    /// Open, or on its way shut.
+    open: bool,
+    /// How far in it is, 0 to 1: it fades and grows in, and out again as it closes.
+    shown: Glide,
+    /// The entry lit by the pointer or the arrows, since when, and the one it left, fading.
+    lit: Option<usize>,
+    lit_at: std::time::Instant,
+    left: crate::ui::anim::Leave<usize>,
+    /// The first entry shown, and whether it must move to show the lit one.
+    top: usize,
+    follow: bool,
+}
+
+/// What the list's glass was last drawn for (`drop_glass`).
+type GlassKey = ([u32; 6], u8, u8, u64, u32, u32);
+
+thread_local! {
+    static DROP: std::cell::RefCell<Option<DropOpen>> = const { std::cell::RefCell::new(None) };
+    /// The list's glass as last drawn: what for, where in the picture, and its pixels.
+    #[allow(clippy::type_complexity)]
+    static DROP_GLASS: std::cell::RefCell<Option<(GlassKey, [i32; 4], Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The open list, if any, to look at or change; one that has finished closing is let go first.
+fn drop_with<R>(f: impl FnOnce(&mut Option<DropOpen>) -> R) -> R {
+    DROP.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.as_ref().is_some_and(|o| !o.open && !o.shown.busy()) {
+            *d = None;
+        }
+        f(&mut d)
+    })
+}
+
+/// Whether a list is open (not on its way shut): it takes the pointer, the keys and the wheel.
+pub fn drop_shown() -> bool {
+    drop_with(|d| d.as_ref().is_some_and(|o| o.open))
+}
+
+/// How far `which`'s list is open, 0 to 1: its control is lit as much, its chevron turned.
+fn drop_open_of(which: Dropdown) -> f32 {
+    drop_with(|d| d.as_ref().filter(|o| o.which == which).map(|o| o.shown.val()).unwrap_or(0.0))
+}
+
+/// How lit the entry lit last is: it fades in over `anim::HOVER_IN` (at once with less motion).
+fn drop_lit_a(o: &DropOpen) -> f32 {
+    if crate::ui::anim::reduced() {
+        1.0
+    } else {
+        crate::ui::anim::ease_out(crate::ui::anim::progress(crate::ui::anim::since(o.lit_at).as_secs_f32(), crate::ui::anim::HOVER_IN))
+    }
+}
+
+/// Something of a list still moves: it opens or closes, or an entry's light fades.
+fn drop_busy() -> bool {
+    drop_with(|d| d.as_ref().is_some_and(|o| o.shown.busy() || o.left.busy() || (o.lit.is_some() && drop_lit_a(o) < 1.0)))
+}
+
+/// A click on a drop-down's control (or Space, Enter or an arrow on it): its list opens, with
+/// the chosen entry lit and in sight; open, it closes.
+pub fn drop_toggle(item: Item) {
+    let Some(which) = Dropdown::of(item) else { return };
+    let anim = !crate::ui::anim::reduced();
+    drop_with(|d| match d {
+        Some(o) if o.which == which && o.open => {
+            o.open = false;
+            o.shown.go(0.0, crate::ui::anim::LEAVE_S, anim);
+        }
+        _ => {
+            // (opened again on its way shut: from where it is)
+            let mut shown = Glide::at(d.as_ref().filter(|o| o.which == which).map(|o| o.shown.val()).unwrap_or(0.0));
+            shown.go(1.0, crate::ui::anim::ARRIVE_S, anim);
+            *d = Some(DropOpen { which, open: true, shown, lit: which.list().chosen, lit_at: crate::ui::anim::now(), left: crate::ui::anim::Leave::new(), top: 0, follow: true });
+        }
+    });
+}
+
+/// Closes the open list: an entry picked, a click outside it, Esc, the window left.
+pub fn drop_close() {
+    let anim = !crate::ui::anim::reduced();
+    drop_with(|d| {
+        if let Some(o) = d.as_mut().filter(|o| o.open) {
+            o.open = false;
+            o.shown.go(0.0, crate::ui::anim::LEAVE_S, anim);
+        }
+    });
+}
+
+/// The open list as it lies in the window `v` at the scale `s`: which it is, what it holds,
+/// where it lies and the first entry shown. None with no list, or when its control is not on
+/// the tab shown (it is then let go).
+fn drop_view(v: &View, s: f32) -> Option<(Dropdown, DropList, DropLaid, usize)> {
+    let which = drop_with(|d| d.as_ref().map(|o| o.which))?;
+    let (cards, its) = build(v, s);
+    let Some(mut ctl) = its.iter().find(|(i, _)| *i == which.item()).map(|(_, r)| *r) else {
+        DROP.with(|d| *d.borrow_mut() = None);
+        return None;
+    };
+    // (on a low screen the tab may be rolled: its control is that much higher)
+    ctl[1] -= roll::rolled_by(v, &cards, &its);
+    let list = which.list();
+    let laid = drop_laid(ctl, &list.names, HEAD + 4.0, tab_height(v, s) - 10.0, s);
+    let n = list.names.len();
+    let top = drop_with(|d| {
+        let o = d.as_mut()?;
+        o.lit = o.lit.filter(|l| *l < n);
+        if o.follow {
+            if let Some(l) = o.lit {
+                o.top = o.top.min(l).max((l + 1).saturating_sub(laid.rows));
+            }
+            o.follow = false;
+        }
+        o.top = o.top.min(n.saturating_sub(laid.rows));
+        Some(o.top)
+    })?;
+    Some((which, list, laid, top))
+}
+
+/// What of an open list lies at a point: an entry, the list between its entries, or nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DropAt {
+    Entry(usize),
+    List,
+    Outside,
+}
+
+/// What of the open list lies at (x, y) (design units, from the panel's top left). None when
+/// no list is open.
+pub fn drop_at(v: &View, s: f32, x: f32, y: f32) -> Option<DropAt> {
+    if !drop_shown() {
+        return None;
+    }
+    let (_, list, laid, top) = drop_view(v, s)?;
+    let inside = |r: [f32; 4]| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3];
+    if !inside(laid.rect) {
+        return Some(DropAt::Outside);
+    }
+    let k = (0..laid.rows).find(|k| inside(laid.entry(*k)));
+    Some(k.map(|k| top + k).filter(|i| *i < list.names.len()).map(DropAt::Entry).unwrap_or(DropAt::List))
+}
+
+/// Lights entry `i` (and, from the keys, scrolls to it): whether it was not lit already.
+fn drop_light(i: usize, follow: bool) -> bool {
+    drop_with(|d| {
+        let Some(o) = d.as_mut() else { return false };
+        o.follow |= follow;
+        if o.lit == Some(i) {
+            return follow;
+        }
+        o.lit = Some(i);
+        o.lit_at = crate::ui::anim::now();
+        true
+    })
+}
+
+/// The pointer moved to (x, y) while a list is open: the entry under it lights. None when no
+/// list is open (the window's own parts are lit as ever); else whether the list changed.
+pub fn drop_point(v: &View, s: f32, x: f32, y: f32) -> Option<bool> {
+    match drop_at(v, s, x, y)? {
+        DropAt::Entry(i) => Some(drop_light(i, false)),
+        _ => Some(false),
+    }
+}
+
+/// Entry `i` of the open list is picked: kept, and the list closes.
+fn drop_pick(i: usize) {
+    if let Some(which) = drop_with(|d| d.as_ref().filter(|o| o.open).map(|o| o.which)) {
+        which.pick(i);
+    }
+    drop_close();
+}
+
+/// A click at (x, y) while a list is open: on an entry it is picked and the list closes;
+/// outside the list (its control too) the list closes and the click does nothing else. False
+/// when no list is open.
+pub fn drop_click(v: &View, s: f32, x: f32, y: f32) -> bool {
+    let Some(at) = drop_at(v, s, x, y) else { return false };
+    match at {
+        DropAt::Entry(i) => drop_pick(i),
+        DropAt::List => {}
+        DropAt::Outside => drop_close(),
+    }
+    true
+}
+
+/// The keys an open list takes (each system's own keys turned into these).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DropKey {
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    /// Enter or Space.
+    Pick,
+    /// Esc or Tab.
+    Close,
+}
+
+/// A key while a list is open: the arrows, Home, End and the page keys move the lit entry (the
+/// list scrolls to keep it in sight), Enter or Space picks it, Esc or Tab closes the list.
+/// False when no list is open.
+pub fn drop_key(v: &View, s: f32, k: DropKey) -> bool {
+    if !drop_shown() {
+        return false;
+    }
+    let Some((_, list, laid, _)) = drop_view(v, s) else { return false };
+    let n = list.names.len() as isize;
+    let lit = drop_with(|d| d.as_ref().and_then(|o| o.lit)).map(|i| i as isize);
+    let page = laid.rows.saturating_sub(1).max(1) as isize;
+    let to = match k {
+        DropKey::Pick => {
+            match lit {
+                Some(i) => drop_pick(i as usize),
+                None => drop_close(),
+            }
+            return true;
+        }
+        DropKey::Close => {
+            drop_close();
+            return true;
+        }
+        DropKey::Up => lit.map_or(n - 1, |i| i - 1),
+        DropKey::Down => lit.map_or(0, |i| i + 1),
+        DropKey::Home => 0,
+        DropKey::End => n - 1,
+        DropKey::PageUp => lit.map_or(0, |i| i - page),
+        DropKey::PageDown => lit.map_or(n - 1, |i| i + page),
+    };
+    drop_light(to.clamp(0, (n - 1).max(0)) as usize, true);
+    true
+}
+
+/// The wheel while a list is open: it scrolls `steps` entries (positive: up). False when no
+/// list is open.
+pub fn drop_wheel(v: &View, s: f32, steps: i32) -> bool {
+    if !drop_shown() {
+        return false;
+    }
+    let Some((_, list, laid, _)) = drop_view(v, s) else { return false };
+    let most = list.names.len().saturating_sub(laid.rows) as i32;
+    drop_with(|d| {
+        if let Some(o) = d.as_mut() {
+            o.top = (o.top as i32 - steps).clamp(0, most) as usize;
+            o.follow = false;
+        }
+    });
+    true
+}
+
+/// How far a list's shadow reaches past its glass, at the side and above, and below (units).
+fn drop_reach() -> (f32, f32) {
+    // (`glass::shadow`: 28 all round and 8 lower, at half its size)
+    (28.0 * 0.5 + 2.0, 36.0 * 0.5 + 2.0)
+}
+
+/// The open list, drawn apart to be laid over the window as far as it has come in: a panel of
+/// glass under its control (or over it), grown from the control's side, its entries in it (an
+/// entry shows once all of it is inside), the chosen one with a check mark, the lit one
+/// highlighted, a long name ending with an ellipsis, and a scroll bar on a long list.
+fn drop_lay(lw: i32, lh: i32, s: f32, v: &View) -> Option<Lay> {
+    let (_, list, laid, top) = drop_view(v, s)?;
+    let (p, lit, lit_a, left) = drop_with(|d| {
+        let o = d.as_mut()?;
+        let a = drop_lit_a(o);
+        o.left.track(o.lit, a);
+        Some((o.shown.val(), o.lit, a, o.left))
+    })?;
+    if p <= 0.004 {
+        return None;
+    }
+    let [x, y, w, h] = laid.rect;
+    let x = x + v.slide;
+    let gh = h * (DROP_FROM + (1.0 - DROP_FROM) * p);
+    let gy = if laid.up { y + h - gh } else { y };
+    let o = M * s;
+    let u = |d: f32| o + d * s;
+    let (side, below) = drop_reach();
+    let rows = ((u(gy + gh + below)).ceil() as i32 + 2).clamp(1, lh);
+    let mut pm = Rec::new(rows, s);
+    pm.push(Op::Glass([u(x), u(gy), w * s, gh * s, DROP_R * s, s * 0.5], DROP_TINT), u(gy - side), u(gy + gh + below));
+    let th = text::measure("Ag", Font::Body, s).1 as f32 / s;
+    let n = list.names.len();
+    let bar = n > laid.rows;
+    let room = w - DROP_TEXT - DROP_RIGHT - if bar { DROP_BAR } else { 0.0 };
+    let mut texts: Vec<(String, f32, f32, u32)> = Vec::new();
+    for k in 0..laid.rows {
+        let i = top + k;
+        let Some(name) = list.names.get(i) else { break };
+        let [ex, ey, ew, eh] = laid.entry(k);
+        if ey < gy + 0.5 || ey + eh > gy + gh - 0.5 {
+            continue;
+        }
+        let a = if lit == Some(i) { lit_a } else { left.of(i) };
+        hover_tile(&mut pm, u(ex + v.slide), u(ey), ew * s, eh * s, 6.0 * s, a, false, true, s);
+        let chosen = list.chosen == Some(i);
+        if chosen {
+            draw_icon(&mut pm, Icon::Check, u(x + 17.0), u(ey + eh / 2.0), 12.0 * s, tool_ink());
+        }
+        texts.push((fit_end(name, room, Font::Body, s), x + DROP_TEXT, ey + (eh - th) / 2.0, if chosen { ink() } else { soft() }));
+    }
+    if bar && gh >= h - 0.5 {
+        let (ay, ah) = (y + DROP_PAD + 2.0, laid.rows as f32 * DROP_ROW - 4.0);
+        let len = (ah * laid.rows as f32 / n as f32).max(16.0);
+        let at = ay + (ah - len) * top as f32 / (n - laid.rows) as f32;
+        fill_rrect(&mut pm, u(x + w - 8.0), u(at), 3.0 * s, len * s, 1.5 * s, layer(), la(70));
+    }
+    for (t, tx, ty, rgb) in texts {
+        let ty = u(ty).round() as i32;
+        pm.push(Op::Text(t, u(tx).round() as i32, ty, Font::Body as u8, rgb), ty as f32 - 2.0, (ty + pm.line[0] + 2) as f32);
+    }
+    let px = |d: f32| d.round() as i32;
+    let at = [px(u(x - side)).clamp(0, lw), px(u(gy - side)).clamp(0, rows), px(u(x + w + side)).clamp(0, lw), rows];
+    Some(Lay { ops: pm.ops, at, k: ((p * 256.0) as u32).min(256), rows, up: 0 })
+}
+
+/// The list's glass (`Op::Glass`): `glass::panel` with its shadow, kept while it stays as it
+/// is (a list lit entry by entry is drawn again for each, and its glass was most of that). It
+/// is the first thing drawn into a picture that holds nothing (`drop_lay`), so what is kept is
+/// the glass alone, laid over what is there.
+fn drop_glass(pm: &mut PixmapMut, bd: Option<&Pixmap>, b: [f32; 6], tint: u8) {
+    let [x, y, w, h, r, sc] = b;
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let key: GlassKey = (b.map(f32::to_bits), tint, theme(), glass::backdrop_sum(bd), pw as u32, ph as u32);
+    let (side, below) = drop_reach();
+    let k = sc / 0.5;
+    let reg = [((x - side * k).floor() as i32).clamp(0, pw), ((y - side * k).floor() as i32).clamp(0, ph), ((x + w + side * k).ceil() as i32).clamp(0, pw), ((y + h + below * k).ceil() as i32).clamp(0, ph)];
+    let [x0, y0, x1, y1] = reg;
+    let row = ((x1 - x0) * 4) as usize;
+    DROP_GLASS.with(|g| {
+        let mut g = g.borrow_mut();
+        if let Some((_, _, px)) = g.as_ref().filter(|(k, at, _)| *k == key && *at == reg) {
+            let data = pm.data_mut();
+            for (j, y) in (y0..y1).enumerate() {
+                let d = ((y * pw + x0) * 4) as usize;
+                for (dp, sp) in data[d..d + row].chunks_exact_mut(4).zip(px[j * row..(j + 1) * row].chunks_exact(4)) {
+                    let inv = 255 - sp[3] as u32;
+                    for c in 0..4 {
+                        dp[c] = (sp[c] as u32 + (dp[c] as u32 * inv + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+            return;
+        }
+        glass::panel(pm, bd, x, y, w, h, r, sc, tint);
+        let data = pm.data_mut();
+        let mut px = Vec::with_capacity(row * (y1 - y0).max(0) as usize);
+        for y in y0..y1 {
+            let d = ((y * pw + x0) * 4) as usize;
+            px.extend_from_slice(&data[d..d + row]);
+        }
+        *g = Some((key, reg, px));
+    });
+}
+
+/// A drop-down's chevron (`Op::Chevron`): two strokes meeting under its middle, turned half
+/// round to point up as its list opens (`turn` 0 to 1).
+fn chevron(pm: &mut PixmapMut, cx: f32, cy: f32, a: f32, turn: f32, rgb: u32) {
+    let (sn, cs) = (turn * std::f32::consts::PI).sin_cos();
+    let at = |x: f32, y: f32| (cx + x * cs - y * sn, cy + x * sn + y * cs);
+    let mut pb = PathBuilder::new();
+    let p = [at(-a, -a * 0.5), at(0.0, a * 0.5), at(a, -a * 0.5)];
+    pb.move_to(p[0].0, p[0].1);
+    pb.line_to(p[1].0, p[1].1);
+    pb.line_to(p[2].0, p[2].1);
+    if let Some(path) = pb.finish() {
+        let stroke = tiny_skia::Stroke { width: (a * 0.42).max(1.0), line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+        pm.stroke_path(&path, &paint(rgb, 255), &stroke, Transform::identity(), None);
+    }
 }
 
 #[cfg(test)]
@@ -4263,5 +4852,589 @@ mod tests {
         );
     }
 
+    /// The Microphone row, under the two switches of sound in the same card (where sound can
+    /// be recorded): its button at the right says the choice, and the line under its title
+    /// which device is in use, ending before the button, or (in the colour of something wrong)
+    /// that the chosen one is not connected. Drawn in the light and the dark theme at 100 and
+    /// 200 %, with made-up devices: nothing real is looked at.
+    #[test]
+    fn the_microphone_row_says_the_choice_and_the_device_in_use() {
+        use crate::ui::mics::{self, Mic};
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let its = items(&view(CAPTURE_TAB), 1.0);
+        if !REC_SOUND {
+            assert!(!its.iter().any(|(i, _)| matches!(i, Item::Mic | Item::MicRow)));
+            return;
+        }
+        let before = (crate::config::get(), mics::known(), theme());
+        let fake = vec![
+            Mic { id: "{0.0.1.00000000}.{fake-desk}".into(), name: "Desk Microphone (Test Audio)".into(), default: true },
+            Mic { id: "{0.0.1.00000000}.{fake-cable}".into(), name: "CABLE Output (Pretend Virtual Cable)".into(), default: false },
+        ];
+        mics::set(Some(fake.clone()));
+        let long = "A Very Long Made-up Microphone Name That Goes On (Imaginary USB Audio Device)";
+        // (the choice, and what the row then says and in which colour; the button's words)
+        let cases: [(&str, &str, String, bool, &str); 4] = [
+            ("", "", "In use now: Desk Microphone (Test Audio)".into(), false, mics::DEFAULT),
+            ("{0.0.1.00000000}.{fake-cable}", "CABLE Output (Pretend Virtual Cable)", "In use now: CABLE Output (Pretend Virtual Cable)".into(), false, "CABLE Output (Pretend Virtual Cable)"),
+            ("{0.0.1.00000000}.{gone}", "Studio Mic (Imaginary)", format!("Studio Mic (Imaginary) {}", mics::MISSING), true, "Studio Mic (Imaginary)"),
+            ("{0.0.1.00000000}.{gone}", long, format!("{long} {}", mics::MISSING), true, long),
+        ];
+        let (cx, cw) = content();
+        for (id, name, says, wrong, button) in cases {
+            crate::config::update(|c| (c.rec_mic_id, c.rec_mic_name) = (id.into(), name.into()));
+            for s in [1.0f32, 2.0] {
+                let v = View { height: tab_height(&view(CAPTURE_TAB), s), ..view(CAPTURE_TAB) };
+                let (cards, its) = build(&v, s);
+                let at = |i: Item| its.iter().find(|(x, _)| *x == i).map(|(_, r)| *r).expect("the row");
+                let (row, chip, mic) = (at(Item::MicRow), at(Item::Mic), at(Item::RecSound(1)));
+                // (right under the microphone's switch, the last row of the same card)
+                assert_eq!((row[0], row[1], row[2], row[3]), (cx, mic[1] + ROW, cw, ROW));
+                assert!(cards.iter().any(|c| c[0] == mic[1] - ROW && c[1] == 3.0 * ROW), "{cards:?}");
+                assert!(chip[0] + chip[2] <= cx + cw - 12.0 + 0.01 && chip[1] > row[1] && chip[1] + chip[3] < row[1] + row[3]);
+                assert!((MIC_WIDE[0]..=MIC_WIDE[1]).contains(&chip[2]), "{}", chip[2]);
+                // (a click on the button finds the button, not the row)
+                let hit = items(&v, s).into_iter().find(|(_, r)| { let (x, y) = (chip[0] + 4.0, chip[1] + 4.0); x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3] }).map(|(i, _)| i);
+                assert_eq!(hit, Some(Item::Mic));
+                for th in [1u8, 0] {
+                    set_theme(th);
+                    let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+                    let ops = record(lw, lh, s, &v, &cards, &its, true);
+                    let texts: Vec<(String, i32, i32, u32)> = ops.iter().filter_map(|l| match &l.op { Op::Text(t, x, y, _, rgb) => Some((t.clone(), *x, *y, *rgb)), _ => None }).collect();
+                    let o = M * s;
+                    assert!(texts.iter().any(|t| t.0 == mics::TITLE && t.3 == soft()), "theme {th} at {s}: no title");
+                    // the line under the title: the device in use (cut short only where it is
+                    // too long for the room), in the colour it is said in, ending before the button
+                    let sub = texts.iter().find(|t| t.2 == (o + (row[1] + SUB_Y) * s).round() as i32 && t.1 == (o + (row[0] + 12.0) * s).round() as i32).expect("the line under the title");
+                    assert!(sub.0 == says || (sub.0.ends_with('…') && says.starts_with(sub.0.trim_end_matches('…'))), "theme {th} at {s}: {:?}", sub.0);
+                    assert_eq!(sub.3, if wrong { warn() } else { muted() }, "theme {th} at {s}: {:?}", sub.0);
+                    let end = sub.1 as f32 + text::measure(&sub.0, Font::Small, s).0 as f32;
+                    assert!(end <= o + (chip[0] - 8.0) * s + 1.0, "theme {th} at {s}: {:?} runs under the button", sub.0);
+                    // the drop-down's words, inside it, after its icon and before its chevron
+                    // (by its height too: another button's words may begin at the same place)
+                    let within = |y: i32| y as f32 >= o + row[1] * s && (y as f32) < o + (row[1] + row[3]) * s;
+                    let word = texts.iter().find(|t| within(t.2) && t.1 == (o + (chip[0] + DROP_ICON) * s).round() as i32).expect("the button's words");
+                    assert!(word.0 == button || (word.0.ends_with('…') && button.starts_with(word.0.trim_end_matches('…'))), "{:?}", word.0);
+                    assert!(word.1 as f32 + text::measure(&word.0, Font::Small, s).0 as f32 <= o + (chip[0] + chip[2] - DROP_CHEV) * s + 1.0, "{:?} runs into the chevron", word.0);
+                    assert!(ops.iter().any(|l| matches!(l.op, Op::Icon(Icon::Mic, ..))), "the button has the microphone's icon");
+                    assert!(ops.iter().any(|l| matches!(l.op, Op::Chevron([x, _, _, turn], _) if turn == 0.0 && x > o + (chip[0] + chip[2] - DROP_CHEV) * s && x < o + (chip[0] + chip[2]) * s)), "a chevron pointing down at its right");
+                    // and the whole tab draws with it, in either theme
+                    let mut buf = vec![0u8; (lw * lh * 4) as usize];
+                    closed();
+                    draw(&mut buf, lw, lh, s, &v, None);
+                    assert!(buf.chunks(4).any(|p| p[3] > 0));
+                }
+            }
+        }
+        set_theme(before.2);
+        mics::set(before.1);
+        crate::config::update(|c| (c.rec_mic_id, c.rec_mic_name) = (before.0.rec_mic_id.clone(), before.0.rec_mic_name.clone()));
+        closed();
+    }
+
+    /// `n` made-up inputs for the drop-down's tests, the first the system's default: nothing
+    /// real is looked at or opened.
+    fn fake_mics(n: usize) -> Vec<crate::ui::mics::Mic> {
+        (0..n).map(|i| crate::ui::mics::Mic { id: format!("{{0.0.1.00000000}}.{{fake-{i}}}"), name: format!("Pretend Input {} (Imaginary Audio)", i + 1), default: i == 0 }).collect()
+    }
+
+    /// Runs `f` with `list` as the inputs there are and the system's default chosen, the open
+    /// list (if any) closed before and after; everything is put back after.
+    fn with_mics(list: Vec<crate::ui::mics::Mic>, f: impl FnOnce()) {
+        use crate::ui::mics;
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = (crate::config::get(), mics::known(), theme());
+        mics::set(Some(list));
+        crate::config::update(|c| (c.rec_mic_id, c.rec_mic_name) = (String::new(), String::new()));
+        closed();
+        f();
+        closed();
+        set_theme(before.2);
+        mics::set(before.1);
+        crate::config::update(|c| (c.rec_mic_id, c.rec_mic_name) = (before.0.rec_mic_id.clone(), before.0.rec_mic_name.clone()));
+    }
+
+    /// The open list's entry lit, and the first shown.
+    fn drop_state() -> (Option<usize>, usize) {
+        DROP.with(|d| d.borrow().as_ref().map(|o| (o.lit, o.top)).unwrap_or((None, 0)))
+    }
+
+    /// The middle of a box.
+    fn mid(r: [f32; 4]) -> (f32, f32) {
+        (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+    }
+
+    /// The drop-down is one shared control of Settings: the Microphone row's control is one,
+    /// the other rows' parts are not; it is painted by the one painter (its chevron, turned as
+    /// far as its list is open) and its list is laid out by `drop_laid` for any names: right
+    /// under its control where there is room, else above it, right edges in line, as wide as
+    /// the longest name needs (at least the control, at most `DROP_MAX_W`), at most
+    /// `DROP_ROWS` entries.
+    #[test]
+    fn the_drop_down_is_one_shared_control() {
+        assert_eq!(Dropdown::of(Item::Mic), Some(Dropdown::Mic));
+        assert_eq!(Dropdown::Mic.item(), Item::Mic);
+        assert!(is_drop(Item::Mic));
+        assert!(!is_drop(Item::SaveQ) && !is_drop(Item::MicRow) && !is_drop(Item::RecSound(1)));
+        let names = |n: usize, t: &str| (0..n).map(|i| format!("{t} {i}")).collect::<Vec<String>>();
+        // (room under it: right under it, all of a short list, as wide as its control)
+        let l = drop_laid([400.0, 100.0, 150.0, 26.0], &names(3, "In"), 56.0, 700.0, 1.0);
+        assert_eq!((l.rect[0] + l.rect[2], l.rect[1], l.rect[2], l.rows, l.up), (550.0, 130.0, 150.0, 3, false));
+        assert_eq!(l.rect[3], 3.0 * DROP_ROW + 2.0 * DROP_PAD);
+        assert_eq!(l.entry(1), [l.rect[0] + 4.0, 130.0 + DROP_PAD + DROP_ROW, 142.0, DROP_ROW]);
+        // (no room under it: above it, its foot `DROP_GAP` over the control; capped at eight)
+        let l = drop_laid([400.0, 600.0, 150.0, 26.0], &names(15, "In"), 56.0, 700.0, 1.0);
+        assert!(l.up);
+        assert_eq!((l.rows, l.rect[1] + l.rect[3]), (DROP_ROWS, 600.0 - DROP_GAP));
+        // (room for neither: the side with more, fewer entries)
+        let l = drop_laid([400.0, 100.0, 150.0, 26.0], &names(15, "In"), 56.0, 200.0, 1.0);
+        assert_eq!((l.up, l.rows), (false, 2));
+        // (long names: as wide as they need, up to the most, the right edges in line)
+        for s in [1.0f32, 2.0] {
+            let long = names(2, "A rather long made-up input name");
+            let l = drop_laid([400.0, 100.0, 150.0, 26.0], &long, 56.0, 700.0, s);
+            let need = long.iter().map(|t| text::measure(t, Font::Body, s).0 as f32 / s).fold(0.0, f32::max) + DROP_TEXT + DROP_RIGHT;
+            assert!((l.rect[2] - need.clamp(150.0, DROP_MAX_W)).abs() < 0.01 && l.rect[0] + l.rect[2] == 550.0, "{:?}", l.rect);
+            let l = drop_laid([400.0, 100.0, 150.0, 26.0], &names(2, &"Very long ".repeat(20)), 56.0, 700.0, s);
+            assert_eq!(l.rect[2], DROP_MAX_W);
+        }
+        if !REC_SOUND {
+            return;
+        }
+        with_mics(fake_mics(2), || {
+            crate::ui::anim::test_reduced(Some(true));
+            let v = view(CAPTURE_TAB);
+            let chevron = || {
+                let (cards, its) = build(&v, 1.0);
+                let ops = record((W + 2.0 * M) as i32, (H + 2.0 * M) as i32, 1.0, &v, &cards, &its, true);
+                ops.iter().filter_map(|l| match l.op { Op::Chevron([.., turn], _) => Some(turn), _ => None }).collect::<Vec<f32>>()
+            };
+            assert_eq!(chevron(), [0.0], "one drop-down on the tab, pointing down");
+            drop_toggle(Item::Mic);
+            assert_eq!(chevron(), [1.0], "turned to point up while its list is open");
+            drop_toggle(Item::Mic);
+            assert_eq!(chevron(), [0.0]);
+            // (only a drop-down's control opens a list)
+            drop_toggle(Item::SaveQ);
+            assert!(!drop_shown());
+            crate::ui::anim::test_reduced(None);
+        });
+    }
+
+    /// The Microphone drop-down: a click opens its list right at the control (under it where
+    /// the panel has room, else above it), with "Default (system)" and every input, the chosen
+    /// one with a check mark and lit; the pointer lights the entry under it; a click on an entry
+    /// keeps that input and closes the list; Esc, a click outside it (the control too) close it
+    /// and change nothing; a click on the list between its entries keeps it open; another tab
+    /// lets it go. With no list open the pointer and clicks are the window's.
+    #[test]
+    fn the_microphone_list_opens_picks_and_closes() {
+        if !REC_SOUND {
+            return;
+        }
+        let fake = fake_mics(3);
+        with_mics(fake.clone(), || {
+            crate::ui::anim::test_reduced(Some(true));
+            for s in [1.0f32, 2.0] {
+                let v = view(CAPTURE_TAB);
+                let ctl = items(&v, s).into_iter().find(|(i, _)| *i == Item::Mic).map(|(_, r)| r).expect("the drop-down");
+                assert_eq!(drop_click(&v, s, 300.0, 300.0), false, "no list: the click is the window's");
+                assert_eq!(drop_point(&v, s, 300.0, 300.0), None);
+                drop_toggle(Item::Mic);
+                assert!(drop_shown());
+                let (which, list, laid, top) = drop_view(&v, s).expect("open");
+                assert_eq!((which, top), (Dropdown::Mic, 0));
+                assert_eq!(list.names, [crate::ui::mics::DEFAULT, "Pretend Input 1 (Imaginary Audio)", "Pretend Input 2 (Imaginary Audio)", "Pretend Input 3 (Imaginary Audio)"]);
+                assert_eq!(list.chosen, Some(0));
+                assert_eq!(drop_state().0, Some(0), "the chosen entry is lit");
+                assert_eq!(laid.rows, 4);
+                assert_eq!(laid.rect[0] + laid.rect[2], ctl[0] + ctl[2], "right edges in line");
+                assert!(laid.rect[2] >= ctl[2]);
+                let room_under = tab_height(&v, s) - 10.0 - (ctl[1] + ctl[3] + DROP_GAP);
+                if laid.up {
+                    assert!(room_under < laid.rect[3] && laid.rect[1] + laid.rect[3] == ctl[1] - DROP_GAP, "above it only where it has no room under it");
+                } else {
+                    assert_eq!(laid.rect[1], ctl[1] + ctl[3] + DROP_GAP, "right under it");
+                }
+                assert!(laid.rect[1] >= HEAD && laid.rect[1] + laid.rect[3] <= tab_height(&v, s), "inside the panel");
+                // (the pointer lights the entry under it; a click on it keeps that input)
+                let (x, y) = mid(laid.entry(2));
+                assert_eq!(drop_at(&v, s, x, y), Some(DropAt::Entry(2)));
+                assert_eq!(drop_point(&v, s, x, y), Some(true));
+                assert_eq!(drop_point(&v, s, x, y), Some(false), "the same entry again: nothing new");
+                assert_eq!(drop_state().0, Some(2));
+                assert!(drop_click(&v, s, x, y));
+                assert!(!drop_shown());
+                let c = crate::config::get();
+                assert_eq!((c.rec_mic_id.as_str(), c.rec_mic_name.as_str()), (fake[1].id.as_str(), fake[1].name.as_str()));
+                // (open again: that one is checked and lit; Esc closes and changes nothing)
+                drop_toggle(Item::Mic);
+                assert_eq!((drop_view(&v, s).unwrap().1.chosen, drop_state().0), (Some(2), Some(2)));
+                assert!(drop_key(&v, s, DropKey::Close));
+                assert!(!drop_shown());
+                assert!(!drop_key(&v, s, DropKey::Down), "no list: the keys are the window's");
+                // (a click outside it closes it and does nothing else; on its control too)
+                for out in [(30.0, 100.0), mid(ctl)] {
+                    drop_toggle(Item::Mic);
+                    assert_eq!(drop_at(&v, s, out.0, out.1), Some(DropAt::Outside));
+                    assert!(drop_click(&v, s, out.0, out.1), "the click is the list's");
+                    assert!(!drop_shown());
+                    assert_eq!(crate::config::get().rec_mic_name, fake[1].name);
+                }
+                // (between its entries: it stays)
+                drop_toggle(Item::Mic);
+                let (_, _, laid, _) = drop_view(&v, s).unwrap();
+                let pad = (laid.rect[0] + laid.rect[2] / 2.0, laid.rect[1] + 1.0);
+                assert_eq!(drop_at(&v, s, pad.0, pad.1), Some(DropAt::List));
+                assert!(drop_click(&v, s, pad.0, pad.1));
+                assert!(drop_shown());
+                // (the Default entry: back to the system's)
+                let (x, y) = mid(laid.entry(0));
+                drop_click(&v, s, x, y);
+                assert!(!crate::ui::mics::chosen(&crate::config::get().rec_mic_id, &crate::config::get().rec_mic_name));
+                // (another tab: the list is let go)
+                drop_toggle(Item::Mic);
+                assert_eq!(drop_at(&view(0), s, x, y), None);
+                assert!(!drop_shown());
+                closed();
+            }
+            crate::ui::anim::test_reduced(None);
+        });
+    }
+
+    /// The keys and the wheel: Down, Up, Home, End and the page keys move the lit entry and the
+    /// list scrolls to keep it in sight; Enter picks it; the wheel scrolls a notch an entry,
+    /// never past either end; a long list shows at most `DROP_ROWS` entries and a scroll bar;
+    /// the arrows open the list of a drop-down that Tab has reached.
+    #[test]
+    fn the_list_goes_by_the_keys_and_scrolls_with_the_wheel() {
+        if !REC_SOUND {
+            return;
+        }
+        let fake = fake_mics(14);
+        with_mics(fake.clone(), || {
+            crate::ui::anim::test_reduced(Some(true));
+            for s in [1.0f32, 2.0] {
+                crate::config::update(|c| (c.rec_mic_id, c.rec_mic_name) = (String::new(), String::new()));
+                let v = view(CAPTURE_TAB);
+                drop_toggle(Item::Mic);
+                let (_, list, laid, _) = drop_view(&v, s).unwrap();
+                let n = list.names.len();
+                assert_eq!(n, 15);
+                assert_eq!(laid.rows, DROP_ROWS, "eight at most");
+                assert_eq!(laid.rect[3], DROP_ROWS as f32 * DROP_ROW + 2.0 * DROP_PAD);
+                let key = |k: DropKey| {
+                    assert!(drop_key(&v, s, k));
+                    drop_view(&v, s);
+                    drop_state()
+                };
+                assert_eq!(key(DropKey::Down), (Some(1), 0));
+                assert_eq!(key(DropKey::Up), (Some(0), 0));
+                assert_eq!(key(DropKey::Up), (Some(0), 0), "not past the first");
+                assert_eq!(key(DropKey::PageDown), (Some(DROP_ROWS - 1), 0));
+                assert_eq!(key(DropKey::Down), (Some(DROP_ROWS), 1), "scrolled to show it");
+                assert_eq!(key(DropKey::End), (Some(n - 1), n - DROP_ROWS));
+                assert_eq!(key(DropKey::Down), (Some(n - 1), n - DROP_ROWS), "not past the last");
+                assert_eq!(key(DropKey::Home), (Some(0), 0));
+                assert_eq!(key(DropKey::PageDown).0, Some(DROP_ROWS - 1));
+                assert_eq!(key(DropKey::PageUp).0, Some(0));
+                // (the wheel: down three notches, then far past either end)
+                assert!(drop_wheel(&v, s, -3));
+                assert_eq!(drop_state().1, 3);
+                let (x, y) = mid(laid.entry(0));
+                assert_eq!(drop_at(&v, s, x, y), Some(DropAt::Entry(3)), "the entries under the pointer go with it");
+                drop_wheel(&v, s, -100);
+                assert_eq!(drop_state().1, n - DROP_ROWS);
+                drop_wheel(&v, s, 100);
+                assert_eq!(drop_state().1, 0);
+                // (a scroll bar at its right)
+                let lay = drop_lay(((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32, s, &v).expect("drawn");
+                let bar_x = (M + laid.rect[0] + laid.rect[2] - 8.0) * s;
+                assert!(lay.ops.iter().any(|l| matches!(l.op, Op::RRect([x, _, w, ..], ..) if (x - bar_x).abs() < 0.01 && (w - 3.0 * s).abs() < 0.01)), "a scroll bar");
+                // (eight entries drawn, the first eight)
+                let shown: Vec<String> = lay.ops.iter().filter_map(|l| match &l.op { Op::Text(t, ..) => Some(t.clone()), _ => None }).collect();
+                assert_eq!(shown, list.names[..DROP_ROWS].to_vec());
+                // (Enter picks the lit one)
+                key(DropKey::Down);
+                key(DropKey::Down);
+                assert!(drop_key(&v, s, DropKey::Pick));
+                assert!(!drop_shown());
+                assert_eq!(crate::config::get().rec_mic_name, fake[1].name);
+                assert!(!drop_wheel(&v, s, 1), "no list: the wheel is the window's");
+                closed();
+            }
+            // (a short list has no scroll bar)
+            crate::ui::mics::set(Some(fake[..2].to_vec()));
+            let v = view(CAPTURE_TAB);
+            drop_toggle(Item::Mic);
+            let (_, _, laid, _) = drop_view(&v, 1.0).unwrap();
+            let lay = drop_lay((W + 2.0 * M) as i32, (H + 2.0 * M) as i32, 1.0, &v).unwrap();
+            assert!(!lay.ops.iter().any(|l| matches!(l.op, Op::RRect([x, _, w, ..], ..) if (x - (M + laid.rect[0] + laid.rect[2] - 8.0)).abs() < 0.01 && w == 3.0)));
+            assert!(drop_wheel(&v, 1.0, -5));
+            assert_eq!(drop_state().1, 0, "nothing to scroll");
+            crate::ui::anim::test_reduced(None);
+        });
+    }
+
+    /// A name too long for the list ends with an ellipsis and stays inside it (before the
+    /// scroll bar's room), at 100 and 200 %; the others are whole; the chosen one has the check
+    /// mark, in the accent's ink, and its name in the strongest ink.
+    #[test]
+    fn a_long_name_ends_with_an_ellipsis_in_the_list() {
+        if !REC_SOUND {
+            return;
+        }
+        let long = "A Very Long Made-up Microphone Name That Goes On And On (Imaginary USB Audio Device With Many Words)";
+        let list = vec![crate::ui::mics::Mic { id: "{fake-long}".into(), name: long.into(), default: true }, crate::ui::mics::Mic { id: "{fake-short}".into(), name: "Short Pretend Mic".into(), default: false }];
+        with_mics(list, || {
+            crate::ui::anim::test_reduced(Some(true));
+            crate::config::update(|c| (c.rec_mic_id, c.rec_mic_name) = ("{fake-short}".into(), "Short Pretend Mic".into()));
+            for s in [1.0f32, 2.0] {
+                let v = view(CAPTURE_TAB);
+                drop_toggle(Item::Mic);
+                let (_, _, laid, _) = drop_view(&v, s).unwrap();
+                assert_eq!(laid.rect[2], DROP_MAX_W);
+                let lay = drop_lay(((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32, s, &v).unwrap();
+                let texts: Vec<(String, i32, u32)> = lay.ops.iter().filter_map(|l| match &l.op { Op::Text(t, x, _, _, rgb) => Some((t.clone(), *x, *rgb)), _ => None }).collect();
+                assert_eq!(texts.len(), 3);
+                assert_eq!(texts[0].0, crate::ui::mics::DEFAULT);
+                let cut = &texts[1];
+                assert!(cut.0.ends_with('…') && long.starts_with(cut.0.trim_end_matches('…')) && cut.0.chars().count() > 20, "{:?}", cut.0);
+                let end = cut.1 as f32 + text::measure(&cut.0, Font::Body, s).0 as f32;
+                assert!(end <= (M + laid.rect[0] + laid.rect[2] - DROP_RIGHT) * s + 1.0, "{:?} leaves the list", cut.0);
+                assert_eq!(texts[2].0, "Short Pretend Mic");
+                assert_eq!((texts[1].2, texts[2].2), (soft(), ink()), "the chosen name in the strongest ink");
+                let checks: Vec<f32> = lay.ops.iter().filter_map(|l| match l.op { Op::Icon(Icon::Check, [_, y, ..], rgb) if rgb == tool_ink() => Some(y), _ => None }).collect();
+                assert_eq!(checks.len(), 1, "one check mark");
+                assert!((checks[0] - (M + mid(laid.entry(2)).1) * s).abs() < 0.01, "by the chosen one");
+                closed();
+            }
+            crate::ui::anim::test_reduced(None);
+        });
+    }
+
+    /// The list fades and grows in over `anim::ARRIVE_S` from its control's side, and out over
+    /// `anim::LEAVE_S`, asking for frames while it moves; opened again on its way shut it turns
+    /// round where it is; with less motion it is there, and gone, at once.
+    #[test]
+    fn the_list_fades_and_grows_in_and_out() {
+        if !REC_SOUND {
+            return;
+        }
+        use crate::ui::anim::{test_clock, ARRIVE_S, LEAVE_S};
+        with_mics(fake_mics(3), || {
+            let (lw, lh) = ((W + 2.0 * M) as i32, (H + 2.0 * M) as i32);
+            let v = view(CAPTURE_TAB);
+            let t0 = 40_000_000u64;
+            let at = |ms: f32| test_clock(Some(t0 + (ms * 1000.0) as u64));
+            at(0.0);
+            drop_toggle(Item::Mic);
+            let (_, _, laid, _) = drop_view(&v, 1.0).unwrap();
+            let glass = |l: &Lay| l.ops.iter().find_map(|o| match o.op { Op::Glass([_, y, _, h, ..], _) => Some((y, h)), _ => None }).unwrap();
+            let first = drop_lay(lw, lh, 1.0, &v);
+            assert!(first.is_none() || first.unwrap().k < 8, "nothing yet");
+            assert!(drop_busy() && animating());
+            at(ARRIVE_S * 1000.0 * 0.4);
+            let mid_way = drop_lay(lw, lh, 1.0, &v).unwrap();
+            let (gy, gh) = glass(&mid_way);
+            assert!(mid_way.k > 64 && mid_way.k < 256, "{}", mid_way.k);
+            assert!(gh < laid.rect[3] - 0.5 && gh > laid.rect[3] * DROP_FROM, "growing: {gh}");
+            // (grown from the control's side: its edge by the control stays)
+            if laid.up {
+                assert!((gy + gh - (M + laid.rect[1] + laid.rect[3])).abs() < 0.01);
+            } else {
+                assert!((gy - (M + laid.rect[1])).abs() < 0.01);
+            }
+            at(ARRIVE_S * 1000.0 + 100.0);
+            let open = drop_lay(lw, lh, 1.0, &v).unwrap();
+            assert_eq!((open.k, glass(&open).1), (256, laid.rect[3]));
+            assert!(!drop_busy());
+            // (closing: shorter, and gone at its end)
+            let t1 = ARRIVE_S * 1000.0 + 200.0;
+            at(t1);
+            drop_close();
+            assert!(!drop_shown() && drop_busy());
+            at(t1 + LEAVE_S * 500.0);
+            let going = drop_lay(lw, lh, 1.0, &v).unwrap();
+            assert!(going.k < 256 && going.k > 0);
+            // (opened again on the way: from where it is, not from nothing)
+            drop_toggle(Item::Mic);
+            assert!(drop_shown());
+            assert!((drop_open_of(Dropdown::Mic) - going.k as f32 / 256.0).abs() < 0.02);
+            drop_close();
+            at(t1 + LEAVE_S * 1000.0 + 300.0);
+            assert!(drop_lay(lw, lh, 1.0, &v).is_none());
+            assert!(!drop_busy() && DROP.with(|d| d.borrow().is_none()), "let go once shut");
+            // (less motion: at once)
+            crate::ui::anim::test_reduced(Some(true));
+            drop_toggle(Item::Mic);
+            assert_eq!(drop_lay(lw, lh, 1.0, &v).unwrap().k, 256);
+            assert!(!drop_busy());
+            drop_close();
+            assert!(drop_lay(lw, lh, 1.0, &v).is_none());
+            crate::ui::anim::test_reduced(None);
+            test_clock(None);
+        });
+    }
+
+    /// The window with the list open, in the light and the dark theme at 100 and 200 %: the
+    /// list's glass lies over the rows under it (they no longer show there), its entries are
+    /// drawn in it, and closed again the window is as it was, pixel for pixel. Drawing it
+    /// again for a lit entry keeps the glass it drew (`DROP_GLASS`), with the same pixels.
+    #[test]
+    fn the_list_draws_in_both_themes_at_100_and_200() {
+        if !REC_SOUND {
+            return;
+        }
+        with_mics(fake_mics(4), || {
+            crate::ui::anim::test_reduced(Some(true));
+            for th in [0u8, 1] {
+                set_theme(th);
+                for s in [1.0f32, 2.0] {
+                    let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+                    let v = view(CAPTURE_TAB);
+                    let mut shut = vec![0u8; (lw * lh * 4) as usize];
+                    draw(&mut shut, lw, lh, s, &v, None);
+                    let mut buf = shut.clone();
+                    drop_toggle(Item::Mic);
+                    draw(&mut buf, lw, lh, s, &v, None);
+                    let (_, _, laid, _) = drop_view(&v, s).unwrap();
+                    let px = |d: f32| ((M + d) * s) as i32;
+                    let [x, y, w, h] = laid.rect;
+                    // (inside the list, between its entries' words, it differs from the rows under it)
+                    let (x0, x1, y0, y1) = (px(x + 4.0), px(x + w - 4.0), px(y + 4.0), px(y + h - 4.0));
+                    let differ = (y0..y1).step_by(2).flat_map(|yy| (x0..x1).step_by(2).map(move |xx| (yy, xx))).filter(|(yy, xx)| {
+                        let i = ((yy * lw + xx) * 4) as usize;
+                        buf[i..i + 4] != shut[i..i + 4]
+                    }).count();
+                    let all = ((y1 - y0) / 2 * (x1 - x0) / 2) as usize;
+                    assert!(differ * 10 > all * 6, "theme {th} at {s}: the list lies over the rows ({differ} of {all})");
+                    // (solid: nothing see-through inside it)
+                    assert!((y0..y1).all(|yy| buf[((yy * lw + (x0 + x1) / 2) * 4 + 3) as usize] == 255), "theme {th} at {s}");
+                    // (lit entry by entry: the same glass, kept, gives what drawing it anew gives)
+                    let kept = DROP_GLASS.with(|g| g.borrow().as_ref().map(|k| k.0));
+                    assert!(kept.is_some());
+                    let (ex, ey) = mid(laid.entry(1));
+                    drop_point(&v, s, ex, ey);
+                    let mut again = buf.clone();
+                    draw(&mut again, lw, lh, s, &v, None);
+                    assert_eq!(DROP_GLASS.with(|g| g.borrow().as_ref().map(|k| k.0)), kept);
+                    DROP_GLASS.with(|g| *g.borrow_mut() = None);
+                    let mut anew = again.clone();
+                    draw(&mut anew, lw, lh, s, &v, None);
+                    assert!(anew == again, "theme {th} at {s}: the kept glass is the glass");
+                    // (closed: as it was)
+                    drop_close();
+                    draw(&mut again, lw, lh, s, &v, None);
+                    assert!(again == shut, "theme {th} at {s}: closed, the window is as before");
+                    closed();
+                }
+            }
+            crate::ui::anim::test_reduced(None);
+        });
+    }
+
+    /// On a low screen, where the tab rolls, the list opens at the control as it is seen, inside
+    /// the panel, and a click takes the entry under it.
+    #[test]
+    fn on_a_low_screen_the_list_opens_at_the_control_as_it_is_rolled() {
+        if !REC_SOUND {
+            return;
+        }
+        let fake = fake_mics(3);
+        with_mics(fake.clone(), || {
+            crate::ui::anim::test_reduced(Some(true));
+            let mut rolled = 0;
+            for free in [320.0f32, 420.0, 500.0] {
+                roll::set_room(free);
+                let v = view(CAPTURE_TAB);
+                while roll::page(&v, 1.0, true) {}
+                let (cards, its) = build(&v, 1.0);
+                let by = roll::rolled_by(&v, &cards, &its);
+                rolled += (by > 0.0) as i32;
+                let ctl = its.iter().find(|(i, _)| *i == Item::Mic).map(|(_, r)| [r[0], r[1] - by, r[2], r[3]]).unwrap();
+                assert_eq!(roll::item_at(&v, 1.0, ctl[0] + 5.0, ctl[1] + 5.0), Some(Item::Mic), "it is seen");
+                drop_toggle(Item::Mic);
+                let (_, _, laid, _) = drop_view(&v, 1.0).unwrap();
+                let end = if laid.up { laid.rect[1] + laid.rect[3] + DROP_GAP } else { laid.rect[1] - DROP_GAP };
+                assert_eq!(end, if laid.up { ctl[1] } else { ctl[1] + ctl[3] }, "right at it, {free} free");
+                assert!(laid.rect[1] >= HEAD && laid.rect[1] + laid.rect[3] <= tab_height(&v, 1.0), "inside the panel, {free} free");
+                let (x, y) = mid(laid.entry(1));
+                assert!(drop_click(&v, 1.0, x, y) && !drop_shown());
+                assert_eq!(crate::config::get().rec_mic_id, fake[0].id);
+                crate::ui::mics::pick(None);
+                roll::closed();
+            }
+            assert!(rolled > 0);
+            roll::set_room(H);
+            crate::ui::anim::test_reduced(None);
+        });
+    }
+
+    /// Pictures of the Microphone row: closed, and with its list open (an input
+    /// lit, the chosen one checked), Dark and Light at 100 and 200 %, each the whole window and
+    /// the part with the row and the list (run alone:
+    /// `SKYSHOT_PICS_DIR=folder cargo test --release microphone_list_pictures -- --ignored`).
+    #[test]
+    #[ignore]
+    fn microphone_list_pictures() {
+        let Ok(dir) = std::env::var("SKYSHOT_PICS_DIR") else { return };
+        if !REC_SOUND {
+            return;
+        }
+        let mut list = fake_mics(0);
+        for (i, n) in ["Microphone Array (Pretend Audio)", "Desk Microphone (Test Audio)", "Headset Mic (Made-up USB)", "CABLE Output (Pretend Virtual Cable)", "Studio Condenser (Imaginary Interface With A Long Name, 2 In 2 Out)"].iter().enumerate() {
+            list.push(crate::ui::mics::Mic { id: format!("{{fake-{i}}}"), name: (*n).into(), default: i == 0 });
+        }
+        with_mics(list.clone(), || {
+            crate::ui::anim::test_reduced(Some(true));
+            crate::config::update(|c| (c.rec_mic_id, c.rec_mic_name) = (list[1].id.clone(), list[1].name.clone()));
+            for (tn, th) in [("dark", 0u8), ("light", 1)] {
+                set_theme(th);
+                for s in [1.0f32, 2.0] {
+                    let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+                    let v = view(CAPTURE_TAB);
+                    let ctl = items(&v, s).into_iter().find(|(i, _)| *i == Item::Mic).map(|(_, r)| r).unwrap();
+                    for open in [false, true] {
+                        closed();
+                        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+                        let mut crop = [ctl[1] - 2.0 * ROW - 8.0, ctl[1] + ctl[3] + 20.0];
+                        if open {
+                            drop_toggle(Item::Mic);
+                            let (_, _, laid, _) = drop_view(&v, s).unwrap();
+                            let (x, y) = mid(laid.entry(3));
+                            drop_point(&v, s, x, y);
+                            crop = [crop[0].min(laid.rect[1] - 16.0), crop[1].max(laid.rect[1] + laid.rect[3] + 24.0)];
+                        }
+                        draw(&mut buf, lw, lh, s, &v, None);
+                        // (on a plain ground: the window's own pixels are see-through outside it)
+                        let ground: u32 = if th == 0 { 40 } else { 200 };
+                        for p in buf.chunks_exact_mut(4) {
+                            let k = 255 - p[3] as u32;
+                            for c in p.iter_mut().take(3) {
+                                *c = (*c as u32 + ground * k / 255).min(255) as u8;
+                            }
+                            p[3] = 255;
+                        }
+                        let what = if open { "open" } else { "closed" };
+                        let pct = (s * 100.0) as i32;
+                        let png = crate::output::encode_png_at(&crate::output::Image { w: lw as u32, h: lh as u32, px: buf.clone() }, 100).unwrap();
+                        std::fs::write(format!("{dir}/window-{what}-{tn}-{pct}.png"), png).unwrap();
+                        let (cx, cw) = content();
+                        let (x0, x1) = (((M + cx - 8.0) * s) as i32, ((M + cx + cw + 8.0) * s) as i32);
+                        let (y0, y1) = ((((M + crop[0]) * s) as i32).max(0), (((M + crop[1]) * s) as i32).min(lh));
+                        let mut part = Vec::new();
+                        for y in y0..y1 {
+                            let a = ((y * lw + x0) * 4) as usize;
+                            part.extend_from_slice(&buf[a..a + ((x1 - x0) * 4) as usize]);
+                        }
+                        let png = crate::output::encode_png_at(&crate::output::Image { w: (x1 - x0) as u32, h: (y1 - y0) as u32, px: part }, 100).unwrap();
+                        std::fs::write(format!("{dir}/row-{what}-{tn}-{pct}.png"), png).unwrap();
+                    }
+                }
+            }
+            crate::ui::anim::test_reduced(None);
+        });
+    }
 }
 

@@ -656,7 +656,7 @@ fn perform(item: Item) {
                 if copied {
                     "Copied"
                 } else {
-                    "Could not copy"
+                    thumb::NOT_COPIED
                 }
             } else {
                 // (as any save: into the folder chosen in Settings, or where the save dialog
@@ -673,7 +673,7 @@ fn perform(item: Item) {
                     if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                         let _ = std::fs::remove_file(&path);
                     }
-                    "Could not save"
+                    thumb::NOT_SAVED
                 }
             };
             // (done: that button pulses and the quiet click is heard, as on Windows'

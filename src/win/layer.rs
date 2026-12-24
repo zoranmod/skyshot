@@ -7,6 +7,26 @@ use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, UpdateLayeredWindowIndirect, ULW_ALPHA, UPDATELAYEREDWINDOWINFO};
 
+/// A screen's part that windows may stand on (without its taskbar).
+pub unsafe fn room_of(m: HMONITOR) -> RECT {
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(m, &mut mi);
+    mi.rcWork
+}
+
+/// Every screen there is now.
+pub fn screens() -> Vec<crate::ui::pin::Screen> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, all: *mut RECT, out: windows_sys::Win32::Foundation::LPARAM) -> windows_sys::Win32::Foundation::BOOL {
+        let sides = |r: RECT| [r.left as f64, r.top as f64, r.right as f64, r.bottom as f64];
+        (*(out as *mut Vec<crate::ui::pin::Screen>)).push((sides(*all), sides(room_of(m))));
+        1
+    }
+    let mut out = Vec::new();
+    unsafe { EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(each), &mut out as *mut _ as isize) };
+    out
+}
+
 /// A premultiplied BGRA surface for a layered (per-pixel alpha) window.
 pub struct Layer {
     dc: HDC,
@@ -62,8 +82,34 @@ impl Layer {
             let src = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 1 };
             UpdateLayeredWindow(hwnd, null_mut(), &dst, &size, self.dc, &src, 0, &blend, ULW_ALPHA);
+            self.note(hwnd, size.cx, size.cy);
         }
     }
+
+    /// Keeps where the panel is in what `hwnd` shows now (`body_of`).
+    fn note(&self, hwnd: HWND, w: i32, h: i32) {
+        let px = unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) };
+        let body = crate::glass::body(px, self.w as usize, w as usize, h as usize);
+        BODIES.with(|b| {
+            let mut b = b.borrow_mut();
+            // (closed windows are let go when a new one comes)
+            if !b.contains_key(&hwnd) {
+                b.retain(|&w, _| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(w) } != 0);
+            }
+            b.insert(hwnd, body);
+        });
+    }
+}
+
+thread_local! {
+    static BODIES: std::cell::RefCell<std::collections::HashMap<HWND, Option<([i32; 4], f32)>>> = std::cell::RefCell::default();
+}
+
+/// Where the panel of one of Skyshot's own windows is, from the window's corner, and how round
+/// its corners are: the clear room and the shadow around it are no part of what is seen as the
+/// window. None for other windows.
+pub fn body_of(hwnd: HWND) -> Option<([i32; 4], f32)> {
+    BODIES.with(|b| b.borrow().get(&hwnd).copied().flatten())
 }
 
 impl Layer {
@@ -86,6 +132,7 @@ impl Layer {
             if UpdateLayeredWindowIndirect(hwnd, &info) == 0 {
                 UpdateLayeredWindow(hwnd, null_mut(), &dst, &size, self.dc, &src, 0, &blend, ULW_ALPHA);
             }
+            self.note(hwnd, self.w, self.h);
         }
     }
 
@@ -373,6 +420,31 @@ mod dpi_tests {
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    /// What a window shows says where its panel is, whichever way it is shown; the clear room
+    /// around it is no part of the window (Settings had a second, wider frame around it).
+    #[test]
+    fn a_window_of_ours_is_known_by_its_panel() {
+        unsafe {
+            let class = crate::wide("STATIC");
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), WS_POPUP, -32000, -32000, 60, 80, null_mut(), null_mut(), null_mut(), null_mut());
+            assert!(body_of(hwnd).is_none());
+            let mut l = Layer::new(60, 80).unwrap();
+            let panel = |l: &mut Layer, b: i32| {
+                for (i, p) in l.bytes().chunks_exact_mut(4).enumerate() {
+                    let (x, y) = (i as i32 % 60, i as i32 / 60);
+                    p[3] = if (10..50).contains(&x) && (10..b).contains(&y) { 255 } else { 40 };
+                }
+            };
+            panel(&mut l, 40);
+            l.present(hwnd, -32000, -32000, 255);
+            assert_eq!(body_of(hwnd), Some(([10, 10, 50, 40], 0.0)));
+            panel(&mut l, 70);
+            l.present_dirty(hwnd, -32000, -32000, 255, [0, 40, 60, 80]);
+            assert_eq!(body_of(hwnd), Some(([10, 10, 50, 70], 0.0)));
+            DestroyWindow(hwnd);
+        }
+    }
 
     /// How long handing a window of the Settings window's size at 200 % to the screen takes,
     /// all of it and a strip of it (`cargo test --release present_time -- --ignored --nocapture`).

@@ -134,7 +134,6 @@ pub fn run(flag: &str, path: &str) -> bool {
             let _ = std::fs::write(path, format!("{}", crate::mac::login_status()));
         }
         "--selftest-busy" => { let _ = std::fs::write(path, format!("{}", crate::mac::rec::recording_elsewhere())); }
-        "--make-iconset" => iconset(path),
         _ => return false,
     }
     true
@@ -487,7 +486,7 @@ fn pill(path: &str, s: f32) {
     for (i, p) in parts.iter().take(2).enumerate() {
         bars[i] = p.trim_end_matches('m').parse().unwrap_or(0.0);
         if p.ends_with('m') {
-            recpill::SOUNDS.toggle_mute(i);
+            recpill::SOUNDS.toggle_mute(i, 0);
         }
     }
     let hover = match std::env::var("SKYSHOT_PILL_HOVER").as_deref() {
@@ -505,7 +504,7 @@ fn pill(path: &str, s: f32) {
 
 /// The app's icon at the sizes of a Mac icon set, as PNG files in the folder `dir`
 /// (`iconutil` makes the .icns from it; see mac/bundle.sh).
-fn iconset(dir: &str) {
+pub fn iconset(dir: &str) {
     let _ = std::fs::create_dir_all(dir);
     let shapes = icon::logo();
     for (name, size) in [

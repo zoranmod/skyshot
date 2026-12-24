@@ -15,23 +15,32 @@ const END: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
 /// Media Foundation counts time in units of 100 nanoseconds.
 const MS: i64 = 10_000;
 
-/// Runs `f` with Media Foundation started on this thread.
-fn with_mf<T>(f: impl FnOnce() -> Result<T>) -> Option<T> {
-    unsafe {
-        // (a thread that already has COM in another mode keeps it; then it is not let go here)
-        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
-            Ok(()) => {
-                let r = f();
-                let _ = MFShutdown();
-                r.ok()
-            }
-            Err(_) => None,
-        };
-        if com {
-            CoUninitialize();
+/// COM started on this thread, for as long as this is held: what came of it goes first.
+/// (A thread that already has COM in another mode keeps it; then it is not let go here.)
+pub(super) struct Com(bool);
+
+impl Com {
+    pub fn start() -> Com {
+        Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
         }
-        r
+    }
+}
+
+/// Runs `f` with Media Foundation started on this thread.
+pub(super) fn with_mf<T>(f: impl FnOnce() -> Result<T>) -> Option<T> {
+    let _com = Com::start();
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_FULL).ok()?;
+        let r = f();
+        let _ = MFShutdown();
+        r.ok()
     }
 }
 
@@ -55,13 +64,21 @@ unsafe fn reader(path: &Path, decode: bool) -> Result<IMFSourceReader> {
 
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
-/// A reader of the film's sound track as it is in the file; None when it has no sound.
-unsafe fn sound_reader(path: &Path) -> Option<IMFSourceReader> {
-    let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None::<&IMFAttributes>).ok()?;
-    r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok()?;
-    r.SetStreamSelection(AUDIO, true).ok()?;
-    r.GetNativeMediaType(AUDIO, 0).ok()?;
-    Some(r)
+/// A reader of the film's sound track as it is in the file; None when it has no sound. (One that
+/// has some which cannot be read is an error: what is made of it would be silent.)
+unsafe fn sound_reader(path: &Path) -> Result<Option<IMFSourceReader>> {
+    let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None::<&IMFAttributes>)?;
+    r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+    match r.SetStreamSelection(AUDIO, true) {
+        Err(e) if e.code() == MF_E_INVALIDSTREAMNUMBER => return Ok(None),
+        done => done?,
+    }
+    #[cfg(test)]
+    if NO_SOUND.get() {
+        return Err(MF_E_INVALIDMEDIATYPE.into());
+    }
+    r.GetNativeMediaType(AUDIO, 0)?;
+    Ok(Some(r))
 }
 
 /// The next sample of the picture track and its time; None at the end.
@@ -194,7 +211,7 @@ pub fn play_sound(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::ato
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     let _ = with_mf(|| unsafe {
-        let Some(r) = sound_reader(path) else { return Ok(()) };
+        let Some(r) = sound_reader(path)? else { return Ok(()) };
         // (the same clock as the pictures: their first moment is the film's start)
         let base = match next(&reader(path, false)?)? {
             Some((ts, _)) => ts,
@@ -309,6 +326,54 @@ pub fn frame(path: &Path, ms: u64) -> Option<Image> {
     })
 }
 
+/// The film's sound passed on untouched to a new one, as far as it is asked for.
+struct Passing {
+    from: IMFSourceReader,
+    to: u32,
+    base: i64,
+    /// The one read last, when it belongs to a later moment than was reached.
+    held: Option<(i64, IMFSample)>,
+    ended: bool,
+}
+
+impl Passing {
+    /// Writes the sound up to `until` of the new film (which begins at `base` of the other).
+    unsafe fn on(&mut self, writer: &IMFSinkWriter, until: i64) -> Result<()> {
+        while !self.ended {
+            let (ts, s) = match self.held.take() {
+                Some(h) => h,
+                None => {
+                    let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
+                    self.from.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))?;
+                    self.ended = flags & END != 0;
+                    let Some(s) = s else { continue };
+                    (ts - self.base, s)
+                }
+            };
+            if ts >= until {
+                self.held = Some((ts, s));
+                return Ok(());
+            }
+            if ts >= 0 {
+                s.SetSampleTime(ts)?;
+                writer.WriteSample(self.to, &s)?;
+                #[cfg(test)]
+                GIVEN.with_borrow_mut(|g| g.push((true, ts)));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the last `cut` gave its writer, in order: a picture or (true) a stretch of sound, and
+    /// when it begins.
+    pub(super) static GIVEN: std::cell::RefCell<Vec<(bool, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A film's sound cannot be read.
+    pub(super) static NO_SOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Writes the part of the film from `start_ms` to `end_ms` (both where `clip` said a cut may
 /// fall) into a new file, its frames as they are. False when it could not be done; then no
 /// file is left. A file that already has the name is somebody's and is left alone.
@@ -324,6 +389,8 @@ pub fn cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
             Some((ts, _)) => ts,
             None => return Err(windows::core::Error::from_win32()),
         };
+        #[cfg(test)]
+        GIVEN.take();
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1)?;
         let attrs = attrs.ok_or_else(windows::core::Error::from_win32)?;
@@ -333,15 +400,18 @@ pub fn cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
         // (the same kind going in as coming out: the writer passes the frames on untouched)
         writer.SetInputMediaType(stream, &native, None)?;
         // The sound, when the film has it: passed on untouched as well, for the same part.
-        let sound = sound_reader(from).and_then(|a| {
-            let kind = a.GetNativeMediaType(AUDIO, 0).ok()?;
-            let s = writer.AddStream(&kind).ok()?;
-            writer.SetInputMediaType(s, &kind, None).ok()?;
-            Some((a, s))
-        });
+        let mut sound = None;
+        if let Some(a) = sound_reader(from)? {
+            let kind = a.GetNativeMediaType(AUDIO, 0)?;
+            let s = writer.AddStream(&kind)?;
+            writer.SetInputMediaType(s, &kind, None)?;
+            sound = Some((a, s));
+        }
         writer.BeginWriting()?;
+        crate::trim::hide_part(to);
         seek(&r, base + start_ms as i64 * MS)?;
-        let (mut first, mut kept) = (None, 0u32);
+        // (the first picture's moment, and what passes the sound on from there)
+        let mut begun: Option<(i64, Option<Passing>)> = None;
         while let Some((ts, s)) = next(&r)? {
             let at = ((ts - base) / MS).max(0) as u64;
             if at < start_ms {
@@ -351,38 +421,29 @@ pub fn cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
                 break;
             }
             // (the film begins with a key frame, or it cannot be shown)
-            if kept == 0 && s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 0 {
-                continue;
+            if begun.is_none() {
+                if s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 0 {
+                    continue;
+                }
+                if let Some((a, _)) = &sound {
+                    seek(a, ts)?;
+                }
+                begun = Some((ts, sound.take().map(|(from, to)| Passing { from, to, base: ts, held: None, ended: false })));
             }
-            let first = *first.get_or_insert(ts);
-            s.SetSampleTime(ts - first)?;
+            let Some((first, sound)) = &mut begun else { continue };
+            // (the sound up to this picture before it: the writer keeps in memory what waits for
+            // the other, and that was every picture of the film)
+            if let Some(a) = sound {
+                a.on(&writer, ts - *first)?;
+            }
+            s.SetSampleTime(ts - *first)?;
             writer.WriteSample(stream, &s)?;
-            kept += 1;
+            #[cfg(test)]
+            GIVEN.with_borrow_mut(|g| g.push((false, ts - *first)));
         }
-        if kept == 0 {
-            return Err(windows::core::Error::from_win32());
-        }
-        if let (Some((a, s)), Some(first)) = (sound, first) {
-            let end = base + end_ms as i64 * MS;
-            seek(&a, first)?;
-            loop {
-                let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
-                a.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
-                let Some(smp) = sample else {
-                    if flags & END != 0 {
-                        break;
-                    }
-                    continue;
-                };
-                if ts >= end {
-                    break;
-                }
-                if ts < first {
-                    continue;
-                }
-                smp.SetSampleTime(ts - first)?;
-                writer.WriteSample(s, &smp)?;
-            }
+        let Some((first, sound)) = begun else { return Err(windows::core::Error::from_win32()) };
+        if let Some(mut a) = sound {
+            a.on(&writer, base + end_ms as i64 * MS - first)?;
         }
         writer.Finalize()
     })

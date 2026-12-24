@@ -121,9 +121,7 @@ fn start_work(w: &mut Win) {
             }
             None => 2,
         };
-        unsafe {
-            PostMessageW(hwnd as HWND, WM_WORK_DONE, code, 0);
-        }
+        crate::post_sure(hwnd as HWND, WM_WORK_DONE, code, 0);
     });
 }
 

@@ -1,0 +1,2 @@
+# (a shell on the Windows runner reads no CRLF)
+*.sh text eol=lf

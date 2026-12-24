@@ -120,8 +120,11 @@ fn deliver(img: output::Image, k: f64, from: [f64; 4]) {
     let img = std::sync::Arc::new(img);
     let keep = img.clone();
     if !super::overlay::copy_out(img, k) {
+        // (what was on the screen may be gone, a menu or a tooltip: the card keeps its picture,
+        // also with the notes off, as a whole page's does)
         crate::sound::play(crate::sound::Sound::Error);
-        crate::notify("Skyshot", "The screenshot could not be copied. Try again.");
+        super::fly::fly_from(from);
+        super::thumb::show(keep, k, crate::ui::thumb::NOT_COPIED);
         return;
     }
     config::count(config::Counted::Shot);

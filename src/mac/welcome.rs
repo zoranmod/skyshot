@@ -482,7 +482,7 @@ fn open_access(i: usize) {
         Some("Microphone") => "Privacy_Microphone",
         _ => "Privacy_Pasteboard",
     };
-    let _ = std::process::Command::new("/usr/bin/open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{page}")).spawn();
+    super::open_privacy(page);
 }
 
 /// Starts Skyshot again, back on the permissions step.

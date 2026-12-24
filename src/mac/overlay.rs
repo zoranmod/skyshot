@@ -308,12 +308,11 @@ fn open_with(video: bool, again: Option<Again>) {
     }
     let pane_rects: Vec<R> = panes.iter().map(|p| p.rect).collect();
     let own_numbers: Vec<isize> = panes.iter().map(|p| p.surface.number()).collect();
-    let found = windows_on_screens(layout.origin, layout.scale, &pane_rects, &own_numbers, bounds);
-    let wins = found.iter().map(|w| w.0).collect();
-    WIN_NUMBERS.with(|n| *n.borrow_mut() = found.into_iter().filter_map(|(r, n)| Some((r, n?))).collect());
+    let (wins, win_round) = wins_of(windows_on_screens(layout.origin, layout.scale, &pane_rects, &own_numbers, bounds));
     let mut ov = Overlay::new(shot, scale, video, sel, wins, pane_rects, cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
     // (this window gives frames while the toolbar glides: see `frame`)
     ov.animate = true;
+    ov.win_round = win_round;
     // (back after a recording: the same area, and the same menu opening on it)
     if let Some(a) = again {
         let rc = a.area;
@@ -384,7 +383,7 @@ fn open_with(video: bool, again: Option<Again>) {
         }
     });
     // `SKYSHOT_BENCH=file` appends how long each step of opening took.
-    if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
+    if let Some(f) = super::bench_file() {
         use std::io::Write;
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
         if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
@@ -448,12 +447,11 @@ pub fn try_open_picture(img: output::Image) -> Result<(), (super::markup::Refuse
     let area = R { l: px_of(vx - screen.x), t: px_of(vy - screen.y), r: px_of(vx + vw - screen.x), b: px_of(vy + vh - screen.y) };
     let Some(mut surface) = Surface::new(Kind::Overlay(0), screen.x, screen.y, screen.w, screen.h, k, LEVEL_OVERLAY, true, true) else { return Err((Refused::Window, img)) };
     let pane_rect = R { l: 0, t: 0, r: surface.w, b: surface.h };
-    let found = windows_on_screens((screen.x, screen.y), k, &[pane_rect], &[surface.number()], bounds);
-    let wins = found.iter().map(|w| w.0).collect();
-    WIN_NUMBERS.with(|n| *n.borrow_mut() = found.into_iter().filter_map(|(r, n)| Some((r, n?))).collect());
+    let (wins, win_round) = wins_of(windows_on_screens((screen.x, screen.y), k, &[pane_rect], &[surface.number()], bounds));
     let scale = k as f32;
     let mut ov = Overlay::with_picture(shot, img, area, scale, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
     ov.animate = true;
+    ov.win_round = win_round;
     // (one screen: its window's buffer is the canvas, drawn into straight; else a canvas and
     // a copy, should the window's size differ from the picture's)
     let single = (surface.w, surface.h) == (bounds.w(), bounds.h());
@@ -553,9 +551,20 @@ thread_local! {
     static WIN_NUMBERS: RefCell<Vec<(R, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The ordinary windows across the captured screens, front to back, as rectangles in the
-/// virtual overlay's pixels, each with its window number when whole on the desktop.
-fn windows_on_screens(origin: (f64, f64), scale: f64, pane_rects: &[R], own_numbers: &[isize], bounds: R) -> Vec<(R, Option<u32>)> {
+/// A window a click can take: where it is, its number when all of it lies on the screens (none
+/// for Skyshot's own), and how round its corners are (known at once for Skyshot's own).
+type Found = (R, Option<u32>, Option<f32>);
+
+/// What `Overlay` is told of them: `wins` and `win_round`. Their numbers are kept for
+/// `round_picked`.
+fn wins_of(found: Vec<Found>) -> (Vec<R>, Vec<(R, f32)>) {
+    WIN_NUMBERS.with(|n| *n.borrow_mut() = found.iter().filter_map(|w| Some((w.0, w.1?))).collect());
+    (found.iter().map(|w| w.0).collect(), found.iter().filter_map(|w| Some((w.0, w.2?))).collect())
+}
+
+/// The ordinary windows across the captured screens and Skyshot's own, front to back, as
+/// rectangles in the virtual overlay's pixels.
+fn windows_on_screens(origin: (f64, f64), scale: f64, pane_rects: &[R], own_numbers: &[isize], bounds: R) -> Vec<Found> {
     let mut out = Vec::new();
     unsafe {
         // On screen only, without the desktop's own elements.
@@ -571,8 +580,10 @@ fn windows_on_screens(origin: (f64, f64), scale: f64, pane_rects: &[R], own_numb
         for i in 0..CFArrayGetCount(list) {
             let d = CFArrayGetValueAtIndex(list, i);
             let win_num = num(d, kCGWindowNumber);
-            // Layer 0 holds the apps' windows; the menu bar, the Dock and the like are above.
-            if num(d, kCGWindowLayer) != Some(0.0)
+            // Layer 0 holds the apps' windows; the menu bar, the Dock and the like are above, and
+            // so are Skyshot's own, which are known by their number.
+            let ours = win_num.and_then(|n| super::surface::body_of(n as isize));
+            if ours.is_none() && num(d, kCGWindowLayer) != Some(0.0)
                 || num(d, kCGWindowAlpha).unwrap_or(1.0) < 0.05
                 || win_num.is_some_and(|n| own_numbers.iter().any(|&own| n == own as f64))
             {
@@ -582,6 +593,9 @@ fn windows_on_screens(origin: (f64, f64), scale: f64, pane_rects: &[R], own_numb
             let b = CFDictionaryGetValue(d, kCGWindowBounds);
             if b.is_null() || !CGRectMakeWithDictionaryRepresentation(b, &mut rc) {
                 continue;
+            }
+            if let Some(([l, t, r, b], _)) = ours {
+                rc = NSRect::new(NSPoint::new(rc.origin.x + l, rc.origin.y + t), objc2_foundation::NSSize::new(r - l, b - t));
             }
             let whole = R {
                 l: ((rc.origin.x - origin.0) * scale).round() as i32,
@@ -596,8 +610,9 @@ fn windows_on_screens(origin: (f64, f64), scale: f64, pane_rects: &[R], own_numb
             let r = R { l: whole.l.clamp(clip.l, clip.r), t: whole.t.clamp(clip.t, clip.b), r: whole.r.clamp(clip.l, clip.r), b: whole.b.clamp(clip.t, clip.b) };
             if r.w() as f64 >= 40.0 * scale && r.h() as f64 >= 40.0 * scale {
                 // (a window that fills its screen, in a full screen space, has square corners)
-                let number = win_num.filter(|_| r == whole && !pane_rects.contains(&r)).map(|n| n as u32);
-                out.push((r, number));
+                let shut = r == whole && !pane_rects.contains(&r);
+                let number = win_num.filter(|_| shut && ours.is_none()).map(|n| n as u32);
+                out.push((r, number, ours.map(|(_, round)| if shut { (round * scale) as f32 } else { 0.0 })));
             }
         }
         CFRelease(list);
@@ -1083,12 +1098,9 @@ impl Host {
             capture::keep_out(n as u32, false);
         }
         let (shot, layout, _) = grabbed?;
-        let found = windows_on_screens(layout.origin, layout.scale, &layout.rects, &own_numbers, R { l: 0, t: 0, r: shot.w, b: shot.h });
-        let wins = found.iter().map(|w| w.0).collect();
-        WIN_NUMBERS.with(|n| *n.borrow_mut() = found.into_iter().filter_map(|(r, n)| Some((r, n?))).collect());
-        // (how round a picked window's corners are is asked of it again when it goes out:
-        // `round_picked`)
-        Some((shot, (wins, Vec::new())))
+        let (wins, round) = wins_of(windows_on_screens(layout.origin, layout.scale, &layout.rects, &own_numbers, R { l: 0, t: 0, r: shot.w, b: shot.h }));
+        // (how round another app's window is is asked of it again when it goes out: `round_picked`)
+        Some((shot, (wins, round)))
     }
 
     /// The new picture is in the overlay: drawn whole into all pane windows.

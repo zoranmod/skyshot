@@ -1,7 +1,7 @@
 # Builds both halves on every push, so a change made for one system cannot quietly break
 # the other. The runners are shared and slow: a test that measures time or shares the theme
 # can fail beside a thousand others and pass alone. Such a test is run again on its own; one
-# that fails alone too fails the build.
+# that fails alone too fails the build, one that passes is marked flaky (.github/test.sh).
 name: Build
 
 on:
@@ -22,14 +22,13 @@ jobs:
       - run: cargo build --release --locked
       - name: Test (a test that fails only beside the others is run again on its own)
         shell: bash
-        run: |
-          set -o pipefail
-          if cargo test --release --locked 2>&1 | tee test.log; then exit 0; fi
-          failed=$(tr -d '\r' < test.log | grep -E '^test .* \.\.\. FAILED$' | sed -E 's/^test (.*) \.\.\. FAILED$/\1/')
-          [ -n "$failed" ] || exit 1
-          echo "Running again on their own: $failed"
-          for t in $failed; do cargo test --release --locked -- --exact "$t" --test-threads=1 || exit 1; done
-          echo "::warning::Passed on their own (timing or shared state on this runner): $failed"
+        run: bash .github/test.sh
+      - name: Keep both results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ runner.os }}
+          path: test-results/
 
   macos:
     runs-on: macos-latest
@@ -40,11 +39,10 @@ jobs:
       - run: cargo build --release --locked
       - name: Test (a test that fails only beside the others is run again on its own)
         shell: bash
-        run: |
-          set -o pipefail
-          if cargo test --release --locked 2>&1 | tee test.log; then exit 0; fi
-          failed=$(tr -d '\r' < test.log | grep -E '^test .* \.\.\. FAILED$' | sed -E 's/^test (.*) \.\.\. FAILED$/\1/')
-          [ -n "$failed" ] || exit 1
-          echo "Running again on their own: $failed"
-          for t in $failed; do cargo test --release --locked -- --exact "$t" --test-threads=1 || exit 1; done
-          echo "::warning::Passed on their own (timing or shared state on this runner): $failed"
+        run: bash .github/test.sh
+      - name: Keep both results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ runner.os }}
+          path: test-results/

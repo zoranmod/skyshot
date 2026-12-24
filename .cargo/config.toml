@@ -1,0 +1,15 @@
+# Joining two computers with a code is one short sum: the plain arithmetic is enough for it, and
+# the program is smaller without the ones for each kind of processor.
+[build]
+rustflags = ["--cfg=curve25519_dalek_backend=\"serial\""]
+
+# On Windows the compiler's own runtime is in the program: a clean Windows has no
+# VCRUNTIME140.dll, and there Skyshot, its installer too, would not start at all. The rest of
+# the C library is part of Windows 10 and stays there. (These flags replace those above.)
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "--cfg=curve25519_dalek_backend=\"serial\"",
+    "-Ctarget-feature=+crt-static",
+    "-Clink-arg=/NODEFAULTLIB:libucrt.lib",
+    "-Clink-arg=/DEFAULTLIB:ucrt.lib",
+]

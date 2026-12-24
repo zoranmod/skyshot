@@ -35,6 +35,7 @@ COPY, SAVE, SHARE
 
 RECORD
 • Ctrl+Print Screen, then drag: MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. Start now or after 3, 5 or 10 seconds; when you stop, the menu comes back over the same area.
+• Sound in an MP4: your computer's, your voice, or both. Choose the microphone in Settings > Capture.
 • Trim a recording to the part you want, without encoding it again.
 
 MORE
@@ -49,9 +50,9 @@ If another screenshot tool already uses Print Screen, close it or give Skyshot o
 
 Fast screenshots and screen recording from the tray: press Print Screen, drag, mark it up, copy or save. No account, no upload.
 
-## What’s new in 2.6.3
+## What’s new in 2.6.4
 
-Paste `dist/store-2.6.3/whats-new.txt` (Copy text in three ways with its own small toolbar, Copy all text, faster text reading, smoother GIFs, recordings and settings that are safer, and the fixes of 2.6.3).
+Paste `dist/store-2.6.4/whats-new.txt` (choosing the microphone, recordings that are not lost, and the fixes of 2.6.4).
 
 ## Product features (up to 20, max 200 characters each)
 
@@ -86,7 +87,7 @@ screenshot, screen recorder, snipping tool, screen capture, annotate, gif record
 - Website: https://zoranmod.github.io/skyshot/
 - Support contact: https://github.com/zoranmod/skyshot/issues
 - Category: Productivity (subcategory: none) or Photo & video > Utilities
-- Copyright: © 2026 Adaptiva
+- Copyright and Developed by: as set in Partner Center
 - System requirements: Windows 10 version 1809 or later, x64
 
 ## Trailer (2.6)

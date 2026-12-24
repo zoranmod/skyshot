@@ -9183,6 +9183,16 @@ type ChipFrame = (Option<Btn>, Vec<(Btn, f32, f32, f32, f32, bool)>, f32);
 /// pointer along the commands' middle to Record, to GIF and back, at about 60 frames a
 /// second, resting a moment on each, and gives every frame's chips.
 fn red_chips_film(kind: radial::Kind, scale: f32, size: f32, grad: bool) -> (Overlay, Vec<ChipFrame>) {
+    // (on this thread's own clock, a frame every 16.667 ms whatever the machine is doing: on
+    // the wall clock a busy machine ran some frames late, and a chip's step was not its arc's)
+    use crate::ui::anim::test_clock;
+    let base = 7_000_000_000u64;
+    let clock = std::cell::Cell::new(0u64);
+    let wait = |us: u64| {
+        clock.set(clock.get() + us);
+        test_clock(Some(base + clock.get()));
+    };
+    test_clock(Some(base));
     let (w, h) = ((SW as f32 * scale) as i32, (SH as f32 * scale) as i32);
     let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
     let mut o = Overlay::new(shot, scale, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
@@ -9192,13 +9202,13 @@ fn red_chips_film(kind: radial::Kind, scale: f32, size: f32, grad: bool) -> (Ove
     o.ring_kind = Some(kind);
     let k = |v: i32| (v as f32 * scale) as i32;
     select(&mut o, R { l: k(SEL.l), t: k(SEL.t), r: k(SEL.r), b: k(SEL.b) });
-    std::thread::sleep(std::time::Duration::from_millis(560));
+    wait(560_000);
     o.tick();
     let mut buf = vec![0u8; (w * h * 4) as usize];
     let p = act_at_mid(&o, Btn::Delay);
     glide_to(&mut o, p);
     for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        wait(16_000);
         o.tick();
     }
     assert_eq!(o.ring.as_ref().unwrap().arc(), radial::Arc::Chips(Btn::Delay), "{kind:?}: the seconds are open");
@@ -9208,14 +9218,8 @@ fn red_chips_film(kind: radial::Kind, scale: f32, size: f32, grad: bool) -> (Ove
     };
     let mut film = Vec::new();
     let mut words: std::collections::HashMap<String, [f32; 2]> = std::collections::HashMap::new();
-    let t0 = std::time::Instant::now();
-    let mut n = 0u32;
     let mut frame_at = |o: &mut Overlay, film: &mut Vec<ChipFrame>, to: Option<(i32, i32)>| {
-        n += 1;
-        let due = std::time::Duration::from_micros(16_667 * n as u64);
-        if let Some(d) = due.checked_sub(t0.elapsed()) {
-            std::thread::sleep(d);
-        }
+        wait(16_667);
         if let Some(p) = to {
             o.mouse_move(p.0, p.1);
         }
@@ -9248,6 +9252,7 @@ fn red_chips_film(kind: radial::Kind, scale: f32, size: f32, grad: bool) -> (Ove
         }
         assert_eq!(o.ring.as_ref().unwrap().arc(), radial::Arc::Chips(b), "{kind:?}: {b:?} took the band over");
     }
+    test_clock(None);
     (o, film)
 }
 

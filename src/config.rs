@@ -26,6 +26,30 @@ impl Hotkey {
     pub fn is_none(self) -> bool {
         self.mods == 0 && self.vk == 0
     }
+
+    /// Whether these keys may be a global shortcut. One takes them from every program, so a
+    /// key that types or moves something needs Ctrl, Alt or Win (Cmd, Control or Option on a
+    /// Mac) with it; alone, or with Shift, only a key that does neither (`stands_alone`).
+    pub fn may_be_global(self) -> bool {
+        #[cfg(windows)]
+        const HELD: u32 = 1 | 2 | 8;
+        #[cfg(not(windows))]
+        const HELD: u32 = 0x100 | 0x800 | 0x1000;
+        self.mods & HELD != 0 || stands_alone(self.vk)
+    }
+}
+
+/// A key that types nothing and moves nothing: Print Screen, Pause, Scroll Lock, F1 to F24,
+/// and the keys for the browser, the sound and the programs that some keyboards have.
+#[cfg(windows)]
+fn stands_alone(vk: u32) -> bool {
+    matches!(vk, 0x2C | 0x13 | 0x91 | 0x70..=0x87 | 0xA6..=0xB7)
+}
+
+/// The same on a Mac: F1 to F20 (by Apple's key codes, which have no order).
+#[cfg(not(windows))]
+fn stands_alone(vk: u32) -> bool {
+    matches!(vk, 122 | 120 | 99 | 118 | 96..=98 | 100 | 101 | 109 | 103 | 111 | 105 | 107 | 113 | 106 | 64 | 79 | 80 | 90)
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -82,8 +106,12 @@ pub struct Config {
     pub rec_sound: bool,
     /// Recordings (MP4) take the microphone (off by default).
     pub rec_mic: bool,
-    /// Which microphone: its device id, empty for the default one.
+    /// Which microphone (Settings > Capture > Microphone, ui/mics.rs): its device id (Windows'
+    /// endpoint id, the Mac's uniqueID), empty for the system's default one.
     pub rec_mic_id: String,
+    /// Its name as the system gives it: the device is found again by it when its id changed (a
+    /// driver installed again). Empty for the default one.
+    pub rec_mic_name: String,
     /// The clipboard history is still there after Skyshot was closed and opened again
     /// (pinned entries always are).
     pub history_keep: bool,
@@ -495,6 +523,40 @@ pub fn set_hotkey(i: usize, h: Hotkey) {
     });
 }
 
+/// Gives the shortcut `i` the keys `h` when they are free, and says whether it did; else it
+/// keeps the ones it had. `register` takes all the shortcuts anew and names those the system
+/// refused. Only this one counts: another program may hold others since the start.
+pub fn change_hotkey(i: usize, h: Hotkey, register: impl Fn() -> Vec<usize>) -> bool {
+    let old = hotkeys();
+    // (the keys of another of Skyshot's own: of the two only the first would work)
+    let own = !h.is_none() && old.iter().enumerate().any(|(j, o)| j != i && *o == h);
+    if !own {
+        set_hotkey(i, h);
+        if !register().contains(&i) {
+            return true;
+        }
+        set_hotkey(i, old[i]);
+    }
+    register();
+    false
+}
+
+/// Gives every shortcut its default ("Reset to defaults"), unless another program holds one of
+/// them that was not that shortcut's before: then all stay as they were (false). `register`:
+/// see `change_hotkey`; those it refused at the end are given back.
+pub fn reset_hotkeys_with(register: impl Fn() -> Vec<usize>) -> (bool, Vec<usize>) {
+    let (old, new) = (hotkeys(), default_hotkeys());
+    reset_hotkeys();
+    let refused = register();
+    if refused.iter().all(|i| old[*i] == new[*i]) {
+        return (true, refused);
+    }
+    for (i, h) in old.into_iter().enumerate() {
+        set_hotkey(i, h);
+    }
+    (false, register())
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -522,6 +584,7 @@ impl Default for Config {
             rec_sound: false,
             rec_mic: false,
             rec_mic_id: String::new(),
+            rec_mic_name: String::new(),
             history_keep: true,
             history_max: crate::history::MAX_ITEMS,
             hotkeys: DEFAULT_HOTKEYS,
@@ -780,30 +843,61 @@ fn load() -> Config {
 /// The settings in the file `p` (see `load`).
 fn load_from(p: &std::path::Path) -> Config {
     rescue(p);
+    let bad = bad_of(p);
     match read_own(p) {
+        // (kept aside when it was last looked for, and nothing changed since: what could be read of
+        // it still counts. Taken for a new user's, it shared again what someone had switched off)
+        Found::Missing if bad.exists() => read_by_field(&std::fs::read_to_string(bad).unwrap_or_default()).0,
         Found::Missing => {
             FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
             // (a new user starts with the Premium preset)
             fresh_config()
         }
-        // (a file that is there but is not settings is kept aside, not written over)
-        Found::Text(s) if serde_json::from_str::<Config>(&s).is_err() && !s.trim().is_empty() => {
-            set_aside(p);
-            Config::default()
+        // (nothing in it, as a power cut can leave it: nothing to keep aside in the place of what
+        // may be there already)
+        Found::Text(s) if s.trim().is_empty() => {
+            notice(format!("The settings file was empty. Skyshot started with the usual settings{STAYS_OFF}"));
+            read_by_field("").0
         }
-        Found::Text(s) => read(&s),
+        // (a file that is there but cannot be read, or not all of it, is kept aside, not written
+        // over)
+        Found::Text(s) => {
+            let (c, lost) = read_by_field(&s);
+            match lost {
+                Some(lost) if lost.is_empty() => {}
+                Some(lost) => aside(p, &format!("What could not be read of it has the usual settings{}", if lost.iter().any(|l| PRIVATE.iter().any(|(p, _)| l == p)) { STAYS_OFF } else { "." })),
+                None => aside(p, &format!("Skyshot started with the usual settings{STAYS_OFF}")),
+            }
+            c
+        }
         Found::NotText => {
-            set_aside(p);
-            Config::default()
+            aside(p, &format!("Skyshot started with the usual settings{STAYS_OFF}"));
+            read_by_field("").0
         }
         // (there, but it would not open: the usual settings for this run, and the file is
         // left as it is, to be read at the next start)
         Found::Unreadable => {
             hold(p);
-            Config::default()
+            notice("Until then nothing you copy is shared with other computers or kept in the history.".into());
+            read_by_field("").0
         }
     }
 }
+
+/// What the user is told where a setting of `PRIVATE` could not be read.
+const STAYS_OFF: &str = ". What you copy is not shared or kept where that could not be read: turn it on again in Settings.";
+
+/// The choices that let what is copied stay on this computer or leave it, and each at its most
+/// private: so it is when the file cannot say what was chosen, until the user turns it on
+/// again. (That the history is not kept after a restart would delete what is in it: it takes
+/// nothing new instead.)
+const PRIVATE: [(&str, fn(&mut Config)); 5] = [
+    ("share_clip", |c| c.share_clip = false),
+    ("share_pictures", |c| c.share_pictures = false),
+    ("share_pins", |c| c.share_pins = false),
+    ("history_on", |c| c.history_on = false),
+    ("history_keep", |c| c.history_on = false),
+];
 
 /// What reading one of Skyshot's own files came to (`read_own`).
 pub enum Found {
@@ -905,12 +999,24 @@ fn notice(text: String) {
 /// usual values: every shortcut, folder, pinned entry or the computer's place in its group
 /// was gone without a word.
 pub fn set_aside(file: &std::path::Path) {
+    aside(file, "Skyshot started with the usual settings for it.");
+}
+
+/// As `set_aside`; `then` says what is used in its place.
+fn aside(file: &std::path::Path, then: &str) {
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
-    let bad = file.with_file_name(format!("{name}.bad"));
+    let bad = bad_of(file);
     let _ = std::fs::remove_file(&bad);
     if std::fs::rename(file, &bad).is_ok() {
-        notice(format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));
+        notice(format!("{name} was kept as {name}.bad. {then}"));
     }
+}
+
+/// Where a file that cannot be read is kept: "<name>.bad" beside it.
+fn bad_of(file: &std::path::Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".bad");
+    name.into()
 }
 
 /// What to tell the user (under "Settings could not be read") about the files that could not
@@ -919,7 +1025,6 @@ pub fn take_notices() -> Vec<String> {
     std::mem::take(&mut *NOTICES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// The settings a file's text holds; text that is not settings gives the usual ones.
 /// "Shadow on marks" as written: a level 0 to 3, or the switch it was before (`true` is the
 /// medium shadow it gave). Without this a file with the switch could not be read at all, and
 /// was set aside with every other setting in it.
@@ -946,9 +1051,9 @@ fn shadow_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> 
 /// settings it replaces are kept beside it as "<name>.replaced".
 fn rescue(file: &std::path::Path) {
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
-    let bad = file.with_file_name(format!("{name}.bad"));
+    let bad = bad_of(file);
     let Ok(text) = std::fs::read_to_string(&bad) else { return };
-    if serde_json::from_str::<Config>(&text).is_err() {
+    if fields(&text).is_none_or(|(_, lost)| !lost.is_empty()) {
         return;
     }
     let changed = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified());
@@ -971,8 +1076,38 @@ fn rescue(file: &std::path::Path) {
     let _ = std::fs::rename(&bad, file);
 }
 
-fn read(text: &str) -> Config {
-    let mut c: Config = serde_json::from_str(text).unwrap_or_default();
+/// The settings in a text, each by itself where they cannot be read at once, and the names of
+/// those that could not be read. None: the text holds no settings at all.
+fn fields(text: &str) -> Option<(Config, Vec<String>)> {
+    use serde_json::{from_value, json, Value};
+    // (a list would be read as settings too, as none of them: "[]" says nothing of what was chosen)
+    if !text.trim_start().starts_with('{') {
+        return None;
+    }
+    if let Ok(c) = serde_json::from_str(text) {
+        return Some((c, Vec::new()));
+    }
+    let Ok(Value::Object(mut all)) = serde_json::from_str(text) else { return None };
+    let reads = |name: &str, v: &Value| from_value::<Config>(json!({ name: v })).is_ok();
+    let mut lost = Vec::new();
+    all.retain(|name, v| {
+        if reads(name, v) {
+            return true;
+        }
+        lost.push(name.clone());
+        // (of one that is made of several, as the counters are, the good ones stay)
+        let Value::Object(parts) = v else { return false };
+        parts.retain(|part, v| reads(name, &json!({ part: v })));
+        !parts.is_empty() && reads(name, v)
+    });
+    Some((from_value(Value::Object(all)).ok()?, lost))
+}
+
+/// The settings a file's text holds, as this version uses them, and what could not be read
+/// (`fields`). That has its usual value, or its private one (`PRIVATE`).
+fn read_by_field(text: &str) -> (Config, Option<Vec<String>>) {
+    let (read, lost) = fields(text).unzip();
+    let mut c = read.unwrap_or_default();
     // (a file from before each kind of menu kept its own values: what it had is every kind's)
     if c.menus[0].menu_size == 0 {
         c.menus = [c.menu(); 3];
@@ -984,7 +1119,18 @@ fn read(text: &str) -> Config {
     if c.free_hotkey == (Hotkey { mods: 1 | 8, vk: 0x46 }) {
         c.free_hotkey = DEFAULT_FREE_HOTKEY;
     }
-    c
+    for (name, off) in PRIVATE {
+        if lost.as_ref().is_none_or(|l| l.iter().any(|l| l == name)) {
+            off(&mut c);
+        }
+    }
+    (c, lost)
+}
+
+/// (for the tests: the settings alone)
+#[cfg(test)]
+fn read(text: &str) -> Config {
+    read_by_field(text).0
 }
 
 /// How many custom colours the palette remembers.
@@ -1554,17 +1700,140 @@ mod tests {
         assert!(serde_json::to_string(&Config::default()).unwrap().contains("\"recent_colors\""));
     }
 
+    /// The chosen microphone is kept by its id and its name, and read back as it was; settings
+    /// from before there was a choice (no id, or no name) take the system's default one, or
+    /// the device by its id alone.
+    #[test]
+    fn the_chosen_microphone_is_kept_and_old_settings_take_the_default() {
+        let mut c = Config::default();
+        assert!(c.rec_mic_id.is_empty() && c.rec_mic_name.is_empty());
+        (c.rec_mic_id, c.rec_mic_name) = ("{0.0.1.00000000}.{fake-1}".into(), "CABLE Output (Pretend Virtual Cable)".into());
+        let back = read(&serde_json::to_string(&c).unwrap());
+        assert_eq!((back.rec_mic_id.as_str(), back.rec_mic_name.as_str()), ("{0.0.1.00000000}.{fake-1}", "CABLE Output (Pretend Virtual Cable)"));
+        let old = read("{\"rec_mic\":true}");
+        assert!(old.rec_mic && old.rec_mic_id.is_empty() && old.rec_mic_name.is_empty());
+        assert!(!crate::ui::mics::chosen(&old.rec_mic_id, &old.rec_mic_name), "no field: the default one");
+        let by_id = read("{\"rec_mic_id\":\"{0.0.1.00000000}.{fake-2}\"}");
+        assert_eq!((by_id.rec_mic_id.as_str(), by_id.rec_mic_name.as_str()), ("{0.0.1.00000000}.{fake-2}", ""));
+    }
+
+    /// The usual settings with every choice of `PRIVATE` at its most private.
+    fn private() -> Config {
+        Config { share_clip: false, share_pictures: false, share_pins: false, history_on: false, ..Config::default() }
+    }
+
+    fn json(c: &Config) -> serde_json::Value {
+        serde_json::to_value(c).unwrap()
+    }
+
     #[test]
     fn settings_that_are_not_settings_give_the_usual_ones() {
-        // (what `load` does with a file that is damaged: every setting is the usual one)
-        let usual = serde_json::to_string(&Config::default()).unwrap();
-        for text in ["", "{", "[]", "null", "42", "{\"vars\":\"x\"}", "{\"toasts\":\"yes\"}", "\u{0}\u{1}"] {
-            assert_eq!(serde_json::to_string(&read(text)).unwrap(), usual, "{text:?}");
+        // (what `load` does with a file that is damaged: every setting is the usual one, and
+        // nothing that is copied is shared or kept)
+        for text in ["", "{", "[]", "null", "42", "\"x\"", "[1]", "{\"toasts\":false,\"share_clip\":fal", "\u{0}\u{1}"] {
+            assert_eq!(json(&read(text)), json(&private()), "{text:?}");
+        }
+        // (one that is broken is as one that is not there)
+        assert_eq!(json(&read("{}")), json(&Config::default()));
+        for text in ["{\"vars\":\"x\"}", "{\"toasts\":\"yes\"}"] {
+            assert_eq!(json(&read(text)), json(&read("{\"toasts\":true}")), "{text:?}");
         }
         // (a setting this version does not know is passed over, and the rest is read)
         let c = read("{\"no_such_setting\":5,\"toasts\":false}");
         assert!(!c.toasts);
         assert_eq!(c.vars, [0; 7]);
+    }
+
+    /// Every setting there is, each with a value of a wrong kind in turn: it alone has its usual
+    /// value (or its private one), all the others stay as the user chose them.
+    #[test]
+    fn a_broken_setting_takes_no_other_with_it() {
+        // (a file in which nothing is as usual, as far as that can be made up)
+        let usual = json(&Config::default());
+        let mut chosen = usual.clone();
+        for v in chosen.as_object_mut().unwrap().values_mut() {
+            if let Some(b) = v.as_bool() {
+                *v = (!b).into();
+            }
+        }
+        chosen["history_max"] = 77.into();
+        chosen["shots_dir"] = "D:/Pictures".into();
+        chosen["stats"]["shots"] = 300.into();
+        let chosen = json(&read(&chosen.to_string()));
+        let all = chosen.as_object().unwrap();
+        assert!(all.len() > 60, "{}", all.len());
+        let mut off = Vec::new();
+        for name in all.keys() {
+            for wrong in [serde_json::json!({"no": ["such", 1]}), serde_json::json!("\u{1}no"), serde_json::json!(-1.5), serde_json::json!([[[]]]), serde_json::Value::Null] {
+                let mut text = chosen.clone();
+                text[name] = wrong.clone();
+                if serde_json::from_value::<Config>(text.clone()).is_ok() {
+                    // (a kind this setting takes)
+                    continue;
+                }
+                let (got, lost) = read_by_field(&text.to_string());
+                assert_eq!(lost, Some(vec![name.clone()]), "{wrong}");
+                let mut want = chosen.clone();
+                want[name] = usual[name].clone();
+                let got = json(&got);
+                for (n, v) in all.keys().map(|n| (n, &got[n])) {
+                    let made_from_it = matches!((name.as_str(), n.as_str()), ("menus", _) | (_, "menus")) && n.starts_with("menu");
+                    let private = PRIVATE.iter().any(|(p, _)| p == name) && ["share_clip", "share_pictures", "share_pins", "history_on"].contains(&n.as_str()) && (n == name || name == "history_keep" && n == "history_on");
+                    if private {
+                        assert_eq!(v, false, "{n} is on, with {name} as {wrong}");
+                        off.push(name.clone());
+                    } else {
+                        assert!(*v == want[n] || made_from_it, "{n} is {v}, not {}, with {name} as {wrong}", want[n]);
+                    }
+                }
+            }
+        }
+        off.dedup();
+        off.sort();
+        let mut names = PRIVATE.map(|(p, _)| p);
+        names.sort();
+        assert_eq!(off, names);
+        // (a setting of sharing or of the history that is made later is one of them, or is known
+        // to be none)
+        for name in all.keys().filter(|n| (n.starts_with("share") || n.starts_with("history")) && usual[*n].is_boolean()) {
+            assert!(names.contains(&name.as_str()) || ["history_pinned", "history_text", "history_pictures"].contains(&name.as_str()), "{name}: does it let what is copied stay or leave? Then PRIVATE has it");
+        }
+        // (of the counters, only what is broken in them)
+        let mut text = chosen.clone();
+        text["stats"]["pages"] = "x".into();
+        let (got, lost) = read_by_field(&text.to_string());
+        assert_eq!((got.stats.shots, got.history_max, lost), (300, 77, Some(vec!["stats".to_string()])));
+    }
+
+    /// Sharing switched off stays off through a broken file: at that start, at the next ones, and
+    /// when the file cannot even be opened. Only who never had one is a new user.
+    #[test]
+    fn sharing_that_was_switched_off_stays_off_whatever_becomes_of_the_file() {
+        let d = folder("private");
+        let f = d.join("config.json");
+        let shares = |c: &Config| [c.share_clip, c.share_pictures, c.share_pins, c.history_on];
+        assert_eq!(shares(&load_from(&f)), [true; 4], "a new user");
+        for (text, max) in [(r#"{"share_clip": false, "share_pictures": false, "share_pins": false, "history_on": false, "history_max": 9, "capture_menu": "x"}"#, 9), ("{\"share_clip\": fal", 50), ("", 50)] {
+            std::fs::write(&f, text).unwrap();
+            for start in 0..3 {
+                let c = load_from(&f);
+                assert_eq!((shares(&c), c.history_max), ([false; 4], max), "{text}, start {start}");
+            }
+            // (an empty one takes no other's place)
+            let kept = if text.is_empty() { "{\"share_clip\": fal" } else { text };
+            assert_eq!(std::fs::read_to_string(d.join("config.json.bad")).unwrap(), kept);
+        }
+        // (what is kept is kept: a history that takes nothing in loses nothing)
+        std::fs::write(&f, r#"{"history_keep": 3}"#).unwrap();
+        let c = load_from(&f);
+        assert_eq!((shares(&c), c.history_keep), ([true, true, true, false], true));
+        // (turned on again, it stays on)
+        assert!(write_file(&f, &Config { history_on: true, ..c }));
+        assert_eq!(shares(&load_from(&f)), [true; 4]);
+        std::fs::write(&f, r#"{"share_clip": false}"#).unwrap();
+        let lock = locked(&f);
+        assert_eq!(shares(&load_from(&f)), [false; 4]);
+        drop(lock);
     }
 
     /// A change holds at once and is in its file soon after, the newest of a burst whole; one
@@ -1757,6 +2026,29 @@ mod hotkey_tests {
         }
     }
 
+    /// A key that types or moves something is not taken from every program: alone, or with
+    /// Shift, it is no shortcut. Print Screen, the F keys and the like are, and so is any key
+    /// with Ctrl, Alt or Win (Cmd, Control or Option), and every shortcut Skyshot comes with.
+    #[test]
+    fn a_letter_alone_is_no_global_shortcut() {
+        // (S, Space, Enter, Left, 1, Tab, and Page Down)
+        #[cfg(windows)]
+        let (keys, shift, held, alone) = ([0x53u32, 0x20, 0x0D, 0x25, 0x31, 0x09, 0x22], 4u32, [1u32, 2, 8], [0x2Cu32, 0x78, 0x13]);
+        #[cfg(not(windows))]
+        let (keys, shift, held, alone) = ([1u32, 49, 36, 123, 18, 48, 121], 0x200u32, [0x100u32, 0x800, 0x1000], [105u32, 101, 122]);
+        for vk in keys {
+            assert!(!Hotkey { mods: 0, vk }.may_be_global(), "{vk:#x} alone");
+            assert!(!Hotkey { mods: shift, vk }.may_be_global(), "Shift and {vk:#x}");
+            for mods in held {
+                assert!(Hotkey { mods, vk }.may_be_global() && Hotkey { mods: mods | shift, vk }.may_be_global());
+            }
+        }
+        for vk in alone {
+            assert!(Hotkey { mods: 0, vk }.may_be_global() && Hotkey { mods: shift, vk }.may_be_global());
+        }
+        assert!(default_hotkeys().iter().all(|h| h.is_none() || h.may_be_global()));
+    }
+
     #[test]
     fn a_fresh_skyshot_has_the_default_shortcuts() {
         let c = Config::default();
@@ -1777,6 +2069,42 @@ mod hotkey_tests {
         assert!(c.alltext_hotkey == Hotkey::NONE);
         let c = read("{\"text_hotkey\":{\"mods\":6,\"vk\":44}}");
         assert!(c.alltext_hotkey == Hotkey::NONE);
+    }
+
+    /// Two shortcuts are held by another program since the start: any of the others can still
+    /// be changed and cleared, and so can those two; only keys that are taken are refused.
+    #[test]
+    fn a_shortcut_is_changed_whatever_other_programs_hold() {
+        let before = hotkeys();
+        reset_hotkeys();
+        let d = default_hotkeys();
+        let theirs = [d[0], d[4], Hotkey { mods: 2, vk: 0x4B }];
+        // (as the system does it: a key held by them, or by an earlier one of these, is refused)
+        let register = || {
+            let all = hotkeys();
+            (0..HOTKEYS).filter(|&i| !all[i].is_none() && (theirs.contains(&all[i]) || all[..i].contains(&all[i]))).collect::<Vec<usize>>()
+        };
+        assert_eq!(register(), [0, 4]);
+        let free = |vk: u32| Hotkey { mods: 2 | 4, vk };
+        // one of the two, another one, and one cleared
+        assert!(change_hotkey(0, free(0x31), register) && hotkeys()[0] == free(0x31));
+        assert!(change_hotkey(3, free(0x32), register) && hotkeys()[3] == free(0x32));
+        assert!(change_hotkey(6, Hotkey::NONE, register) && hotkeys()[6].is_none());
+        // (keys that are taken, by them or by another of Skyshot's own, are not)
+        for h in [theirs[2], d[8], free(0x31)] {
+            assert!(!change_hotkey(3, h, register) && hotkeys()[3] == free(0x32));
+        }
+        assert_eq!(register(), [4]);
+        // The defaults: one of them was not this shortcut's before and is taken, so all stay.
+        assert_eq!(reset_hotkeys_with(register), (false, vec![4]));
+        assert!(hotkeys()[0] == free(0x31) && hotkeys()[3] == free(0x32));
+        // (taken, but that shortcut had it all along: the others get theirs)
+        set_hotkey(0, d[0]);
+        assert_eq!(reset_hotkeys_with(register), (true, vec![0, 4]));
+        assert!(hotkeys() == d);
+        for (i, h) in before.into_iter().enumerate() {
+            set_hotkey(i, h);
+        }
     }
 
     #[test]

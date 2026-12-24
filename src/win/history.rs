@@ -379,8 +379,8 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::Clear if !right => {
             // (the pinned entries stay)
             let had = total();
-            if !crate::history::clear() {
-                crate::notify("Skyshot", "The history could not be cleared. Try again.");
+            if let Err(why) = crate::history::clear() {
+                crate::notify("Skyshot", &why.message());
             } else if cleared_any(had, total()) && super::signal::may_show() {
                 // (said by the pointer: only that it was done, nothing of what went)
                 chip_by_pointer(CLEARED);
@@ -448,7 +448,7 @@ fn put(e: &Entry) -> bool {
         return super::clip::copy_again(&e.text);
     }
     let png = crate::history::image_png(e);
-    let img = png.as_deref().and_then(crate::output::decode_png);
+    let img = png.as_deref().and_then(crate::output::decode_png_flat);
     match (img, png) {
         (Some(img), Some(png)) if crate::output::copy_with_png(crate::tray_hwnd(), &img, Some(&png)) => {
             crate::history::add_image(&img, &png, None);

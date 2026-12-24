@@ -76,10 +76,10 @@ pub struct Piece {
 }
 
 /// Mixes into `out` (two channels interleaved, the film's frames from `from` on) what the
-/// pieces have there, `gain` times. What lies wholly before `from` came too late and is
+/// pieces have there. What lies wholly before `from` came too late and is
 /// dropped; a piece reaching past the end of `out` keeps its rest for the next call.
 /// Returns how many frames came too late and were dropped.
-pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32) -> i64 {
+pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32]) -> i64 {
     let frames = (out.len() / CHANNELS) as i64;
     let end = from + frames;
     let mut keep = VecDeque::new();
@@ -98,11 +98,9 @@ pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32
         }
         let a = p.at.max(from);
         let b = (p.at + len).min(end);
-        if gain > 0.0 {
-            for f in a..b {
-                for c in 0..CHANNELS {
-                    out[((f - from) as usize) * CHANNELS + c] += p.samples[((f - p.at) as usize) * CHANNELS + c] * gain;
-                }
+        for f in a..b {
+            for c in 0..CHANNELS {
+                out[((f - from) as usize) * CHANNELS + c] += p.samples[((f - p.at) as usize) * CHANNELS + c];
             }
         }
         if p.at + len > end {
@@ -322,6 +320,8 @@ pub const FAKE_SPEAKERS: u64 = 1_000_000;
 /// `SKYSHOT_REC_FAKE=tone`: a steady 440 Hz tone instead, in packets of uneven length whose
 /// moments jitter by up to 1.5 ms, as a real device's do (the film must have no click in it).
 /// `SKYSHOT_REC_FAKE=pc`: each packet stamped `FAKE_SPEAKERS` before it is heard.
+/// `SKYSHOT_REC_FAKE=chosen`: the sounds that were asked for, as with real ones; the microphone
+/// beeps half a second after the computer's sound, over a quiet hum of 300 Hz.
 fn fake(src: &Source, stop: &AtomicBool) {
     let mode = crate::test_env("SKYSHOT_REC_FAKE");
     #[cfg(test)]
@@ -331,6 +331,7 @@ fn fake(src: &Source, stop: &AtomicBool) {
     }
     let tone = mode.as_deref() == Some("tone");
     let early = if mode.as_deref() == Some("pc") { FAKE_SPEAKERS } else { 0 };
+    let (apart, hum) = if src.which == MIC { (5_000_000, 0.06) } else { (0, 0.0) };
     src.delay.store(early, Ordering::SeqCst);
     let epoch = FAKE_EPOCH.load(Ordering::SeqCst);
     let (mut frame, mut k) = (0u64, 0u64);
@@ -348,11 +349,12 @@ fn fake(src: &Source, stop: &AtomicBool) {
                 let n = frame + f;
                 let v = if tone {
                     0.4 * (std::f64::consts::TAU * 440.0 * n as f64 / RATE as f64).sin() as f32
-                } else if fake_flash(epoch + n * 10_000_000 / RATE as u64) {
+                } else if fake_flash(epoch + apart + n * 10_000_000 / RATE as u64) {
                     0.5 * (std::f32::consts::TAU * 1000.0 * f as f32 / RATE as f32).sin()
                 } else {
                     0.0
                 };
+                let v = v + hum * (std::f64::consts::TAU * (n % 160) as f64 / 160.0).sin() as f32;
                 samples.extend([v, v]);
             }
             let jitter = if tone { (k * 7919 % 31) as i64 * 1_000 - 15_000 } else { 0 };
@@ -452,26 +454,30 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Starts capturing what is chosen: the computer's sound and/or the microphone (`mic_id`,
-    /// empty for the default one). None when nothing is chosen.
-    pub fn start(system: bool, mic: bool, mic_id: &str) -> Option<Capture> {
-        SOUNDS.reset([system, mic]);
+    /// Starts capturing what is chosen: the computer's sound and/or the microphone (the one
+    /// chosen in Settings, `mic_id` and `mic_name`, found by its id or else its name; empty, or
+    /// not there, the default one). None when nothing is chosen.
+    pub fn start(system: bool, mic: bool, mic_id: &str, mic_name: &str) -> Option<Capture> {
         #[cfg(test)]
         {
             *STARTED_WITH.lock().unwrap_or_else(|e| e.into_inner()) = Some((system, mic));
         }
         if crate::test_env("SKYSHOT_REC_FAKE").is_some() {
-            let stop = Arc::new(AtomicBool::new(false));
-            let src = Source::new(SYSTEM);
-            let (s, st) = (src.clone(), stop.clone());
-            #[cfg(test)]
-            FAKE_RUNNING.fetch_add(1, Ordering::SeqCst);
-            let t = std::thread::spawn(move || {
-                fake(&s, &st);
+            let chosen = crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("chosen");
+            let mut c = Capture { sources: Vec::new(), stop: Arc::new(AtomicBool::new(false)), threads: Vec::new() };
+            for (which, _) in [(SYSTEM, system || !chosen), (MIC, mic && chosen)].into_iter().filter(|(_, on)| *on) {
+                let src = Source::new(which);
+                let (s, st) = (src.clone(), c.stop.clone());
                 #[cfg(test)]
-                FAKE_RUNNING.fetch_sub(1, Ordering::SeqCst);
-            });
-            return Some(Capture { sources: vec![src], stop, threads: vec![t] });
+                FAKE_RUNNING.fetch_add(1, Ordering::SeqCst);
+                c.threads.push(std::thread::spawn(move || {
+                    fake(&s, &st);
+                    #[cfg(test)]
+                    FAKE_RUNNING.fetch_sub(1, Ordering::SeqCst);
+                }));
+                c.sources.push(src);
+            }
+            return Some(c);
         }
         if !system && !mic {
             return None;
@@ -487,8 +493,11 @@ impl Capture {
             }
             let src = Source::new(which);
             let started = ready.clone();
-            let (s, st, id) = (src.clone(), stop.clone(), mic_id.to_string());
+            let (s, st, id, name) = (src.clone(), stop.clone(), mic_id.to_string(), mic_name.to_string());
             if let Ok(t) = std::thread::Builder::new().name("recording sound".into()).spawn(move || {
+                // (the chosen microphone among those there now, looked for here and not on the
+                // recording's own thread: by its id, else its name, else the default one)
+                let id = if which == MIC { crate::ui::mics::open_now(&id, &name) } else { String::new() };
                 if unsafe { capture(&s, &st, &id, Some(started)) }.is_err() {
                     s.failed.store(true, Ordering::SeqCst);
                 }
@@ -549,27 +558,34 @@ pub fn wait_for(done: impl Fn() -> bool, limit: std::time::Duration) -> bool {
     }
 }
 
-/// A source's friendly name and id, for Settings' choice of microphone.
-#[allow(dead_code)] // (for choosing the microphone in Settings: to come)
-pub struct Device {
-    pub id: String,
-    pub name: String,
-}
-
-/// The microphones (and other inputs) that work now, the default first.
-#[allow(dead_code)] // (for choosing the microphone in Settings: to come)
-pub fn microphones() -> Vec<Device> {
+/// The microphones (and other inputs: a virtual cable's output too) that work now, the default
+/// first, for Settings' choice of microphone (ui/mics.rs): each by its endpoint id and its
+/// friendly name.
+pub fn microphones() -> Vec<crate::ui::mics::Mic> {
     unsafe { list().unwrap_or_default() }
 }
 
-unsafe fn enumerator() -> windows::core::Result<windows::Win32::Media::Audio::IMMDeviceEnumerator> {
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
-    windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).ok().ok();
-    CoCreateInstance(&windows::Win32::Media::Audio::MMDeviceEnumerator, None, CLSCTX_ALL)
+/// Windows' sound devices, with COM on this thread for as long as this is held: it is held
+/// longer than anything that is asked of it.
+struct Devices {
+    en: windows::Win32::Media::Audio::IMMDeviceEnumerator,
+    _com: super::film::Com,
 }
 
-#[allow(dead_code)] // (for choosing the microphone in Settings: to come)
-unsafe fn list() -> windows::core::Result<Vec<Device>> {
+impl std::ops::Deref for Devices {
+    type Target = windows::Win32::Media::Audio::IMMDeviceEnumerator;
+    fn deref(&self) -> &Self::Target {
+        &self.en
+    }
+}
+
+unsafe fn enumerator() -> windows::core::Result<Devices> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    let com = super::film::Com::start();
+    Ok(Devices { en: CoCreateInstance(&windows::Win32::Media::Audio::MMDeviceEnumerator, None, CLSCTX_ALL)?, _com: com })
+}
+
+unsafe fn list() -> windows::core::Result<Vec<crate::ui::mics::Mic>> {
     use windows::Win32::Media::Audio::*;
     use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
     const FRIENDLY: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
@@ -587,14 +603,13 @@ unsafe fn list() -> windows::core::Result<Vec<Device>> {
         let id = p.to_string().unwrap_or_default();
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
         let name = d.OpenPropertyStore(windows::Win32::System::Com::STGM_READ).ok().and_then(|s| s.GetValue(&FRIENDLY).ok()).map(|v| v.to_string()).unwrap_or_else(|| "Microphone".into());
-        out.push(Device { id, name });
+        let default = default_id.as_deref() == Some(id.as_str());
+        out.push(crate::ui::mics::Mic { id, name, default });
     }
     // (the default first)
-    if let Some(d) = default_id {
-        if let Some(i) = out.iter().position(|x| x.id == d) {
-            let x = out.remove(i);
-            out.insert(0, x);
-        }
+    if let Some(i) = out.iter().position(|x| x.default) {
+        let x = out.remove(i);
+        out.insert(0, x);
     }
     Ok(out)
 }
@@ -617,6 +632,7 @@ impl windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler_Impl
 /// What the computer plays, without what Skyshot itself plays (its start chime, the countdown's
 /// ticks, the shutter): Windows' process loopback, every process but this one (Windows 10 build
 /// 20348 and Windows 11). None where it is not there: then all of it, Skyshot's own sounds too.
+/// (The thread has COM on, `enumerator`, as the activation asks.)
 unsafe fn all_but_skyshot() -> Option<windows::Win32::Media::Audio::IAudioClient> {
     use windows::core::Interface;
     use windows::Win32::Media::Audio::*;
@@ -635,8 +651,6 @@ unsafe fn all_but_skyshot() -> Option<windows::Win32::Media::Audio::IAudioClient
         data: *const u8,
     }
     let blob = Blob { vt: 65, reserved: [0; 3], size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32, data: &params as *const _ as *const u8 };
-    // (COM on this thread, as the activation asks)
-    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     let (tx, rx) = std::sync::mpsc::channel();
     let handler: IActivateAudioInterfaceCompletionHandler = Ready(tx).into();
     let op = match ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&blob as *const Blob as *const windows::core::PROPVARIANT), &handler) {
@@ -705,6 +719,25 @@ impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for Watch_Impl {
     }
     fn OnPropertyValueChanged(&self, _id: &windows::core::PCWSTR, _key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY) -> windows::core::Result<()> {
         Ok(())
+    }
+}
+
+/// Tells `moved` when the default device of `flow` changes, for as long as this is held.
+struct Watching<'a> {
+    en: &'a windows::Win32::Media::Audio::IMMDeviceEnumerator,
+    watch: windows::Win32::Media::Audio::IMMNotificationClient,
+}
+
+impl Watching<'_> {
+    unsafe fn start(en: &windows::Win32::Media::Audio::IMMDeviceEnumerator, flow: windows::Win32::Media::Audio::EDataFlow, moved: Arc<AtomicBool>) -> Option<Watching<'_>> {
+        let watch = Watch { flow, moved }.into();
+        en.RegisterEndpointNotificationCallback(&watch).is_ok().then_some(Watching { en, watch })
+    }
+}
+
+impl Drop for Watching<'_> {
+    fn drop(&mut self) {
+        let _ = unsafe { self.en.UnregisterEndpointNotificationCallback(&self.watch) };
     }
 }
 
@@ -950,8 +983,7 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
     use windows::Win32::Media::Audio::*;
     let en = enumerator()?;
     let moved = Arc::new(AtomicBool::new(false));
-    let watch: IMMNotificationClient = Watch { flow: if src.which == SYSTEM { eRender } else { eCapture }, moved: moved.clone() }.into();
-    let watching = en.RegisterEndpointNotificationCallback(&watch).is_ok();
+    let _watching = Watching::start(&en, if src.which == SYSTEM { eRender } else { eCapture }, moved.clone());
     let mut started = started;
     // (the first device must open: one that does not is said as before, privacy and all)
     let mut device = Some(open(src, &en, mic_id)?);
@@ -987,15 +1019,25 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str, started: Option
             }
         }
     }
-    if watching {
-        let _ = en.UnregisterEndpointNotificationCallback(&watch);
-    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sound muted on the control stays so when the film's thread opens it: it was turned on
+    /// again if the click came first.
+    #[test]
+    fn opening_the_sound_forgets_no_mute() {
+        let _one = crate::win::rec::tests::RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        SOUNDS.reset([false, false]);
+        SOUNDS.toggle_mute(1, 5);
+        let none = Capture::start(false, false, "", "").is_none();
+        let muted = SOUNDS.is_muted(1);
+        SOUNDS.reset([false, false]);
+        assert!(none && muted);
+    }
 
     #[test]
     fn a_wrong_clock_does_not_move_a_burst_or_close_a_real_silence() {
@@ -1015,6 +1057,18 @@ mod tests {
         assert_eq!(normal.map(|p| p.at), [start, start + 150_000, start + 250_000]);
     }
 
+    /// The watch over the default devices goes with what holds it, whatever ended that: a first
+    /// device that did not open left it with Windows for good, which has no more than its address.
+    /// (Asks for the list alone: nothing is opened.)
+    #[test]
+    fn the_watch_over_the_devices_is_taken_back() {
+        let Ok(en) = (unsafe { enumerator() }) else { return };
+        let watching = unsafe { Watching::start(&en, windows::Win32::Media::Audio::eCapture, Arc::default()) }.expect("it is watched");
+        let watch = watching.watch.clone();
+        drop(watching);
+        assert!(unsafe { en.UnregisterEndpointNotificationCallback(&watch) }.is_err(), "Windows still had it");
+    }
+
     fn piece(at: i64, frames: usize, v: f32) -> Piece {
         Piece { at, samples: vec![v; frames * CHANNELS] }
     }
@@ -1023,7 +1077,7 @@ mod tests {
     fn a_piece_lands_on_its_own_frames() {
         let mut q: VecDeque<Piece> = [piece(10, 5, 0.5)].into();
         let mut out = vec![0.0; 20 * CHANNELS];
-        place(&mut q, 0, &mut out, 1.0);
+        place(&mut q, 0, &mut out);
         for f in 0..20 {
             let want = if (10..15).contains(&f) { 0.5 } else { 0.0 };
             assert_eq!(out[f * CHANNELS], want, "frame {f}");
@@ -1036,14 +1090,14 @@ mod tests {
         // (a source silent for a while, as loopback is while nothing plays: zeros there)
         let mut q: VecDeque<Piece> = [piece(18, 10, 0.25)].into();
         let mut out = vec![0.0; 20 * CHANNELS];
-        place(&mut q, 0, &mut out, 1.0);
+        place(&mut q, 0, &mut out);
         assert!(out[..18 * CHANNELS].iter().all(|v| *v == 0.0));
         assert_eq!(out[19 * CHANNELS], 0.25);
         // (its rest begins the next part of the film)
         assert_eq!(q.len(), 1);
         assert_eq!((q[0].at, q[0].samples.len() / CHANNELS), (20, 8));
         let mut next = vec![0.0; 20 * CHANNELS];
-        place(&mut q, 20, &mut next, 1.0);
+        place(&mut q, 20, &mut next);
         assert_eq!(next[7 * CHANNELS], 0.25);
         assert_eq!(next[8 * CHANNELS], 0.0);
     }
@@ -1052,18 +1106,14 @@ mod tests {
     fn what_came_too_late_is_dropped_and_two_sources_add_up() {
         let mut late: VecDeque<Piece> = [piece(-30, 10, 0.9), piece(-5, 10, 0.3)].into();
         let mut out = vec![0.0; 10 * CHANNELS];
-        assert_eq!(place(&mut late, 0, &mut out, 1.0), 0);
+        assert_eq!(place(&mut late, 0, &mut out), 0);
         // (the first wholly before the film's part: gone; the second's last five frames in)
         assert_eq!(out[0], 0.3);
         assert_eq!(out[4 * CHANNELS], 0.3);
         assert_eq!(out[5 * CHANNELS], 0.0);
         let mut mic: VecDeque<Piece> = [piece(0, 10, 0.2)].into();
-        place(&mut mic, 0, &mut out, 1.0);
+        place(&mut mic, 0, &mut out);
         assert!((out[0] - 0.5).abs() < 1e-6 && (out[9 * CHANNELS] - 0.2).abs() < 1e-6);
-        // (a muted source still uses up its pieces)
-        let mut muted: VecDeque<Piece> = [piece(0, 10, 0.7)].into();
-        place(&mut muted, 0, &mut out, 0.0);
-        assert!(muted.is_empty() && (out[0] - 0.5).abs() < 1e-6);
         assert_eq!(to_i16(&[2.0, -2.0, 0.5]), vec![32767, -32767, 16384]);
     }
 
@@ -1080,7 +1130,7 @@ mod tests {
             q.push_back(piece(at, 480, 0.25));
         }
         let mut out = vec![0.0; 4800 * CHANNELS];
-        place(&mut q, 0, &mut out, 1.0);
+        place(&mut q, 0, &mut out);
         assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-6), "a gap or an overlap");
         // (a packet far from where the last ended, after a silence of loopback: its own moment)
         assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
@@ -1236,7 +1286,7 @@ mod tests {
             }
         }
         let mut out = vec![0.0; 5 * 6 * 480 * CHANNELS];
-        place(&mut q, 0, &mut out, 1.0);
+        place(&mut q, 0, &mut out);
         assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-6), "a gap, or a part heard twice");
         // (a clock that started again, far back: that packet goes by its own moment)
         assert_eq!(join(&mut next, want - 2 * RATE as i64, 480), want - 2 * RATE as i64);
@@ -1248,7 +1298,9 @@ mod tests {
     #[test]
     #[ignore]
     fn all_but_skyshot_opens_and_its_packets_have_their_moments() {
+        let en = unsafe { enumerator() }.expect("COM");
         assert!(unsafe { all_but_skyshot() }.is_some(), "process loopback did not open");
+        drop(en);
         let src = Source::new(SYSTEM);
         let stop = AtomicBool::new(false);
         let begun = now_100ns();

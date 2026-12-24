@@ -635,7 +635,7 @@ fn draw_frame(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pi
                 // What is shared: two switches under the list.
                 let text_line = match (&v.clip_note, v.share_clip) {
                     (Some(n), true) => (n.clone(), warn()),
-                    _ => ("What you copy here can be pasted on the others".to_string(), quiet()),
+                    _ => (share_line(crate::history::on()).to_string(), quiet()),
                 };
                 let rows = [
                     (Item::ShareClip, "Share copied text", text_line, v.share_clip),
@@ -795,6 +795,12 @@ pub fn summary(v: &Sync) -> String {
     }
 }
 
+/// What the switch "Share copied text" says here and in Settings: with the history off, what it
+/// holds goes to no other computer (sync/mod.rs `tells_history`).
+pub fn share_line(history: bool) -> &'static str {
+    if history { "What you copy here can be pasted on the others" } else { "New copies only: the history is off and is not sent" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,6 +810,19 @@ mod tests {
     fn view(page: Page, peers: &[(&str, &str)]) -> View {
         let sync = Sync { running: true, name: "STUDIO-PC".into(), in_group: true, code: (page == Page::Code).then(|| ("482915".into(), 100)), peers: peers.iter().map(|(id, n)| PeerView { id: (*id).into(), name: (*n).into(), connected: true }).collect(), note: String::new() };
         View { page, hover: None, sync, typed: String::new(), share_clip: true, share_pictures: false, clip_note: None, error: String::new(), phase: 0.0, editing: None, caret: None, removing: None }
+    }
+
+    /// The line under "Share copied text" fits beside its switch, whether the history is on or not
+    /// (with room to spare on Windows, for the Mac's wider font).
+    #[test]
+    fn the_sharing_line_fits_beside_its_switch() {
+        let room = (W - P - 12.0 - 36.0 - 8.0) - (P + 12.0);
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            for history in [true, false] {
+                let w = text::measure(share_line(history), Font::Small, s).0 as f32 / s;
+                assert!(w <= room * if cfg!(target_os = "macos") { 1.0 } else { 0.94 }, "{w} in {room} at {s}");
+            }
+        }
     }
 
     fn size(s: f32) -> (i32, i32) {

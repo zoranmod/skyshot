@@ -1277,18 +1277,76 @@ mod tests {
         preview::leave();
     }
 
-    /// The other steps draw as before, and going to one of them lets the pictures go.
+    /// What a drawn step lacks: its title, readable where it stands, or something to see on one
+    /// of the things it can do.
+    fn lacks(buf: &[u8], lw: i32, lh: i32, v: &View) -> Option<String> {
+        let light = |b: &[u8], i: usize| crate::ui::thumb::luminance((b[i * 4 + 2] as u32) << 16 | (b[i * 4 + 1] as u32) << 8 | b[i * 4] as u32);
+        let unlike = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        let within = |[x, y, w, h]: [f32; 4]| {
+            let [l, t, r, b] = [M + x, M + y, M + x + w, M + y + h].map(|v| v.round() as i32);
+            (t..b).flat_map(move |y| (l..r).map(move |x| (y * lw + x) as usize))
+        };
+        let (title, y, px, middle) = match v.current() {
+            Page::Hello => ("Welcome to Skyshot", 136.0, 24.0, true),
+            Page::Yours => ("Make it yours", 26.0, 22.0, false),
+            Page::Access => ("Permissions", 26.0, 22.0, false),
+            Page::Menu => ("How should the menu look?", 26.0, 22.0, false),
+            Page::Extras => ("Extras", 26.0, 22.0, false),
+            Page::Tools => ("In a capture", 26.0, 22.0, false),
+            Page::Ready if cfg!(target_os = "macos") => ("Skyshot is in the menu bar", 80.0, 22.0, true),
+            Page::Ready => ("Skyshot is in the tray", 80.0, 22.0, true),
+        };
+        // The title by itself, white on black: where it has ink the step has it too, well apart
+        // from what it is written on, and nowhere else.
+        let (w, h) = text::measure_px(title, px);
+        let x = if middle { (W - w as f32) / 2.0 } else { P + 2.0 };
+        let mut alone = [0, 0, 0, 255].repeat((lw * lh) as usize);
+        text::draw_px(&mut alone, lw, lh, (M + x).round() as i32, (M + y).round() as i32, title, px, 0xffffff);
+        let place: Vec<usize> = within([x, y, w as f32, h as f32]).collect();
+        let bare: Vec<usize> = place.iter().copied().filter(|&i| alone[i * 4 + 1] == 0).collect();
+        let full: Vec<usize> = place.iter().copied().filter(|&i| alone[i * 4 + 1] > 230).collect();
+        assert!(full.len() > 100 && bare.len() > full.len(), "{title}: {} and {}", full.len(), bare.len());
+        let paper = bare.iter().map(|&i| light(buf, i)).sum::<f32>() / bare.len() as f32;
+        let ink = |of: &[usize]| of.iter().filter(|&&i| unlike(light(buf, i), paper) >= 4.5).count() as f32 / of.len() as f32;
+        if ink(&full) < 0.95 || ink(&bare) > 0.02 {
+            return Some(format!("the title {title:?}: {:.2} of it, {:.2} beside it", ink(&full), ink(&bare)));
+        }
+        // Everything it can do has a word, a picture or a switch in its place.
+        items(v, 1.0).into_iter().find_map(|(item, r)| {
+            let mut tones: Vec<f32> = within(r).map(|i| light(buf, i)).collect();
+            tones.sort_by(f32::total_cmp);
+            let (most, n) = (tones[tones.len() / 2], tones.len());
+            let seen = tones.iter().filter(|t| unlike(**t, most) >= 2.0).count();
+            (seen * 100 < n).then(|| format!("{item:?}: {seen} of {n} pixels"))
+        })
+    }
+
+    /// Every step shows its title and all it can do, in every theme; a panel with nothing on it
+    /// shows neither. A still menu step asks for no frames.
     #[test]
     fn every_step_draws() {
-        for page in 0..pages().len() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = crate::draw::theme();
+        let (lw, lh) = ((W + 2.0 * M) as i32, (H + 2.0 * M) as i32);
+        for (page, theme) in (0..pages().len()).flat_map(|p| (0..3u8).map(move |t| (p, t))) {
             let mut v = View::new();
             v.page = page;
             v.time = 100.0;
-            let (lw, lh) = ((W + 2.0 * M) as i32, (H + 2.0 * M) as i32);
             let mut buf = vec![0u8; (lw * lh * 4) as usize];
-            draw(&mut buf, lw, lh, 1.0, &v, None);
-            assert!(buf.chunks_exact(4).any(|p| p[3] == 255), "step {page}");
+            // (again should another test have changed the theme meanwhile)
+            loop {
+                set_theme(theme);
+                draw(&mut buf, lw, lh, 1.0, &v, None);
+                if crate::draw::theme() == theme {
+                    break;
+                }
+            }
+            assert_eq!(lacks(&buf, lw, lh, &v), None, "step {page}, theme {theme}");
             assert!(!v.moving() || pages()[page] != Page::Menu, "a still menu step asks for no frames");
+            for empty in [0u8, 255] {
+                assert!(lacks(&vec![empty; buf.len()], lw, lh, &v).is_some(), "step {page}: an empty panel passes");
+            }
         }
+        set_theme(before);
     }
 }

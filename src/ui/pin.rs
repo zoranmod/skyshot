@@ -17,6 +17,36 @@ pub const ZOOM_MAX: f32 = 4.0;
 /// How many pictures can be pinned at once.
 pub const MAX: usize = 12;
 
+/// How much of a pinned picture has to be seen, across and down, for it to stay where it is
+/// when the screens change (pixels, points on a Mac): enough to take hold of. A smaller one has
+/// to be seen whole.
+const SEEN: f64 = 40.0;
+
+/// A screen: all of it, and its part that is free (left, top, right, bottom).
+pub type Screen = ([f64; 4], [f64; 4]);
+
+/// Where a pinned picture `size` large at `at` stands once the screens changed (one was
+/// unplugged, or is smaller now): where it is, when enough of it is seen there; else on the
+/// nearest screen, in its free part. `away` remembers a picture that was brought over (from
+/// where, and to where): it goes back when its screen is there again, as after the screens
+/// slept, unless it was moved meanwhile.
+pub fn screens_changed(at: (f64, f64), away: &mut Option<((f64, f64), (f64, f64))>, size: (f64, f64), screens: &[Screen]) -> (f64, f64) {
+    let own = away.filter(|a| a.1 == at).map_or(at, |a| a.0);
+    // (how much of a length from `a`, `n` long, lies between `b` and `c`)
+    let part = |a: f64, n: f64, b: f64, c: f64| (a + n).min(c) - a.max(b);
+    if screens.is_empty() || screens.iter().any(|(s, _)| part(own.0, size.0, s[0], s[2]) >= size.0.min(SEEN) && part(own.1, size.1, s[1], s[3]) >= size.1.min(SEEN)) {
+        *away = None;
+        return own;
+    }
+    let (cx, cy) = (own.0 + size.0 / 2.0, own.1 + size.1 / 2.0);
+    let far = |s: &[f64; 4]| (cx - cx.clamp(s[0], s[2])).hypot(cy - cy.clamp(s[1], s[3]));
+    let (_, free) = screens.iter().min_by(|a, b| far(&a.0).total_cmp(&far(&b.0))).expect("a screen");
+    // (one larger than the free part begins at its top left)
+    let to = (own.0.min(free[2] - size.0).max(free[0]), own.1.min(free[3] - size.1).max(free[1]));
+    *away = Some((own, to));
+    to
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
     Copy,
@@ -563,6 +593,36 @@ pub fn draw_signal(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, w
 mod tests {
     use super::*;
 
+    /// A picture pinned on a screen that is unplugged comes onto one that is there, whole; one
+    /// that is seen stays, half off its screen or over the taskbar too; and one that was brought
+    /// over goes back with its screen, unless it was moved.
+    #[test]
+    fn a_pin_comes_onto_a_screen_that_is_there() {
+        let main = ([0.0, 0.0, 1920.0, 1080.0], [0.0, 0.0, 1920.0, 1032.0]);
+        let second = ([1920.0, 0.0, 3840.0, 1080.0], [1920.0, 0.0, 3840.0, 1032.0]);
+        let (at, size) = ((2500.0, 300.0), (400.0, 260.0));
+        let mut away = None;
+        assert_eq!(screens_changed(at, &mut away, size, &[main, second]), at);
+        assert_eq!(away, None);
+        let to = screens_changed(at, &mut away, size, &[main]);
+        assert_eq!(to, (1520.0, 300.0));
+        // (told twice, as Windows does: the same place)
+        assert_eq!(screens_changed(to, &mut away, size, &[main]), to);
+        assert_eq!(screens_changed(to, &mut away.clone(), size, &[main, second]), at, "its screen is back");
+        let moved = (700.0, 500.0);
+        assert_eq!(screens_changed(moved, &mut away, size, &[main, second]), moved, "moved by hand meanwhile");
+        // (seen where they are)
+        for at in [(-350.0, 200.0), (1870.0, 1030.0), (500.0, 1035.0)] {
+            assert_eq!(screens_changed(at, &mut None, size, &[main]), at, "{at:?}");
+        }
+        // (a sliver of 10 pixels is nothing to take hold of; a small picture is brought whole)
+        assert_eq!(screens_changed((1910.0, 200.0), &mut None, size, &[main]), (1520.0, 200.0));
+        assert_eq!(screens_changed((1900.0, 1070.0), &mut None, (30.0, 20.0), &[main]), (1890.0, 1012.0));
+        // (larger than the screen: from its top left; no screen at all: left alone)
+        assert_eq!(screens_changed((2500.0, -900.0), &mut None, (3000.0, 800.0), &[main]), (0.0, 0.0));
+        assert_eq!(screens_changed(at, &mut None, size, &[]), at);
+    }
+
     #[test]
     fn a_long_page_cannot_be_made_huge() {
         // (the page that held a Mac up: 3024 x 6906 pixels, at most 6144 on its longer side)
@@ -631,6 +691,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "a clock: run alone, on a quiet computer"]
     fn a_large_picture_is_drawn_quickly_enough_to_follow_a_drag() {
         let (iw, ih) = (1920u32, 1080u32);
         let img = Image { w: iw, h: ih, px: [40u8, 90, 200, 255].repeat((iw * ih) as usize) };

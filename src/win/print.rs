@@ -261,9 +261,9 @@ fn perform(hwnd: HWND, act: Act) {
             });
             let Some((setup, landscape, color, copies, part, dst)) = job else { return };
             let to = hwnd as isize;
-            std::thread::spawn(move || unsafe {
+            std::thread::spawn(move || {
                 let ok = printers::print(&setup, landscape, color, copies, &part, dst, "Skyshot screenshot");
-                PostMessageW(to as HWND, WM_PRINTED, ok as usize, 0);
+                crate::post_sure(to as HWND, WM_PRINTED, ok as usize, 0);
             });
         }
     }
@@ -307,9 +307,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let told = *Box::from_raw(lp as *mut Option<Told>);
             PRINT.with(|c| {
                 if let Some(p) = c.borrow_mut().as_mut().filter(|p| p.hwnd == hwnd && p.asked == wp as u64) {
-                    if let Some(t) = told {
-                        p.view.set_paper(t.papers, &t.form, t.color);
-                        p.setup = Some(t.setup);
+                    match told {
+                        Some(t) => {
+                            p.view.set_paper(t.papers, &t.form, t.color);
+                            p.setup = Some(t.setup);
+                        }
+                        None => p.view.no_answer(),
                     }
                     p.render();
                 }
@@ -474,7 +477,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Renders the window for a picture to a PNG without showing it (`skyshot --selftest-print
 /// picture.png out.png`), as it stands once a printer has answered. `SKYSHOT_PRINT_SIZE` (fit,
 /// fill, actual), `SKYSHOT_PRINT_TURN` (auto, portrait, landscape), `SKYSHOT_PRINT_BW=1` and
-/// `SKYSHOT_PRINT_STATE` (loading, none, printing, failed) set what it shows.
+/// `SKYSHOT_PRINT_STATE` (loading, none, silent, printing, failed) set what it shows.
 pub fn selftest(picture: &str, out: &str) {
     let Some(img) = std::fs::read(picture).ok().and_then(|d| crate::output::decode_png(&d)) else { return };
     let s = crate::selftest_scale();
@@ -505,6 +508,7 @@ pub fn selftest(picture: &str, out: &str) {
     match state.as_deref() {
         Some("printing") => v.state = State::Printing,
         Some("failed") => v.state = State::Failed,
+        Some("silent") => v.no_answer(),
         _ => {}
     }
     let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);

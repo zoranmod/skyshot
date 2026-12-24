@@ -81,6 +81,14 @@ pub enum Ev {
     Rescale(f64),
 }
 
+/// Whether a scroll event is a trackpad's (or a Magic Mouse's) fine movement: precise deltas
+/// within a gesture, which always has a phase or a momentum phase. A mouse's notch that a
+/// smooth-scrolling tool posts again as precise points (one event of 40 points a notch, with
+/// neither phase) is a notch like any wheel's, not 40 points of a trackpad.
+fn fine(precise: bool, phase: usize, momentum: usize) -> bool {
+    precise && (phase != 0 || momentum != 0)
+}
+
 /// Whether an "other" button's event is the middle button's (AppKit's button 2). The side
 /// buttons (3 and on: back, forward) do nothing in Skyshot's windows.
 fn middle(e: &NSEvent) -> bool {
@@ -101,9 +109,50 @@ pub struct KeyEv {
     pub opt: bool,
 }
 
+/// Whether the key just pressed was down already, and repeats itself (asked while it is
+/// handled).
+pub fn key_repeats() -> bool {
+    const KEY_DOWN: usize = 10;
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let e: Option<Retained<AnyObject>> = msg_send![&*app, currentEvent];
+        e.is_some_and(|e| {
+            let kind: usize = msg_send![&*e, type];
+            // (only a key's event knows: asked of another it is an error)
+            kind == KEY_DOWN && msg_send![&*e, isARepeat]
+        })
+    }
+}
+
 pub struct ViewIvars {
     kind: Kind,
     scale: Cell<f64>,
+    left: LeftButton,
+}
+
+/// The left button, as a Mac has it: pressed with Ctrl held it is a right click, all the way until
+/// it is let go (macOS hands it to a view of one's own as the left button's).
+#[derive(Default)]
+struct LeftButton {
+    right: Cell<bool>,
+}
+
+impl LeftButton {
+    /// It goes down, with these modifiers. (A right click is heard as it is let go.)
+    fn down(&self, flags: usize, (x, y): (i32, i32)) -> Option<Ev> {
+        self.right.set(flags & (1 << 18) != 0);
+        (!self.right.get()).then_some(Ev::MouseDown(x, y))
+    }
+
+    /// The pointer moves with it held.
+    fn drag(&self, (x, y): (i32, i32)) -> Option<Ev> {
+        (!self.right.get()).then_some(Ev::MouseMove(x, y))
+    }
+
+    /// It is let go (Ctrl may have been let go before it).
+    fn up(&self, (x, y): (i32, i32)) -> Ev {
+        if self.right.take() { Ev::RightUp(x, y) } else { Ev::MouseUp(x, y) }
+    }
 }
 
 define_class!(
@@ -161,14 +210,17 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, e: &NSEvent) {
-            let (x, y) = self.at(e);
-            self.send(Ev::MouseDown(x, y));
+            let flags: usize = unsafe { msg_send![e, modifierFlags] };
+            if let Some(ev) = self.ivars().left.down(flags, self.at(e)) {
+                self.send(ev);
+            }
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, e: &NSEvent) {
-            let (x, y) = self.at(e);
-            self.send(Ev::MouseMove(x, y));
+            if let Some(ev) = self.ivars().left.drag(self.at(e)) {
+                self.send(ev);
+            }
         }
 
         #[unsafe(method(mouseMoved:))]
@@ -179,8 +231,7 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, e: &NSEvent) {
-            let (x, y) = self.at(e);
-            self.send(Ev::MouseUp(x, y));
+            self.send(self.ivars().left.up(self.at(e)));
         }
 
         #[unsafe(method(rightMouseUp:))]
@@ -229,8 +280,10 @@ define_class!(
         fn scroll_wheel(&self, e: &NSEvent) {
             let dy: f64 = unsafe { msg_send![e, scrollingDeltaY] };
             let precise: bool = unsafe { msg_send![e, hasPreciseScrollingDeltas] };
+            let phase: usize = unsafe { msg_send![e, phase] };
+            let momentum: usize = unsafe { msg_send![e, momentumPhase] };
             if dy != 0.0 {
-                self.send(Ev::Wheel(dy, precise));
+                self.send(Ev::Wheel(dy, fine(precise, phase, momentum)));
             }
         }
 
@@ -271,7 +324,7 @@ define_class!(
 
 impl SkyView {
     fn new(mtm: MainThreadMarker, kind: Kind, frame: NSRect, scale: f64) -> Retained<SkyView> {
-        let this = Self::alloc(mtm).set_ivars(ViewIvars { kind, scale: Cell::new(scale) });
+        let this = Self::alloc(mtm).set_ivars(ViewIvars { kind, scale: Cell::new(scale), left: LeftButton::default() });
         let view: Retained<SkyView> = unsafe { msg_send![super(this), initWithFrame: frame] };
         unsafe {
             // Mouse moves, in and out, whether or not the app is the active one.
@@ -346,6 +399,26 @@ pub struct Surface {
     /// The buffer is shown stretched over the whole window (`stretch_to`), as it was drawn for
     /// another size: until the next `resize`.
     stretched: std::cell::Cell<bool>,
+}
+
+/// Whether a capture can take the window with a click, as another app's: the windows with a
+/// panel of their own.
+fn taken_by_click(kind: Kind) -> bool {
+    matches!(kind, Kind::Settings | Kind::Devices | Kind::Trim | Kind::Update | Kind::Setup | Kind::Welcome | Kind::Print)
+}
+
+/// Where a window's panel is (left, top, right, bottom) and how round its corners are: points,
+/// from the window's own top left corner.
+pub type Body = ([f64; 4], f64);
+
+thread_local! {
+    static BODIES: std::cell::RefCell<std::collections::HashMap<isize, Body>> = std::cell::RefCell::default();
+}
+
+/// The panel of the window with this number, when it is one of Skyshot's a click can take: the
+/// clear room and the shadow around it are no part of what is seen as the window.
+pub fn body_of(number: isize) -> Option<Body> {
+    BODIES.with(|b| b.borrow().get(&number).copied())
 }
 
 /// How high a window floats: over everything (the overlay), over ordinary windows and the
@@ -496,6 +569,22 @@ impl Surface {
         crate::glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph)
     }
 
+    /// The window's top left corner (points, from the top left of the main screen).
+    pub fn corner(&self) -> (f64, f64) {
+        let f: NSRect = unsafe { msg_send![&*self.win, frame] };
+        let main_h = super::capture::screens().first().map(|s| s.h).unwrap_or(0.0);
+        (f.origin.x, main_h - (f.origin.y + f.size.height))
+    }
+
+    /// Where the pointer is now, in pixels of the buffer (as `SkyView::at` for an event).
+    pub fn pointer(&self) -> (i32, i32) {
+        unsafe {
+            let p: NSPoint = msg_send![&*self.win, mouseLocationOutsideOfEventStream];
+            let f: NSRect = msg_send![&*self.win, frame];
+            ((p.x * self.scale).floor() as i32, ((f.size.height - p.y) * self.scale).floor() as i32)
+        }
+    }
+
     /// A new number of pixels to the point, with a buffer of the window's size at it (what it
     /// shows is drawn again by the caller). True when the scale did change.
     pub fn rescale(&mut self, k: f64) -> bool {
@@ -559,6 +648,7 @@ impl Surface {
 
     pub fn close(&self) {
         super::capture::keep_out(self.number() as u32, false);
+        BODIES.with(|b| b.borrow_mut().remove(&self.number()));
         unsafe {
             let _: () = msg_send![&*self.win, orderOut: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![&*self.win, close];
@@ -583,6 +673,22 @@ impl Surface {
         }
     }
 
+    /// Keeps where the panel is in what the window shows now (`body_of`).
+    fn note(&self) {
+        if !taken_by_click(self.win.ivars().kind) {
+            return;
+        }
+        let body = crate::glass::body(&self.buf, self.w as usize, self.w as usize, self.h as usize);
+        BODIES.with(|b| match body {
+            Some((at, round)) => {
+                b.borrow_mut().insert(self.number(), (at.map(|v| v as f64 / self.scale), round as f64 / self.scale));
+            }
+            None => {
+                b.borrow_mut().remove(&self.number());
+            }
+        });
+    }
+
     /// Copies the part of the buffer under `dirty` (points) to the screen. For the view's
     /// draw event only.
     pub fn blit(&self, dirty: NSRect) {
@@ -598,6 +704,7 @@ impl Surface {
         if r <= l || b <= t {
             return;
         }
+        self.note();
         let (dw, dh) = ((r - l) as usize, (b - t) as usize);
         let row = self.w as usize * 4;
         unsafe {
@@ -720,5 +827,41 @@ pub fn image(px: &[u8], w: usize, h: usize, scale: f64) -> Option<Retained<AnyOb
         let img: Retained<AnyObject> = msg_send![img, initWithCGImage: cg as *const CGImage, size: size];
         CGImageRelease(cg);
         Some(img)
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::fine;
+
+    #[test]
+    fn a_smooth_scrolling_tools_notch_is_a_notch() {
+        // (as logged: 40 precise points a notch, neither phase; a plain wheel's lines)
+        assert!(!fine(true, 0, 0) && !fine(false, 0, 0));
+        // (a trackpad: began 1, changed 4, ended 8, then its momentum)
+        assert!([(1, 0), (4, 0), (8, 0), (0, 1), (0, 4)].into_iter().all(|(p, m)| fine(true, p, m)));
+    }
+}
+
+#[cfg(test)]
+mod left_button_tests {
+    use super::{Ev, LeftButton};
+
+    const CTRL: usize = 1 << 18;
+    const AT: (i32, i32) = (3, 4);
+
+    #[test]
+    fn a_click_with_ctrl_is_a_right_click() {
+        let b = LeftButton::default();
+        // (nothing of it is a left click's: no press, no drag; Ctrl let go first changes nothing)
+        assert!(b.down(CTRL, AT).is_none() && b.drag(AT).is_none());
+        assert!(matches!(b.up(AT), Ev::RightUp(3, 4)));
+        // the next click without it is the left button's again
+        assert!(matches!(b.down(0, AT), Some(Ev::MouseDown(3, 4))));
+        assert!(matches!(b.drag(AT), Some(Ev::MouseMove(3, 4))));
+        assert!(matches!(b.up(AT), Ev::MouseUp(3, 4)));
+        // Shift, Option and Cmd are not Ctrl; Ctrl pressed only once it is down is not either
+        assert!(b.down((1 << 17) | (1 << 19) | (1 << 20), AT).is_some());
+        assert!(matches!(b.up(AT), Ev::MouseUp(3, 4)));
     }
 }

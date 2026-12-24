@@ -177,9 +177,7 @@ impl Win {
     /// The window's top left corner, shadow room included (points, from the top-left of the
     /// main screen).
     fn corner(&self) -> (f64, f64) {
-        let f: NSRect = unsafe { msg_send![&*self.surface.win, frame] };
-        let main_h = capture::screens().first().map(|s| s.h).unwrap_or(0.0);
-        (f.origin.x, main_h - (f.origin.y + f.size.height))
+        self.surface.corner()
     }
 
     /// Whether the pointer is over the window's card (not its shadow room).
@@ -383,8 +381,8 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::Clear if !right => {
             // (the pinned entries stay; a list that could not be written is left as it was)
             let had = crate::ui::history::total();
-            if !crate::history::clear() {
-                crate::notify("Skyshot", "The history could not be cleared. Try again.");
+            if let Err(why) = crate::history::clear() {
+                crate::notify("Skyshot", &why.message());
             } else if crate::ui::history::cleared_any(had, crate::ui::history::total()) && super::signal::may_show() {
                 // (said by the pointer: only that it was done, nothing of what went)
                 super::signal::chip_by_pointer(crate::ui::history::CLEARED);

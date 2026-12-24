@@ -141,6 +141,12 @@ The Windows half was built and tried on Windows after the split (29 Nov 2026): i
 the same as 1.1.0 in all three themes, capture, tools, copy, recording and GIF work, and the
 scrolling capture now uses the same shared matching as the Mac. The installer was not run.
 
+What only tests ask for (everything in the next lines: the renders, `--sync-test`, every test
+switch) is in builds with `--features selftest` (or `measure`, or a debug build) alone
+(`FOR_TESTS` in src/mac/mod.rs): build with it to try something. The program given to people
+does not carry it, so nothing in its environment changes where it looks for an update; it is
+about 800 KB smaller so.
+
 Renders that need no permission and show nobody's screen (a made-up desktop behind them):
 `skyshot --selftest f.png`, `--selftest-menu`, `--selftest-note`, `--selftest-pill`.
 `SKYSHOT_LIVE_TEST=folder` runs through the real windows and saves a picture after each step.

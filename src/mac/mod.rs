@@ -115,14 +115,19 @@ fn key_name(vk: u32) -> String {
     KEYS.iter().find(|(k, _)| *k == vk).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Key {vk}"))
 }
 
+/// Whether this build has what only tests ask for: the switches below, the renders of the look
+/// (`--selftest...`), `--sync-test`. A debug build has it, a measuring one and one made with
+/// `--features selftest`. What is given to people does not carry it.
+pub const FOR_TESTS: bool = cfg!(any(test, debug_assertions, feature = "selftest", feature = "measure"));
+
 /// The switches for trying a build without anyone at the mouse (`SKYSHOT_..._TEST`, the made-up
 /// update answer, the test pasteboard, the test install folder) work only when Skyshot is also
 /// started with `SKYSHOT_TESTS=1`: an ordinary run ignores them all.
+#[inline(always)]
 pub fn test_mode() -> bool {
-    std::env::var("SKYSHOT_TESTS").map(|v| v == "1").unwrap_or(false)
+    FOR_TESTS && std::env::var("SKYSHOT_TESTS").map(|v| v == "1").unwrap_or(false)
 }
 
-/// A test switch's value, in test mode only.
 /// For a test only (`SKYSHOT_FILMED=1`, or `SKYSHOT_FLIGHT_FILMED=1`): Skyshot's moving
 /// windows (the card's flying picture, the recording's control and frame) are left in screen
 /// captures, so that a film of the screen shows what the eye sees of their motion.
@@ -130,12 +135,21 @@ pub fn filmed() -> bool {
     test_env("SKYSHOT_FILMED").is_some() || test_env("SKYSHOT_FLIGHT_FILMED").is_some()
 }
 
+/// A test switch's value, in test mode only.
+#[inline(always)]
 pub fn test_env(name: &str) -> Option<String> {
     if test_mode() {
         std::env::var(name).ok()
     } else {
         None
     }
+}
+
+/// A file named by `name` that what was measured is added to, in a build for tests only
+/// (`SKYSHOT_BENCH=file`: how long the overlay and Settings take to open).
+#[inline(always)]
+pub fn bench_file() -> Option<std::ffi::OsString> {
+    if FOR_TESTS { std::env::var_os("SKYSHOT_BENCH") } else { None }
 }
 
 /// The timers Skyshot runs: the fade of a note, the clock of a recording.
@@ -368,9 +382,20 @@ define_class!(
         }
 
         #[unsafe(method(recDone:))]
-        fn rec_done(&self, ok: &AnyObject) {
-            let ok: bool = unsafe { msg_send![ok, boolValue] };
-            rec::finished(ok);
+        fn rec_done(&self, how: &AnyObject) {
+            let how: usize = unsafe { msg_send![how, unsignedLongValue] };
+            rec::finished(crate::steady::Outcome::from_code(how & 3), crate::steady::Why::from_code((how >> 2) as isize));
+        }
+
+        #[unsafe(method(recFound:))]
+        fn rec_found(&self, _n: &AnyObject) {
+            rec::found();
+        }
+
+        // (a screen came, went, turned or changed its size: said to the application's delegate)
+        #[unsafe(method(applicationDidChangeScreenParameters:))]
+        fn screens_changed(&self, _n: Option<&AnyObject>) {
+            pin::screens_changed();
         }
 
         #[unsafe(method(scrollDone:))]
@@ -421,9 +446,14 @@ fn on_main(sel: objc2::runtime::Sel, value: usize) {
     }
 }
 
-/// A recording's file is written (said by the thread that wrote it).
-pub fn rec_done(ok: bool) {
-    on_main(sel!(recDone:), ok as usize);
+/// A recording's file is written, or not, and why it ended (said by the thread that wrote it).
+pub fn rec_done(left: crate::steady::Outcome, why: crate::steady::Why) {
+    on_main(sel!(recDone:), left as usize | (why as usize) << 2);
+}
+
+/// Recordings that a sudden end left waiting were found (said by the thread that looked).
+pub fn rec_found() {
+    on_main(sel!(recFound:), 0);
 }
 
 /// A look for a newer version is over (said by its thread; `ptr` carries what it found).
@@ -724,6 +754,21 @@ pub fn notify(title: &str, text: &str) {
     toast::show(title, text);
 }
 
+/// Opens an address, a web page or a page of System Settings, by the system itself: the sandbox
+/// of the Mac App Store allows that, and need not let another program (`open`) be started.
+pub fn open_url(url: &str) {
+    unsafe {
+        let Some(url): Option<Retained<AnyObject>> = msg_send![class!(NSURL), URLWithString: &*NSString::from_str(url)] else { return };
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let _: bool = msg_send![&*ws, openURL: &*url];
+    }
+}
+
+/// Opens a page of System Settings > Privacy & Security ("Privacy_Microphone").
+pub fn open_privacy(page: &str) {
+    open_url(&format!("x-apple.systempreferences:com.apple.preference.security?{page}"));
+}
+
 /// Whether Skyshot may see the screen; when not, asks for it and says where to allow it.
 pub fn ensure_allowed() -> bool {
     if capture::allowed() {
@@ -732,7 +777,7 @@ pub fn ensure_allowed() -> bool {
     // The first time, macOS puts its own question, with a button to the right settings page.
     // After that it stays quiet, so the page is opened here.
     if ASKED.with(|a| a.replace(true)) || !capture::ask() {
-        let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").spawn();
+        open_privacy("Privacy_ScreenCapture");
     }
     if capture::allowed() {
         return true;
@@ -750,15 +795,26 @@ pub fn full_save() {
     }
     let Some((shot, screen)) = overlay::grab_screen() else {
         log("full screen: the screen could not be captured");
+        crate::sound::play(crate::sound::Sound::Error);
+        notify("Skyshot", "The screen could not be captured.");
         return;
     };
     output::PNG_SCALE.store((screen.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
     // (packed first: the format in Settings decides the file's kind)
     let (ext, data) = output::encode_for_file_at(&img, false, (screen.scale * 100.0).round() as u32);
-    let Some(path) = output::target(false, "Screenshot", ext, 0) else {
-        log("full screen: no place to save (cancelled)");
-        return;
+    let path = match output::place(false, "Screenshot", ext, 0) {
+        Ok(path) => path,
+        // (as on Windows: only a cancelled save window says nothing)
+        Err(why) => {
+            log("full screen: no place to save");
+            if let Some((title, words)) = output::no_place(&why) {
+                crate::sound::play(crate::sound::Sound::Error);
+                notify(title, &words);
+                thumb::show(img, screen.scale, crate::ui::thumb::NOT_SAVED);
+            }
+            return;
+        }
     };
     log(&format!("full screen: saving to {}", path.display()));
     // (written whole or not at all; not written, the empty file that held its name goes)
@@ -844,10 +900,10 @@ extern "C" fn hotkey_handler(_next: Ref, event: Ref, _user: *mut c_void) -> i32 
     0
 }
 
-/// (Re)registers the global shortcuts from the settings. False when one is taken.
-pub fn register_hotkeys() -> bool {
+/// (Re)registers the global shortcuts from the settings. Says which ones another app has.
+pub fn register_hotkeys() -> Vec<usize> {
     unregister_hotkeys();
-    let mut ok = true;
+    let mut refused = Vec::new();
     // (a cleared shortcut takes no key, and is no failure)
     for (i, h) in config::hotkeys().iter().enumerate().filter(|(_, h)| !h.is_none()) {
         let mut out: Ref = std::ptr::null();
@@ -856,10 +912,10 @@ pub fn register_hotkeys() -> bool {
         if err == 0 && !out.is_null() {
             HOTKEYS.with(|k| k.borrow_mut().push(out));
         } else {
-            ok = false;
+            refused.push(i);
         }
     }
-    ok
+    refused
 }
 
 pub fn unregister_hotkeys() {
@@ -1194,9 +1250,13 @@ pub fn quit() {
     }
 }
 
-/// True when this is the only Skyshot running (a lock on a file says so).
+/// True when this is the only Skyshot running (a lock on a file says so). A live test's copy
+/// with a settings folder of its own is alone there: the Skyshot in use need not be closed.
 fn single_instance() -> bool {
-    let dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Skyshot");
+    let dir = match test_env("SKYSHOT_CONFIG_DIR") {
+        Some(own) => std::path::PathBuf::from(own),
+        None => std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Skyshot"),
+    };
     let _ = std::fs::create_dir_all(&dir);
     let Ok(f) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join("running.lock")) else { return true };
     let free = f.try_lock().is_ok();
@@ -1220,11 +1280,16 @@ pub fn run() {
     name_this_mac();
     draw::set_theme(config::get().theme);
     // (the test renders can ask for a theme: SKYSHOT_THEME=0, 1 or 2)
-    if let Some(t) = std::env::var("SKYSHOT_THEME").ok().and_then(|v| v.parse().ok()) {
+    if let Some(t) = FOR_TESTS.then(|| std::env::var("SKYSHOT_THEME").ok()).flatten().and_then(|v| v.parse().ok()) {
         draw::set_theme(t);
     }
     let args: Vec<String> = std::env::args().collect();
-    if args.len() == 3 && selftest::run(&args[1], &args[2]) {
+    // (every build has this one: mac/bundle.sh asks the program itself for the app's icon)
+    if args.len() == 3 && args[1] == "--make-iconset" {
+        selftest::iconset(&args[2]);
+        return;
+    }
+    if FOR_TESTS && args.len() == 3 && selftest::run(&args[1], &args[2]) {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
@@ -1238,7 +1303,12 @@ pub fn run() {
         let this: Allocated<Target> = Target::alloc(mtm);
         let t: Retained<Target> = msg_send![this, init];
         TARGET_PTR.store(Retained::as_ptr(&t) as usize, std::sync::atomic::Ordering::SeqCst);
+        // (it is not kept by the application: the line below keeps it)
+        let _: () = msg_send![&*app, setDelegate: &*t];
         TARGET.with(|c| *c.borrow_mut() = Some(t));
+        // Resolve an interrupted update before either installation or backup cleanup.
+        #[cfg(not(feature = "appstore"))]
+        update::restore();
         // Opened from outside Applications: the installer's window comes first. It either
         // starts the installed copy and quits this one, or carries on from here.
         if setup::should_offer() {
@@ -1278,7 +1348,7 @@ pub fn start_in_place() {
         InstallEventHandler(GetApplicationEventTarget(), hotkey_handler, 1, &spec, std::ptr::null_mut(), std::ptr::null_mut());
     }
     add_status_item();
-    let keys_ok = register_hotkeys();
+    let keys_ok = register_hotkeys().is_empty();
     settings::sync_motion();
     // (the Mac App Store build: the folders picked before are opened again)
     #[cfg(feature = "appstore")]
@@ -1309,6 +1379,10 @@ pub fn start_in_place() {
     };
     if let Some(page) = welcome_at {
         later(0.8, move || welcome::open(page));
+    }
+    // (a recording that still waited for its place when Skyshot ended suddenly is said, once)
+    if !test_mode() {
+        later(1.5, rec::find_waiting);
     }
     // The first run: macOS asks whether Skyshot may see the screen.
     if !capture::allowed() && welcome_at.is_none() {
@@ -1699,6 +1773,26 @@ fn tests(args: &[String]) {
         // `SKYSHOT_SIGN_TEST=1`: the sign that something was done, at each place (signal.rs).
         if test_env("SKYSHOT_SIGN_TEST").is_some() {
             later(0.3, signal::test_drive);
+        }
+        // `SKYSHOT_REC_END_TEST=stop|share|gone|gif`: a film (or a GIF) of 3 s, then stopped, or
+        // ended by itself: by "Stop Sharing", or as with its display unplugged. The log says what
+        // became of it ("recording: over"). With `SKYSHOT_OUT_DIR`, so that it is the test's own.
+        if let Some(how) = test_env("SKYSHOT_REC_END_TEST") {
+            let gif = how == "gif";
+            later(1.0, move || {
+                if let Some(s) = capture::screens().first() {
+                    rec::start(s.x + 200.0, s.y + 200.0, 480.0, 300.0, s.scale, gif);
+                }
+            });
+            later(4.0, move || match how.as_str() {
+                "share" => rec::test_stream_ends(-3817),
+                "gone" => rec::test_stream_ends(-3815),
+                _ => rec::stop(),
+            });
+            later(8.0, || {
+                log(&format!("recording end test: the note {:?}, over {}", toast::test_state(), !rec::active()));
+                quit();
+            });
         }
         // `SKYSHOT_SOUND_SYNC_TEST=1`: the sound of a recording against its picture (soundtest.rs).
         if test_env("SKYSHOT_SOUND_SYNC_TEST").is_some() {
@@ -2371,6 +2465,11 @@ fn tests(args: &[String]) {
                 later(0.6, || log(&format!("settings glide: back on General {:?}", settings::test_height())));
             });
         }
+        // `SKYSHOT_MICS_TEST=folder`: the choice of the microphone in Settings (settings.rs).
+        if test_env("SKYSHOT_MICS_TEST").is_some() {
+            later(1.0, settings::test_mics);
+            later(6.0, quit);
+        }
         // `SKYSHOT_ISSUE6_TEST=folder`: a shortcut cleared with Backspace (it says "None" and
         // takes no key), the history turned off in Settings > General, and the history asked
         // for while off and empty (a note, no window); pictures of both tabs into the folder.
@@ -2389,7 +2488,7 @@ fn tests(args: &[String]) {
                 settings::test_key(51, false, false);
                 let h = config::hotkeys()[1];
                 log(&format!("issue 6: after Backspace: none {}, named {:?}, still waiting {:?}, others {:?}", h.is_none(), hotkey_name(h), crate::ui::panel::capturing(), config::hotkeys().iter().map(|h| hotkey_name(*h)).collect::<Vec<_>>()));
-                log(&format!("issue 6: registering all again: {}", register_hotkeys()));
+                log(&format!("issue 6: registering all again: {}", register_hotkeys().is_empty()));
             });
             later(3.2, move || snap_to(&d, "keys.png"));
             let d = dir.clone();

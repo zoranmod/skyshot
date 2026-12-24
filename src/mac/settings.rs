@@ -12,7 +12,7 @@ use super::surface::{Ev, Kind, SkyWindow, Surface, LEVEL_FLOAT};
 use crate::glass;
 use crate::ui::anim;
 use crate::ui::panel::{capturing, Item as PItem};
-use crate::ui::settings::{draw, items, switches, Item, View, DEVICES_TAB, H, HEAD, LINKS, M, TABS, W};
+use crate::ui::settings::{draw, items, roll, switches, Item, View, CAPTURE_TAB, DEVICES_TAB, H, HEAD, LINKS, M, TABS, W};
 use crate::config;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -46,6 +46,8 @@ struct Win {
     drag: Option<((f64, f64), NSPoint)>,
     /// The history's size slider is held: it follows the pointer until the button is let go.
     sliding: bool,
+    /// The wheel's notches (and a trackpad's fine movement) for an open drop-down list.
+    wheel: f64,
 }
 
 thread_local! {
@@ -66,6 +68,9 @@ impl Win {
         // otherwise what starts to move would jump most of its way at once)
         let dt = if self.own_moving { self.last.elapsed().as_secs_f32().min(0.05) } else { 1.0 / 60.0 };
         self.last = Instant::now();
+        if self.drag.is_none() {
+            self.look_room();
+        }
         let mut moving = false;
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
             moving |= anim::approach(k, t, dt, 0.14);
@@ -128,12 +133,15 @@ impl Win {
         }
     }
 
+    /// Tells how high the panel may be on the screen the window is on.
+    fn look_room(&self) {
+        if let Some(free) = setside::free_height(&self.surface) {
+            roll::set_room(free);
+        }
+    }
+
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
-        let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
-        // (the content may still be sliding: its items are where they will be)
-        let mut v = self.view.clone();
-        v.slide = 0.0;
-        items(&v, self.s).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
+        roll::item_at(&self.view, self.s, mx as f32 / self.s - M, my as f32 / self.s - M)
     }
 
     fn go(&mut self, tab: usize) {
@@ -141,6 +149,8 @@ impl Win {
             return;
         }
         crate::ui::settings::end_tool_capture();
+        // (a shortcut that was waited for keeps the keys it had)
+        flyout::end_capture();
         // (what Tab had reached belongs to the tab that goes)
         self.view.focus = None;
         // (the picture as it is now stays under the new tab while that comes in)
@@ -148,6 +158,9 @@ impl Win {
         self.cross = 0.0;
         self.view.tab = tab;
         self.view.hover = None;
+        if tab == CAPTURE_TAB {
+            crate::ui::mics::look();
+        }
         self.render();
     }
 }
@@ -192,7 +205,9 @@ pub fn open(tab: Option<usize>) {
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let (vx, vy, vw, vh) = screen.visible;
-    let (x, y) = (vx + (vw - W as f64) / 2.0, vy + (vh - H as f64) / 2.0);
+    // (the tallest panel that has room there in the middle of the screen's free part)
+    roll::set_room(setside::as_low(vh) as f32);
+    let (x, y) = (vx + (vw - W as f64) / 2.0, vy + (vh - roll::room() as f64) / 2.0);
     let s = screen.scale as f32;
     let (pw, ph) = ((W * s) as i32, (H * s) as i32);
     let bd = capture::allowed()
@@ -203,9 +218,11 @@ pub fn open(tab: Option<usize>) {
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Settings, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
+    // (the microphones for the Capture tab's row, looked at on a thread of their own)
+    crate::ui::mics::look();
     let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
-    let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, risen: 0.0, old: None, cross: 1.0, ticking: false, own_moving: false, side_moving: false, side: None, drag: None, sliding: false };
+    let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, risen: 0.0, old: None, cross: 1.0, ticking: false, own_moving: false, side_moving: false, side: None, drag: None, sliding: false, wheel: 0.0 };
     w.render();
     w.surface.show(true);
     let t_shown = t0.elapsed();
@@ -213,7 +230,7 @@ pub fn open(tab: Option<usize>) {
     w.render_side();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     // `SKYSHOT_BENCH=file` appends how long opening took.
-    if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
+    if let Some(f) = super::bench_file() {
         use std::io::Write;
         if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
             let _ = writeln!(out, "settings tab {tab}: glass {:.1} ms, shown {:.1} ms, with the preview {:.1} ms", t_glass.as_secs_f64() * 1000.0, t_shown.as_secs_f64() * 1000.0, t0.elapsed().as_secs_f64() * 1000.0);
@@ -231,9 +248,7 @@ pub fn close() {
     super::stop_timer(super::Timer::SettingsFrame);
     if let Some(mut w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         LAST_TAB.with(|t| t.set(w.view.tab));
-        if capturing().is_some() {
-            flyout::end_capture();
-        }
+        flyout::end_capture();
         // (the preview's window first, while the one it is a child of is still there; both
         // go their short way out: fade.rs)
         if let Some(side) = w.side.take() {
@@ -290,7 +305,12 @@ pub fn watch() {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(w) = g.as_mut() {
                 // (and now and then while something is still to be made ahead)
-                if w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() || crate::update::checking() || crate::ui::settings::warming() {
+                // (and on the Capture tab, the microphones looked at now and then: one plugged
+                // in or out shows in its row)
+                if w.view.tab == CAPTURE_TAB {
+                    crate::ui::mics::look_now_and_then();
+                }
+                if w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() || crate::update::checking() || crate::ui::settings::warming() || crate::ui::mics::changed() {
                     w.render();
                 }
             }
@@ -360,6 +380,8 @@ fn perform(act: Act) {
                         super::audio::ask_microphone();
                     }
                 }
+                Item::Mic => crate::ui::settings::drop_toggle(item),
+                Item::MicRow => {}
                 Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
                 Item::SaveQ => crate::ui::settings::next_quality(),
                 Item::SaveRow | Item::NameRow => {}
@@ -381,20 +403,7 @@ fn perform(act: Act) {
                     crate::ui::settings::end_tool_capture();
                     config::reset_tool_shortcuts();
                 }
-                Item::ResetKeys => {
-                    flyout::end_capture();
-                    // (all four together: if another app holds one of the defaults, the ones
-                    // that worked come back, and the note says so)
-                    let old = config::hotkeys();
-                    config::reset_hotkeys();
-                    if !crate::register_hotkeys() {
-                        for (i, h) in old.iter().enumerate() {
-                            config::set_hotkey(i, *h);
-                        }
-                        crate::register_hotkeys();
-                        crate::notify("A default shortcut is taken", "Another app uses one of them. Your shortcuts stay as they were.");
-                    }
-                }
+                Item::ResetKeys => crate::ui::settings::reset_keys(),
                 Item::ShareClip => {
                     config::update(|c| c.share_clip = !c.share_clip);
                     // (off: text from the others is refused here too)
@@ -419,9 +428,7 @@ fn perform(act: Act) {
                     super::welcome::open(0);
                     return;
                 }
-                Item::Link(i) => {
-                    let _ = std::process::Command::new("/usr/bin/open").arg(LINKS[i].1).spawn();
-                }
+                Item::Link(i) => super::open_url(LINKS[i].1),
                 _ => {}
             }
             refresh();
@@ -469,7 +476,7 @@ pub fn event(ev: Ev) {
                 Act::None
             }
             // (the history's size: the number follows the pointer, and is written once let go)
-            Ev::MouseDown(x, y) if w.item_at(x, y).map(crate::ui::settings::is_slider).unwrap_or(false) => {
+            Ev::MouseDown(x, y) if !crate::ui::settings::drop_shown() && w.item_at(x, y).map(crate::ui::settings::is_slider).unwrap_or(false) => {
                 w.sliding = true;
                 if let Some(i) = w.item_at(x, y) {
                     crate::ui::settings::slide_start(i, &w.view, w.s, x as f32 / w.s - M);
@@ -511,11 +518,24 @@ pub fn event(ev: Ev) {
                 Act::None
             }
             Ev::MouseUp(_, _) if w.drag.take().map(|((mx, my), _)| capture::mouse() != (mx, my)).unwrap_or(false) => {
-                // (let go: the preview finds its place for where the window now stands)
+                // (let go: the preview finds its place for where the window now stands; and on a
+                // lower or a higher screen the panel's height goes with it)
+                let was = roll::room();
+                w.look_room();
+                if roll::room() != was {
+                    w.render();
+                }
                 w.render_side();
                 Act::None
             }
             Ev::MouseMove(x, y) => {
+                // (an open drop-down list takes the pointer: nothing under it lights)
+                if let Some(changed) = crate::ui::settings::drop_point(&w.view, w.s, x as f32 / w.s - M, y as f32 / w.s - M) {
+                    if w.view.hover.take().is_some() || changed {
+                        w.render();
+                    }
+                    return Act::None;
+                }
                 let h = w.item_at(x, y);
                 if h != w.view.hover {
                     w.view.hover = h;
@@ -528,6 +548,66 @@ pub fn event(ev: Ev) {
                 if w.view.hover.take().is_some() {
                     w.render();
                 }
+                Act::None
+            }
+            // (an open drop-down list takes the click: an entry is picked, a click outside it
+            // closes it and does nothing else)
+            Ev::MouseUp(x, y) if crate::ui::settings::drop_click(&w.view, w.s, x as f32 / w.s - M, y as f32 / w.s - M) => {
+                w.render();
+                Act::None
+            }
+            // (and the wheel, a notch an entry)
+            Ev::Wheel(dy, precise) if crate::ui::settings::drop_shown() => {
+                w.wheel += if precise { dy / 20.0 } else { dy.signum() };
+                let steps = w.wheel.trunc();
+                w.wheel -= steps;
+                if steps != 0.0 && crate::ui::settings::drop_wheel(&w.view, w.s, steps as i32) {
+                    w.render();
+                }
+                Act::None
+            }
+            // (a tab that does not fit the screen rolls, with the fingers or a notch at a time;
+            // what comes under the pointer lights)
+            Ev::Wheel(dy, precise) => {
+                if roll::turn(&w.view, w.s, if precise { -dy as f32 } else { -dy.signum() as f32 * roll::NOTCH }, !precise) {
+                    let (x, y) = w.surface.pointer();
+                    w.view.hover = w.item_at(x, y);
+                    w.render();
+                }
+                Act::None
+            }
+            // (the window no longer the one in front: an open list closes)
+            Ev::ResignKey if crate::ui::settings::drop_shown() => {
+                crate::ui::settings::drop_close();
+                w.render();
+                Act::None
+            }
+            // An open drop-down list takes the keys: the arrows, Home, End and the page keys
+            // move through it, Return or Space picks, Esc or Tab closes it.
+            Ev::Key(k) if crate::ui::settings::drop_shown() => {
+                use crate::ui::settings::DropKey as K;
+                let key = match k.code {
+                    126 => Some(K::Up),
+                    125 => Some(K::Down),
+                    115 => Some(K::Home),
+                    119 => Some(K::End),
+                    116 => Some(K::PageUp),
+                    121 => Some(K::PageDown),
+                    36 | 76 | 49 => Some(K::Pick),
+                    53 | 48 => Some(K::Close),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    crate::ui::settings::drop_key(&w.view, w.s, key);
+                    w.render();
+                }
+                Act::None
+            }
+            // (the window no longer the one in front: a shortcut that was waited for keeps its
+            // keys: all of them are off meanwhile)
+            Ev::ResignKey if capturing().is_some() => {
+                flyout::end_capture();
+                w.render();
                 Act::None
             }
             Ev::MouseUp(x, y) => match w.item_at(x, y) {
@@ -558,13 +638,20 @@ pub fn event(ev: Ev) {
             // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
             // held.
             Ev::Key(k) if capturing().is_some() => {
-                if k.code == 53 && !(k.cmd || k.ctrl || k.opt || k.shift) {
+                let h = config::Hotkey { mods: flyout::carbon_mods(&k), vk: k.code as u32 };
+                // (a key held down since before repeats itself: Return began the waiting)
+                if super::surface::key_repeats() {
+                    Act::None
+                } else if k.code == 53 && !(k.cmd || k.ctrl || k.opt || k.shift) {
                     Act::CancelKey
                 } else if matches!(k.code, 51 | 117) && !(k.cmd || k.ctrl || k.opt || k.shift) {
                     // (Backspace or Delete: the shortcut is cleared and takes no key)
                     Act::SetKey(config::Hotkey::NONE)
+                } else if h.may_be_global() {
+                    Act::SetKey(h)
                 } else {
-                    Act::SetKey(config::Hotkey { mods: flyout::carbon_mods(&k), vk: k.code as u32 })
+                    // (a key that types or moves something is not taken alone: still waiting)
+                    Act::None
                 }
             }
             // Esc and Cmd+W close; the arrows and Ctrl+Tab go through the tabs.
@@ -586,10 +673,20 @@ pub fn event(ev: Ev) {
                 }
                 53 => Act::Close,
                 13 if k.cmd => Act::Close,
+                // (a drop-down that Tab has reached: the arrows open its list)
+                125 | 126 if w.view.focus.map(crate::ui::settings::is_drop).unwrap_or(false) => w.view.focus.map(Act::Do).unwrap_or(Act::None),
                 125 => Act::Tab((w.view.tab + 1) % TABS.len()),
                 48 if k.ctrl && k.shift => Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len()),
                 48 if k.ctrl => Act::Tab((w.view.tab + 1) % TABS.len()),
                 126 => Act::Tab((w.view.tab + TABS.len() - 1) % TABS.len()),
+                // (the page keys roll a tab that does not fit the screen)
+                116 | 121 => {
+                    if roll::page(&w.view, w.s, k.code == 121) {
+                        w.view.hover = None;
+                        w.render();
+                    }
+                    Act::None
+                }
                 // Tab (Shift+Tab back) goes through the switches, choices and buttons; Space or
                 // Return works the one reached.
                 48 if !k.cmd && !k.opt => {
@@ -737,4 +834,136 @@ pub fn test_place() -> Option<(f64, f64)> {
 
 pub fn test_size() -> Option<(i32, i32, f32, bool)> {
     WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.surface.w, w.surface.h, w.s, w.bd.is_some()))))
+}
+
+/// For the live tests (`SKYSHOT_MICS_TEST=1`): Settings > Capture > Microphone used with this
+/// Mac's own inputs, which are only listed (none is opened), and with made-up ones for a long
+/// list: the pointer, the keys, a wheel, a trackpad, a click outside, Esc, and the window no
+/// longer the one in front. The log says what the row and its list then show.
+pub fn test_mics() {
+    use crate::ui::mics::{self, Mic};
+    use crate::ui::settings::{drop_at, drop_shown, DropAt};
+    // (what lies where, found as the pointer would: px of the window, every few points)
+    fn scan<T>(of: impl Fn(&Win, i32, i32) -> Option<T>) -> Vec<((i32, i32), T)> {
+        WIN.with(|c| {
+            let g = c.borrow();
+            let Some(w) = g.as_ref() else { return Vec::new() };
+            let step = (6.0 * w.s) as i32;
+            let points = (0..w.surface.h / step).flat_map(|y| (0..w.surface.w / (5 * step)).map(move |x| (x * 5 * step, y * step)));
+            points.filter_map(|(x, y)| of(w, x, y).map(|t| ((x, y), t))).collect()
+        })
+    }
+    fn lies() -> Vec<((i32, i32), DropAt)> {
+        scan(|w, x, y| drop_at(&w.view, w.s, x as f32 / w.s - M, y as f32 / w.s - M))
+    }
+    let row = || scan(|w, x, y| w.item_at(x, y).filter(|i| *i == Item::Mic)).first().map(|p| p.0);
+    let entry = |i: usize| lies().iter().find(|p| p.1 == DropAt::Entry(i)).map(|p| p.0);
+    let outside = || lies().iter().find(|p| p.1 == DropAt::Outside).map(|p| p.0);
+    let click = |p: Option<(i32, i32)>| {
+        let Some((x, y)) = p else { return super::log("mics: nothing there to click") };
+        event(Ev::MouseMove(x, y));
+        event(Ev::MouseDown(x, y));
+        event(Ev::MouseUp(x, y));
+    };
+    let key = |code: u16| {
+        test_key(code, false, false);
+    };
+    // (a wheel's or a trackpad's own event, given to this window's view only)
+    let wheel = |dy: f64, precise: bool| event(Ev::Wheel(dy, precise));
+    let say = |what: &str| {
+        let c = config::get();
+        let list = mics::known().unwrap_or_default();
+        let shown: Vec<_> = lies().into_iter().filter(|p| p.1 != DropAt::Outside).collect();
+        let mut seen: Vec<usize> = shown.iter().filter_map(|p| if let DropAt::Entry(i) = p.1 { Some(i) } else { None }).collect();
+        seen.dedup();
+        let place = shown.first().zip(shown.last()).map(|(a, b)| (a.0 .1, b.0 .1));
+        super::log(&format!(
+            "mics: {what}: button {:?}, line {:?}, list open {}, entries in sight {:?}, px down {:?}, tab {:?}, window {}",
+            mics::label(&c.rec_mic_id, &c.rec_mic_name),
+            mics::hint(Some(&list), &c.rec_mic_id, &c.rec_mic_name),
+            drop_shown(),
+            seen,
+            place,
+            WIN.with(|c| c.borrow().as_ref().map(|w| w.view.tab)),
+            is_open()
+        ));
+    };
+    open(Some(CAPTURE_TAB));
+    super::later(1.0, move || {
+        let real = mics::known().unwrap_or_default();
+        super::log(&format!("mics: this Mac's inputs: {:?}", mics::entries(&real, "", "").0));
+        say("before");
+        // (the page keys: on a low screen the row may lie below)
+        if row().is_none() {
+            key(121);
+            say("Page Down, for the row was out of sight");
+        }
+        click(row());
+        say("the button clicked");
+        for i in 1..=real.len() {
+            key(125);
+            key(36);
+            let c = config::get();
+            super::log(&format!("mics: Down and Return: input {i} of {}: kept {}, a recording would open it {}", real.len(), c.rec_mic_id == real[i - 1].id, super::mic::chosen_id(&c.rec_mic_id, &c.rec_mic_name) == real[i - 1].id));
+            super::log(&format!("mics:   by its name with another id {}, neither there: the default one {}", super::mic::chosen_id("made-up", &c.rec_mic_name) == real[i - 1].id, super::mic::chosen_id("made-up", "Made-up").is_empty()));
+            click(row());
+        }
+        key(115);
+        key(49);
+        say("Home and Space");
+        click(row());
+        click(outside());
+        say("a click outside");
+        click(row());
+        key(53);
+        say("Esc");
+        click(row());
+        click(row());
+        say("the button clicked twice");
+        click(row());
+        event(Ev::ResignKey);
+        say("another window in front");
+        mics::pick(Some(&Mic { id: "made-up".into(), name: "Made-up Microphone".into(), default: false }));
+        say("the chosen one is not connected");
+    });
+    super::later(1.6, move || {
+        mics::pick(None);
+        mics::set(Some((1..=14).map(|i| Mic { id: format!("made-up {i}"), name: format!("Made-up Input {i}"), default: i == 1 }).collect()));
+        click(row());
+        say("14 made-up inputs");
+        wheel(-1.0, false);
+        say("the wheel, a notch down");
+        wheel(-3.0, false);
+        say("the wheel, a fast notch down");
+        (0..5).for_each(|_| wheel(-4.0, true));
+        say("a trackpad, 20 points down");
+        wheel(-1000.0, true);
+        say("a trackpad, far down");
+        wheel(1.0, false);
+        say("the wheel, a notch up");
+        key(119);
+        say("End");
+        key(116);
+        say("Page Up");
+        click(entry(9));
+        say("the 9th input clicked");
+        click(row());
+        say("open again: the chosen one in sight");
+    });
+    super::later(2.2, || {
+        if let Some(dir) = super::test_env("SKYSHOT_MICS_TEST") {
+            WIN.with(|c| {
+                if let Some(w) = c.borrow().as_ref() {
+                    let img = crate::output::Image { w: w.surface.w as u32, h: w.surface.h as u32, px: w.surface.buf.clone() };
+                    let _ = std::fs::write(std::path::Path::new(&dir).join("mics.png"), crate::output::encode_png(&img).unwrap_or_default());
+                }
+            });
+        }
+    });
+    super::later(3.2, move || {
+        event(Ev::ResignKey);
+        mics::pick(None);
+        say("at the end");
+        close();
+    });
 }

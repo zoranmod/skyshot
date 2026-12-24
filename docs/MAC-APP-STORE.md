@@ -79,7 +79,7 @@ Bundle ID: `com.zoranmod.skyshot`, as today.
   URLs) in the same voice as `packaging/msix/store-listing.md`, and
   `packaging/macappstore/listing.md` for them.
 - Screenshots at 2880 x 1800 (or 2560 x 1600), with the same made-up chart as the other
-  stores, from Codex or Skyshot's own self-test renders.
+  stores, from Skyshot's own self-test renders.
 - App Privacy: "Data not collected".
 - Export compliance: Devices uses standard encryption between the user's own computers. Answer
   Apple's questions from that, and set `ITSAppUsesNonExemptEncryption` to match.

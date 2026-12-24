@@ -12,6 +12,48 @@ use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_Videos, SHGetKnownFolderPath};
 
+// Observe only attempts made by this test. Another application copying
+// something must neither fail a test nor have its clipboard replaced.
+#[cfg(test)]
+thread_local! {
+    static WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many of the next tries to open the clipboard find it held by another program.
+    static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A test: another program holds the clipboard for this many tries.
+#[cfg(test)]
+pub fn test_held(tries: u32) {
+    HELD.set(tries);
+}
+
+#[cfg(test)]
+pub fn test_writes() -> u32 {
+    WRITES.get()
+}
+
+/// In a test, what a write to the clipboard came to instead of one: its number, or None when
+/// the clipboard stayed held.
+#[inline]
+pub(super) fn test_write() -> Option<Option<u32>> {
+    #[cfg(test)]
+    {
+        let open = super::clip::tried(|| {
+            let held = HELD.get();
+            HELD.set(held.saturating_sub(1));
+            held == 0
+        });
+        if !open {
+            return Some(None);
+        }
+        let seq = test_writes().wrapping_add(1);
+        WRITES.set(seq);
+        Some(Some(seq))
+    }
+    #[cfg(not(test))]
+    { None }
+}
+
 pub fn copy_to_clipboard(owner: HWND, img: &Image) -> bool {
     copy_with_png(owner, img, None)
 }
@@ -87,6 +129,9 @@ pub fn copy_with_png(owner: HWND, img: &Image, png: Option<&[u8]>) -> bool {
 /// still held (so that it is this write's own, and no other program's that follows it); None
 /// when nothing was put there.
 pub fn copy_marked(owner: HWND, img: &Image, png: Option<&[u8]>, keep_here: bool) -> Option<u32> {
+    if let Some(wrote) = test_write() {
+        return wrote;
+    }
     unsafe {
         let bitmap = dib(img);
         let packed = png.map(|p| global(p)).unwrap_or(null_mut());
@@ -98,7 +143,7 @@ pub fn copy_marked(owner: HWND, img: &Image, png: Option<&[u8]>, keep_here: bool
                 }
             }
         };
-        if (bitmap.is_null() && packed.is_null()) || (keep_here && no.is_null()) || OpenClipboard(owner) == 0 {
+        if (bitmap.is_null() && packed.is_null()) || (keep_here && no.is_null()) || !super::clip::open(owner) {
             free(&[no, bitmap, packed]);
             return None;
         }
@@ -170,11 +215,17 @@ pub fn default_dir(videos: bool) -> PathBuf {
 /// Windows' save dialog, opened in `dir` with `name` filled in. `owner` is the window it
 /// belongs to (0 for none).
 pub fn save_dialog(dir: &std::path::Path, name: &str, ext: &str, owner: isize) -> crate::output::Saved {
+    answer(save_dialog_inner(dir, name, ext, owner), super::quitting())
+}
+
+/// What the dialog came to. (As Skyshot quits the dialog goes as if it was cancelled: nobody
+/// did, and a recording that waits for it is not thrown away.)
+fn answer(came: windows::core::Result<Option<PathBuf>>, quitting: bool) -> crate::output::Saved {
     use crate::output::Saved;
-    match save_dialog_inner(dir, name, ext, owner) {
+    match came {
         Ok(Some(p)) => Saved::To(p),
         // (HRESULT_FROM_WIN32(ERROR_CANCELLED): the user chose Cancel)
-        Err(e) if e.code().0 as u32 == 0x8007_04C7 => Saved::Cancelled,
+        Err(e) if e.code().0 as u32 == 0x8007_04C7 && !quitting => Saved::Cancelled,
         _ => Saved::Failed,
     }
 }
@@ -257,3 +308,42 @@ pub fn pick_folder(title: &str, start: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
+#[test]
+fn a_test_observes_its_own_copies_without_opening_the_clipboard() {
+    let before = test_writes();
+    let img = Image { w: 1, h: 1, px: vec![0, 0, 0, 255] };
+    assert!(copy_to_clipboard(null_mut(), &img));
+    assert_eq!(test_writes(), before + 1);
+    assert!(copy_with_png(null_mut(), &img, Some(&[1])));
+    assert_eq!(test_writes(), before + 2);
+}
+
+/// Another program that reads the clipboard at that moment does not lose a picture:
+/// a few tries, as for text. One that never lets go is said so, in well under a second.
+#[test]
+fn a_clipboard_held_for_a_moment_still_takes_the_picture() {
+    let img = Image { w: 1, h: 1, px: vec![0, 0, 0, 255] };
+    let before = test_writes();
+    test_held(3);
+    assert!(copy_to_clipboard(null_mut(), &img), "given up at once");
+    test_held(3);
+    assert!(copy_with_png(null_mut(), &img, Some(&[1])));
+    assert_eq!(test_writes(), before + 2);
+    test_held(u32::MAX);
+    let t = std::time::Instant::now();
+    assert!(!copy_to_clipboard(null_mut(), &img));
+    assert!(t.elapsed().as_millis() < 1000, "held up for {:?}", t.elapsed());
+    test_held(0);
+    assert_eq!(test_writes(), before + 2);
+}
+
+/// The save dialog that goes because Skyshot quits is not a Cancel: a recording waiting for it
+/// was deleted.
+#[test]
+fn a_save_dialog_gone_with_skyshot_is_not_cancelled() {
+    use crate::output::Saved;
+    let cancelled = || Err(windows::core::HRESULT(0x8007_04C7_u32 as i32).into());
+    assert!(matches!(answer(cancelled(), false), Saved::Cancelled));
+    assert!(matches!(answer(cancelled(), true), Saved::Failed));
+    assert!(matches!(answer(Ok(Some("a.mp4".into())), true), Saved::To(_)));
+}

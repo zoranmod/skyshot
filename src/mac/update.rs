@@ -13,6 +13,7 @@ use crate::glass;
 use crate::ui::update::{draw_with, height, items_in, lay_out, scroll_max, Item, NewsLine, Page, View, M, W};
 use crate::update::{self as upd, Release};
 use crate::config;
+use crate::rollback::{named_backup, Copied, Pair, OLD};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -88,22 +89,9 @@ pub fn check(manual: bool) {
     });
 }
 
-/// Plain requests for public pages: nothing about the user or this Mac goes with them. The
-/// latest release; when it is newer than this program, also the list of releases, for what is
-/// new in every version since this one (without it, the latest one's notes are shown).
-/// (`SKYSHOT_UPDATE_URL` points a test at a made-up answer, `SKYSHOT_RELEASES_URL` at a
-/// made-up list.)
+/// What the newest release is (see `update::ask`).
 fn ask() -> Option<Release> {
-    let url = super::test_env("SKYSHOT_UPDATE_URL").ok_or(()).unwrap_or_else(|_| upd::LATEST.to_string());
-    let mut release = upd::parse(&get(&url)?, "Skyshot-mac.zip")?;
-    if upd::newer(&release.version, upd::current()) {
-        let list = super::test_env("SKYSHOT_RELEASES_URL").unwrap_or_else(|| upd::RELEASES.to_string());
-        let news = get(&list).map(|j| upd::news_since(&j, upd::current(), &release.version, upd::SYSTEM)).unwrap_or_default();
-        if !news.is_empty() {
-            release.news = news;
-        }
-    }
-    Some(release)
+    upd::ask(get, "Skyshot-mac.zip")
 }
 
 /// GitHub's answer at `url` as text; None when it could not be had. (At most 2 MB; https all
@@ -397,6 +385,28 @@ fn signer(app: &Path) -> Option<String> {
     (!req.starts_with("cdhash")).then_some(req)
 }
 
+/// Skyshot's own signature from 2.6.3 on: Developer ID Application, of Skyshot's Apple team,
+/// for this app. A copy signed so is Skyshot's own whoever signed the copy it replaces (2.6.2
+/// and before were signed with a certificate of this Mac's own, and refused 2.6.3 for it).
+const SKYSHOT_DEVELOPER_ID: &str = "identifier \"com.zoranmod.skyshot\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"XYYR3SWTXK\"";
+
+/// Whether an app is signed with Skyshot's Developer ID (`SKYSHOT_DEVELOPER_ID`), whole.
+fn by_skyshot_team(app: &Path) -> bool {
+    Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(format!("-R={SKYSHOT_DEVELOPER_ID}"))
+        .arg(app)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Whether a downloaded app (signed `theirs`) may take the place of this copy (signed `mine`):
+/// the same signer, or Skyshot's Developer ID.
+fn skyshots_own(mine: &str, theirs: &str, new: &Path) -> bool {
+    mine == theirs || by_skyshot_team(new)
+}
+
 /// Whether this copy can be replaced by a downloaded one: it is an app bundle signed by a
 /// signer (an update must come from the same one).
 fn in_place() -> bool {
@@ -448,8 +458,8 @@ fn fetch_and_replace(release: &Release) -> bool {
         // Whole, and Skyshot's own: nothing else is ever put in this copy's place.
         Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&new).status().ok().filter(|s| s.success())?;
         let (mine, theirs) = (signer(&me)?, signer(&new)?);
-        if mine != theirs {
-            super::log("update: the download is not signed by this copy's signer: refused");
+        if !skyshots_own(&mine, &theirs, &new) {
+            super::log("update: the download is signed neither by this copy's signer nor by Skyshot's Developer ID: refused");
             return None;
         }
         // And it is the version that was offered, of this app.
@@ -458,7 +468,8 @@ fn fetch_and_replace(release: &Release) -> bool {
             super::log(&format!("update: the download is {id} {version}, not com.zoranmod.skyshot {}: refused", release.version));
             return None;
         }
-        replace(&me, &new, &mine, &release.version).then_some(())
+        // (checked again in its place, against its own signer)
+        replace(&me, &new, &theirs, &release.version).then_some(())
     })()
     .is_some();
     let _ = std::fs::remove_dir_all(&dir);
@@ -514,38 +525,179 @@ pub fn remember_backup(old: &Path, version: &str) {
     config::write_safely(&record(), format!("{}\n{version}\n", old.display()).as_bytes());
 }
 
-/// Puts the new app where this copy is. The old one steps aside first, under a name of its
-/// own, and stays there until the new one has started (see `forget_backup`); it comes back if
-/// the new one cannot take its place or is not whole and Skyshot's own once it is there.
-fn replace(me: &Path, new: &Path, signer_of_me: &str, version: &str) -> bool {
+fn pending() -> PathBuf {
+    config::dir().join("restore.json")
+}
+
+/// Where the copy an update is making is written down (`rollback::Copied`).
+fn copied() -> PathBuf {
+    config::dir().join("copied.json")
+}
+
+/// The folder of the program that runs, wherever its bundle has been moved to since it started.
+fn running() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    unsafe extern "C" {
+        fn proc_pidpath(pid: i32, buffer: *mut u8, size: u32) -> i32;
+    }
+    // PROC_PIDPATHINFO_MAXSIZE, including the terminator.
+    const PATH_BYTES: usize = 4096;
+    let mut buf = vec![0u8; PATH_BYTES];
+    let n = unsafe { proc_pidpath(std::process::id() as i32, buf.as_mut_ptr(), buf.len() as u32) };
+    buf.truncate(usize::try_from(n).ok().filter(|n| *n > 0)?);
+    let exe = PathBuf::from(std::ffi::OsString::from_vec(buf));
+    Some(exe.parent()?.parent()?.parent()?.to_owned())
+}
+
+/// Clean up only recorded staging directories. An unresolved swap still needs both.
+fn sweep(me: &Path, running: Option<&Path>) {
+    if matches!(pending().try_exists(), Ok(false)) {
+        let record = std::fs::read_to_string(record()).unwrap_or_default();
+        let remembered = Path::new(record.lines().next().unwrap_or_default());
+        Copied::sweep(&copied(), me, running, remembered, number);
+    }
+}
+
+fn number(app: &Path) -> Option<crate::rollback::Id> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(app).ok()?;
+    m.is_dir().then_some((m.dev(), m.ino()))
+}
+
+/// Exchange two neighbours in one step. Where the volume cannot, leave both alone.
+fn swap(a: &Path, b: &Path) -> bool {
+    rename(a, b, false)
+}
+
+fn rename(a: &Path, b: &Path, missing: bool) -> bool {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+    }
+    // Both names must exist. Neither disappears during the exchange.
+    const RENAME_SWAP: u32 = 2;
+    // An empty launch path may be filled, never over another copy.
+    const RENAME_EXCL: u32 = 4;
+    let (Ok(a), Ok(b)) = (CString::new(a.as_os_str().as_bytes()), CString::new(b.as_os_str().as_bytes())) else { return false };
+    unsafe { renamex_np(a.as_ptr(), b.as_ptr(), if missing { RENAME_EXCL } else { RENAME_SWAP }) == 0 }
+}
+
+fn whole(app: &Path) -> bool {
+    Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app).status().is_ok_and(|s| s.success())
+        && plist(app, "CFBundleIdentifier").as_deref() == Some("com.zoranmod.skyshot")
+}
+
+/// The note is read on the main thread, also when the next start has to try again.
+fn say_backup(path: &Path) {
+    crate::notify("Previous copy of Skyshot", &path.to_string_lossy());
+}
+
+/// Before the installer or the usual tidy-up, while both copies are still there.
+pub fn restore() {
+    if let Some(path) = put_back() {
+        say_backup(&path);
+    }
+}
+
+/// `restore`; what comes out is the copy that did not go back, to be said.
+fn put_back() -> Option<PathBuf> {
+    let pair = Pair::read(&pending())?;
+    let me = super::setup::bundle()?;
+    let ours = pair.app == me || pair.backup == me || pair.app == super::setup::installed_copy();
+    // An old path may now name a file or a link. Never follow it or wait for it to change.
+    let replaced = [&pair.app, &pair.backup].iter().any(|p| p.symlink_metadata().is_ok_and(|m| !m.is_dir()));
+    if !ours || replaced || !named_backup(&pair.backup) || pair.app.parent() != pair.backup.parent() || pair.app == pair.backup {
+        let _ = std::fs::remove_file(pending());
+        return None;
+    }
+    let result = pair.restore(&pending(), number, |old, app| back(&me, old, app));
+    // A crash may have come just after writing the success record. Never let a stale
+    // success record discard a copy that was refused or put back.
+    if matches!(pending().try_exists(), Ok(false)) && installed_pair().is_some_and(|p| p.backup == pair.backup) {
+        let _ = std::fs::remove_file(record());
+    }
+    if result.is_ok() && number(&pair.app) == Some(pair.old) {
+        let _ = Copied { path: pair.backup.clone(), id: Some(pair.new) }.write(&copied());
+    }
+    result.err()
+}
+
+/// Puts the copy set aside (`old`) back in the app's place, if it is whole and Skyshot's own
+/// (`me`: the copy that runs). A damaged one is given up only where nothing is lost by it: the
+/// app in its place is whole and Skyshot's own.
+fn back(me: &Path, old: &Path, app: &Path) -> Result<(), crate::rollback::No> {
+    use crate::rollback::No;
+    let mine = signer(me).ok_or(No::Files)?;
+    let own = |p: &Path| signer(p).map(|theirs| skyshots_own(&mine, &theirs, p));
+    if !whole(old) {
+        return Err(if whole(app) && own(app) == Some(true) { No::Never } else { No::Files });
+    }
+    if own(old) != Some(true) {
+        return Err(No::Never);
+    }
+    if rename(old, app, matches!(app.try_exists(), Ok(false))) { Ok(()) } else { Err(No::Files) }
+}
+
+/// The first two lines also serve the installer. An update records the identities of both
+/// directories so that a later launch never removes a replacement under a reused name.
+fn installed_pair() -> Option<Pair> {
+    let text = std::fs::read_to_string(record()).ok()?;
+    serde_json::from_str(text.lines().nth(2)?).ok()
+}
+
+fn remember_update(pair: &Pair, version: &str) -> bool {
+    let Ok(data) = serde_json::to_string(pair) else { return false };
+    let Some(old) = pair.backup.to_str().filter(|s| !s.contains(['\r', '\n'])) else { return false };
+    config::write_safely(&record(), format!("{old}\n{version}\n{data}\n").as_bytes())
+}
+
+/// The worker hands the verified paths to the main thread. Never launch a path read
+/// from a settings file.
+static INSTALLED: std::sync::Mutex<Option<Pair>> = std::sync::Mutex::new(None);
+
+/// Verify the staged bundle and then the copy at the launch path. A refusal to swap
+/// leaves the installed copy untouched. A failed check swaps the original back.
+fn replace(me: &Path, new: &Path, signer_of_new: &str, version: &str) -> bool {
     let Some(parent) = me.parent() else { return false };
-    let fresh = unique(parent, ".Skyshot.app.updating");
-    let old = unique(parent, ".Skyshot.app.old");
-    let copied = Command::new("/usr/bin/ditto").arg(new).arg(&fresh).status().map(|s| s.success()).unwrap_or(false);
-    if !copied || std::fs::rename(me, &old).is_err() {
-        let _ = std::fs::remove_dir_all(&fresh);
+    if std::fs::create_dir_all(config::dir()).is_err() || !matches!(pending().try_exists(), Ok(false)) {
         return false;
     }
-    let back = || {
-        let _ = std::fs::remove_dir_all(me);
-        let _ = std::fs::rename(&old, me);
-        let _ = std::fs::remove_dir_all(&fresh);
+    let mut name = unique(parent, OLD).into_os_string();
+    name.push(".app");
+    let backup = PathBuf::from(name);
+    let valid = |p: &Path| whole(p) && plist(p, "CFBundleShortVersionString").as_deref() == Some(version)
+        && signer(p).as_deref() == Some(signer_of_new);
+    let running = running();
+    let mut left = Copied { path: backup.clone(), id: None };
+    if !left.write(&copied()) {
+        return false;
+    }
+    if std::fs::create_dir(&backup).is_err() {
+        // Never take ownership of a folder another process created in the meantime.
+        Copied::retain(&copied(), |entry| entry.path != backup);
+        return false;
+    }
+    // Record the folder's identity before ditto can leave even a partial copy in it.
+    left.id = number(&backup);
+    let made = left.id.is_some() && left.write(&copied())
+        && Command::new("/usr/bin/ditto").arg(new).arg(&backup).status().is_ok_and(|s| s.success());
+    let (Some(old), Some(new), true) = (number(me), left.id, made && valid(&backup)) else {
+        sweep(me, running.as_deref());
+        return false;
     };
-    if std::fs::rename(&fresh, me).is_err() {
-        back();
+    let pair = Pair { app: me.to_owned(), backup, old, new };
+    let Ok(done) = pair.install(&pending(), number, swap, || valid(me) && remember_update(&pair, version)) else {
         return false;
+    };
+    if !done && installed_pair().is_some_and(|p| p.backup == pair.backup) {
+        let _ = std::fs::remove_file(record());
     }
-    // (checked again where it now is: the copy that will run)
-    let whole = Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(me).status().map(|s| s.success()).unwrap_or(false);
-    // (and it is still this app, in the version that was offered)
-    let same = plist(me, "CFBundleIdentifier").as_deref() == Some("com.zoranmod.skyshot") && plist(me, "CFBundleShortVersionString").as_deref() == Some(version);
-    if !whole || !same || signer(me).as_deref() != Some(signer_of_me) {
-        super::log("update: the copy in place is not whole or not Skyshot's own: put back");
-        back();
-        return false;
+    sweep(me, running.as_deref());
+    if done {
+        *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
     }
-    remember_backup(&old, version);
-    true
+    done
 }
 
 /// The copy that an update or the installer replaced is thrown away once the version that
@@ -557,18 +709,37 @@ pub fn forget_backup() {
     // there, and what only this called is left out of it)
     #[cfg(feature = "appstore")]
     return;
+    if !matches!(pending().try_exists(), Ok(false)) {
+        return;
+    }
     let Some(me) = super::setup::bundle() else { return };
     let Some(parent) = me.parent() else { return };
+    let running = running();
+    sweep(&me, running.as_deref());
     if let Ok(t) = std::fs::read_to_string(record()) {
         let mut lines = t.lines();
         let (old, version) = (std::path::PathBuf::from(lines.next().unwrap_or_default()), lines.next().unwrap_or_default().to_string());
         if version == upd::current() {
-            let ours = old.parent() == Some(parent) && old.file_name().map(|n| n.to_string_lossy().starts_with(".Skyshot.app.old-")).unwrap_or(false);
-            if ours && old.exists() {
-                let _ = std::fs::remove_dir_all(&old);
+            let ours = if let Some(data) = lines.next() {
+                serde_json::from_str::<Pair>(data).is_ok_and(|pair| {
+                    pair.app == me && pair.backup == old && named_backup(&old)
+                        && number(&old) == Some(pair.old) && number(&me) == Some(pair.new)
+                        && running.as_deref().and_then(number) == Some(pair.new) && whole(&me)
+                })
+            } else {
+                // The installer's older two-line note names a directory without the app suffix.
+                old.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".Skyshot.app.old-"))
+                    .is_some_and(|n| n.len() == 16 && n.bytes().all(|c| c.is_ascii_hexdigit()))
+            };
+            if ours && old.parent() == Some(parent) && old != me && number(&old).is_some() {
+                if std::fs::remove_dir_all(&old).is_err() {
+                    return;
+                }
                 super::log("update: the replaced copy is gone now that this one runs");
             }
-            let _ = std::fs::remove_file(record());
+            if ours || matches!(old.try_exists(), Ok(false)) {
+                let _ = std::fs::remove_file(record());
+            }
         }
     }
     let legacy = parent.join(".Skyshot.app.old");
@@ -589,6 +760,9 @@ pub fn finished(ok: bool) {
     return;
     super::log(&format!("update: new version in place: {ok}"));
     if !ok {
+        if let Some(pair) = Pair::read(&pending()) {
+            say_backup(&pair.backup);
+        }
         WIN.with(|c| {
             if let Ok(mut g) = c.try_borrow_mut() {
                 if let Some(w) = g.as_mut() {
@@ -605,7 +779,8 @@ pub fn finished(ok: bool) {
 
 /// Starts the copy that is now in this one's place, and leaves.
 fn restart() {
-    let Some(me) = super::setup::bundle() else { return };
+    let Some(pair) = INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let me = &pair.app;
     // (a test only says so, unless SKYSHOT_UPDATE_RESTART asks for the real thing)
     if super::test_env("SKYSHOT_UPDATE_TEST").is_some() && super::test_env("SKYSHOT_UPDATE_RESTART").is_none() {
         super::log(&format!("update: would restart {} (start at login: {})", me.display(), AUTOSTART.load(Ordering::SeqCst)));
@@ -614,10 +789,25 @@ fn restart() {
     }
     // (as the installer starts it: the new copy signs itself up to start at login again;
     // when it did not start at login, nothing about that is touched)
-    if AUTOSTART.load(Ordering::SeqCst) {
-        super::start_successor(&me, &["--after-install", "on"]);
-    } else {
-        super::start_successor(&me, &[]);
+    let args: &[&str] = if AUTOSTART.load(Ordering::SeqCst) { &["--after-install", "on"] } else { &[] };
+    if !super::start_successor(me, args) {
+        launch_refused(&pair);
+    }
+}
+
+fn launch_refused(pair: &Pair) {
+    // Launch Services refused to open the validated copy. The old process is still
+    // running, so the exchange can be undone immediately.
+    if let Ok(data) = serde_json::to_vec(pair) {
+        let _ = config::write_safely(&pending(), &data);
+    }
+    let _ = Copied { path: pair.backup.clone(), id: Some(pair.new) }.write(&copied());
+    match pair.restore(&pending(), number, |a, b| swap(a, b).then_some(()).ok_or(crate::rollback::No::Files)) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(record());
+            sweep(&pair.app, running().as_deref());
+        }
+        Err(path) => say_backup(&path),
     }
 }
 
@@ -702,4 +892,148 @@ fn test_drive() {
             super::quit();
         }
     });
+}
+
+#[cfg(test)]
+mod signer_tests {
+    use super::*;
+
+    /// A small app bundle of this id, signed by `identity` ("-": ad hoc), in `dir`.
+    fn app(dir: &Path, name: &str, identity: &str) -> PathBuf {
+        let app = dir.join(format!("{name}.app"));
+        let bin = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::copy("/usr/bin/true", bin.join("Skyshot")).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>Skyshot</string><key>CFBundleIdentifier</key><string>com.zoranmod.skyshot</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>0.0.1</string></dict></plist>",
+        )
+        .unwrap();
+        let ok = Command::new("/usr/bin/codesign")
+            .args(["--force", "--timestamp=none", "--identifier", "com.zoranmod.skyshot", "--sign", identity])
+            .arg(&app)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "{name} signed by {identity}");
+        app
+    }
+
+    /// A signing identity of this Mac whose name begins with `kind` and has `also` in it.
+    fn identity(kind: &str, also: &str) -> Option<String> {
+        let out = Command::new("/usr/bin/security").args(["find-identity", "-p", "codesigning"]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        out.lines().filter_map(|l| l.split('"').nth(1)).find(|n| n.starts_with(kind) && n.contains(also)).map(String::from)
+    }
+
+    /// The team in `SKYSHOT_DEVELOPER_ID` (its last word, in quotes or not).
+    fn team() -> &'static str {
+        SKYSHOT_DEVELOPER_ID.trim_end_matches('"').rsplit([' ', '"', '=']).next().unwrap()
+    }
+
+    /// Exercise the volume's real exchange primitive with two private test bundles.
+    #[test]
+    fn an_interrupted_exchange_keeps_both_bundles() {
+        let dir = unique(&std::env::temp_dir(), "skyshot-swap");
+        let app = dir.join("Skyshot.app");
+        let backup = dir.join(".Skyshot.app.old-0123456789abcdef.app");
+        let note = dir.join("restore.json");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        let pair = Pair { old: number(&app).unwrap(), new: number(&backup).unwrap(), app, backup };
+        // The check fails and a second exchange is refused. The next launch retries it.
+        let refused = pair.install(&note, number, |a, b| a == pair.app && swap(a, b), || false);
+        assert_eq!(refused, Err(pair.backup.clone()));
+        assert_eq!((number(&pair.app), number(&pair.backup)), (Some(pair.new), Some(pair.old)));
+        let saved = Pair::read(&note).unwrap();
+        saved.restore(&note, number, |a, b| swap(a, b).then_some(()).ok_or(crate::rollback::No::Files)).unwrap();
+        assert!(!note.exists());
+        assert_eq!(number(&pair.app), Some(pair.old));
+        assert_eq!(pair.install(&note, number, swap, || true), Ok(true));
+        assert_eq!(number(&pair.app), Some(pair.new));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The downloaded copy is signed and checked twice. A failed start rolls it back
+    /// without touching anything outside this test's two folders and test settings.
+    #[cfg(not(feature = "appstore"))]
+    #[test]
+    fn a_refused_launch_returns_the_previous_copy() {
+        let Some(own) = identity("Skyshot Local Signing", "").or_else(|| identity("Developer ID Application: ", team())) else { return };
+        let dir = unique(&std::env::temp_dir(), "skyshot-restart");
+        let me = app(&dir, "Skyshot", &own);
+        let new = app(&dir.join("download"), "Skyshot", &own);
+        let old = number(&me);
+        let signer = signer(&new).unwrap();
+        assert!(!replace(&me, &new, &signer, "0.0.2"));
+        assert!(number(&me) == old && !copied().exists());
+        assert!(replace(&me, &new, &signer, "0.0.1"));
+        let pair = INSTALLED.lock().unwrap().take().unwrap();
+        assert_eq!((number(&me), number(&pair.backup)), (Some(pair.new), old));
+        launch_refused(&pair);
+        assert_eq!(number(&me), old);
+        assert!(!pair.backup.exists() && !pending().exists() && !copied().exists() && !record().exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_copy_waits_only_while_the_installed_one_is_unusable() {
+        use crate::rollback::No;
+        let Some(own) = identity("Skyshot Local Signing", "").or_else(|| identity("Developer ID Application: ", team())) else { return };
+        let dir = unique(&std::env::temp_dir(), "skyshot-damage");
+        let me = app(&dir, "Skyshot", &own);
+        let old = app(&dir, "old", &own);
+        let unsigned = app(&dir, "other", "-");
+        assert_eq!(back(&me, &unsigned, &me), Err(No::Never));
+        let harm = |p: &Path| std::fs::write(p.join("Contents/MacOS/Skyshot"), b"changed").unwrap();
+        harm(&old);
+        assert_eq!(back(&me, &old, &me), Err(No::Never));
+        assert_eq!(back(&me, &old, &dir.join("missing.app")), Err(No::Files));
+        let good = app(&dir, "good", &own);
+        let asks = app(&dir, "asks", &own);
+        harm(&me);
+        assert_eq!(back(&asks, &old, &me), Err(No::Files));
+        assert_eq!(back(&asks, &good, &me), Ok(()));
+        assert!(whole(&me) && !whole(&good));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The same signer, or Skyshot's Developer ID, takes the copy's place; an ad hoc signature,
+    /// another kind of Apple certificate of the same team, or a changed bundle never does.
+    /// (It needs the signing identities of the Mac Skyshot is built on: without them, it says so
+    /// and checks what it can.)
+    #[test]
+    fn an_update_is_skyshots_own_by_the_same_signer_or_skyshots_developer_id() {
+        let dir = std::env::temp_dir().join(format!("skyshot-signer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // (ad hoc: no signer at all, and not Skyshot's Developer ID)
+        let adhoc = app(&dir, "adhoc", "-");
+        assert!(signer(&adhoc).is_none(), "an ad hoc signature names no signer");
+        assert!(!by_skyshot_team(&adhoc));
+        if identity("Skyshot Local Signing", "").is_some() {
+            let old = app(&dir, "old", "Skyshot Local Signing");
+            let old2 = app(&dir, "old2", "Skyshot Local Signing");
+            let (a, b) = (signer(&old).unwrap(), signer(&old2).unwrap());
+            assert!(skyshots_own(&a, &b, &old2), "the same signer");
+            assert!(!by_skyshot_team(&old), "this Mac's own certificate is not the Developer ID");
+        } else {
+            eprintln!("(no \"Skyshot Local Signing\" here: the same-signer case is left out)");
+        }
+        if let Some(dev_id) = identity("Developer ID Application: ", team()) {
+            let new = app(&dir, "new", &dev_id);
+            assert!(by_skyshot_team(&new), "Skyshot's Developer ID");
+            assert!(skyshots_own("identifier \"com.zoranmod.skyshot\" and certificate leaf = H\"00\"", &signer(&new).unwrap(), &new), "2.6.2's signer takes 2.6.3's");
+            // (changed after signing: not whole, so not Skyshot's own)
+            std::fs::write(new.join("Contents/MacOS/Skyshot"), b"changed").unwrap();
+            assert!(!by_skyshot_team(&new), "a changed bundle is refused");
+        } else {
+            eprintln!("(no Developer ID here: its cases are left out)");
+        }
+        if let Some(apple_dev) = identity("Apple Development: ", "") {
+            let other = app(&dir, "other", &apple_dev);
+            assert!(!by_skyshot_team(&other), "the same team's development certificate is not the Developer ID");
+            assert!(!skyshots_own("identifier \"com.zoranmod.skyshot\" and certificate leaf = H\"00\"", &signer(&other).unwrap(), &other));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -242,9 +242,27 @@ pub fn small_from(full: &Pixmap, s: f32) -> Option<Pixmap> {
     Some(out)
 }
 
+/// What the card says of a picture that the clipboard did not take: it keeps the picture, with
+/// Copy and Save to try again.
+pub const NOT_COPIED: &str = "Could not copy";
+/// The same of one that could not be saved.
+pub const NOT_SAVED: &str = "Could not save";
+
+/// A playable recording can still be missing its end. Keep Trim available and show the warning.
+pub fn film_title(why: crate::steady::Why) -> &'static str {
+    use crate::steady::Why;
+    match why {
+        Why::Broke | Why::DiskFull => EARLY,
+        _ => "Recording saved",
+    }
+}
+
+/// The warning shared with the note shown after saving a partial recording.
+pub const EARLY: &str = "Recording stopped early";
+
 /// Whether a label says that something could not be done ("Could not copy").
 pub fn failed(label: &str) -> bool {
-    label.starts_with("Could not")
+    label.starts_with("Could not") || label == EARLY
 }
 
 /// What the strip says: what was done, or what a click would do.
@@ -299,7 +317,7 @@ fn light() -> &'static [f32; 256] {
 }
 
 /// How light a colour is, as WCAG counts it (0 black, 1 white).
-fn luminance(rgb: u32) -> f32 {
+pub(super) fn luminance(rgb: u32) -> f32 {
     let l = light();
     0.2126 * l[(rgb >> 16 & 0xff) as usize] + 0.7152 * l[(rgb >> 8 & 0xff) as usize] + 0.0722 * l[(rgb & 0xff) as usize]
 }
@@ -1093,6 +1111,10 @@ mod tests {
 
     #[test]
     fn a_failure_is_told_from_what_was_done() {
+        use crate::steady::Why;
+        assert!(failed(film_title(Why::DiskFull)));
+        assert!(failed(film_title(Why::Broke)));
+        assert!(!failed(film_title(Why::Fine)));
         assert!(failed("Could not copy"));
         assert!(failed("Could not save"));
         assert!(!failed("Copied"));
@@ -1486,10 +1508,11 @@ mod tests {
         (back, lw, lh)
     }
 
-    /// For the eye (`SKYSHOT_CARD_SHEETS=folder`, `SKYSHOT_CARD_NAME=before`): the card over a
+    /// For the eye (`--ignored`, `SKYSHOT_CARD_SHEETS=folder`, `SKYSHOT_CARD_NAME=before`): the card over a
     /// light, a dark and a busy made-up screen (rows) in the dark, light and OLED theme
-    /// (columns), at 100 % and 200 %. Does nothing when the folder is not named.
+    /// (columns), at 100 % and 200 %.
     #[test]
+    #[ignore = "writes pictures to look at"]
     fn the_card_is_rendered_for_the_eye() {
         let Ok(dir) = std::env::var("SKYSHOT_CARD_SHEETS") else { return };
         let name = std::env::var("SKYSHOT_CARD_NAME").unwrap_or_else(|_| "card".into());

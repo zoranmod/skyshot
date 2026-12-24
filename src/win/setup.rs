@@ -272,6 +272,38 @@ pub fn install_admin() -> Option<u32> {
     elevated(&format!("--install-elevated {}", std::process::id()), true)
 }
 
+/// Whether Skyshot runs for this user now (it has its icon by the clock).
+fn runs() -> bool {
+    unsafe { !FindWindowW(wide("SkyshotTray").as_ptr(), std::ptr::null()).is_null() }
+}
+
+/// The copy to start again after an install or an update that failed: the one there, when
+/// Skyshot `ran` before and was asked to leave for it. One that `runs` still (permission was
+/// declined, a recording goes on) stays as it is.
+fn comes_back(ran: bool, runs: bool, places: &[PathBuf]) -> Option<&PathBuf> {
+    places.iter().find(|p| ran && !runs && p.is_file())
+}
+
+/// Starts the old copy again after a failure (`comes_back`).
+fn start_old(ran: bool, places: &[PathBuf]) {
+    if let Some(exe) = comes_back(ran, runs(), places) {
+        start(exe);
+    }
+}
+
+/// Starts an installed copy, at the user's own level.
+fn start(exe: &Path) {
+    if running_as_admin() {
+        // (run as administrator, as from winget in an administrator's terminal: started
+        // by Explorer, at the user's own level. Started from here it ran as administrator,
+        // and then the right-click entry, which runs at the user's level, could not reach
+        // it, and all it opened had administrator's rights)
+        let _ = std::process::Command::new("explorer.exe").arg(exe).spawn();
+    } else {
+        let _ = std::process::Command::new(exe).spawn();
+    }
+}
+
 /// Installs into Program Files and starts the installed copy, through the installer's window.
 /// `fresh` is the Setup download: starting with Windows is offered switched on unless an
 /// installed copy already has it off. False when it did not happen.
@@ -281,10 +313,14 @@ pub fn install(fresh: bool) -> bool {
 
 /// The same; `now` starts the work at once, without the page that asks.
 fn install_with(fresh: bool, now: bool) -> bool {
-    let had = program_dir().join("skyshot.exe").exists();
-    let offer = if fresh && !had { true } else { crate::autostart_on() };
-    let super::setupwin::Outcome::Installed { autostart } = super::setupwin::run(super::setupwin::Mode::Install, offer, now) else { return false };
     let dst = program_dir().join("skyshot.exe");
+    let (had, ran) = (dst.exists(), runs());
+    let offer = if fresh && !had { true } else { crate::autostart_on() };
+    let super::setupwin::Outcome::Installed { autostart } = super::setupwin::run(super::setupwin::Mode::Install, offer, now) else {
+        // (a failure halfway: the copy that was asked to leave for it is still whole)
+        start_old(ran, &[dst, old_dir().join("skyshot.exe")]);
+        return false;
+    };
     // What an earlier per-user install left behind.
     forget_user_install();
     if autostart {
@@ -306,6 +342,16 @@ fn install_with(fresh: bool, now: bool) -> bool {
 /// Returns the exit code: 0 when it worked, 1 when it failed, 2 when the administrator's part
 /// could not be started (consent declined), 3 when a recording could not be finished in time.
 pub fn install_silent() -> i32 {
+    let ran = runs();
+    let code = install_quietly();
+    if code != 0 {
+        start_old(ran, &[program_dir(), old_dir()].map(|d| d.join("skyshot.exe")));
+    }
+    code
+}
+
+/// The work of `install_silent`.
+fn install_quietly() -> i32 {
     let had = program_dir().join("skyshot.exe").exists();
     // (no administrator and no machine-wide copy to update: installed for this user alone,
     // with no consent prompt. winget's own checks run so, and a prompt no one answers failed
@@ -423,15 +469,7 @@ fn install_silent_rest(had: bool, autostart: bool) -> i32 {
         crate::remove_run_entry();
     }
     if had {
-        if running_as_admin() {
-            // (run as administrator, as from winget in an administrator's terminal: started
-            // by Explorer, at the user's own level. Started from here it ran as administrator,
-            // and then the right-click entry, which runs at the user's level, could not reach
-            // it, and all it opened had administrator's rights)
-            let _ = std::process::Command::new("explorer.exe").arg(&dst).spawn();
-        } else {
-            let _ = std::process::Command::new(&dst).spawn();
-        }
+        start(&dst);
     }
     0
 }
@@ -453,7 +491,7 @@ pub fn run_update() {
                 MessageBoxW(std::ptr::null_mut(), wide("Skyshot could not be updated: its program file could not be replaced.\n\nNothing was changed. Start Skyshot again and try once more.").as_ptr(), wide("Skyshot").as_ptr(), MB_OK | MB_ICONWARNING);
             }
             // (the copy that was asked to leave is started again, as it was)
-            let _ = std::process::Command::new(old_dir().join("skyshot.exe")).spawn();
+            start_old(true, &[old_dir().join("skyshot.exe")]);
         }
     } else {
         install_with(false, true);
@@ -528,7 +566,7 @@ pub fn run_update_portable(target: &Path) {
         }
         // (the copy that was asked to leave is started again, as it was)
         if portable_target(target) {
-            let _ = std::process::Command::new(target).spawn();
+            start_old(true, &[target.to_path_buf()]);
         }
     }
     clear_download();
@@ -549,6 +587,33 @@ pub fn uninstall_elevated(asker: u32) -> i32 {
     0
 }
 
+/// What removing Skyshot does, in this order (`removing`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// The administrator's part (`uninstall_elevated`): every running copy is asked to leave,
+    /// and what is there for everyone goes, the program too.
+    Elevated,
+    /// Every other running copy is asked to leave: its program file cannot be deleted while it
+    /// runs, and it would write its settings and its history again.
+    StopOthers,
+    /// What is this user's own: the settings, starting with Windows, the menu entries.
+    Traces,
+    /// The program's own folder, for a copy installed for this user alone.
+    Program,
+    /// This copy itself ends.
+    Leave,
+}
+
+/// The steps of removing the copy in Program Files, or one installed for this user alone.
+/// While a recording goes on there are none: Skyshot would not go, and its settings would.
+fn removing(in_program_files: bool, recording: bool) -> &'static [Step] {
+    match (recording, in_program_files) {
+        (true, _) => &[],
+        (_, true) => &[Step::Elevated, Step::Traces, Step::Leave],
+        (_, false) => &[Step::StopOthers, Step::Traces, Step::Program, Step::Leave],
+    }
+}
+
 /// Removes Skyshot from this PC after asking: the autostart entry, the Start menu entry, the
 /// settings and the program folder. Screenshots and recordings are left alone.
 pub fn uninstall() {
@@ -556,9 +621,42 @@ pub fn uninstall() {
         return;
     }
     let in_program_files = exe_dir().map(|d| same(&d, &program_dir())).unwrap_or(false);
-    if in_program_files && elevated(&format!("--uninstall-elevated {}", std::process::id()), false).is_none() {
-        return; // permission was declined: nothing is removed
+    let steps = removing(in_program_files, super::rec::recording_somewhere());
+    if steps.is_empty() {
+        return not_removed();
     }
+    for step in steps {
+        match step {
+            // (permission was declined: nothing is removed)
+            Step::Elevated if elevated(&format!("--uninstall-elevated {}", std::process::id()), false).is_none() => return,
+            Step::StopOthers if !stop_others(std::process::id()) => return not_removed(),
+            Step::Elevated | Step::StopOthers => {}
+            Step::Traces => remove_traces(),
+            Step::Program => {
+                if let Some(d) = exe_dir().filter(|d| same(d, &old_dir())) {
+                    remove_dir_later(&d);
+                }
+            }
+            Step::Leave => unsafe {
+                let tray = crate::tray_hwnd();
+                if !tray.is_null() {
+                    DestroyWindow(tray);
+                }
+            },
+        }
+    }
+}
+
+/// Says that a recording goes on, and that nothing was removed.
+fn not_removed() {
+    let said = format!("Skyshot was not removed.\n\n{}", crate::ui::setup::RECORDING);
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), wide(&said).as_ptr(), wide("Skyshot").as_ptr(), MB_OK | MB_ICONWARNING);
+    }
+}
+
+/// Takes away what is this user's own of an installed copy.
+fn remove_traces() {
     crate::remove_run_entry();
     crate::desktop_menu(false);
     super::jump::clear();
@@ -570,17 +668,6 @@ pub fn uninstall() {
     // (the settings folder itself: `config::dir` could be a portable copy's, which is the
     // user's own folder and is never removed; an installed copy is never portable)
     let _ = std::fs::remove_dir_all(env_dir("APPDATA").join("Skyshot"));
-    if !in_program_files {
-        if let Some(d) = exe_dir().filter(|d| same(d, &old_dir())) {
-            remove_dir_later(&d);
-        }
-    }
-    unsafe {
-        let tray = crate::tray_hwnd();
-        if !tray.is_null() {
-            DestroyWindow(tray);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -592,6 +679,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Removing a copy asks every other running one to leave before anything is deleted, the
+    /// copy installed for this user alone too: else its program stays, runs on, and writes its
+    /// history again. While a recording goes on nothing at all is done.
+    #[test]
+    fn removing_stops_what_runs_first_and_does_nothing_over_a_recording() {
+        for in_program_files in [true, false] {
+            let steps = removing(in_program_files, false);
+            let at = |s: Step| steps.iter().position(|k| *k == s);
+            // (in Program Files the administrator's part asks them)
+            let stops = at(if in_program_files { Step::Elevated } else { Step::StopOthers }).expect("nothing asks the others to leave");
+            assert!(stops < at(Step::Traces).unwrap(), "the settings go while Skyshot runs");
+            assert!(at(Step::Program).is_none_or(|p| stops < p), "the program goes while it runs");
+            assert_eq!(at(Step::Program).is_some(), !in_program_files);
+            assert_eq!(steps.last(), Some(&Step::Leave));
+            assert!(removing(in_program_files, true).is_empty(), "something is removed over a recording");
+        }
+    }
+
+    /// An update that fails after the running copy was asked to leave starts the old one again,
+    /// for each of the three kinds of install; one that still runs, or did not run before, is
+    /// not started.
+    #[test]
+    fn an_update_that_fails_brings_the_old_copy_back() {
+        let d = folder("back");
+        let (all, one, portable, none) = (d.join("all.exe"), d.join("one.exe"), d.join("portable.exe"), d.join("none.exe"));
+        for f in [&all, &one, &portable] {
+            std::fs::write(f, b"MZ").unwrap();
+        }
+        for (places, old) in [(vec![all.clone(), one.clone()], &all), (vec![none.clone(), one.clone()], &one), (vec![one.clone()], &one), (vec![portable.clone()], &portable)] {
+            assert_eq!(comes_back(true, false, &places), Some(old));
+            assert_eq!(comes_back(true, true, &places), None, "a second copy of one that runs");
+            assert_eq!(comes_back(false, false, &places), None, "Skyshot was not running");
+        }
+        assert_eq!(comes_back(true, false, &[none]), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

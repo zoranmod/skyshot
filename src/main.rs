@@ -14,7 +14,10 @@ mod glass;
 mod history;
 mod icon;
 mod output;
+#[cfg(any(target_os = "macos", test))]
+mod rollback;
 mod sound;
+mod steady;
 mod sync;
 mod text;
 mod trim;

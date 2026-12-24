@@ -41,6 +41,15 @@ computers of a group is exactly this:
   entry is taken whatever its age and whenever the history was cleared. A Skyshot that does
   not say `pins` is sent none of these.
 
+- With "Keep a clipboard history" off no other computer learns anything of what the history still
+  holds: no `Have` is sent, so neither the list nor when it was
+  cleared or what was unpinned, nothing is sent for the `Have` of another one, and `PinnedText`,
+  `PinnedPicture` and `Unpin` do not go either. A pinned entry is a part of the history like any
+  other: a pin says that it is to stay here, not that it may leave. There is no message that asks
+  for an entry by its name. New copies (`Clip`, `Picture`) go as ever, and so does a picture the
+  user pins on another computer's screen by hand (`Pin`), which is no part of the history. Turned
+  on again, computers that were told nothing are met anew and the histories are brought up to date.
+
 Not built, and not planned: sending saved files, PDFs or recordings; images copied in other
 programs. Where a section below speaks of those, it is history. Each kind has its own switch
 ("Share copied text", "Share copied screenshots"); with a switch off, that kind is neither

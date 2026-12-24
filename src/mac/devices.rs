@@ -188,9 +188,9 @@ pub fn taken_out_ask(ptr: usize) {
             r == 1000
         },
     };
-    let cleared = clear && crate::history::clear();
-    sync::note(if cleared { "Taken out of the group; the clipboard history was cleared" } else { "Taken out of the group" });
-    super::log(&format!("taken out of the group by {who}; history cleared: {cleared}"));
+    let cleared = clear.then(crate::history::clear);
+    super::log(&format!("taken out of the group by {who}; history cleared: {cleared:?}"));
+    sync::note_taken_out(cleared);
 }
 
 /// Ends renaming a computer: with `keep`, the typed name is given to it on every computer of

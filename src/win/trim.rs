@@ -146,7 +146,7 @@ impl Trim {
                 super::film::play(&film, a, b, &stop, post);
             }
             if !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                PostMessageW(to as HWND, WM_PLAYED, 0, 0);
+                crate::post_sure(to as HWND, WM_PLAYED, 0, 0);
             }
         });
         self.render();
@@ -317,10 +317,10 @@ fn perform(act: Act) {
                 Some(None) => close(),
                 Some(Some((from, start, end, to))) => {
                     std::thread::spawn(move || unsafe {
-                        let out = trim::out_path(&from);
-                        let ok = write_cut(&from, &out, start, end);
-                        let b = Box::into_raw(Box::new(out));
-                        if PostMessageW(to as HWND, WM_SAVED, ok as usize, b as LPARAM) == 0 {
+                        let out = trim::save(&from, |part| write_cut(&from, part, start, end));
+                        let ok = out.is_some();
+                        let b = Box::into_raw(Box::new(out.unwrap_or_default()));
+                        if !crate::post_sure(to as HWND, WM_SAVED, ok as usize, b as LPARAM) {
                             drop(Box::from_raw(b));
                         }
                     });

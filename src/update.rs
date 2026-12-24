@@ -7,8 +7,8 @@
 /// Where GitHub says what the latest release is.
 pub const LATEST: &str = "https://api.github.com/repos/zoranmod/skyshot/releases/latest";
 
-/// Where GitHub lists the releases, newest first, with their notes: asked once a newer one was
-/// found, so that one who skipped versions is told what came in each of them.
+/// Where GitHub lists the releases, newest first, with their notes: asked where the latest one is
+/// newer than this program or of another major version (`ask`).
 pub const RELEASES: &str = "https://api.github.com/repos/zoranmod/skyshot/releases?per_page=40";
 
 /// One point of what is new, as pieces of (text, bold).
@@ -227,11 +227,63 @@ pub fn current() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Reads GitHub's answer: the release's version (its tag without the "v") and the download
-/// address of the file called `asset` ("Skyshot-mac.zip", "Skyshot-Setup.exe").
-pub fn parse(json: &str, asset: &str) -> Option<Release> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+/// No newer one than this.
+pub fn nothing() -> Release {
+    Release {
+        version: current().into(),
+        url: String::new(),
+        digest: None,
+        news: Vec::new(),
+    }
+}
+
+/// Asks GitHub for the newest release this program can go to (`asset`: this system's file of it).
+/// None: no answer. `get` fetches one address as text: a plain request for a public page, and
+/// nothing about the user or this computer goes with it.
+///
+/// The latest release alone, when that is this version. Else also the list of releases, for what
+/// is new in each since this one, and because the latest may be of another major version: the
+/// newest of its own is still offered then. (`SKYSHOT_UPDATE_URL` points a test at a made-up answer,
+/// `SKYSHOT_RELEASES_URL` at a made-up list.)
+pub fn ask(get: impl Fn(&str) -> Option<String>, asset: &str) -> Option<Release> {
+    let read = |test: &str, usual: &str| {
+        let text = get(&crate::test_env(test).unwrap_or_else(|| usual.to_string()))?;
+        serde_json::from_str::<serde_json::Value>(&text).ok().map(|v| (v, text))
+    };
+    pick(read("SKYSHOT_UPDATE_URL", LATEST)?.0, || read("SKYSHOT_RELEASES_URL", RELEASES), asset, current())
+}
+
+/// (`ask`, for a program of version `have`)
+fn pick(latest: serde_json::Value, list: impl Fn() -> Option<(serde_json::Value, String)>, asset: &str, have: &str) -> Option<Release> {
+    let version = version_of(&latest)?;
+    let major = |v: &str| numbers(v).map(|n| n[0]);
+    let own = major(&version) == major(have);
+    if own && !newer(&version, have) {
+        return Some(nothing());
+    }
+    let latest = release(&latest, asset).filter(|_| own);
+    let Some((list, text)) = list() else { return latest };
+    let flag = |r: &serde_json::Value, k: &str| r.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    let others = list.as_array().into_iter().flatten().filter(|r| !flag(r, "draft") && !flag(r, "prerelease"));
+    let others = others.filter_map(|r| release(r, asset)).filter(|r| major(&r.version) == major(have) && newer(&r.version, have));
+    let Some(mut best) = latest.into_iter().chain(others).max_by_key(|r| numbers(&r.version)) else { return Some(nothing()) };
+    let news = news_since(&text, have, &best.version, SYSTEM);
+    if !news.is_empty() {
+        best.news = news;
+    }
+    Some(best)
+}
+
+/// A release's version: its tag without the "v".
+fn version_of(v: &serde_json::Value) -> Option<String> {
     let version = v.get("tag_name")?.as_str()?.trim_start_matches('v').to_string();
+    numbers(&version).map(|_| version)
+}
+
+/// Reads one release as GitHub describes it: its version and the download address of the file
+/// called `asset` ("Skyshot-mac.zip", "Skyshot-Setup.exe").
+fn release(v: &serde_json::Value, asset: &str) -> Option<Release> {
+    let version = version_of(v)?;
     let file = v.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset))?;
     let url = file.get("browser_download_url")?.as_str()?.to_string();
     // ("sha256:34fa…": only that kind is understood)
@@ -239,7 +291,7 @@ pub fn parse(json: &str, asset: &str) -> Option<Release> {
     // Only from the project's own releases, whatever the answer says. (A test that points
     // Skyshot at its own made-up answer with SKYSHOT_UPDATE_URL may use a file on this disk.)
     // (exactly that release's file: the tag and the file's name, nothing else on the way)
-    let own = numbers(&version).is_some() && url == format!("https://github.com/zoranmod/skyshot/releases/download/v{version}/{asset}");
+    let own = url == format!("https://github.com/zoranmod/skyshot/releases/download/v{version}/{asset}");
     let test = crate::test_env("SKYSHOT_UPDATE_URL").is_some() && url.starts_with("file://");
     let points = v.get("body").and_then(|b| b.as_str()).map(|b| news(b, SYSTEM)).unwrap_or_default();
     let news = if points.is_empty() { Vec::new() } else { vec![(version.clone(), points)] };
@@ -320,6 +372,46 @@ mod tests {
         note_found(None);
     }
 
+    /// Of all the releases the newest one of this major version is found, whichever GitHub calls
+    /// the latest: with 2.1.0 there, a 1.6.3 is still offered 1.6.5. And no more is asked than it
+    /// takes.
+    #[test]
+    fn the_newest_release_of_its_own_series_is_found() {
+        const FILE: &str = "Skyshot-Setup.exe";
+        let rel = |v: &str| serde_json::json!({"tag_name": format!("v{v}"), "body": format!("New in {v}:\n\n- **What {v} brings.** So."), "assets": [{"name": FILE, "browser_download_url": format!("https://github.com/zoranmod/skyshot/releases/download/v{v}/{FILE}")}]});
+        let with = |mut r: serde_json::Value, k: &str, v: serde_json::Value| {
+            r[k] = v;
+            r
+        };
+        let asked = std::cell::Cell::new(0);
+        let look = |latest: serde_json::Value, list: Option<Vec<serde_json::Value>>, have: &str| {
+            asked.set(1);
+            let list = || {
+                asked.set(asked.get() + 1);
+                list.clone().map(|l| (serde_json::json!(l), serde_json::json!(l).to_string()))
+            };
+            let found = pick(latest, list, FILE, have).map(|r| (r.version, r.news.into_iter().map(|n| n.0).collect::<Vec<_>>()));
+            (found, asked.get())
+        };
+        let said = |v: &str, news: &[&str]| Some((v.to_string(), news.iter().map(|n| n.to_string()).collect::<Vec<_>>()));
+        let none = said(current(), &[]);
+        let all = || Some(vec![rel("2.1.0"), rel("1.6.5"), with(rel("1.6.9"), "draft", true.into()), with(rel("1.6.8"), "prerelease", true.into()), rel("2.0.0"), with(rel("1.6.7"), "assets", serde_json::json!([])), rel("1.6.4"), rel("1.6.10x"), rel("1.6.3")]);
+        // (the latest is this one: one question, as ever)
+        assert_eq!(look(rel("1.6.3"), all(), "1.6.3"), (none.clone(), 1));
+        // (the latest is newer, of its own series)
+        assert_eq!(look(rel("1.6.5"), all(), "1.6.3"), (said("1.6.5", &["1.6.5", "1.6.4"]), 2));
+        assert_eq!(look(rel("1.6.5"), None, "1.6.3"), (said("1.6.5", &["1.6.5"]), 2));
+        // (another series has the latest, the newer one or the older one)
+        assert_eq!(look(rel("2.1.0"), all(), "1.6.3"), (said("1.6.5", &["1.6.5", "1.6.4"]), 2));
+        assert_eq!(look(rel("1.6.5"), all(), "2.0.0"), (said("2.1.0", &["2.1.0"]), 2));
+        assert_eq!(look(rel("2.1.0"), all(), "1.6.5"), (none.clone(), 2), "nothing newer in its own series");
+        // (the latest has no file for this system yet: the newest that has one)
+        assert_eq!(look(with(rel("1.6.6"), "assets", serde_json::json!([])), all(), "1.6.3"), (said("1.6.5", &["1.6.5", "1.6.4"]), 2));
+        // (what is not known is not called up to date)
+        assert_eq!(look(rel("2.1.0"), None, "1.6.3"), (None, 2));
+        assert_eq!(look(serde_json::json!({"message": "rate limit"}), all(), "1.6.3"), (None, 1));
+    }
+
     #[test]
     fn a_version_this_program_has_reached_is_not_offered() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -363,7 +455,7 @@ mod tests {
         // 2.1.2's notes, written the same way, and through GitHub's answer (with CR LF)
         let notes = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases/2.1.2.md")).unwrap();
         let json = serde_json::json!({"tag_name": "v2.1.2", "body": notes.replace("\r\n", "\n").replace('\n', "\r\n"), "assets": [{"name": "Skyshot-Setup.exe", "browser_download_url": "https://github.com/zoranmod/skyshot/releases/download/v2.1.2/Skyshot-Setup.exe"}]});
-        let r = parse(&json.to_string(), "Skyshot-Setup.exe").unwrap();
+        let r = release(&json, "Skyshot-Setup.exe").unwrap();
         assert_eq!(r.news.len(), 1);
         assert_eq!(r.news[0].0, "2.1.2");
         assert_eq!(r.news[0].1.len(), 2);
@@ -371,7 +463,7 @@ mod tests {
         // notes with no such list, or none at all: nothing is said
         assert!(news("Just a fix.", "Windows").is_empty());
         let json = serde_json::json!({"tag_name": "v2.1.2", "assets": [{"name": "Skyshot-Setup.exe", "browser_download_url": "https://github.com/zoranmod/skyshot/releases/download/v2.1.2/Skyshot-Setup.exe"}]});
-        assert!(parse(&json.to_string(), "Skyshot-Setup.exe").unwrap().news.is_empty());
+        assert!(release(&json, "Skyshot-Setup.exe").unwrap().news.is_empty());
         // 2.2.0's notes: every point shows; the Mac's own only on a Mac, the asides gone on Windows
         let notes = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases/2.2.0.md")).unwrap();
         let (win, mac) = (news(&notes, "Windows"), news(&notes, "Mac"));

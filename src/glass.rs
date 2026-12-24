@@ -97,6 +97,28 @@ pub fn backdrop(src: &[u8], sw: usize, sh: usize, x: i32, y: i32, w: i32, h: i32
     Pixmap::from_vec(data, IntSize::from_wh(bw as u32, bh as u32)?)
 }
 
+/// A quick sum of the blurred screen behind a panel, to tell one from another.
+pub fn backdrop_sum(bd: Option<&Pixmap>) -> u64 {
+    bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0)
+}
+
+/// Where the panel is in the picture of a window that has clear room and a shadow around it
+/// (left, top, right, bottom: `w` x `h` pixels of four bytes, alpha last, `stride` pixels a row),
+/// and how round its corners are. The panel is what hides more than half of what is behind it.
+/// None where nothing does. Read along one column, one row and one corner: a frame can afford it.
+pub fn body(px: &[u8], stride: usize, w: usize, h: usize) -> Option<([i32; 4], f32)> {
+    let on = |x: usize, y: usize| px[(y * stride + x) * 4 + 3] >= 128;
+    let t = (0..h).find(|&y| on(w / 2, y))?;
+    let b = (t..h).rev().find(|&y| on(w / 2, y))? + 1;
+    let row = (t + b) / 2;
+    let l = (0..w).find(|&x| on(x, row))?;
+    let r = (l..w).rev().find(|&x| on(x, row))? + 1;
+    // (a circle of radius r begins r - sqrt(r - 1/4) further in, on the middle of its first row)
+    let inset = (l..r).find(|&x| on(x, t))? - l;
+    let q = 0.5 + (inset as f32).sqrt();
+    Some(([l as i32, t as i32, r as i32, b as i32], if inset == 0 { 0.0 } else { q * q + 0.25 }))
+}
+
 /// A glass panel: shadow, the blurred backdrop, Skyfold's dark tint, a light hairline.
 ///
 /// `tint` is how dense the dark layer is (185 on the desktop; more over bright pages).
@@ -924,6 +946,27 @@ mod helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panel is found in the picture of a window with its room and shadow around it, on every
+    /// theme, and how round it is.
+    #[test]
+    fn the_body_of_a_window_is_its_panel() {
+        for s in [1.0f32, 1.25, 2.0] {
+            for (m, r) in [(24.0f32, 12.0f32), (36.0, 14.0)] {
+                let (o, pw, ph) = ((m * s).round(), (300.0 * s).round(), (180.0 * s).round());
+                // (room for a taller one under it)
+                let (w, h) = ((pw + 2.0 * o) as u32, (ph + 2.0 * o + 90.0) as u32);
+                let mut pm = Pixmap::new(w, h).unwrap();
+                panel(&mut pm.as_mut(), None, o, o, pw, ph, r * s, s, 132);
+                let (b, round) = body(pm.data(), w as usize, w as usize, h as usize).unwrap();
+                let want = [o as i32, o as i32, (o + pw) as i32, (o + ph) as i32];
+                assert!(b.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1), "{b:?} for {want:?}");
+                assert!((round - r * s).abs() <= 2.5, "{round} for {}", r * s);
+            }
+        }
+        assert!(body(&[0; 400], 10, 10, 10).is_none());
+        assert_eq!(body(&[255; 400], 10, 10, 10), Some(([0, 0, 10, 10], 0.0)));
+    }
 
     /// A made-up picture with colour and contrast in it.
     fn page(w: u32, h: u32) -> Pixmap {

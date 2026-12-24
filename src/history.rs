@@ -327,23 +327,23 @@ fn own_name(name: &str) -> bool {
 
 /// Deletes the files of picture entries that are no longer in the list: only files with a
 /// picture entry's kind of name; whatever else someone put in the folder stays. (`l` is the
-/// list, held, as it was just written.)
-fn tidy(l: &[Entry]) {
+/// list, held, as it was just written.) How many pictures would not go.
+fn tidy(l: &[Entry]) -> usize {
     forget(l);
-    tidy_files(l, &Default::default(), own_files());
+    tidy_files(l, &Default::default(), own_files())
 }
 
 /// After the list was written by the writer (`named`: the pictures the written list names):
 /// the folder is read while the list is free, and what is to go is chosen with it held. A
 /// picture copied meanwhile has its files written before its entry is in the list, both while
 /// the list is held, so it is never taken for one that left.
-fn tidy_written(named: &std::collections::HashSet<String>) {
+fn tidy_written(named: &std::collections::HashSet<String>) -> usize {
     let files = own_files();
     if files.is_empty() {
-        return;
+        return 0;
     }
     let l = list();
-    tidy_files(&l, named, files);
+    tidy_files(&l, named, files)
 }
 
 /// The files in the history's folder with a picture entry's kind of name: (that name, the file).
@@ -359,17 +359,14 @@ fn own_files() -> Vec<(String, std::path::PathBuf)> {
 }
 
 /// Deletes those of `files` that neither the list in memory (`l`) nor the one on the disk
-/// (`named`) needs.
-fn tidy_files(l: &[Entry], named: &std::collections::HashSet<String>, files: Vec<(String, std::path::PathBuf)>) {
+/// (`named`) needs. How many pictures would not go: another program has their files open.
+fn tidy_files(l: &[Entry], named: &std::collections::HashSet<String>, files: Vec<(String, std::path::PathBuf)>) -> usize {
     // (a picture that is not to be on the disk loses its files only once it is held in
     // memory: one that could not be taken there, a thumbnail that would not read, stays)
     let held = held_names();
     let keep: std::collections::HashSet<&str> = l.iter().filter(|e| e.is_image() && (on_disk(e) || !held.contains(&e.image))).map(|e| e.image.as_str()).chain(named.iter().map(|n| n.as_str())).collect();
-    for (stem, path) in files {
-        if !keep.contains(stem.as_str()) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    let stay = files.into_iter().filter(|(stem, path)| !keep.contains(stem.as_str()) && std::fs::remove_file(path).is_err() && path.exists());
+    stay.map(|(stem, _)| stem).collect::<std::collections::HashSet<_>>().len()
 }
 
 /// The names of the pictures held in memory.
@@ -1088,11 +1085,32 @@ pub fn entries() -> Vec<Entry> {
     list().clone()
 }
 
+/// Why "Clear all" did not do all it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uncleared {
+    /// The emptied list could not be written: nothing was cleared.
+    NotWritten,
+    /// The list is empty, but the files of so many pictures would not go.
+    Left(usize),
+}
+
+impl Uncleared {
+    /// What the user is told.
+    pub fn message(self) -> String {
+        match self {
+            Uncleared::NotWritten => "The history could not be cleared. Try again.".into(),
+            Uncleared::Left(n) => format!("The list is cleared, but {} still on the disk: another program has {} open. Skyshot tries again over the next minutes and whenever you copy something.", if n == 1 { "one of its pictures is".into() } else { format!("{n} of its pictures are") }, if n == 1 { "it" } else { "them" }),
+        }
+    }
+}
+
+/// How long after a clear the pictures that would not go are tried again, in seconds, each after
+/// the one before.
+const CLEAR_AGAIN: [u64; 5] = [1, 5, 30, 120, 600];
+
 /// "Clear all": the list is emptied of everything but the pinned entries, which stay until
 /// they are unpinned.
-/// False when the emptied list could not be written: then nothing was cleared (it used to
-/// look empty, and was back at the next start).
-pub fn clear() -> bool {
+pub fn clear() -> Result<(), Uncleared> {
     // (written at once, in turn with the writer: see `flush`)
     let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     let mut l = list();
@@ -1103,23 +1121,42 @@ pub fn clear() -> bool {
     let before = cleared_at();
     let at = now();
     if !crate::config::write_safely(&cleared_file(), at.to_string().as_bytes()) {
-        return false;
+        return Err(Uncleared::NotWritten);
     }
     if !save(&kept) {
         // (the list stays as it was, so the moment goes back to what it was too: the two
         // are changed together or not at all)
         crate::config::write_safely(&cleared_file(), before.to_string().as_bytes());
-        return false;
+        return Err(Uncleared::NotWritten);
     }
     cleared().store(at, std::sync::atomic::Ordering::SeqCst);
     *l = kept;
     // (what is on the disk is the list now, every change before it included)
     *written = EDITS.load(std::sync::atomic::Ordering::SeqCst);
     // (its own pictures go; the folder itself only when nothing else is in it)
-    tidy(&l);
+    // (one that is just being read, by a virus scanner say, goes a moment later)
+    let mut left = tidy(&l);
+    for _ in 0..2 {
+        if left > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            left = tidy(&l);
+        }
+    }
     let _ = std::fs::remove_dir(folder());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    true
+    if left == 0 {
+        return Ok(());
+    }
+    std::thread::spawn(|| {
+        for secs in CLEAR_AGAIN {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            // (what the list names is written first: only then does anything lose its files)
+            if flush() && tidy_written(&Default::default()) == 0 {
+                break;
+            }
+        }
+    });
+    Err(Uncleared::Left(left))
 }
 
 /// The settings of the history changed (how many entries, kept or not): the list is cut to
@@ -1146,6 +1183,7 @@ pub fn settings_changed() {
     // (on again: the pictures not yet read are read now)
     if c.history_on {
         wake_reader();
+        crate::sync::history_is_on();
     }
 }
 
@@ -1318,8 +1356,48 @@ pub fn age(at: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// Turns the history on or off, as Settings does, without the settings file.
+    pub fn switch(on: bool) {
+        set_on(on);
+    }
+
+    /// A history from before: a text, a picture, one of each pinned, and one that was unpinned.
+    /// The entries, and every name another computer could know one of them by.
+    pub fn an_old_history() -> (Vec<Entry>, Vec<String>) {
+        let _ = clear();
+        for text in ["an old text", "an old pinned text"] {
+            add(text, None);
+        }
+        let pictures = [211, 212].map(|seed| {
+            let (img, png) = picture(seed);
+            add_image(&img, &png, None);
+            id_of(&png)
+        });
+        assert!(set_pin(false, &text_id("an old pinned text"), true).is_some() && set_pin(true, &pictures[1], true).is_some());
+        note_unpinned(false, &text_id("unpinned before"), now());
+        let old: Vec<Entry> = entries().into_iter().filter(|e| e.text.contains("an old") || pictures.contains(&e.image)).collect();
+        assert_eq!(old.len(), 4);
+        let mut names: Vec<String> = old.iter().map(|e| e.id().1).collect();
+        names.push(text_id("unpinned before"));
+        (old, names)
+    }
+
+    /// Lets go of `an_old_history`.
+    pub fn no_old_history(old: &[Entry]) {
+        for e in old.iter().filter(|e| e.pinned) {
+            let (pic, id) = e.id();
+            set_pin(pic, &id, false);
+        }
+        let _ = clear();
+    }
+
+    /// A PNG that is in no history.
+    pub fn a_picture(seed: u8) -> Vec<u8> {
+        picture(seed).1
+    }
 
     /// Copied text is read only when the history keeps it or Devices shares it with a group:
     /// with the history off and nothing shared, nothing of the clipboard is read.
@@ -1342,7 +1420,7 @@ mod tests {
     /// How many times the list's file was written.
     pub(super) static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    fn one() -> std::sync::MutexGuard<'static, ()> {
+    pub fn one() -> std::sync::MutexGuard<'static, ()> {
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1561,11 +1639,54 @@ mod tests {
         let _ = std::fs::remove_file(cleared_file());
         std::fs::create_dir_all(cleared_file().join("in the way")).unwrap();
         let before = entries().len();
-        assert!(!clear(), "a clear that could not be remembered said it worked");
+        assert!(clear() == Err(Uncleared::NotWritten), "a clear that could not be remembered said it worked");
         assert_eq!(entries().len(), before);
         std::fs::remove_dir_all(cleared_file()).unwrap();
-        assert!(clear());
+        assert_eq!(clear(), Ok(()));
         assert_eq!(unpinned_count(), 0);
+    }
+
+    /// A picture whose file another program has open is not said to be gone: how many stayed is
+    /// told, they go once they can, and a pinned one is never among them.
+    #[test]
+    fn a_clear_says_which_pictures_are_still_on_the_disk() {
+        let _one = one();
+        keep(true);
+        let _ = clear();
+        let names: Vec<String> = [201, 202, 203].map(|seed| {
+            let (img, png) = picture(seed);
+            add_image(&img, &png, None);
+            id_of(&png)
+        }).to_vec();
+        assert!(set_pin(true, &names[2], true).is_some());
+        assert_eq!(files_of(&names[0]), (true, true));
+        let held = folder().join(format!("{}.png", names[0]));
+        // (Windows deletes no file that is open and not shared; elsewhere the folder decides)
+        #[cfg(windows)]
+        let lock = crate::config::locked(&held);
+        #[cfg(unix)]
+        let rights = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(folder(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        #[cfg(unix)]
+        rights(0o555);
+        let stay = if cfg!(windows) { 1 } else { 2 };
+        assert_eq!(clear(), Err(Uncleared::Left(stay)));
+        assert!(held.exists());
+        assert_eq!(entries().into_iter().filter(|e| e.is_image()).map(|e| e.image).collect::<Vec<_>>(), [names[2].clone()]);
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(unix)]
+        rights(0o755);
+        // (by itself, a second later)
+        assert!((0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            !held.exists()
+        }), "it was not tried again");
+        assert_eq!((files_of(&names[1]), files_of(&names[2])), ((false, false), (true, true)));
+        set_pin(true, &names[2], false);
+        assert_eq!(clear(), Ok(()));
     }
 
     #[test]
@@ -1602,7 +1723,7 @@ mod tests {
         let text = "history test: on its way while the history was cleared";
         // (copied on another computer before the clear, and arriving after it)
         let at = now().saturating_sub(100);
-        assert!(clear());
+        assert_eq!(clear(), Ok(()));
         assert!(!merge_text(text, at, "Other"));
         assert!(entries().iter().all(|e| e.text != text));
         assert!(on_disk_list().iter().all(|e| e.text != text));
@@ -1622,7 +1743,7 @@ mod tests {
         let saved = std::fs::read(&list_file).unwrap();
         std::fs::remove_file(&list_file).unwrap();
         std::fs::create_dir_all(list_file.join("in the way")).unwrap();
-        assert!(!clear());
+        assert_eq!(clear(), Err(Uncleared::NotWritten));
         // (neither the list nor the moment moved: an older text from another computer is
         // still taken, now and after a restart)
         assert_eq!(cleared_at(), 0);

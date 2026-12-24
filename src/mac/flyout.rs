@@ -157,11 +157,7 @@ enum Act {
 
 pub fn set_key(h: config::Hotkey) {
     let Some(i) = CAPTURING.with(|c| c.take()) else { return };
-    let old = config::hotkeys()[i];
-    config::set_hotkey(i, h);
-    if !crate::register_hotkeys() {
-        config::set_hotkey(i, old);
-        crate::register_hotkeys();
+    if !config::change_hotkey(i, h, crate::register_hotkeys) {
         crate::notify("Skyshot", "That shortcut is already in use. The old one stays.");
     }
 }

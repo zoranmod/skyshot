@@ -445,7 +445,7 @@ fn window_image(window: u32, scale: f64, cursor: bool) -> Option<Owned> {
 pub fn capture_points_behind(x: f64, y: f64, w: f64, h: f64, own: u32) -> Option<(i32, i32, Vec<u8>)> {
     // (a window on its way out is never in the glass made again either)
     if super::fade::end_all() {
-        std::thread::sleep(std::time::Duration::from_millis(34));
+        super::fade::let_go();
     }
     let mut out = kept_out();
     out.push(own);
@@ -458,7 +458,7 @@ pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u
     // (a window on its way out is never in the glass of the one that opens next)
     if super::fade::end_all() {
         bench("capture points: waited 34 ms for a window fading out");
-        std::thread::sleep(std::time::Duration::from_millis(34));
+        super::fade::let_go();
     }
     if w <= 0.0 || h <= 0.0 {
         return None;
@@ -545,7 +545,7 @@ pub fn capture_screen(screen: &Screen, cursor: bool) -> Option<(i32, i32, Vec<u8
 
 /// `SKYSHOT_BENCH=file`: a line of timings appended to it.
 fn bench(line: &str) {
-    if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
+    if let Some(f) = super::bench_file() {
         use std::io::Write;
         if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
             let _ = writeln!(out, "{line}");

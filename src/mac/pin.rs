@@ -70,7 +70,13 @@ struct Pin {
     lit: pin::Lit<Item>,
     bare: Vec<([i32; 4], Vec<u8>)>,
     drawn: (i32, i32, i32, i32),
+    /// Brought over from a screen that went (`pin::screens_changed`).
+    away: Option<((f64, f64), (f64, f64))>,
 }
+
+/// The screens changed: how long after it a pin looks whether it still stands on one (s), once
+/// macOS has moved the windows it moves. As on Windows.
+const SCREENS_AFTER: f64 = 0.6;
 
 enum Act {
     None,
@@ -327,6 +333,25 @@ impl Pin {
         !over
     }
 
+    /// The screens changed a moment ago: the pin is where its window is now (macOS may have
+    /// moved it), and on a screen that is there. As on Windows; one that is held goes where
+    /// it is taken.
+    fn screens_changed(&mut self, screens: &[pin::Screen]) {
+        if self.drag.is_some() || self.resize.is_some() || self.surface.is_stretched() {
+            return;
+        }
+        let ((pw, ph), m) = (self.size(), self.m() as f64 / self.k);
+        let (wx, wy) = self.surface.corner();
+        // (a window stands on whole pixels, the picture's place may lie between two: only a
+        // window that was moved is followed)
+        let at = if (wx + m - self.x).abs().max((wy + m - self.y).abs()) > 1.0 { (wx + m, wy + m) } else { (self.x, self.y) };
+        let to = pin::screens_changed(at, &mut self.away, (pw as f64 / self.k, ph as f64 / self.k), screens);
+        if to != (self.x, self.y) {
+            (self.x, self.y) = to;
+            self.place();
+        }
+    }
+
     /// Only puts the window where the picture stands, as it is drawn: while it is dragged the
     /// picture is not drawn again, so it keeps up with the mouse.
     fn place(&mut self) {
@@ -447,6 +472,28 @@ pub fn at(x: f64, y: f64) -> Option<u32> {
 /// (main thread) Pins a picture (pixels of the screen it was taken on, `k` to the point) with
 /// its top-left corner at (x, y) in points. False when it could not be (too many are pinned
 /// already, or no window could be made).
+/// (from the application's delegate) A screen came, went, or is another size: the pins stand
+/// on one that is there.
+pub fn screens_changed() {
+    if count() == 0 {
+        return;
+    }
+    super::later(SCREENS_AFTER, || {
+        let screens: Vec<pin::Screen> = capture::screens()
+            .iter()
+            .map(|s| {
+                let (x, y, w, h) = s.visible;
+                ([s.x, s.y, s.x + s.w, s.y + s.h], [x, y, x + w, y + h])
+            })
+            .collect();
+        PINS.with(|p| {
+            if let Ok(mut p) = p.try_borrow_mut() {
+                p.iter_mut().for_each(|p| p.screens_changed(&screens));
+            }
+        });
+    });
+}
+
 /// Does `f` with the pin `id`, when it is there and free.
 fn with_pin(id: u32, f: impl FnOnce(&mut Pin)) {
     PINS.with(|p| {
@@ -554,7 +601,7 @@ pub fn open_with(img: Image, x: f64, y: f64, k: f64, clear: bool) -> bool {
     let (w, h) = (img.w as f64 * zoom as f64 / k, img.h as f64 * zoom as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0), sign: None, base: None, lit: pin::Lit::still(false, None), bare: Vec::new(), drawn: (0, 0, 0, 0) };
+    let mut p = Pin { id, surface, img, pm, zoom, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0), sign: None, base: None, lit: pin::Lit::still(false, None), bare: Vec::new(), drawn: (0, 0, 0, 0), away: None };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));

@@ -1,11 +1,15 @@
 // Puts the icon and version details into skyshot.exe.
-// The icon file is made by the app itself: `skyshot --make-ico assets\skyshot.ico`.
+// The icon file is made by the app itself, built with `--features selftest`:
+// `skyshot --make-ico assets\skyshot.ico`.
 fn main() {
     println!("cargo:rerun-if-changed=assets/skyshot.ico");
     // (only the Windows program carries these)
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
+    // (functions that come out the same are kept once, also those that do only after others
+    // were folded: a smaller program, nothing else)
+    println!("cargo:rustc-link-arg-bins=/OPT:ICF=5");
     // The version these details carry is what an update is recognised by: a release build
     // without them would be refused by every Skyshot that downloads it. So for a release
     // build their absence stops the build; a debug build only warns.

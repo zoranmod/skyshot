@@ -7,7 +7,7 @@
 //! in a screenshot nor in the glass of the window that opens next. Nothing waits for it.
 
 use super::surface::Surface;
-use objc2::msg_send;
+use objc2::{class, msg_send};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use std::cell::RefCell;
@@ -144,6 +144,16 @@ pub fn end_all() -> bool {
         super::stop_timer(super::Timer::Fade);
     }
     any
+}
+
+/// Windows were just taken away: a moment for the window server to show the screen without them.
+/// (What was asked of them goes to it now, not once the program waits for its next event, which
+/// it does only after the picture that is about to be taken.)
+pub fn let_go() {
+    unsafe {
+        let _: () = msg_send![class!(CATransaction), flush];
+    }
+    std::thread::sleep(std::time::Duration::from_millis(34));
 }
 
 /// For the live test: how many windows are on their way out.

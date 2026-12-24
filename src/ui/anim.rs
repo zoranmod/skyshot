@@ -68,6 +68,15 @@ pub fn since(t: impl std::borrow::Borrow<std::time::Instant>) -> std::time::Dura
     now().saturating_duration_since(*t.borrow())
 }
 
+/// Asks a window for something (a frame, a look at the news) unless it was asked and has not come
+/// to it yet; it takes `asked` back then. A request that did not get through (`ask`) was none:
+/// the next one is made.
+pub fn ask_once(asked: &AtomicBool, ask: impl FnOnce() -> bool) {
+    if !asked.swap(true, Ordering::AcqRel) && !ask() {
+        asked.store(false, Ordering::Release);
+    }
+}
+
 /// Makes a film: the clock stands at `us` microseconds from the film's start until set again;
 /// `None` gives the real clock back.
 pub fn set_film_time(us: Option<u64>) {
@@ -190,6 +199,11 @@ impl Glide {
 
     pub fn busy(&self) -> bool {
         self.from != self.to && crate::ui::anim::since(self.since).as_secs_f32() < self.time
+    }
+
+    /// Where it is going (where it rests once it has got there).
+    pub fn target(&self) -> f32 {
+        self.to
     }
 }
 
@@ -333,6 +347,23 @@ pub fn lit(hot: f32, down: f32) -> f32 {
 #[cfg(test)]
 mod shared_tests {
     use super::*;
+
+    /// A frame is asked for once until it comes; a request that did not get through does not
+    /// stand in the way of the next.
+    #[test]
+    fn a_request_that_is_lost_is_made_again() {
+        let (asked, n) = (AtomicBool::new(false), std::cell::Cell::new(0));
+        let ask = |through: bool| {
+            ask_once(&asked, || {
+                n.set(n.get() + 1);
+                through
+            });
+            n.get()
+        };
+        assert_eq!([ask(false), ask(false), ask(true), ask(true), ask(false)], [1, 2, 3, 3, 3]);
+        asked.store(false, Ordering::Release);
+        assert_eq!(ask(true), 4);
+    }
 
     #[test]
     fn what_the_pointer_leaves_fades_out_and_what_comes_back_takes_over() {

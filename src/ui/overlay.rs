@@ -1961,18 +1961,21 @@ impl Overlay {
         self.refresh();
     }
 
-    /// The words the system read in the selection (in pixels of the selection's picture), to
-    /// hide the private details among them: a strong blur over each, as one change that undo
-    /// takes back at once. How many were hidden (0: none found, nothing changes).
+    /// The words the system read in the selection (in pixels of the picture they were read in:
+    /// `read_scale`), to hide the private details among them: a strong blur over each, as one
+    /// change that undo takes back at once. How many were hidden (0: none found, nothing
+    /// changes).
     pub fn hide_private(&mut self, words: &[crate::ui::words::Word]) -> usize {
         let Some(s) = self.sel else { return 0 };
         let (ox, oy) = (s.l.max(0) as f32, s.t.max(0) as f32);
+        let (kx, ky) = self.read_scale();
         let pad = 3.0 * self.scale;
         let found = crate::ui::private::find(words);
         let boxes: Vec<(f32, f32, f32, f32)> = found
             .iter()
             .map(|f| {
                 let (l, t, r, b) = f.rect;
+                let (l, t, r, b) = (l / kx, t / ky, r / kx, b / ky);
                 ((ox + l - pad).max(s.l as f32), (oy + t - pad).max(s.t as f32), (ox + r + pad).min(s.r as f32), (oy + b + pad).min(s.b as f32))
             })
             .filter(|(l, t, r, b)| r - l >= 2.0 && b - t >= 2.0)
@@ -2034,12 +2037,17 @@ impl Overlay {
         }
     }
 
-    /// The words the system read in the selection (in pixels of the selection's picture).
+    /// The words the system read in the selection (in pixels of the picture they were read in).
     /// False when there are none: the overlay stays as it is. Opened to copy all text (or with
     /// Copy all or One line chosen), they are not shown: all of them are `picked` at once, and
     /// the system copies them (`Action::TextPicked`) when `all_text` is set.
-    pub fn set_words(&mut self, raw: Vec<crate::ui::words::Word>) -> bool {
+    pub fn set_words(&mut self, mut raw: Vec<crate::ui::words::Word>) -> bool {
         let Some(s) = self.sel else { return false };
+        // (they are kept as the selection is seen: `word_point`)
+        let (kx, ky) = self.read_scale();
+        for w in &mut raw {
+            (w.x, w.y, w.w, w.h) = (w.x / kx, w.y / ky, w.w / kx, w.h / ky);
+        }
         let words = crate::ui::words::Words::arrange(raw);
         if words.is_empty() {
             return false;

@@ -331,11 +331,7 @@ impl Pacer {
                 if s.load(Ordering::Acquire) {
                     break;
                 }
-                if !p.swap(true, Ordering::AcqRel) {
-                    unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as HWND, WM_FRAME, 0, 0);
-                    }
-                }
+                crate::ui::anim::ask_once(&p, || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as HWND, WM_FRAME, 0, 0) != 0 });
             }
         });
         Pacer { stop, pending }
@@ -1299,7 +1295,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
             None => {}
         }
         // `SKYSHOT_BENCH=file` appends how long each step of opening took.
-        if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
+        if let Some(f) = crate::FOR_TESTS.then(|| std::env::var_os("SKYSHOT_BENCH")).flatten() {
             use std::io::Write;
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
             if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
@@ -1374,6 +1370,12 @@ fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<(R, f32)> {
         if DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut rc as *mut _ as *mut _, size_of::<RECT>() as u32) != 0 {
             GetWindowRect(hwnd, &mut rc);
         }
+        // (one of Skyshot's own: its panel, without the clear room and the shadow around it)
+        let ours = super::layer::body_of(hwnd);
+        if let Some((b, _)) = ours {
+            GetWindowRect(hwnd, &mut rc);
+            rc = RECT { left: rc.left + b[0], top: rc.top + b[1], right: rc.left + b[2], bottom: rc.top + b[3] };
+        }
         if rc.right - rc.left >= 40 && rc.bottom - rc.top >= 40 {
             // (33: DWMWA_WINDOW_CORNER_PREFERENCE; a window that never set one, or a system
             // that does not tell, leaves the system's choice)
@@ -1385,7 +1387,10 @@ fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<(R, f32)> {
             let mut mi: MONITORINFO = zeroed();
             mi.cbSize = size_of::<MONITORINFO>() as u32;
             let full = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 && rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top && rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
-            let round = corner_radius(ctx.build, IsZoomed(hwnd) != 0 || full, pref, windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd));
+            let round = match ours {
+                Some((_, round)) => round,
+                None => corner_radius(ctx.build, IsZoomed(hwnd) != 0 || full, pref, windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd)),
+            };
             ctx.out.push((rc, round));
         }
         1
@@ -2358,7 +2363,7 @@ mod tests {
         use super::*;
         use crate::sound::{asked, Sound};
         use crate::ui::overlay::{radial::Kind, Btn};
-        use crate::win::rec::{wrap_up, Why, SAVED};
+        use crate::win::rec::{wrap_up, Outcome, Why, SAVED};
         let _held = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (ask, menu) = (config::get().ask_save, config::get().capture_menu);
         // (the menu chosen in Settings is the toolbar: the ring it had comes back all the same)
@@ -2390,7 +2395,7 @@ mod tests {
             let path = film("a.gif");
             SAVED.with(|s| s.borrow_mut().clear());
             asked();
-            wrap_up(true, Why::Fine, path.clone(), Some(again));
+            wrap_up(Outcome::Plays, Why::Fine, path.clone(), Some(again));
             assert_eq!((SAVED.with(|s| s.borrow().clone()), asked()), (vec![path], vec![Sound::RecordStop]), "{what}");
             let back = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.shot.px[0], h.ov.sel, h.ov.ring_kind, h.ov.ring.is_some(), h.ov.count.is_none(), h.ov.marks.len(), unsafe { IsWindowVisible(h.hwnd) })));
             assert_eq!(back, Some((200, Some(area), kind, kind.is_some(), true, 0, 0)), "{what}: not back");
@@ -2401,13 +2406,13 @@ mod tests {
         let path = film("b.gif");
         SAVED.with(|s| s.borrow_mut().clear());
         asked();
-        wrap_up(true, Why::Fine, path.clone(), None);
+        wrap_up(Outcome::Plays, Why::Fine, path.clone(), None);
         assert_eq!((SAVED.with(|s| s.borrow().clone()), asked()), (vec![path], vec![Sound::RecordStop]));
         assert!(OV.with(|o| o.borrow().is_none()));
         // The screen cannot be taken: saved, and nothing more.
         TRIAL.with(|t| *t.borrow_mut() = Some(Trial { screen: None }));
         asked();
-        wrap_up(true, Why::Fine, film("c.gif"), Some(Again { area: (100, 60, 500, 300), kind: None, video: false }));
+        wrap_up(Outcome::Plays, Why::Fine, film("c.gif"), Some(Again { area: (100, 60, 500, 300), kind: None, video: false }));
         assert_eq!((asked(), OV.with(|o| o.borrow().is_none())), (vec![Sound::RecordStop], true));
         TRIAL.with(|t| *t.borrow_mut() = None);
         config::update(|c| (c.ask_save, c.capture_menu) = (ask, menu));

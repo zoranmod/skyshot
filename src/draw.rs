@@ -3,14 +3,31 @@
 use tiny_skia::*;
 
 /// The look of every surface: 0 dark, 1 light, 2 OLED (nearly black). Chosen in the tray panel.
+#[cfg(not(test))]
 static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+// Each test can try the three looks while another compares two frames.
+// The application's windows still share one choice.
+#[cfg(test)]
+thread_local! {
+    static THEME: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
 pub fn set_theme(t: u8) {
+    #[cfg(test)]
+    THEME.set(t.min(2));
+    #[cfg(not(test))]
     THEME.store(t.min(2), std::sync::atomic::Ordering::Relaxed);
 }
 
+// Keeping this test accessor out of line also avoids an LLVM SmallVector
+// overflow in the Windows release tests (rustc 1.100.1, one codegen unit).
+#[cfg_attr(test, inline(never))]
 pub fn theme() -> u8 {
-    THEME.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(test)]
+    { THEME.get() }
+    #[cfg(not(test))]
+    { THEME.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
 pub fn pick(dark: u32, light: u32, oled: u32) -> u32 {

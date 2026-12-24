@@ -217,14 +217,7 @@ pub fn taken_out(by: String) {
     let who = if by.is_empty() { "Another computer".to_string() } else { by };
     let text = format!("{who} took this computer out of the Skyshot group.\n\nClear the clipboard history on this computer too? Pinned entries stay.");
     let yes = unsafe { MessageBoxW(null_mut(), wide(&text).as_ptr(), wide("Skyshot").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) } == IDYES;
-    if yes {
-        crate::history::clear();
-    }
-    log_out(yes);
-}
-
-fn log_out(cleared: bool) {
-    crate::sync::note(if cleared { "Taken out of the group; the clipboard history was cleared" } else { "Taken out of the group" });
+    crate::sync::note_taken_out(yes.then(crate::history::clear));
 }
 
 /// Ends renaming a computer: with `keep`, the typed name is given to it on every computer of
@@ -333,9 +326,7 @@ fn perform(act: Act) {
                     Err(e) => (0, e),
                 };
                 *JOINED.lock().unwrap_or_else(|e| e.into_inner()) = Some((ok == 1, text));
-                unsafe {
-                    PostMessageW(hwnd as HWND, WM_JOINED, 0, 0);
-                }
+                crate::post_sure(hwnd as HWND, WM_JOINED, 0, 0);
             });
         }
     }

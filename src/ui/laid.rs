@@ -213,6 +213,12 @@ impl Overlay {
         self.laid_whole().map(|(p, _, _)| (p.full.w as i32, p.full.h as i32))
     }
 
+    /// How much larger the picture that text is read from is than the selection as it is shown,
+    /// across and down: a picture marked up again that is shown smaller is read at its full size.
+    pub(super) fn read_scale(&self) -> (f32, f32) {
+        self.laid_whole().map(|(_, kx, ky)| (kx, ky)).unwrap_or((1.0, 1.0))
+    }
+
     /// The whole of a picture marked up again, from its own pixels (`laid_own`), with the marks
     /// at its own size; None when the selection is an area of the overlay's picture as in any
     /// capture.
@@ -507,6 +513,61 @@ mod tests {
         // (its line is as much thicker: 3.6 pixels shown for a width of 6, 3.6 * k in the picture)
         assert_eq!(at(200.0 * k, 80.0 * k + 1.8 * k - 1.5), [0, 255, 0]);
         assert_ne!(at(200.0 * k, 80.0 * k + 1.8 * k + 2.5), [0, 255, 0]);
+    }
+
+    /// Text is read from a picture at its full size: on one that is shown smaller, private
+    /// details are hidden where they are, on the screen and in what goes out, and the words
+    /// to copy are picked where they are seen.
+    #[test]
+    fn words_of_a_picture_shown_smaller_are_where_they_are_seen() {
+        use crate::ui::words::Word;
+        // (the whole of a larger screen, and a long page)
+        for (w, h) in [(3200u32, 1904u32), (1200, 9000)] {
+            let img = pic(w, h);
+            let open = || {
+                let screen = Shot { x: 0, y: 0, w: 1920, h: 1080, px: vec![255; 1920 * 1080 * 4] };
+                let mut o = Overlay::with_picture(screen, img.clone(), R { l: 0, t: 0, r: 1920, b: 1032 }, 1.0, Vec::new(), vec![R { l: 0, t: 0, r: 1920, b: 1080 }], COLORS[0], 5.0);
+                o.ring = None;
+                o
+            };
+            // (an address near the far corner, and a word that is none near the first)
+            let (l, t, r, b) = (w as f32 - 500.0, h as f32 - 200.0, w as f32 - 260.0, h as f32 - 172.0);
+            let words = vec![Word { x: 40.0, y: 30.0, w: 90.0, h: 28.0, text: "Hello".into() }, Word { x: l, y: t, w: r - l, h: b - t, text: "ana@example.com".into() }];
+            let mut o = open();
+            assert_eq!(o.hide_private(&words), 1, "{w} x {h}");
+            let rect = o.sel.unwrap();
+            let (k, ky) = (w as f32 / rect.w() as f32, h as f32 / rect.h() as f32);
+            // (what is changed: all of the address, and nothing further from it than the blur's
+            // edge reaches)
+            let out = o.picture(true).unwrap();
+            assert_eq!((out.w, out.h), (w, h));
+            let changed = |x: usize, y: usize| out.px[(y * w as usize + x) * 4..][..4] != img.px[(y * w as usize + x) * 4..][..4];
+            let room = 5.0 * k;
+            let (mut inside, mut same) = (0, 0);
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let (fx, fy) = (x as f32, y as f32);
+                    if fx >= l && fx < r && fy >= t && fy < b {
+                        inside += 1;
+                        same += !changed(x, y) as usize;
+                    } else if fx < l - room || fx > r + room || fy < t - room || fy > b + room {
+                        assert!(!changed(x, y), "{w} x {h}: {x}, {y} is not the address");
+                    }
+                }
+            }
+            // (a pixel may come out of a blur as it went in; not many do)
+            assert!(same * 20 < inside, "{w} x {h}: {same} of {inside} pixels of the address are as they were");
+            // the words to copy: the one pressed on is the one that is picked
+            let mut o = open();
+            assert!(o.set_words(words));
+            let (cx, cy) = (rect.l + ((l + r) / 2.0 / k) as i32, rect.t + ((t + b) / 2.0 / ky) as i32);
+            o.lbutton_down(cx, cy);
+            o.lbutton_up(cx, cy);
+            let at = o.words.as_ref().and_then(|(ws, _)| ws.at((cx - rect.l) as f32, (cy - rect.t) as f32, 0.0));
+            assert_eq!(at, Some(1), "{w} x {h}: the word under the pointer");
+            let first = &o.words.as_ref().unwrap().0.list[0];
+            assert!((first.x - 40.0 / k).abs() < 0.01 && (first.h - 28.0 / ky).abs() < 0.01);
+        }
     }
 
     /// The picture drawn for the overlay has no handles on a locked frame.

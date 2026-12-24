@@ -165,6 +165,8 @@ pub struct View {
     pub chosen: usize,
     /// The chosen printer's sheet standing upright and on its side; None until it has said.
     pub papers: Option<[Paper; 2]>,
+    /// The chosen printer was asked and said nothing (switched off, a broken driver).
+    silent: bool,
     /// The paper's name as the printer calls it ("A4").
     pub form: String,
     /// The chosen printer prints colour.
@@ -198,6 +200,7 @@ impl View {
             printers: None,
             chosen: 0,
             papers: None,
+            silent: false,
             form: String::new(),
             color_device: true,
             size: Size::Fit,
@@ -222,6 +225,7 @@ impl View {
         self.printers = Some(list);
         self.chosen = 0;
         self.papers = None;
+        self.silent = false;
     }
 
     /// Another printer was picked: what it prints on is not known until `set_paper`.
@@ -229,6 +233,7 @@ impl View {
         if self.printers.as_ref().map(|l| i < l.len()).unwrap_or(false) && i != self.chosen {
             self.chosen = i;
             self.papers = None;
+            self.silent = false;
             self.form.clear();
             self.state = State::Ready;
         }
@@ -238,9 +243,16 @@ impl View {
     /// whether it prints colour.
     pub fn set_paper(&mut self, papers: [Paper; 2], form: &str, color_device: bool) {
         self.papers = Some(papers);
+        self.silent = false;
         self.form = form.chars().take(40).collect();
         self.color_device = color_device;
         self.settle(self.animate);
+    }
+
+    /// The chosen printer said nothing when it was asked: another can be chosen.
+    pub fn no_answer(&mut self) {
+        self.papers = None;
+        self.silent = true;
     }
 
     pub fn printer(&self) -> Option<&str> {
@@ -436,6 +448,7 @@ impl View {
             (State::Failed, _) => "The printer did not take it".to_string(),
             (_, None) => "Looking for printers…".to_string(),
             (_, Some(l)) if l.is_empty() => "No printer installed".to_string(),
+            _ if self.silent => "This printer does not answer".to_string(),
             _ if self.papers.is_none() => "Asking the printer about its paper…".to_string(),
             _ => {
                 let turned = if self.is_landscape() { "Landscape" } else { "Portrait" };
@@ -642,7 +655,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         fill_rect(&mut pm, u(PREV_W), u(H - FOOT).round(), (W - PREV_W) * s - 1.0, 1.0, layer(), la(18));
         // (said in full: what does not fit beside the buttons takes a second line; what went
         // wrong in the one colour and with the one icon of every failure)
-        let failed = v.state == State::Failed;
+        let failed = v.state == State::Failed || v.silent;
         let lead = if failed { 20.0 } else { 0.0 };
         let lines = crate::ui::panel::wrap(&v.says(), W - PREV_W - 2.0 * P - 104.0 - 8.0 - 88.0 - 12.0 - lead, Font::Small, s, 2);
         let step = th(Font::Small) + 1.0;
@@ -831,6 +844,15 @@ mod tests {
         assert!(!v.can_print() && v.says().starts_with("No printer"));
         v.set_printers(vec!["A".to_string(), "B".to_string()]);
         assert!(!v.can_print() && v.says().starts_with("Asking"));
+        // (one that gives no answer is not waited for forever: it is said, and another can be
+        // chosen, which is asked in its turn)
+        v.no_answer();
+        assert!(!v.can_print() && v.enabled(Item::Printer) && !v.enabled(Item::Settings));
+        assert_eq!(v.says(), "This printer does not answer");
+        v.choose(1);
+        assert!(v.says().starts_with("Asking"), "{}", v.says());
+        v.no_answer();
+        v.choose(0);
         v.set_paper([a4(), a4_wide()], "A4", false);
         assert!(v.can_print());
         assert_eq!(v.says(), "A4 · Landscape · 1 copy");

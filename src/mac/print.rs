@@ -208,6 +208,7 @@ impl Print {
             }
             None => {
                 super::log(&format!("print: {name} said nothing of its paper"));
+                self.view.no_answer();
                 self.info = None;
             }
         }

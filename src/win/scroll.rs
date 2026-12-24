@@ -85,9 +85,7 @@ pub fn start(l: i32, t: i32, r: i32, b: i32) {
         log(&format!("scroll: done in {:.1} s", t0.elapsed().as_secs_f64()));
         // (the picture waits here; the message only wakes the main thread, it carries nothing)
         *RESULT.lock().unwrap_or_else(|e| e.into_inner()) = done;
-        unsafe {
-            PostMessageW(tray as HWND, WM_SCROLL_DONE, 0, 0);
-        }
+        crate::post_sure(tray as HWND, WM_SCROLL_DONE, 0, 0);
     });
 }
 
@@ -180,9 +178,9 @@ fn told(copied: bool, filed: Filed, part: bool) -> (Option<&'static str>, Option
         (true, Filed::Failed) => (None, Some("The page was copied, but could not be saved.")),
         (true, Filed::Unavailable) => (None, None),
         // (neither: the card keeps it)
-        (false, Filed::Cancelled) => (Some("Could not copy"), None),
-        (false, Filed::NoDialog | Filed::Failed) => (Some("Could not save"), Some("The page could not be copied or saved. It is still on its card: try Copy or Save again.")),
-        (false, Filed::Unavailable) => (Some("Could not save"), None),
+        (false, Filed::Cancelled) => (Some(crate::ui::thumb::NOT_COPIED), None),
+        (false, Filed::NoDialog | Filed::Failed) => (Some(crate::ui::thumb::NOT_SAVED), Some("The page could not be copied or saved. It is still on its card: try Copy or Save again.")),
+        (false, Filed::Unavailable) => (Some(crate::ui::thumb::NOT_SAVED), None),
     }
 }
 
@@ -545,9 +543,7 @@ impl Start for Parts {
                 }
             };
             *RESULT.lock().unwrap_or_else(|e| e.into_inner()) = done;
-            unsafe {
-                PostMessageW(tray as HWND, WM_SCROLL_DONE, 0, 0);
-            }
+            crate::post_sure(tray as HWND, WM_SCROLL_DONE, 0, 0);
         });
     }
 }

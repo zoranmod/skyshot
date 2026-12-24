@@ -33,10 +33,17 @@ pub struct Sounds {
     on: [AtomicBool; 2],
     level: [AtomicU32; 2],
     at: [AtomicU64; 2],
-    pub muted: [AtomicBool; 2],
+    /// When each was muted and brought back, in turn, on the clock the system stamps its packets
+    /// by (100 ns): sound reaches the film some time after it was heard.
+    turns: [Mutex<Vec<u64>>; 2],
 }
 
+/// So much before a click that mutes and after one that brings back is left out with it (100 ns):
+/// a packet may lie up to 20 ms from its own moment (win/audio.rs `JOIN`).
+const MUTED_ROUND: i128 = 200_000;
+
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 pub static SOUNDS: Sounds = Sounds::new();
 
@@ -52,7 +59,7 @@ impl Sounds {
             on: [AtomicBool::new(false), AtomicBool::new(false)],
             level: [AtomicU32::new(0), AtomicU32::new(0)],
             at: [AtomicU64::new(0), AtomicU64::new(0)],
-            muted: [AtomicBool::new(false), AtomicBool::new(false)],
+            turns: [Mutex::new(Vec::new()), Mutex::new(Vec::new())],
         }
     }
 
@@ -60,7 +67,7 @@ impl Sounds {
     pub fn reset(&self, on: [bool; 2]) {
         for i in 0..2 {
             self.on[i].store(on[i], Ordering::SeqCst);
-            self.muted[i].store(false, Ordering::SeqCst);
+            self.turns(i).clear();
             self.level[i].store(0, Ordering::Relaxed);
         }
     }
@@ -80,13 +87,27 @@ impl Sounds {
         f32::from_bits(self.level[i].load(Ordering::Relaxed))
     }
 
-    pub fn is_muted(&self, i: usize) -> bool {
-        self.muted[i].load(Ordering::SeqCst)
+    fn turns(&self, i: usize) -> MutexGuard<'_, Vec<u64>> {
+        self.turns[i].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Mutes sound `i` for this recording, or brings it back.
-    pub fn toggle_mute(&self, i: usize) {
-        self.muted[i].fetch_xor(true, Ordering::SeqCst);
+    pub fn is_muted(&self, i: usize) -> bool {
+        self.turns(i).len() % 2 == 1
+    }
+
+    /// Mutes sound `i` for this recording, or brings it back, from the moment `now` on.
+    pub fn toggle_mute(&self, i: usize, now: u64) {
+        self.turns(i).push(now);
+    }
+
+    /// Silences what of `samples` (two channels, `rate` a second, heard from `from` on) sound `i`
+    /// gave while it was muted, whether it still is or not.
+    pub fn hush(&self, i: usize, from: u64, rate: u32, samples: &mut [f32]) {
+        for t in self.turns(i).chunks(2) {
+            let at = |t: i128| ((t - from as i128) * rate as i128).div_euclid(10_000_000).clamp(0, samples.len() as i128 / 2) as usize * 2;
+            let (a, b) = (at(t[0] as i128 - MUTED_ROUND), t.get(1).map_or(samples.len(), |b| at(*b as i128 + MUTED_ROUND)));
+            samples[a..b.max(a)].fill(0.0);
+        }
     }
 
     /// The sounds the control shows, in their order.
@@ -115,12 +136,11 @@ pub const SOUND_SYSTEM_FAILED: (&str, &str) = (
 );
 /// A device that went during the recording (unplugged) with none to take its place. Where the
 /// default one changed, the recording goes on with the new one's sound and says nothing.
-#[cfg_attr(target_os = "macos", allow(dead_code))] // (Windows only, so far)
+#[cfg_attr(target_os = "macos", allow(dead_code))] // (Windows only: a Mac follows its speakers)
 pub const SOUND_SYSTEM_LOST: (&str, &str) = (
     "Recorded without part of the computer's sound",
     "The speakers changed during the recording, and no others could be recorded from then on. Check that speakers or headphones are connected.",
 );
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub const SOUND_MIC_LOST: (&str, &str) = (
     "Recorded without part of the microphone",
     "The microphone was disconnected during the recording, and no other could be recorded from then on.",
@@ -133,6 +153,14 @@ pub const SOUND_MIC_SILENT: (&str, &str) = (
 /// `MIC_SILENT_AFTER_S` seconds.
 pub const MIC_SILENT_PEAK: f32 = 0.0005;
 pub const MIC_SILENT_AFTER_S: f64 = 3.0;
+
+/// The one note after a recording that was saved: why it ended early, when it did, which matters
+/// most; else that it is not in the folder chosen for it; else why it has less sound than was
+/// asked for.
+pub fn saved_note(why: crate::steady::Why, sound: Option<(&'static str, &'static str)>) -> Option<(&'static str, String)> {
+    let (elsewhere, said) = (crate::output::film_elsewhere(), |n: (&'static str, &str)| (n.0, n.1.to_string()));
+    crate::steady::ended_note(why, true).map(said).or(elsewhere).or(sound.map(said))
+}
 
 /// How long the control is, in units, with `n` sounds.
 pub fn width(n: usize) -> f32 {
@@ -390,7 +418,7 @@ mod tests {
         snd.reset([false, true]);
         assert_eq!(button_among(px(SND_X), s, &snd.shown()), Some(Button::Sound(1)));
         assert!(!snd.is_muted(1));
-        snd.toggle_mute(1);
+        snd.toggle_mute(1, 0);
         assert!(snd.is_muted(1));
         snd.reset([false, false]);
         assert!(!snd.is_muted(1), "a new recording begins with nothing muted");
@@ -402,6 +430,25 @@ mod tests {
         // (a level not heard again for a moment falls to nothing: loopback is silent then)
         snd.heard(0, 0.8);
         assert!(snd.level(0) > 0.7);
+    }
+
+    /// What was heard while a sound was muted is silent also when it is brought back before that
+    /// sound reaches the film, and what was heard before the click is not.
+    #[test]
+    fn a_mute_counts_from_the_click() {
+        let snd = Sounds::new();
+        snd.reset([true, true]);
+        // (muted from 1 s to 2 s and from 3 s on; the sound by the tenth of a second)
+        [1u64, 2, 3].iter().for_each(|s| snd.toggle_mute(1, s * 10_000_000));
+        let heard = |i: usize, from: u64| {
+            let mut v = vec![1.0f32; 480 * 2];
+            snd.hush(i, from * 1_000_000, 4_800, &mut v);
+            v.iter().filter(|v| **v != 0.0).count() / 2
+        };
+        assert_eq!([0, 9, 10, 19, 20, 21, 29, 30, 99].map(|t| heard(1, t)), [480, 384, 0, 0, 384, 480, 384, 0, 0]);
+        assert_eq!(heard(0, 15), 480, "the other sound");
+        snd.reset([true, true]);
+        assert_eq!(heard(1, 15), 480, "a new recording");
     }
 
     /// A click counts on Pause or Stop only on the round button, not anywhere in its column:

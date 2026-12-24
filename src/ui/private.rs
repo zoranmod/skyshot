@@ -28,13 +28,19 @@ pub struct Found {
 
 /// Every private detail in the words.
 pub fn find(words: &[Word]) -> Vec<Found> {
-    let mut out = Vec::new();
+    let mut out: Vec<Found> = Vec::new();
     for line in lines(words) {
         // The line as text, with where each word's characters lie in it.
         let mut text: Vec<char> = Vec::new();
         let mut spans: Vec<(usize, usize)> = Vec::new();
+        // (the spaces that stand for a wide gap, as between the columns of a table)
+        let mut wide: Vec<usize> = Vec::new();
         for (k, w) in line.iter().enumerate() {
             if k > 0 {
+                let before = line[k - 1];
+                if w.x - (before.x + before.w) > w.h.min(before.h) * WIDE_GAP {
+                    wide.push(text.len());
+                }
                 text.push(' ');
             }
             let a = text.len();
@@ -55,7 +61,10 @@ pub fn find(words: &[Word]) -> Vec<Found> {
             let t = ws.iter().map(|w| w.y).fold(f32::MAX, f32::min);
             let r = ws.iter().map(|w| w.x + w.w).fold(f32::MIN, f32::max);
             let bo = ws.iter().map(|w| w.y + w.h).fold(f32::MIN, f32::max);
-            out.push(Found { kind, rect: (l, t, r, bo) });
+            // (two numbers in one word, as "061123456/062987653", are under one box)
+            if out.iter().all(|f| f.rect != (l, t, r, bo)) {
+                out.push(Found { kind, rect: (l, t, r, bo) });
+            }
         };
         for (a, b) in emails(&text) {
             hit(a, b, Kind::Email, &mut taken);
@@ -63,11 +72,11 @@ pub fn find(words: &[Word]) -> Vec<Found> {
         for (a, b) in ibans(&text) {
             hit(a, b, Kind::Iban, &mut taken);
         }
-        for (a, b, digits) in number_runs(&text) {
-            if (13..=19).contains(&digits.len()) && luhn(&digits) {
-                hit(a, b, Kind::Card, &mut taken);
-            } else if phone(&text[a..b], &digits) {
-                hit(a, b, Kind::Phone, &mut taken);
+        // (what is hidden already ends a number beside it)
+        let left: Vec<char> = text.iter().zip(&taken).map(|(c, t)| if *t { '\0' } else { *c }).collect();
+        for run in number_runs(&left) {
+            for (a, b, kind) in numbers(&left, &run, &wide) {
+                hit(a, b, kind, &mut taken);
             }
         }
     }
@@ -124,9 +133,19 @@ fn emails(t: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
+/// A group of digits of a run ("061" in "061 123 456"): where it is, a + or ( before it with
+/// it, and its digits. `glued`: letters follow it ("2nd"), so it is no number of its own.
+struct Group {
+    a: usize,
+    b: usize,
+    digits: String,
+    glued: bool,
+}
+
 /// Runs of digits joined by the separators numbers are written with (a space, a dash, a dot,
-/// a slash, brackets), with a leading + or ( kept: (start, end, the digits alone).
-fn number_runs(t: &[char]) -> Vec<(usize, usize, String)> {
+/// a slash, brackets), with a leading + or ( kept, as the groups they are written in. A run
+/// may be several numbers side by side: `numbers` looks for them in it.
+fn number_runs(t: &[char]) -> Vec<Vec<Group>> {
     let sep = |c: char| " -./()".contains(c);
     let mut out = Vec::new();
     let mut i = 0;
@@ -135,22 +154,27 @@ fn number_runs(t: &[char]) -> Vec<(usize, usize, String)> {
             i += 1;
             continue;
         }
-        // (a number that is the end of a word, as "A1234", is not one)
-        if i > 0 && t[i - 1].is_alphanumeric() {
+        // (a number that is the end of a word, as "A1234", is not one; a bracket or a + after
+        // a letter begins one, as in "tel(061)")
+        if i > 0 && t[i].is_ascii_digit() && t[i - 1].is_alphanumeric() {
             while i < t.len() && t[i].is_alphanumeric() {
                 i += 1;
             }
             continue;
         }
         let a = i;
-        let mut digits = String::new();
-        let mut end = i;
+        let mut run: Vec<Group> = Vec::new();
         let mut j = i;
         while j < t.len() {
             let c = t[j];
             if c.is_ascii_digit() {
-                digits.push(c);
-                end = j + 1;
+                match run.last_mut().filter(|g| g.b == j) {
+                    Some(g) => {
+                        g.digits.push(c);
+                        g.b = j + 1;
+                    }
+                    None => run.push(Group { a: if j > a && "+(".contains(t[j - 1]) { j - 1 } else { j }, b: j + 1, digits: c.to_string(), glued: false }),
+                }
             } else if (c == '+' && j == a) || sep(c) {
                 // (two separators in a row end it, but for a bracket after a space)
             } else {
@@ -161,17 +185,137 @@ fn number_runs(t: &[char]) -> Vec<(usize, usize, String)> {
             }
             j += 1;
         }
-        // (a number glued to letters after it is part of a word)
-        if end < t.len() && t[end].is_alphabetic() {
-            i = end + 1;
-            continue;
-        }
-        if !digits.is_empty() {
-            out.push((a, end, digits));
-        }
+        let end = run.last().map(|g| g.b).unwrap_or(a);
         i = end.max(a + 1);
+        // (a number glued to letters after it is part of a word)
+        if let Some(g) = run.last_mut().filter(|_| end < t.len() && t[end].is_alphabetic()) {
+            g.glued = true;
+            i = end + 1;
+        }
+        out.push(run);
     }
     out
+}
+
+/// A gap this many times as wide as the words are high is between two columns, not between
+/// the groups of one number (a space is about a third of that height).
+const WIDE_GAP: f32 = 1.5;
+/// How many digits a payment card's number has, and a phone number.
+const CARD_DIGITS: std::ops::RangeInclusive<usize> = 13..=19;
+const PHONE_DIGITS: std::ops::RangeInclusive<usize> = 8..=15;
+
+/// The card and phone numbers in a run, as (start, end, kind) in characters. The run is judged
+/// as a whole and at the borders of its groups, since a date, an amount or another number may
+/// stand beside one. Whatever may be one counts, and those that share digits are one: hiding a
+/// little too much is the safer mistake.
+fn numbers(t: &[char], run: &[Group], wide: &[usize]) -> Vec<(usize, usize, Kind)> {
+    let n = run.len();
+    let dated = dates(t, run);
+    // (whether a column ends before group k)
+    let apart = |k: usize| wide.iter().any(|w| (run[k - 1].b..run[k].a).contains(w));
+    // (the numbers found, by their first and last group)
+    let mut found: Vec<(usize, usize, Kind)> = Vec::new();
+    for i in 0..n {
+        let mut digits = String::new();
+        for j in i..n {
+            digits.push_str(&run[j].digits);
+            if digits.len() > *CARD_DIGITS.end() {
+                break;
+            }
+            let whole = i == 0 && j + 1 == n;
+            let one = whole || (!begins_phone(t, run, i) && (i..=j).all(|k| dated[k].is_none()) && ((i + 1..=j).all(|k| !apart(k)) || card_groups(&run[i..=j])));
+            if CARD_DIGITS.contains(&digits.len()) && one && !(i == j && run[j].glued) && luhn(&digits) {
+                found.push((i, j, Kind::Card));
+            }
+        }
+    }
+    // Where a phone number that begins at each group ends; from the last group on, since one
+    // ends before the next.
+    let mut ends: Vec<Option<usize>> = vec![None; n];
+    for i in (0..n).rev() {
+        if dated[i].is_some() || run[i].glued || !begins_phone(t, run, i) {
+            continue;
+        }
+        let (mut len, mut sure) = (0, 0);
+        for j in i..n {
+            let enough = PHONE_DIGITS.contains(&sure);
+            if dated[j].is_some() || (enough && (apart(j) || ends[j].is_some())) {
+                break;
+            }
+            len += run[j].digits.len();
+            if len > *PHONE_DIGITS.end() {
+                break;
+            }
+            if !run[j].glued {
+                sure = len;
+            }
+            if PHONE_DIGITS.contains(&sure) {
+                ends[i] = Some(j);
+            }
+        }
+    }
+    found.extend(ends.iter().enumerate().filter_map(|(i, e)| e.map(|j| (i, j, Kind::Phone))));
+    // (the whole run, gaps and dashed dates in it or not)
+    let len: usize = run.iter().map(|g| g.digits.len()).sum();
+    let sure: usize = run.iter().filter(|g| !g.glued).map(|g| g.digits.len()).sum();
+    if n > 0 && begins_phone(t, run, 0) && len <= *PHONE_DIGITS.end() && PHONE_DIGITS.contains(&sure) && !dated.contains(&Some('.')) {
+        found.push((0, n - 1, Kind::Phone));
+    }
+    // (those that share a group are one; a card, when one of them is)
+    found.sort_by_key(|(i, _, _)| *i);
+    let mut out: Vec<(usize, usize, Kind)> = Vec::new();
+    for (i, j, kind) in found {
+        match out.last_mut() {
+            Some((_, last, k)) if i <= *last => {
+                *last = j.max(*last);
+                if kind == Kind::Card {
+                    *k = kind;
+                }
+            }
+            _ => out.push((i, j, kind)),
+        }
+    }
+    out.into_iter().map(|(i, j, kind)| (run[i].a, run[j].b, kind)).collect()
+}
+
+/// Which groups of a run are a date (12.03.2026, 2026-03-12, 12.03.26), and what joins it.
+fn dates(t: &[char], run: &[Group]) -> Vec<Option<char>> {
+    let mut out = vec![None; run.len()];
+    // (the one separator between group k and the next)
+    let join = |k: usize| match &t[run[k].b..run.get(k + 1)?.a] {
+        [c @ ('.' | '-' | '/')] => Some(*c),
+        _ => None,
+    };
+    let num = |k: usize| run[k].digits.parse::<u32>().unwrap_or(0);
+    let day = |a: u32, b: u32| (1..=31).contains(&a) && (1..=31).contains(&b) && a.min(b) <= 12;
+    for k in 0..run.len().saturating_sub(2) {
+        let Some(c) = join(k).filter(|c| join(k + 1) == Some(*c) && t[run[k].a].is_ascii_digit()) else { continue };
+        // (a part of a longer row of groups is none, but a time may follow the day)
+        let before = k > 0 && join(k - 1) == Some(c);
+        let after = join(k + 2) == Some(c);
+        let year = |i: usize| (1900..=2099).contains(&num(i));
+        let is = match [run[k].digits.len(), run[k + 1].digits.len(), run[k + 2].digits.len()] {
+            [4, 1..=2, 1..=2] => year(k) && day(num(k + 1), num(k + 2)),
+            [1..=2, 1..=2, 4] => !after && year(k + 2) && day(num(k), num(k + 1)),
+            [1..=2, 1..=2, 2] => !after && c == '.' && day(num(k), num(k + 1)),
+            _ => false,
+        };
+        if is && !before {
+            out[k..k + 3].fill(Some(c));
+        }
+    }
+    out
+}
+
+/// Whether groups are written as a card's are: in fours (the last one may be shorter), or as
+/// 4-6-5 and 4-6-4.
+fn card_groups(run: &[Group]) -> bool {
+    let sizes: Vec<usize> = run.iter().map(|g| g.digits.len()).collect();
+    match sizes[..] {
+        [4, 6, 4..=5] => true,
+        [ref fours @ .., last] => fours.iter().all(|n| *n == 4) && last <= 4,
+        [] => false,
+    }
 }
 
 /// Whether the digits pass the Luhn check, as every payment card number does.
@@ -190,17 +334,12 @@ fn luhn(digits: &str) -> bool {
     !digits.is_empty() && sum % 10 == 0
 }
 
-/// Whether a run of digits reads as a phone number: 8 to 15 digits, written the way phone
-/// numbers are (beginning with +, 00, a 0 or a bracket), and not a date or a time.
-fn phone(run: &[char], digits: &str) -> bool {
-    if !(8..=15).contains(&digits.len()) {
-        return false;
-    }
-    let first = run.first().copied().unwrap_or(' ');
-    let starts = first == '+' || first == '(' || digits.starts_with('0');
-    // (a date as 12.03.2026 or 2026-03-12: dots or dashes between groups of 2 and 4)
-    let dots = run.iter().filter(|c| **c == '.').count();
-    starts && dots < 2
+/// Whether group `i` of a run begins as phone numbers do: with +, a bracket, 00 or a 0. Within a
+/// run a 0 alone does not begin one, nor what a dot joins to the group before it.
+fn begins_phone(t: &[char], run: &[Group], i: usize) -> bool {
+    let g = &run[i];
+    let zero = g.digits.starts_with('0') && (i == 0 || (g.digits.len() > 1 && t[g.a - 1] != '.'));
+    zero || !t[g.a].is_ascii_digit()
 }
 
 /// Where bank account numbers in the IBAN form are: two letters, two check digits, then 11 to
@@ -305,6 +444,80 @@ mod tests {
         assert_eq!(kinds("5555-5555-5555-4444"), vec![Kind::Card]);
         // (one digit off: not a card, and too long for a phone)
         assert!(kinds("4111 1111 1111 1112 x").is_empty());
+    }
+
+    /// What each detail of a line covers, as text.
+    fn covered(text: &str) -> Vec<(Kind, String)> {
+        let words = line(0.0, text);
+        let inside = |f: &Found| words.iter().filter(|w| w.x + w.w > f.rect.0 && w.x < f.rect.2).map(|w| w.text.clone()).collect::<Vec<_>>().join(" ");
+        find(&words).iter().map(|f| (f.kind, inside(f))).collect()
+    }
+
+    #[test]
+    fn a_number_is_found_with_other_numbers_beside_it() {
+        use Kind::*;
+        let all: [(&str, &[(Kind, &str)]); 16] = [
+            ("4111 1111 1111 1111 12/28", &[(Card, "4111 1111 1111 1111")]),
+            ("4111 1111 1111 1111 123", &[(Card, "4111 1111 1111 1111")]),
+            ("4111111111111111 12/28 123", &[(Card, "4111111111111111")]),
+            ("378282246310005 05/2028", &[(Card, "378282246310005")]),
+            ("061 123 456 12.03.2026", &[(Phone, "061 123 456")]),
+            ("12.03.2026 061 123 456", &[(Phone, "061 123 456")]),
+            ("2026-03-12 061 123 456", &[(Phone, "061 123 456")]),
+            ("061 123 456 062 987 653", &[(Phone, "061 123 456"), (Phone, "062 987 653")]),
+            ("061123456/062987653", &[(Phone, "061123456/062987653")]),
+            ("1042 061 123 456", &[(Phone, "061 123 456")]),
+            ("+1.415.555.0123", &[(Phone, "+1.415.555.0123")]),
+            ("+387 61 123 456 05.11.26 1.250,00", &[(Phone, "+387 61 123 456")]),
+            ("061 123 456 2nd floor", &[(Phone, "061 123 456 2nd")]),
+            ("4111 1111 1111 1111 061 123 456", &[(Card, "4111 1111 1111 1111"), (Phone, "061 123 456")]),
+            ("BA39 1290 0794 0102 8494 061 123 456", &[(Iban, "BA39 1290 0794 0102 8494"), (Phone, "061 123 456")]),
+            // (a 0 in the middle of a number does not cut it in two)
+            ("+49 30 1234 0567", &[(Phone, "+49 30 1234 0567")]),
+        ];
+        for (text, want) in all {
+            // (where digits could be of two numbers they are one, but nothing of either stays)
+            let got = covered(text);
+            for (kind, words) in want {
+                assert!(got.iter().any(|(k, w)| k == kind && w.contains(words)), "{text}: {got:?}");
+            }
+            assert!(got.len() <= want.len(), "{text}: {got:?}");
+        }
+        // (all the digits together pass the Luhn check by chance: one detail, nothing left of it)
+        assert_eq!(covered("061 123 456 062 987 654"), vec![(Card, "061 123 456 062 987 654".to_string())]);
+        // (only the number's own words)
+        assert_eq!(covered("1042 061 123 456 12.03.2026"), vec![(Phone, "061 123 456".to_string())]);
+        assert_eq!(covered("4111 1111 1111 1111 12/28"), vec![(Card, "4111 1111 1111 1111".to_string())]);
+        // (none of these is one, nor are they together)
+        for t in ["12.03.2026", "1 250,00", "03.12.2026 1.250,00", "05.11.26 1.250,00", "05.11.2026 14.30", "2026-03-05-123456", "192.168.001.001", "1200 0 1250 300", "0123456789abcdef"] {
+            assert!(kinds(t).is_empty(), "{t}: {:?}", covered(t));
+        }
+    }
+
+    #[test]
+    fn a_bracket_after_a_letter_is_read_past() {
+        // (this went round for ever at the bracket, and Skyshot with it)
+        assert!(kinds("let x = f(2) + g+3;").is_empty());
+        assert_eq!(kinds("tel(061) 123 456"), vec![Kind::Phone]);
+    }
+
+    #[test]
+    fn a_number_ends_where_its_column_does() {
+        // (a table row: an order, a phone number, an amount, each in a column of its own)
+        let mut words = line(0.0, "1042 061 123 456 1250 300");
+        for (k, w) in words.iter_mut().enumerate() {
+            w.x += [0.0, 60.0, 60.0, 60.0, 120.0, 180.0][k];
+        }
+        let found = find(&words);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].kind, found[0].rect.0, found[0].rect.2), (Kind::Phone, words[1].x, words[3].x + words[3].w));
+        // (a card whose groups stand far apart is still a card)
+        let mut words = line(0.0, "4111 1111 1111 1111 12/28");
+        for (k, w) in words.iter_mut().enumerate() {
+            w.x += k as f32 * 60.0;
+        }
+        let found = find(&words);
+        assert_eq!((found.len(), found[0].kind, found[0].rect.0, found[0].rect.2), (1, Kind::Card, words[0].x, words[3].x + words[3].w));
     }
 
     #[test]

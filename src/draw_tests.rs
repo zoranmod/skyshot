@@ -790,6 +790,7 @@ fn every_theme_has_its_own_colours() {
 }
 
 #[test]
+#[ignore = "a clock: run alone, on a quiet computer"]
 fn a_blur_over_a_whole_4k_screen_is_drawn_quickly_enough() {
     let (w, h) = (3840u32, 2160u32);
     let mut px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect();

@@ -27,6 +27,11 @@ const SIGN_TIMER: usize = 9;
 /// The frames of the buttons while they fade in or out, or a hover or press eases (`tools_frame`).
 const TOOLS_TIMER: usize = 10;
 
+/// The screens changed: a moment later, once Windows has moved the windows it moves, the pin
+/// looks whether it still stands on one (ms).
+const SCREENS_TIMER: usize = 13;
+const SCREENS_AFTER: u32 = 600;
+
 struct Pin {
     hwnd: HWND,
     img: Image,
@@ -71,6 +76,8 @@ struct Pin {
     /// them as they were before the buttons were drawn (`pin::tools_rects`), for their frames.
     lit: pin::Lit<Item>,
     bare: Vec<([i32; 4], Vec<u8>)>,
+    /// Brought over from a screen that went (`pin::screens_changed`).
+    away: Option<((f64, f64), (f64, f64))>,
 }
 
 enum Act {
@@ -93,6 +100,29 @@ thread_local! {
 impl Pin {
     fn size(&self) -> (i32, i32) {
         pin::size(self.img.w, self.img.h, self.zoom)
+    }
+
+    /// The screens changed a moment ago: the pin is where its window is now (Windows may have
+    /// moved it), and on a screen that is there. False while it is held: asked
+    /// again then.
+    fn screens_changed(&mut self) -> bool {
+        if self.drag.is_some() || self.resize.is_some() {
+            return false;
+        }
+        let m = self.m();
+        let put = self.quick.as_ref().map_or((self.x - m, self.y - m), |q| (q.1, q.2));
+        let mut r: RECT = unsafe { zeroed() };
+        if unsafe { GetWindowRect(self.hwnd, &mut r) } == 0 {
+            return true;
+        }
+        let ((pw, ph), at) = (self.size(), (self.x + r.left - put.0, self.y + r.top - put.1));
+        let to = pin::screens_changed((at.0 as f64, at.1 as f64), &mut self.away, (pw as f64, ph as f64), &super::layer::screens());
+        let to = (to.0 as i32, to.1 as i32);
+        if to != (self.x, self.y) {
+            (self.x, self.y) = to;
+            self.show();
+        }
+        true
     }
 
     fn m(&self) -> i32 {
@@ -444,7 +474,7 @@ pub fn open_with(img: Image, x: i32, y: i32, clear: bool) -> bool {
                 (1.0, x, y)
             }
         };
-        let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None, lit: pin::Lit::still(false, None), bare: Vec::new() };
+        let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None, lit: pin::Lit::still(false, None), bare: Vec::new(), away: None };
         p.show();
         if p.layer.is_none() {
             DestroyWindow(hwnd);
@@ -790,6 +820,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 Some((0, Act::None))
             }
+            WM_DISPLAYCHANGE => {
+                SetTimer(hwnd, SCREENS_TIMER, SCREENS_AFTER, None);
+                Some((0, Act::None))
+            }
+            WM_TIMER if wp == SCREENS_TIMER => {
+                if p.screens_changed() {
+                    KillTimer(hwnd, SCREENS_TIMER);
+                }
+                Some((0, Act::None))
+            }
             WM_TIMER if wp == SETTLE_TIMER => {
                 KillTimer(hwnd, SETTLE_TIMER);
                 // (the zoom came to rest: where the pointer really is decides whether the pin
@@ -1057,7 +1097,7 @@ mod tests {
     fn pinned(hwnd: HWND) {
         let img = Image { w: 6, h: 4, px: [9u8, 8, 7, 255].repeat(24) };
         let pm = pin::prepare(&img).unwrap();
-        PINS.with(|p| p.borrow_mut().push(Pin { hwnd, img, pm, zoom: 1.5, x: 30, y: 40, s: 1.0, layer: None, over: true, hover: Some(Item::MarkUp), press: None, drag: None, resize: None, send: false, sent: vec!["a".into()], clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None, lit: pin::Lit::still(true, Some(Item::MarkUp)), bare: Vec::new() }));
+        PINS.with(|p| p.borrow_mut().push(Pin { hwnd, img, pm, zoom: 1.5, x: 30, y: 40, s: 1.0, layer: None, over: true, hover: Some(Item::MarkUp), press: None, drag: None, resize: None, send: false, sent: vec!["a".into()], clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None, lit: pin::Lit::still(true, Some(Item::MarkUp)), bare: Vec::new(), away: None }));
     }
 
     /// What of a pin must be the same after a Mark up that did not open.
@@ -1115,7 +1155,7 @@ mod tests {
             let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP, x, y, 10, 10, null_mut(), null_mut(), hinst, null_mut());
             assert!(!hwnd.is_null());
             let pm = pin::prepare(&img).expect("a picture");
-            let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None, lit: pin::Lit::still(false, None), bare: Vec::new() };
+            let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None, lit: pin::Lit::still(false, None), bare: Vec::new(), away: None };
             p.show();
             PINS.with(|pins| pins.borrow_mut().push(p));
             hwnd
@@ -1173,6 +1213,32 @@ mod tests {
         }
         close(hwnd);
         assert_eq!(PINS.with(|p| p.borrow().len()), 0);
+    }
+
+    /// A picture pinned on a screen that is gone comes onto one that is there once the screens
+    /// have changed, and takes the mouse there; one that Windows moved is where Windows put it.
+    #[test]
+    fn a_pin_whose_screen_is_gone_stands_on_one_that_is_there() {
+        let img = Image { w: 200, h: 100, px: [40, 90, 160, 255].repeat(200 * 100) };
+        let hwnd = hidden(img, 30_000, 20_000, 1.0, 1.0);
+        let place = || PINS.with(|p| p.borrow().iter().find(|p| p.hwnd == hwnd).map(|p| (p.x, p.y))).unwrap();
+        let hit = |x: i32, y: i32| unsafe { SendMessageW(hwnd, WM_NCHITTEST, 0, ((y as i16 as u16 as isize) << 16) | x as i16 as u16 as isize) } == HTCLIENT as isize;
+        unsafe {
+            SendMessageW(hwnd, WM_DISPLAYCHANGE, 32, (1080 << 16) | 1920);
+            assert_eq!(place(), (30_000, 20_000), "Windows moves its windows first");
+            SendMessageW(hwnd, WM_TIMER, SCREENS_TIMER as WPARAM, 0);
+            let (x, y) = place();
+            let on = |x: i32, y: i32| super::super::layer::screens().iter().any(|(_, f)| f[0] <= x as f64 && x as f64 + 200.0 <= f[2] && f[1] <= y as f64 && y as f64 + 100.0 <= f[3]);
+            assert!(on(x, y), "{x}, {y}");
+            assert!(hit(x + 100, y + 50));
+            // (moved by Windows, as when its screen went: followed there)
+            let m = M.round() as i32;
+            SetWindowPos(hwnd, null_mut(), x - m - 40, y - m - 30, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            SendMessageW(hwnd, WM_TIMER, SCREENS_TIMER as WPARAM, 0);
+            assert_eq!(place(), (x - 40, y - 30));
+            assert!(hit(x + 60, y + 20));
+        }
+        close(hwnd);
     }
 
     /// From button to button and with one held down, only the buttons' parts are drawn again,

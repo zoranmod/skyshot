@@ -154,10 +154,8 @@ impl Pacer {
                 if !ok || t.elapsed() < std::time::Duration::from_millis(2) {
                     std::thread::sleep(std::time::Duration::from_micros(4166));
                 }
-                if !s.load(Ordering::Acquire) && !p.swap(true, Ordering::AcqRel) {
-                    unsafe {
-                        PostMessageW(h as HWND, WM_FRAME, 0, 0);
-                    }
+                if !s.load(Ordering::Acquire) {
+                    crate::ui::anim::ask_once(&p, || unsafe { PostMessageW(h as HWND, WM_FRAME, 0, 0) != 0 });
                 }
             }
         });
@@ -564,6 +562,18 @@ pub fn test_frames() -> (u32, f32, f32) {
     FRAMES.with(|f| f.get())
 }
 
+/// For a test elsewhere: the card is shown at this scale, without looking at the screen.
+#[cfg(test)]
+pub(super) fn test_blind(scale: Option<f32>) {
+    BLIND.set(scale);
+}
+
+/// For a test elsewhere: what the card says, and the picture it keeps.
+#[cfg(test)]
+pub(super) fn test_card() -> Option<(String, Arc<Image>)> {
+    THUMB.with(|t| t.borrow().as_ref().map(|t| (t.view.label.clone(), t.img.clone())))
+}
+
 pub fn is_open() -> bool {
     THUMB.with(|t| t.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }
@@ -665,7 +675,7 @@ fn perform(act: Act) {
         Act::Copy => {
             let Some((img, clear)) = THUMB.with(|t| t.borrow().as_ref().map(|t| (t.img.clone(), t.clear))) else { return };
             let ok = if clear { super::overlay::copy_clear(&img) } else { super::overlay::copy_out(img) };
-            said_on(if ok { "Copied" } else { "Could not copy" }, ok.then_some(Item::Copy));
+            said_on(if ok { "Copied" } else { thumb::NOT_COPIED }, ok.then_some(Item::Copy));
         }
         Act::Save => {
             let Some((img, clear)) = THUMB.with(|t| t.borrow().as_ref().map(|t| (t.img.clone(), t.clear))) else { return };
@@ -677,7 +687,7 @@ fn perform(act: Act) {
             if !ok && std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                 let _ = std::fs::remove_file(&path);
             }
-            said_on(if ok { "Saved" } else { "Could not save" }, ok.then_some(Item::Save));
+            said_on(if ok { "Saved" } else { thumb::NOT_SAVED }, ok.then_some(Item::Save));
         }
     }
 }
@@ -1673,7 +1683,10 @@ mod tests {
             let mut name = [0u16; 1024];
             let m = data.GetData(&format_of(CF_HDROP)).unwrap();
             let n = windows_sys::Win32::UI::Shell::DragQueryFileW(m.u.hGlobal.0, 0, name.as_mut_ptr(), name.len() as u32);
-            assert_eq!(String::from_utf16_lossy(&name[..n as usize]), path.to_string_lossy());
+            // (the same file, compared by its full name: a TEMP of the 8.3 short form, as on CI
+            // runners, "C:\Users\RUNNER~1", names it otherwise than the drag's long one)
+            let dropped = std::path::PathBuf::from(String::from_utf16_lossy(&name[..n as usize]));
+            assert_eq!(std::fs::canonicalize(&dropped).unwrap(), std::fs::canonicalize(&path).unwrap());
             let mut m = m;
             windows::Win32::System::Ole::ReleaseStgMedium(&mut m);
             // (the bitmap, as Copy puts it on the clipboard: 64 x 40, bottom row first)

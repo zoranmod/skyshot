@@ -6,6 +6,7 @@ pub mod devices;
 pub mod hand;
 pub mod history;
 pub mod lit;
+pub mod mics;
 pub mod note;
 pub mod overlay;
 pub mod panel;
@@ -23,7 +24,6 @@ pub mod setup;
 pub mod signal;
 pub mod stitch;
 pub mod thumb;
-pub mod trail;
 pub mod trim;
 pub mod update;
 

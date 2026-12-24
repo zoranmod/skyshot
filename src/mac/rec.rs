@@ -98,10 +98,17 @@ struct Shared {
     /// Time spent paused: cut out of the film.
     held: Duration,
     pause_at: Option<Instant>,
-    /// When the GIF's next frame is due (seconds on the film's timeline; below 0: now).
+    /// When the GIF's next frame is due (seconds on the film's timeline; below 0: now), and the
+    /// screen as it came before that: written once it is due, if nothing newer came (`overdue`).
     gif_due: f64,
+    gif_early: Option<Owned>,
+    /// The screen as it came last, when it found no place on the film, and how long after it was
+    /// taken (seconds): paused, or the encoder had no room (`missing`).
+    missed: Option<(Owned, f64)>,
     frames: u64,
     failed: bool,
+    /// macOS ended the stream by itself (its error's code): a display gone, "Stop Sharing".
+    stopped: Option<isize>,
     done: bool,
     /// The film's clock on the host clock (seconds), the one ScreenCaptureKit stamps frames
     /// and sound with: when the first frame was taken, the pauses so far, and the one going
@@ -122,6 +129,7 @@ struct Shared {
     /// note said once it is saved (`sound_note`).
     asked: [bool; 2],
     packets: [u64; 2],
+    mic_watch: crate::steady::MicWatch,
     mic_peak: f32,
     sound_lost: bool,
 }
@@ -135,6 +143,29 @@ struct Sound {
 }
 
 impl Shared {
+    /// Pauses, or goes on: whether it is paused now.
+    fn turn(&mut self) -> bool {
+        match self.pause_at.take() {
+            Some(since) => {
+                // (paused since before its first picture: there is no time to cut out yet)
+                if self.t0.is_some() {
+                    self.held += since.elapsed();
+                }
+                // (the film's clock goes on from where it stopped: sound and picture both)
+                if let Some(p) = self.pause_host.take() {
+                    self.pauses.push((p, audio::host_now()));
+                }
+            }
+            None => {
+                self.pause_at = Some(Instant::now());
+                if self.t0_host.is_some() {
+                    self.pause_host = Some(audio::host_now());
+                }
+            }
+        }
+        self.pause_at.is_some()
+    }
+
     /// Recorded time so far.
     fn now(&self) -> Duration {
         let Some(t0) = self.t0 else { return Duration::ZERO };
@@ -198,7 +229,7 @@ impl Shared {
             super::log(&format!("sound packet {source}: stamped {:?}, heard {:?} (now {:.3}), film {film:?}, {} frames, loudest {loud:.2}; t0 {:?}, pauses {:?} {:?}", stamped.map(|h| (h * 1000.0).round() / 1000.0), heard.map(|h| (h * 1000.0).round() / 1000.0), audio::host_now(), samples.as_ref().map(|s| s.len() / 2).unwrap_or(0), self.t0_host, self.pauses, self.pause_host));
         }
         let Some(at) = film else { return };
-        let Some(samples) = samples else { return };
+        let Some(mut samples) = samples else { return };
         let Some(snd) = self.sound.as_mut() else { return };
         let len = (samples.len() / audio::CHANNELS) as i64;
         let source = source.min(1);
@@ -208,11 +239,11 @@ impl Shared {
         self.packets[source] += 1;
         if source == 1 {
             self.mic_peak = self.mic_peak.max(peak);
+            self.mic_watch.heard(at + dur);
         }
         let pos = audio::join(&mut snd.next[source], (at * audio::RATE as f64).round() as i64, len);
-        if !SOUNDS.is_muted(source) {
-            snd.mix.place(pos, &samples);
-        }
+        SOUNDS.hush(source, units(heard.unwrap_or_default()), audio::RATE, &mut samples);
+        snd.mix.place(pos, &samples);
         let upto = snd.mix.latest - (audio::OPEN_S * audio::RATE as f64) as i64;
         self.write_sound(upto, false);
     }
@@ -261,6 +292,8 @@ impl Shared {
         if self.asked[1] {
             if self.packets[1] == 0 {
                 note = Some(recpill::SOUND_MIC_FAILED);
+            } else if self.mic_watch.gone(film_s) {
+                note = Some(recpill::SOUND_MIC_LOST);
             } else if film_s > recpill::MIC_SILENT_AFTER_S && self.mic_peak < recpill::MIC_SILENT_PEAK {
                 note = Some(recpill::SOUND_MIC_SILENT);
             }
@@ -270,8 +303,11 @@ impl Shared {
 
     /// One frame from the screen, taken at `host` on the host clock (when the stream says).
     unsafe fn frame(&mut self, pb: *mut CVBuffer, host: Option<f64>) {
-        if self.done || self.failed || self.pause_at.is_some() {
+        if self.done || self.failed {
             return;
+        }
+        if self.pause_at.is_some() {
+            return self.miss(pb, host);
         }
         if self.t0.is_none() {
             self.t0 = Some(Instant::now());
@@ -280,14 +316,15 @@ impl Shared {
         // (where it lies on the film: when it was taken, as the sound is placed)
         let at = match host.and_then(|h| self.film_at(h)) {
             Some(a) => a,
-            None if host.is_some() => return,
+            None if host.is_some() => return self.miss(pb, host),
             None => self.now().as_secs_f64(),
         };
         if at <= self.last_at {
-            return;
+            return self.miss(pb, host);
         }
+        self.missed = None;
         if let (Some(input), Some(adaptor)) = (&self.input, &self.adaptor) {
-            // (a frame the encoder has no room for is dropped: the next one comes in a moment)
+            // (a frame the encoder has no room for waits: a newer one comes in a moment, or it)
             let ready: bool = msg_send![&*input.0, isReadyForMoreMediaData];
             if ready {
                 self.last_at = at;
@@ -299,56 +336,103 @@ impl Shared {
                     self.failed = true;
                 }
             }
+            if !ready {
+                self.miss(pb, host);
+            }
             // (the sound follows the picture: what is old enough is written, silence where
             // nothing was heard)
             let upto = ((at - audio::OPEN_S) * audio::RATE as f64) as i64;
             self.write_sound(upto, false);
         } else if self.gif.is_some() {
-            // About 12 frames a second, made by the shared encoder (gifenc.rs: only what changed,
-            // a palette kept while it fits, on threads of its own), each placed on the film's
-            // time: a screen standing still sends no frames, and the one before shows on.
-            // (on a schedule of GIF_STEP, as Windows' timer: the screen's frames come every
-            // 33 ms, and the first one 80 ms after the last kept would be 100 ms after it, 10 a
-            // second; the one nearest each moment due is kept instead, half a frame early or
-            // later)
-            if self.gif_due >= 0.0 && at < self.gif_due - 0.5 / FPS as f64 {
-                return;
-            }
-            // (every picture still being made into a frame: this moment is left out)
-            let Some(mut pic) = self.gif.as_mut().and_then(|g| g.picture(false)) else { return };
-            // (read only: 1; a buffer that cannot be locked, or is not the BGRA the stream was
-            // asked for, or not the GIF's size, is skipped rather than read wrongly)
-            if CVPixelBufferLockBaseAddress(pb, 1) != 0 {
-                return;
-            }
-            let (w, h, row) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetBytesPerRow(pb));
-            let base = CVPixelBufferGetBaseAddress(pb);
-            let bgra = CVPixelBufferGetPixelFormatType(pb) == u32::from_be_bytes(*b"BGRA");
-            if base.is_null() || !bgra || row < w * 4 || w == 0 || h == 0 || pic.len() != w * h {
-                CVPixelBufferUnlockBaseAddress(pb, 1);
-                return;
-            }
-            for y in 0..h {
-                let src = std::slice::from_raw_parts(base.add(y * row), w * 4);
-                for (d, s) in pic[y * w..(y + 1) * w].iter_mut().zip(src.chunks_exact(4)) {
-                    *d = u32::from_le_bytes([s[0], s[1], s[2], 0]);
-                }
-            }
+            self.gif_picture(pb, at, false);
+        }
+    }
+
+    /// A picture that has no place on the film now: kept until a newer one is written.
+    unsafe fn miss(&mut self, pb: *mut CVBuffer, host: Option<f64>) {
+        // (a tenth of a second at most: it is there within three of its frames)
+        let late = host.map_or(0.0, |h| (audio::host_now() - h).clamp(0.0, 3.0 / FPS as f64));
+        self.missed = Owned::retain(pb as Ref).map(|p| (p, late));
+    }
+
+    /// The picture kept by `miss` is written, once there is a place for it (asked FPS times a
+    /// second, and at the film's end; not while paused: what one did then is not in the film
+    /// until it goes on). macOS sends none when nothing changes: a film paused, another page
+    /// opened, and gone on with showed the page before until something moved.
+    unsafe fn missing(&mut self) {
+        if self.pause_at.is_some() {
+            return;
+        }
+        // (dated as the screen's own are, by when it would have been taken, so that the next
+        // real one is not older)
+        if let Some((pic, late)) = self.missed.take() {
+            self.frame(pic.0 as *mut CVBuffer, Some(audio::host_now() - late));
+        }
+    }
+
+    /// The screen came for the last time before a GIF's next frame was due, and stands still
+    /// since: that picture is written once its frame is due (asked FPS times a second), or at the
+    /// film's end (`last`). macOS sends none when nothing changes: the GIF showed the one before
+    /// it, a menu half open, until something moved again.
+    unsafe fn overdue(&mut self, last: bool) {
+        let at = self.film_now();
+        if self.failed || !last && (self.done || self.pause_at.is_some() || at < self.gif_due) {
+            return;
+        }
+        if let Some(pic) = self.gif_early.take() {
+            self.gif_picture(pic.0 as *mut CVBuffer, at.max(self.last_at + GIF_SHORTEST), last);
+        }
+    }
+
+    /// One picture at `at` (seconds) of a GIF; the `last` one is never left out.
+    ///
+    /// About 12 frames a second, made by the shared encoder (gifenc.rs: only what changed, a
+    /// palette kept while it fits, on threads of its own), each placed on the film's time: a
+    /// screen standing still sends no frames, and the one before shows on.
+    unsafe fn gif_picture(&mut self, pb: *mut CVBuffer, at: f64, last: bool) {
+        // (on a schedule of GIF_STEP, as Windows' timer: the screen's frames come every 33 ms,
+        // and the first one 80 ms after the last kept would be 100 ms after it, 10 a second; the
+        // one nearest each moment due is kept instead, half a frame early or later)
+        let early = !last && self.gif_due >= 0.0 && at < self.gif_due - 0.5 / FPS as f64;
+        // (nor is there room while every picture is still being made into a frame)
+        let room = if early { None } else { self.gif.as_mut().and_then(|g| g.picture(last)) };
+        self.gif_early = if room.is_none() { Owned::retain(pb as Ref) } else { None };
+        let Some(mut pic) = room else { return };
+        // (read only: 1; a buffer that cannot be locked, or is not the BGRA the stream was
+        // asked for, or not the GIF's size, is skipped rather than read wrongly)
+        if CVPixelBufferLockBaseAddress(pb, 1) != 0 {
+            return;
+        }
+        let (w, h, row) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetBytesPerRow(pb));
+        let base = CVPixelBufferGetBaseAddress(pb);
+        let bgra = CVPixelBufferGetPixelFormatType(pb) == u32::from_be_bytes(*b"BGRA");
+        if base.is_null() || !bgra || row < w * 4 || w == 0 || h == 0 || pic.len() != w * h {
             CVPixelBufferUnlockBaseAddress(pb, 1);
-            self.last_at = at;
-            // (the next one due a step on; after a stretch with no frames, a step from this one)
-            self.gif_due = if self.gif_due < 0.0 || self.gif_due + GIF_STEP < at { at + GIF_STEP } else { self.gif_due + GIF_STEP };
-            if self.gif.as_mut().is_some_and(|g| g.push(pic, Duration::from_secs_f64(at))) {
-                self.frames += 1;
-            } else {
-                self.failed = true;
+            return;
+        }
+        for y in 0..h {
+            let src = std::slice::from_raw_parts(base.add(y * row), w * 4);
+            for (d, s) in pic[y * w..(y + 1) * w].iter_mut().zip(src.chunks_exact(4)) {
+                *d = u32::from_le_bytes([s[0], s[1], s[2], 0]);
             }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, 1);
+        self.last_at = at;
+        // (the next one due a step on; after a stretch with no frames, a step from this one)
+        self.gif_due = if self.gif_due < 0.0 || self.gif_due + GIF_STEP < at { at + GIF_STEP } else { self.gif_due + GIF_STEP };
+        if self.gif.as_mut().is_some_and(|g| g.push(pic, Duration::from_secs_f64(at))) {
+            self.frames += 1;
+        } else {
+            self.failed = true;
         }
     }
 }
 
 /// The time between two frames of a GIF (seconds): about 12 a second, as on Windows (win/rec.rs).
 const GIF_STEP: f64 = 0.08;
+/// And the least one shows (seconds; `gifenc`): the last picture lies this far after the one
+/// before it.
+const GIF_SHORTEST: f64 = 0.02;
 
 pub struct SinkIvars {
     shared: Arc<Mutex<Shared>>,
@@ -406,18 +490,46 @@ define_class!(
 
         // (the stream's delegate too: it stopped by itself, a display gone or a failure)
         #[unsafe(method(stream:didStopWithError:))]
-        fn stopped(&self, _stream: &AnyObject, _err: *mut AnyObject) {
+        fn stopped(&self, _stream: &AnyObject, err: *mut AnyObject) {
             if let Ok(mut s) = self.ivars().shared.lock() {
-                s.failed = true;
+                s.stopped = Some(code_of(err));
             }
         }
     }
 );
 
+/// An error's code (0 when there is none).
+fn code_of(err: *mut AnyObject) -> isize {
+    unsafe { err.as_ref().map(|e| msg_send![e, code]).unwrap_or(0) }
+}
+
+/// The queue the pictures and the sounds come on; let go with this.
+struct Queue(*mut AnyObject);
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { dispatch_release(self.0) };
+        }
+    }
+}
+
+/// How a recording hears its microphone (the one chosen as it began: its uniqueID and name), to
+/// open it again when it went (`Rec::hear`).
+struct Mic {
+    id: String,
+    name: String,
+    /// The stream's configuration, where the microphone comes from the stream (macOS 15 and
+    /// later); else a session of its own (`Shared::mic_session`) gives its packets on `queue`.
+    in_stream: Option<Retained<AnyObject>>,
+    queue: Queue,
+}
+
 struct Rec {
     shared: Arc<Mutex<Shared>>,
     stream: Retained<AnyObject>,
-    _sink: Retained<Sink>,
+    sink: Retained<Sink>,
+    mic: Option<Mic>,
     path: PathBuf,
     frame: Option<Surface>,
     pill: Surface,
@@ -437,6 +549,8 @@ struct Rec {
     /// The look is still moving: frames come (`Timer::RecFrame`).
     easing: bool,
     stopping: bool,
+    /// The room its drive has left (`tick`).
+    room: crate::steady::Room,
     /// Begun by a countdown: where it came from, and the overlay comes back over that area
     /// once the recording is saved (`come_back`).
     again: Option<super::overlay::Again>,
@@ -470,6 +584,68 @@ pub fn claim_busy() -> Result<Option<std::fs::File>, ()> {
         Ok(()) => Ok(Some(f)),
         Err(std::fs::TryLockError::WouldBlock) => Err(()),
         Err(_) => Ok(None),
+    }
+}
+
+/// A file whose name begins with a dot is hidden on a Mac.
+pub fn set_hidden(_path: &std::path::Path, _hidden: bool) {}
+
+/// Moves the file `from` to `to`, and never over one that is there.
+pub fn move_new(from: &std::path::Path, to: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    const EXCL: u32 = 4;
+    let [Ok(a), Ok(b)] = [from, to].map(|p| std::ffi::CString::new(p.as_os_str().as_bytes())) else { return false };
+    if unsafe { renamex_np(a.as_ptr(), b.as_ptr(), EXCL) } == 0 {
+        return true;
+    }
+    // (a drive that cannot do so, a stick or a share: the name is taken by an empty file first,
+    // and only that is moved over)
+    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Unsupported || std::fs::OpenOptions::new().write(true).create_new(true).open(to).is_err() {
+        return false;
+    }
+    let moved = std::fs::rename(from, to).is_ok();
+    if !moved {
+        let _ = std::fs::remove_file(to);
+    }
+    moved
+}
+
+/// Whether the program `pid`, which wrote `_part`, still runs.
+pub fn at_work(_part: &std::path::Path, pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // (signal 0 only asks; a program of somebody else's cannot be asked, and is there)
+    pid <= i32::MAX as u32 && (unsafe { kill(pid as i32, 0) } == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// The recordings a sudden end left waiting, to be said (`found`): where each is, and whether
+/// it plays.
+static FOUND: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+/// At the start: the recordings whose save dialog was still up when Skyshot ended suddenly are
+/// put back under their names and said, once, and half written trims go (looked for on a thread
+/// of its own: the folder may be on a slow drive).
+pub fn find_waiting() {
+    std::thread::spawn(|| {
+        let Ok(dir) = output::videos_place() else { return };
+        crate::trim::sweep(&dir);
+        let films = output::put_waiting_back(&dir, super::trim::plays);
+        if !films.is_empty() {
+            *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = films;
+            super::rec_found();
+        }
+    });
+}
+
+/// Says what was found, and where.
+pub fn found() {
+    let films = std::mem::take(&mut *FOUND.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some((title, line)) = crate::steady::found_note(&films) {
+        crate::notify(&title, &line);
     }
 }
 
@@ -617,8 +793,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         crate::notify("Skyshot", "The recording could not be started.");
         return;
     };
-    let dir = output::videos_dir();
-    let path = output::reserve(&dir, "Recording", if gif { "gif" } else { "mp4" });
+    let path = output::begin_film(if gif { "gif" } else { "mp4" });
     // (sound only in a film; a GIF has none)
     let cfg_now = crate::config::get();
     let (with_system, with_mic) = (!gif && cfg_now.rec_sound, !gif && cfg_now.rec_mic);
@@ -631,8 +806,11 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     // (from the stream on macOS 15 and later, from a session of its own on 14: mic.rs)
     let mic_ok = with_mic;
     let mic_in_stream = with_mic && super::mic::from_stream();
+    // (the microphone chosen in Settings, by its uniqueID; empty: the default one, also when the
+    // chosen one is not connected)
+    let mic_id = if with_mic { super::mic::chosen_id(&cfg_now.rec_mic_id, &cfg_now.rec_mic_name) } else { String::new() };
     SOUNDS.reset([with_system, mic_ok]);
-    let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, gif_due: -1.0, frames: 0, failed: false, done: false, t0_host: None, shift: [0.0; 2], mic_session: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked: [false; 2], packets: [0; 2], mic_peak: 0.0, sound_lost: false };
+    let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, gif_due: -1.0, gif_early: None, missed: None, frames: 0, failed: false, stopped: None, done: false, t0_host: None, shift: [0.0; 2], mic_session: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked: [false; 2], packets: [0; 2], mic_watch: Default::default(), mic_peak: 0.0, sound_lost: false };
     if gif {
         let enc = std::fs::File::create(&path).ok().and_then(|f| crate::gifenc::Recorder::new(std::io::BufWriter::new(f), fw as u16, fh as u16));
         let Some(enc) = enc else {
@@ -644,7 +822,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     } else {
         // (AVAssetWriter makes the file itself and refuses one that is there: the empty file
         // that kept the name goes just before)
-        let _ = std::fs::remove_file(&path);
+        output::free(&path);
         let Some((writer, input, adaptor, snd)) = (unsafe { mp4_writer(&path, fw, fh, with_system || with_mic) }) else {
             crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The recording could not be saved.");
@@ -660,7 +838,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     }
     let shared = Arc::new(Mutex::new(shared));
 
-    let (stream, sink) = unsafe {
+    let (stream, sink, mic) = unsafe {
         // (`SKYSHOT_REC_OWN`, for the sound test: Skyshot's own windows and sound are filmed too)
         let own_too = super::test_env("SKYSHOT_REC_OWN").is_some();
         let apps = if own_too { NSArray::new() } else { NSArray::from_retained_slice(&own) };
@@ -678,7 +856,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         let _: () = msg_send![&*cfg, setShowsCursor: true];
         let _: () = msg_send![&*cfg, setQueueDepth: 5isize];
         let _: () = msg_send![&*cfg, setColorSpaceName: kCGColorSpaceSRGB as *const CFString];
-        // What the computer plays (not Skyshot's own sounds), and the default microphone.
+        // What the computer plays (not Skyshot's own sounds), and the microphone.
         if with_system {
             let _: () = msg_send![&*cfg, setCapturesAudio: true];
             let _: () = msg_send![&*cfg, setSampleRate: audio::RATE as isize];
@@ -688,6 +866,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         let mic = mic_in_stream;
         if mic {
             let _: () = msg_send![&*cfg, setCaptureMicrophone: true];
+            super::mic::of_stream(&cfg, &mic_id);
         }
         // (the class says it is a stream output and a stream delegate, for a stream that asks)
         for name in [c"SCStreamOutput", c"SCStreamDelegate", c"AVCaptureAudioDataOutputSampleBufferDelegate"] {
@@ -700,7 +879,8 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         // (the sink also hears when the stream stops by itself: see `tick`)
         let stream: Allocated<AnyObject> = msg_send![class!(SCStream), alloc];
         let stream: Retained<AnyObject> = msg_send![stream, initWithFilter: &*filter, configuration: &*cfg, delegate: &*sink];
-        let queue = dispatch_queue_create(c"skyshot.frames".as_ptr(), std::ptr::null());
+        let kept = Queue(dispatch_queue_create(c"skyshot.frames".as_ptr(), std::ptr::null()));
+        let queue = kept.0;
         let mut added: bool = msg_send![&*stream, addStreamOutput: &*sink, type: 0isize, sampleHandlerQueue: queue, error: std::ptr::null_mut::<*mut AnyObject>()];
         // (the sound on the same queue as the frames: one lock, one clock)
         for (on, kind) in [(with_system, 1isize), (mic, 2isize)] {
@@ -710,7 +890,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         }
         // (the microphone where the stream cannot hear it, on the same queue)
         if added && with_mic && !mic {
-            match super::mic::open(&sink, queue) {
+            match super::mic::open(&sink, queue, &mic_id) {
                 Some(session) => {
                     if let Ok(mut s) = shared.lock() {
                         s.mic_session = Some(Obj(session.clone()));
@@ -720,11 +900,9 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
                 None => super::log("recording: the microphone's own session could not be opened"),
             }
         }
-        // (the stream and the session keep the queue as long as they need it; this code's
-        // reference goes now)
-        if !queue.is_null() {
-            dispatch_release(queue);
-        }
+        // (the stream and the session keep the queue as long as they need it; the recording
+        // keeps it only to open its microphone again)
+        let mic = with_mic.then(|| Mic { id: cfg_now.rec_mic_id.clone(), name: cfg_now.rec_mic_name.clone(), in_stream: mic.then(|| cfg.clone()), queue: kept });
         if !added {
             crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The recording could not be started.");
@@ -735,13 +913,28 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         let began = RcBlock::new(move |err: *mut AnyObject| {
             if !err.is_null() {
                 if let Ok(mut s) = failed.lock() {
-                    s.failed = true;
+                    s.stopped = Some(code_of(err));
                 }
             }
         });
         let _: () = msg_send![&*stream, startCaptureWithCompletionHandler: &*began];
-        (stream, sink)
+        (stream, sink, mic)
     };
+
+    // (what comes when the screen sends no more pictures: one that waited for its place on the
+    // film, and a GIF's last one)
+    let late = shared.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs_f64(1.0 / FPS as f64));
+        let Ok(mut s) = late.lock() else { return };
+        if s.done || s.failed || s.stopped.is_some() {
+            return;
+        }
+        objc2::rc::autoreleasepool(|_| unsafe {
+            s.missing();
+            s.overdue(false);
+        });
+    });
 
     // A red frame just outside the recorded area; the mouse goes through it.
     let s = k as f32;
@@ -793,7 +986,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         pill.hide_from_capture();
     }
     let intro = from.map(|(from, at)| Intro { t0: Instant::now(), from, at, start: count::box_near(x as f32, y as f32, w as f32, h as f32, at.0 as f32, at.1 as f32) });
-    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, hot: [0.0; 4], bars: [0.0; 2], press: crate::ui::anim::Press::new(), swap: 1.0, eased: Instant::now(), easing: false, stopping: false, again: None, area: [x, y, w, h], pos: (px, py), intro, _busy: busy };
+    let mut rec = Rec { shared, stream, sink, mic, path, frame, pill, started: Instant::now(), scale: s, hover: None, hot: [0.0; 4], bars: [0.0; 2], press: crate::ui::anim::Press::new(), swap: 1.0, eased: Instant::now(), easing: false, stopping: false, room: Default::default(), again: None, area: [x, y, w, h], pos: (px, py), intro, _busy: busy };
     if arriving {
         rec.intro_frame();
     } else {
@@ -913,46 +1106,98 @@ pub fn stop() {
         }
         // Once the stream has stopped, the film is closed (on the stream's side), and the main
         // thread hears how it went.
-        let stopped = RcBlock::new(move |_err: *mut AnyObject| {
-            let Ok(mut s) = shared.lock() else { return super::rec_done(false) };
-            s.done = true;
-            let ok = !s.failed && s.frames > 0;
-            if let Some(g) = s.gif.take() {
-                // (the last frame shows to the end of the film; the end of the file written out
-                // and on the disk, or it is not saved)
-                let end = s.film_now().max(s.last_at + GIF_STEP);
-                let written = g.finish(Duration::from_secs_f64(end)).and_then(|w| w.into_inner().ok()).map(|f| f.sync_all().is_ok()).unwrap_or(false);
-                return super::rec_done(ok && written);
-            }
-            // (the sound to the end of the film, silence where nothing more was heard)
-            let film = s.film_now().max(s.last_at.max(0.0));
+        // (a stream that ended by itself, or never began, has nothing to stop, and need not
+        // answer: the film is closed here, on a thread of its own as the end of the sound waits
+        // for room)
+        let path = r.path.clone();
+        if shared.lock().is_ok_and(|s| s.stopped.is_some()) {
             unsafe {
-                s.write_sound((film * audio::RATE as f64).round() as i64, true);
+                let _: () = msg_send![&*r.stream, stopCaptureWithCompletionHandler: std::ptr::null::<AnyObject>()];
             }
-            *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = s.sound_note(film);
-            let sound = s.sound.take();
-            let (Some(writer), Some(input)) = (s.writer.take(), s.input.take()) else { return super::rec_done(false) };
-            s.adaptor = None;
-            let end = CMTime { value: (film * 1_000_000.0).round() as i64, timescale: 1_000_000, flags: 1, epoch: 0 };
-            unsafe {
-                let _: () = msg_send![&*writer.0, endSessionAtSourceTime: end];
-                let _: () = msg_send![&*input.0, markAsFinished];
-                if let Some(snd) = sound {
-                    let _: () = msg_send![&*snd.input.0, markAsFinished];
-                }
-                let keep = Obj(writer.0.clone());
-                let written = RcBlock::new(move || {
-                    // (1 is "writing", 2 "completed")
-                    let status: isize = msg_send![&*keep.0, status];
-                    super::rec_done(ok && status == 2);
-                });
-                let _: () = msg_send![&*writer.0, finishWritingWithCompletionHandler: &*written];
-            }
-        });
+            std::thread::spawn(move || close_film(&shared, &path));
+            return;
+        }
+        let stopped = RcBlock::new(move |_err: *mut AnyObject| close_film(&shared, &path));
         unsafe {
             let _: () = msg_send![&*r.stream, stopCaptureWithCompletionHandler: &*stopped];
         }
     });
+}
+
+/// The stream gives nothing more: the film is closed, and the main thread hears how it went
+/// (`steady::ended`: whatever ended it, a film that plays is kept).
+fn close_film(shared: &Arc<Mutex<Shared>>, path: &std::path::Path) {
+    use crate::steady::{empty_film, ended, Outcome, Why};
+    let Ok(mut s) = shared.lock() else { return super::rec_done(Outcome::Unsure, Why::Broke) };
+    unsafe { s.missing() };
+    // (once only: the stream may end by itself just as it is asked to)
+    if std::mem::replace(&mut s.done, true) {
+        return;
+    }
+    // Include the last pending picture in both the frame count and the write result.
+    unsafe { s.overdue(true) };
+    let (frames, stopped, failed) = (s.frames, s.stopped, s.failed);
+    let path = path.to_path_buf();
+    let over = move |written: bool| {
+        let low = crate::steady::low_space(free_space(&path));
+        let flush = if written && !crate::trim::is_gif(&path) {
+            crate::steady::sync_film(&path, || !low && super::trim::plays(&path))
+        } else { Ok(()) };
+        let written = written && flush.is_ok();
+        let full = low || flush.is_err_and(|e| e.kind() == std::io::ErrorKind::StorageFull);
+        let (left, why) = ended(frames, written, || super::trim::plays(&path), || empty_film(&path), stopped, failed, full);
+        super::log(&format!("recording: over, {frames} pictures, written {written}, stopped by itself {stopped:?}, failed {failed}: {left:?}, {why:?}"));
+        super::rec_done(left, why);
+    };
+    if let Some(g) = s.gif.take() {
+        // (the last frame shows to the end of the film; the end of the file written out
+        // and on the disk, or it is not saved)
+        let end = s.film_now().max(s.last_at + GIF_STEP);
+        let written = g.finish(Duration::from_secs_f64(end)).and_then(|w| w.into_inner().ok()).map(|f| f.sync_all().is_ok()).unwrap_or(false);
+        return over(written);
+    }
+    // (the sound to the end of the film, silence where nothing more was heard)
+    let film = s.film_now().max(s.last_at.max(0.0));
+    unsafe {
+        s.write_sound((film * audio::RATE as f64).round() as i64, true);
+    }
+    *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = s.sound_note(film);
+    let sound = s.sound.take();
+    let (Some(writer), Some(input)) = (s.writer.take(), s.input.take()) else { return over(false) };
+    s.adaptor = None;
+    let end = CMTime { value: (film * 1_000_000.0).round() as i64, timescale: 1_000_000, flags: 1, epoch: 0 };
+    unsafe {
+        // (1 is "writing", 2 "completed"; a writer that failed takes no more words: macOS
+        // throws at them)
+        let status: isize = msg_send![&*writer.0, status];
+        if status != 1 {
+            return over(false);
+        }
+        let _: () = msg_send![&*writer.0, endSessionAtSourceTime: end];
+        let _: () = msg_send![&*input.0, markAsFinished];
+        if let Some(snd) = sound {
+            let _: () = msg_send![&*snd.input.0, markAsFinished];
+        }
+        let keep = Obj(writer.0.clone());
+        let written = RcBlock::new(move || {
+            // (all of `keep`, not its insides: it is what may go to another thread)
+            let keep = &keep;
+            let status: isize = msg_send![&*keep.0, status];
+            over(status == 2);
+        });
+        let _: () = msg_send![&*writer.0, finishWritingWithCompletionHandler: &*written];
+    }
+}
+
+/// How much room the drive a recording is written to has left, if macOS says.
+fn free_space(path: &std::path::Path) -> Option<u64> {
+    let dir = path.parent()?;
+    unsafe {
+        let fm: Retained<AnyObject> = msg_send![class!(NSFileManager), defaultManager];
+        let all: Option<Retained<AnyObject>> = msg_send![&*fm, attributesOfFileSystemForPath: &*NSString::from_str(&dir.to_string_lossy()), error: std::ptr::null_mut::<*mut AnyObject>()];
+        let free: Option<Retained<AnyObject>> = all.and_then(|a| msg_send![&*a, objectForKey: &*NSString::from_str("NSFileSystemFreeSize")]);
+        free.map(|n| msg_send![&*n, unsignedLongLongValue])
+    }
 }
 
 /// Why the last recording's sound is not what was asked for, said once it is saved (set on
@@ -964,8 +1209,9 @@ pub fn test_sound_note() -> Option<(&'static str, &'static str)> {
     *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The film is written (or not): tidy up and say where the file is.
-pub fn finished(ok: bool) {
+/// The film is written (or not), and `why` it ended: tidy up and say where the file is.
+pub fn finished(left: crate::steady::Outcome, why: crate::steady::Why) {
+    use crate::steady::Outcome;
     let Some(rec) = REC.with(|c| c.borrow_mut().take()) else { return };
     super::stop_timer(super::Timer::Rec);
     let Rec { frame, pill, scale, mut path, mut again, area, .. } = rec;
@@ -977,7 +1223,7 @@ pub fn finished(ok: bool) {
     leave_now();
     LEAVING.with(|l| *l.borrow_mut() = Some(Leaving { pill, scale, t0: Instant::now(), back: None }));
     super::start_timer(super::Timer::RecFrame, 1.0 / 60.0);
-    if ok {
+    if left == Outcome::Plays {
         match output::ask_where_recording(std::mem::take(&mut path)) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
@@ -985,18 +1231,23 @@ pub fn finished(ok: bool) {
                 // (its card in the corner: its first picture, Trim, its folder, flying in from
                 // the area recorded)
                 super::fly::fly_from(area);
-                super::thumb::show_film("Recording saved", &path);
-                // (and why it has less sound than was asked for, when it has)
-                if let Some((title, line)) = SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    crate::notify(title, line);
+                super::thumb::show_film(crate::ui::thumb::film_title(why), &path);
+                let sound = SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((title, line)) = recpill::saved_note(why, sound) {
+                    crate::notify(title, &line);
                 }
             }
             None => crate::notify("Recording discarded", ""),
         }
+    } else if left == Outcome::Unsure {
+        crate::sound::play(crate::sound::Sound::Error);
+        let (title, line) = crate::steady::unsure_note(why, &path);
+        crate::notify(title, &line);
     } else {
         let _ = std::fs::remove_file(&path);
         crate::sound::play(crate::sound::Sound::Error);
-        crate::notify("Recording stopped", "It could not be written. Try a smaller area, or free some disk space.");
+        let (title, line) = crate::steady::ended_note(why, false).unwrap_or(("Skyshot", "The recording could not be saved."));
+        crate::notify(title, line);
     }
     // Begun by a countdown: the overlay comes back over its area, on a fresh picture taken
     // once the control has left and the frame is off the screen (a moment for the window
@@ -1009,9 +1260,30 @@ pub fn finished(ok: bool) {
     }
 }
 
+/// For the live test: as if macOS ended the stream by itself, with this error.
+pub fn test_stream_ends(code: isize) {
+    REC.with(|c| {
+        if let Some(r) = c.borrow().as_ref() {
+            if let Ok(mut s) = r.shared.lock() {
+                s.stopped = Some(code);
+            }
+        }
+    });
+}
+
+/// A moment of the host clock (s) in 100 ns.
+fn units(secs: f64) -> u64 {
+    (secs.max(0.0) * 1e7).round() as u64
+}
+
+/// Mutes sound `i`, or brings it back, from now on.
+fn mute(i: u8) {
+    SOUNDS.toggle_mute(i as usize, units(audio::host_now()));
+}
+
 /// For the live tests: as if sound `i`'s button on the control was clicked.
 pub fn test_click_sound(i: u8) {
-    crate::ui::recpill::SOUNDS.toggle_mute(i as usize);
+    mute(i);
     REC.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(r) = g.as_mut() {
@@ -1035,21 +1307,7 @@ pub fn toggle_pause() {
             return;
         }
         if let Ok(mut s) = r.shared.lock() {
-            match s.pause_at.take() {
-                Some(since) => {
-                    s.held += since.elapsed();
-                    // (the film's clock goes on from where it stopped: sound and picture both)
-                    if let Some(p) = s.pause_host.take() {
-                        s.pauses.push((p, audio::host_now()));
-                    }
-                }
-                None => {
-                    s.pause_at = Some(Instant::now());
-                    if s.t0_host.is_some() {
-                        s.pause_host = Some(audio::host_now());
-                    }
-                }
-            }
+            s.turn();
         }
         // (the state and the clock change at once; only the glyph crosses over)
         r.swap = if crate::ui::anim::reduced() { 1.0 } else { 1.0 - r.swap };
@@ -1057,14 +1315,52 @@ pub fn toggle_pause() {
     });
 }
 
+impl Rec {
+    /// Closes the microphone, or opens it again: the one chosen, or the default one when that
+    /// went meanwhile. The moments of its packets place them on the film as before.
+    fn hear(&self, on: bool) {
+        let Some(m) = &self.mic else { return };
+        let id = if on { super::mic::chosen_id(&m.id, &m.name) } else { String::new() };
+        if let Some(cfg) = &m.in_stream {
+            super::mic::turn_in_stream(&self.stream, cfg, on.then_some(&*id));
+            return;
+        }
+        let session = if on { unsafe { super::mic::open(&self.sink, m.queue.0, &id) } } else { None };
+        if on && session.is_none() {
+            super::log("recording: the microphone could not be opened again");
+        }
+        let Ok(mut s) = self.shared.lock() else { return };
+        s.end_mic();
+        if let Some(session) = session {
+            // (another session's clock: what the last one was moved by is not for it)
+            s.shift[1] = 0.0;
+            s.mic_session = Some(Obj(session.clone()));
+            super::mic::run(session, true);
+        }
+    }
+}
+
 /// The clock of the control. A recording whose writer or stream failed is not left running
-/// with its clock going: it stops at once and says so (`finished`).
+/// with its clock going: it stops at once and says so (`finished`), and so does one whose drive
+/// is nearly full, while there is room to finish it. A microphone that went (unplugged,
+/// headphones taken out) gives way to the default one (`steady::MicWatch`).
 pub fn tick() {
     let failed = REC.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return false };
         let Some(r) = g.as_mut() else { return false };
         r.render();
-        !r.stopping && r.shared.lock().map(|s| s.failed).unwrap_or(false)
+        let mic = r.shared.lock().ok().filter(|s| !r.stopping && s.pause_at.is_none()).and_then(|mut s| {
+            let film = s.film_now();
+            s.mic_watch.turn(film)
+        });
+        if let Some(on) = mic {
+            super::log(&format!("recording: the microphone gives nothing more: {}", if on { "opened anew" } else { "closed" }));
+            r.hear(on);
+        }
+        let full = !r.stopping && r.room.is_gone(|| free_space(&r.path));
+        let Ok(mut s) = r.shared.lock() else { return false };
+        s.failed |= full;
+        !r.stopping && (s.failed || s.stopped.is_some())
     });
     if failed {
         super::log("recording: the writer or the stream failed: stopped");
@@ -1138,7 +1434,7 @@ pub fn event(kind: Kind, ev: Ev) {
         Some(Button::Pause) => toggle_pause(),
         // (a sound muted for this recording, or back: silence in the film meanwhile, its bars
         // still moving)
-        Some(Button::Sound(i)) => crate::ui::recpill::SOUNDS.toggle_mute(i as usize),
+        Some(Button::Sound(i)) => mute(i),
         None => {}
     }
 }
@@ -1253,7 +1549,7 @@ mod tests {
     use super::*;
 
     fn shared(asked: [bool; 2], packets: [u64; 2], mic_peak: f32, lost: bool) -> Shared {
-        Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, gif_due: -1.0, frames: 0, failed: false, done: false, t0_host: None, shift: [0.0; 2], mic_session: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked, packets, mic_peak, sound_lost: lost }
+        Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, gif_due: -1.0, gif_early: None, missed: None, frames: 0, failed: false, stopped: None, done: false, t0_host: None, shift: [0.0; 2], mic_session: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None, asked, packets, mic_watch: Default::default(), mic_peak, sound_lost: lost }
     }
 
     /// The note after a recording says what Windows says, by the same rules (win/rec.rs).
@@ -1272,5 +1568,107 @@ mod tests {
         assert_eq!(shared([false, true], [0, 50], 0.0001, false).sound_note(2.0), None);
         assert_eq!(shared([false, true], [0, 300], 0.01, false).sound_note(10.0), None);
         assert!(recpill::SOUND_MIC_FAILED.1.contains("System Settings"));
+        // (a microphone that went 20 s before the end, with none in its place)
+        let mut s = shared([true, true], [40, 300], 0.3, false);
+        s.mic_watch.heard(10.0);
+        assert_eq!((s.sound_note(10.5), s.sound_note(30.0)), (None, Some(recpill::SOUND_MIC_LOST)));
+    }
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        fn CVPixelBufferCreate(alloc: Ref, w: usize, h: usize, kind: u32, attrs: Ref, out: *mut *mut CVBuffer) -> i32;
+    }
+
+    /// A grey screen of 200 by 160, as the stream gives it.
+    unsafe fn grey(level: u8) -> Owned {
+        let mut pb: *mut CVBuffer = std::ptr::null_mut();
+        assert_eq!(CVPixelBufferCreate(std::ptr::null(), 200, 160, u32::from_be_bytes(*b"BGRA"), std::ptr::null(), &mut pb), 0);
+        assert_eq!(CVPixelBufferLockBaseAddress(pb, 0), 0);
+        std::ptr::write_bytes(CVPixelBufferGetBaseAddress(pb) as *mut u8, level, CVPixelBufferGetBytesPerRow(pb) * 160);
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        Owned(pb as Ref)
+    }
+
+    /// The screen changed while a recording was paused, and stands still since (macOS sends no
+    /// more pictures): once it goes on the film shows it, an MP4 as a GIF. Stopped while paused it
+    /// does not: what was done then was not to be in it.
+    #[test]
+    fn what_changed_during_a_pause_is_in_the_film_once_it_goes_on() {
+        let dir = std::env::temp_dir().join(format!("skyshot-paused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (gif, goes_on) in [(false, true), (false, false), (true, true), (true, false)] {
+            let path = dir.join(format!("{goes_on}.{}", if gif { "gif" } else { "mp4" }));
+            let mut s = shared([false; 2], [0; 2], 0.0, false);
+            let last = unsafe {
+                if gif {
+                    s.gif = crate::gifenc::Recorder::new(std::io::BufWriter::new(std::fs::File::create(&path).unwrap()), 200, 160);
+                } else {
+                    let (writer, input, adaptor, _) = mp4_writer(&path, 200, 160, false).unwrap();
+                    (s.writer, s.input, s.adaptor) = (Some(writer), Some(input), Some(adaptor));
+                }
+                s.frame(grey(200).0 as *mut CVBuffer, Some(audio::host_now()));
+                std::thread::sleep(Duration::from_millis(120));
+                s.turn();
+                s.frame(grey(90).0 as *mut CVBuffer, Some(audio::host_now()));
+                s.missing();
+                assert_eq!((s.frames, s.missed.is_some()), (1, true));
+                if goes_on {
+                    s.turn();
+                    std::thread::sleep(Duration::from_millis(120));
+                    s.missing();
+                    s.overdue(false);
+                    assert_eq!((s.frames, s.missed.is_some()), (2, false));
+                }
+                close_film(&Arc::new(Mutex::new(s)), &path);
+                if gif {
+                    crate::trim::gif_frame(&path, crate::trim::gif_clip(&path).unwrap().len_ms).unwrap().px[0]
+                } else {
+                    let began = Instant::now();
+                    while !super::super::trim::plays(&path) {
+                        assert!(began.elapsed() < Duration::from_secs(30), "the film is not closed");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    super::super::trim::mp4_last(&path).unwrap().px[0]
+                }
+            };
+            let want = if goes_on { 90u8 } else { 200 };
+            // (a film's own colours make a dark grey a little lighter)
+            assert!(last.abs_diff(want) < 20, "gif {gif}, goes on {goes_on}: {last}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The screen changed for the last time 33 ms after a GIF's frame, before the next was due,
+    /// and stood still from then on: the GIF shows it, from when that one was due on, and also
+    /// when it is stopped before that or while paused. It ended with the picture before.
+    #[test]
+    fn a_gif_shows_how_the_screen_stood_in_the_end() {
+        unsafe {
+            let film = std::env::temp_dir().join(format!("skyshot-gif-end-{}.gif", std::process::id()));
+            let ends = |ago: f64, waits: bool, paused: bool| {
+                let mut s = shared([false; 2], [0; 2], 0.0, false);
+                s.gif = crate::gifenc::Recorder::new(std::io::BufWriter::new(std::fs::File::create(&film).unwrap()), 200, 160);
+                let t0 = audio::host_now() - ago;
+                s.frame(grey(200).0 as *mut CVBuffer, Some(t0));
+                s.frame(grey(90).0 as *mut CVBuffer, Some(t0 + 0.033));
+                assert_eq!((s.frames, s.gif_early.is_some()), (1, true));
+                if waits {
+                    s.overdue(false);
+                    assert_eq!((s.frames, s.gif_early.is_some()), (2, false));
+                }
+                if paused {
+                    (s.pause_at, s.pause_host) = (Some(Instant::now()), Some(audio::host_now()));
+                }
+                close_film(&Arc::new(Mutex::new(s)), &film);
+                let clip = crate::trim::gif_clip(&film).unwrap();
+                let grey_at = |ms| crate::trim::gif_frame(&film, ms).unwrap().px[0];
+                assert_eq!((clip.keys.len(), grey_at(0), grey_at(clip.len_ms)), (2, 200, 90), "{ago} s, {waits}, {paused}");
+                clip.len_ms
+            };
+            assert!((2_000..2_400).contains(&ends(2.0, true, false)));
+            assert!((2_000..2_400).contains(&ends(2.0, false, true)));
+            ends(0.04, false, false);
+            let _ = std::fs::remove_file(&film);
+        }
     }
 }

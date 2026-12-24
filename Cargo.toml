@@ -1,6 +1,6 @@
 [package]
 name = "skyshot"
-version = "2.6.3"
+version = "2.6.4"
 edition = "2021"
 description = "Fast screenshots and screen recording"
 license = "GPL-3.0-or-later"
@@ -15,6 +15,10 @@ appstore = []
 # many times, then Skyshot at rest, weighed. Only for measuring builds
 # (`cargo build --release --features measure`): an ordinary Skyshot does not carry it.
 measure = []
+# What only the tests and the look's own checks ask for: the commands `--selftest...`, `--make-ico`
+# and `--sync-test`, and every switch that goes with SKYSHOT_TESTS=1 (`FOR_TESTS` of either system):
+# `cargo build --release --features selftest`. An ordinary Skyshot does not carry them.
+selftest = []
 
 [dependencies]
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

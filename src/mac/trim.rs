@@ -175,6 +175,12 @@ fn mp4_frame(path: &Path, ms: u64) -> Option<Image> {
     }
 }
 
+/// For the tests: the last picture of an MP4.
+#[cfg(test)]
+pub(super) fn mp4_last(path: &Path) -> Option<Image> {
+    mp4_frame(path, ms_of(*mp4_clip(path)?.2.last()?))
+}
+
 /// Writes [start, end) of an MP4 into a new MP4 without encoding it again. False when it could
 /// not be done; then nothing is left at `to`. A file already there is never written over.
 fn mp4_cut(from: &Path, to: &Path, start: CMTime, end: CMTime) -> bool {
@@ -393,8 +399,8 @@ struct Win {
     reading: Arc<AtomicBool>,
     asked: Option<u64>,
     read: Arc<Mutex<Option<(u64, Option<Image>)>>>,
-    /// The trimmed film being written: where, and how it went once it is over.
-    saving: Option<(PathBuf, Arc<Mutex<Option<bool>>>)>,
+    /// The trimmed film being written: once it is over, where it is (None: it could not be).
+    saving: Option<Arc<Mutex<Option<Option<PathBuf>>>>>,
     /// The film playing: its stop, the newest picture played (the moment and the picture),
     /// and whether it played to its end.
     stop: Option<Arc<AtomicBool>>,
@@ -564,21 +570,20 @@ impl Win {
         if !self.view.changed() {
             return true;
         }
-        let to = trim::out_path(&self.film.path);
         let (from, start_ms, end_ms) = (self.film.path.clone(), self.view.start_ms, self.view.end_ms);
         let (gif, start, end) = (self.film.gif, self.film.time(&self.view.clip, start_ms), self.film.time(&self.view.clip, end_ms));
         let done = Arc::new(Mutex::new(None));
-        let (to2, done2) = (to.clone(), done.clone());
+        let done2 = done.clone();
         let start_t = SendTime(start, end);
         std::thread::spawn(move || {
             let t = start_t;
-            let ok = if gif { trim::gif_cut(&from, &to2, start_ms, end_ms) } else { mp4_cut(&from, &to2, t.0, t.1) };
+            let out = trim::save(&from, |part| if gif { trim::gif_cut(&from, part, start_ms, end_ms) } else { mp4_cut(&from, part, t.0, t.1) });
             if let Ok(mut d) = done2.lock() {
-                *d = Some(ok);
+                *d = Some(out);
             }
         });
-        super::log(&format!("trim: saving {} to {} ms into {}", start_ms, end_ms, to.display()));
-        self.saving = Some((to, done));
+        super::log(&format!("trim: saving {start_ms} to {end_ms} ms"));
+        self.saving = Some(done);
         self.view.state = State::Saving;
         self.render();
         false
@@ -631,10 +636,10 @@ pub fn tick() {
         } else if !w.reading.load(Ordering::SeqCst) && w.pic.as_ref().map(|(at, _)| *at) != Some(w.view.shown_ms()) {
             w.want_picture();
         }
-        let over = w.saving.as_ref().and_then(|(to, d)| d.lock().ok().and_then(|d| *d).map(|ok| (to.clone(), ok)));
+        let over = w.saving.as_ref().and_then(|d| d.lock().ok().and_then(|mut d| d.take()));
         match over {
-            Some((to, true)) => After::Saved(to),
-            Some((_, false)) => {
+            Some(Some(to)) => After::Saved(to),
+            Some(None) => {
                 w.saving = None;
                 w.view.state = State::Failed;
                 w.render();
@@ -857,6 +862,11 @@ pub fn test_save(path: &Path) {
             let _ = std::fs::write(path, crate::output::encode_png(&img).unwrap_or_default());
         }
     });
+}
+
+/// Whether a recording plays, an MP4 or a GIF.
+pub fn plays(path: &Path) -> bool {
+    test_clip(path).is_some()
 }
 
 /// The first picture of a recording (for its card), or None when it cannot be read.
