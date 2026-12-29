@@ -381,7 +381,8 @@ fn perform(act: Act) {
                     }
                 }
                 Item::Mic => crate::ui::settings::drop_toggle(item),
-                Item::MicRow => {}
+                Item::Quality(i) => crate::ui::settings::pick_quality(i),
+                Item::QualityRow | Item::MicRow => {}
                 Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
                 Item::SaveQ => crate::ui::settings::next_quality(),
                 Item::SaveRow | Item::NameRow => {}
@@ -520,9 +521,9 @@ pub fn event(ev: Ev) {
             Ev::MouseUp(_, _) if w.drag.take().map(|((mx, my), _)| capture::mouse() != (mx, my)).unwrap_or(false) => {
                 // (let go: the preview finds its place for where the window now stands; and on a
                 // lower or a higher screen the panel's height goes with it)
-                let was = roll::room();
+                let was = (roll::room(), crate::ui::settings::screen());
                 w.look_room();
-                if roll::room() != was {
+                if (roll::room(), crate::ui::settings::screen()) != was {
                     w.render();
                 }
                 w.render_side();

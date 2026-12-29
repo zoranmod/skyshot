@@ -667,11 +667,8 @@ fn perform(hwnd: HWND, act: Act) {
             let Some(img) = copy() else { return };
             let (ext, data) = output::encode_for_file(&img, clear);
             let Some(path) = output::target(false, "Screenshot", ext, hwnd as isize) else { return };
-            let ok = data.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
+            let ok = output::write_file(&path, data.as_deref());
             if !ok {
-                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
-                    let _ = std::fs::remove_file(&path);
-                }
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be saved. It is still pinned: try again, or copy it.");
                 return;

@@ -53,6 +53,7 @@ struct Win {
     release: Release,
     started: Instant,
     tracking: bool,
+    pressed: Option<(Page, Item)>,
     fade: super::fade::Fade,
     /// What is new, laid out for this window's scale (empty when the notes do not say), and
     /// the first line of it shown.
@@ -95,7 +96,7 @@ fn log(line: &str) {
 
 /// Windows' own curl (part of Windows 10 and 11).
 fn curl() -> Command {
-    let mut c = Command::new(crate::output::system_tool("curl.exe"));
+    let mut c = upd::curl(crate::output::system_tool("curl.exe"));
     c.creation_flags(NO_WINDOW);
     c
 }
@@ -212,11 +213,7 @@ pub fn selftest(releases: &str, out: &str) {
 
 /// GitHub's answer at `url` as text; None when it could not be had.
 fn get(url: &str) -> Option<String> {
-    let out = curl().args(["-fsSL", "--max-time", "15", "--max-filesize", "2000000", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]).args(https_only(url)).arg(url).output().ok()?;
-    if out.stdout.len() > 2_000_000 || !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    upd::page(curl(), &https_only(url), url)
 }
 
 /// The look is over (on the main thread).
@@ -298,11 +295,36 @@ impl Win {
         Some(Act::None)
     }
 
+    fn released(&mut self, mx: i32, my: i32) -> Option<Item> {
+        let over = self.item_at(mx, my).map(|i| (self.view.page, i));
+        crate::ui::lit::clicked(self.pressed.take(), over).map(|(_, i)| i)
+    }
+
     /// The item under a point of the window, in pixels.
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
         items_in(&self.view, !self.news.is_empty()).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
     }
+}
+
+#[test]
+fn the_update_prompt_requires_its_own_press() {
+    let view = View { page: Page::Offer, hover: None, phase: 0.0 };
+    let (_, r) = crate::ui::update::items(&view).into_iter().find(|(i, _)| *i == Item::Primary).unwrap();
+    let (x, y) = ((M + r[0] + r[2] / 2.0) as i32, (M + r[1] + r[3] / 2.0) as i32);
+    let mut w = Win {
+        hwnd: null_mut(), layer: Layer::new(1, 1).unwrap(), bd: None, s: 1.0, x: 0, y: 0, view,
+        tracking: false, pressed: None, fade: super::fade::Fade::new(), started: Instant::now(), release: upd::nothing(), news: Vec::new(), scroll: 0,
+    };
+    assert!(w.item_at(x, y) == Some(Item::Primary));
+    assert!(w.released(x, y).is_none(), "a foreign release activated the primary button");
+    w.pressed = Some((w.view.page, Item::Secondary));
+    assert!(w.released(x, y).is_none());
+    w.pressed = Some((Page::Failed, Item::Primary));
+    assert!(w.released(x, y).is_none());
+    w.pressed = Some((w.view.page, Item::Primary));
+    assert!(w.released(x, y) == Some(Item::Primary));
+    assert!(w.released(x, y).is_none());
 }
 
 /// Shows the window that offers the release, in the middle of the screen the pointer is on.
@@ -340,7 +362,7 @@ fn open(release: Release) {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { page: Page::Offer, hover: None, phase: 0.0 };
         crate::ui::update::closed();
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, release, started: Instant::now(), tracking: false, fade: super::fade::Fade::new(), news, scroll: 0 };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, release, started: Instant::now(), tracking: false, pressed: None, fade: super::fade::Fade::new(), news, scroll: 0 };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         ShowWindow(hwnd, SW_SHOW);
@@ -414,6 +436,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_MOUSELEAVE => {
+                w.pressed = None;
                 w.tracking = false;
                 if w.view.hover.take().is_some() {
                     w.render();
@@ -424,7 +447,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetCursor(LoadCursorW(null_mut(), if w.view.hover.is_some() { IDC_HAND } else { IDC_ARROW }));
                 Some(Act::None)
             }
-            WM_LBUTTONUP => Some(w.item_at(mx, my).map(|i| click(w, i)).unwrap_or(Act::None)),
+            WM_LBUTTONDOWN => {
+                w.pressed = w.item_at(mx, my).map(|i| (w.view.page, i));
+                Some(Act::None)
+            }
+            WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
+                w.pressed = None;
+                None
+            }
+            WM_LBUTTONUP => Some(w.released(mx, my).map(|i| click(w, i)).unwrap_or(Act::None)),
             // Enter is the coloured button, Esc the other one (not while it is downloading).
             WM_KEYDOWN if w.view.page != Page::Working => match wp as u16 {
                 VK_RETURN => Some(click(w, Item::Primary)),

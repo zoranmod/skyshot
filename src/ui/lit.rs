@@ -8,6 +8,65 @@
 use crate::ui::anim;
 use std::cell::Cell;
 
+/// A call into the window manager can deliver another command before it
+/// returns. Keep the command with the control that is being painted.
+pub struct Control<T: 'static>(pub &'static std::thread::LocalKey<Window<T>>);
+
+pub struct Window<T> {
+    current: std::cell::RefCell<Option<T>>,
+    waiting: std::cell::RefCell<std::collections::VecDeque<Box<dyn FnOnce()>>>,
+    sending: Cell<bool>,
+}
+
+impl<T> Window<T> {
+    pub const fn empty() -> Self {
+        Self {
+            current: std::cell::RefCell::new(None),
+            waiting: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            sending: Cell::new(false),
+        }
+    }
+
+    // All callers of this window use the same loop. Inlining it into
+    // each input and drawing callback copies the queue handling too.
+    #[inline(never)]
+    fn deliver(&self) {
+        if !self.waiting.borrow().is_empty() && self.current.try_borrow_mut().is_ok() && !self.sending.replace(true) {
+            loop {
+                let next = self.waiting.borrow_mut().pop_front();
+                let Some(command) = next else { break };
+                command();
+            }
+            self.sending.set(false);
+        }
+    }
+}
+
+impl<T> Control<T> {
+    pub fn when_busy(&self, command: impl FnOnce() + 'static) -> bool {
+        self.0.with(|w| {
+            if w.current.try_borrow_mut().is_ok() {
+                return false;
+            }
+            w.waiting.borrow_mut().push_back(Box::new(command));
+            true
+        })
+    }
+
+    pub fn with<R>(&self, work: impl FnOnce(&std::cell::RefCell<Option<T>>) -> R) -> R {
+        self.0.with(|w| {
+            let value = work(&w.current);
+            w.deliver();
+            value
+        })
+    }
+}
+
+/// Only the button that received the press can act on this release.
+pub fn clicked<T: Copy + PartialEq>(held: Option<T>, over: Option<T>) -> Option<T> {
+    held.filter(|&button| over == Some(button))
+}
+
 /// One window's buttons under the pointer (DESIGN "Motion": 90 ms): the one pointed at fades
 /// in over `anim::HOVER_IN`, the one left fades out over `anim::HOVER_OUT` (`anim::Leave`), and
 /// one held down is firmer at once, easing back when let go (`anim::Press`). The panel, Devices
@@ -152,6 +211,13 @@ impl<T: Copy + PartialEq> Lit<T> {
     /// Whether a button is held down now.
     pub fn down_any(&self) -> bool {
         self.hot.get().held().is_some()
+    }
+
+    /// Give a button one click only if it also received this press.
+    pub fn release_over(&self, over: Option<T>) -> Option<T> {
+        let held = self.hot.get().held();
+        self.release();
+        clicked(held, over)
     }
 
     /// The button is let go, or the press given up: it eases back.

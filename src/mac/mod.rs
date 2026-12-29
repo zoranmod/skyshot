@@ -346,6 +346,12 @@ define_class!(
             clip::tick();
         }
 
+        #[unsafe(method(historyFull:))]
+        fn history_full(&self, arg: &AnyObject) {
+            let value: usize = unsafe { msg_send![arg, unsignedLongValue] };
+            crate::history::size_note(value != 0);
+        }
+
         #[unsafe(method(clipArrived:))]
         fn clip_arrived(&self, ptr: &AnyObject) {
             let ptr: usize = unsafe { msg_send![ptr, unsignedLongValue] };
@@ -488,7 +494,10 @@ pub fn release_instance_lock() {
     LOCK.with(|l| *l.borrow_mut() = None);
 }
 
-/// Copied text arrived from another computer (said by the connection's thread).
+pub fn history_full(trimmed: bool) {
+    on_main(sel!(historyFull:), trimmed as usize);
+}
+
 pub fn clip_arrived(ptr: usize) {
     on_main(sel!(clipArrived:), ptr);
 }
@@ -808,11 +817,7 @@ pub fn full_save() {
         // (as on Windows: only a cancelled save window says nothing)
         Err(why) => {
             log("full screen: no place to save");
-            if let Some((title, words)) = output::no_place(&why) {
-                crate::sound::play(crate::sound::Sound::Error);
-                notify(title, &words);
-                thumb::show(img, screen.scale, crate::ui::thumb::NOT_SAVED);
-            }
+            output::unsaved_capture(&why, |label| thumb::show(img, screen.scale, label));
             return;
         }
     };
@@ -824,11 +829,11 @@ pub fn full_save() {
         config::count(config::Counted::Shot);
         crate::sound::play(crate::sound::Sound::Shutter);
         fly::fly_from([screen.x, screen.y, screen.w, screen.h]);
-        thumb::show(img, screen.scale, "Saved");
     } else {
         crate::sound::play(crate::sound::Sound::Error);
         notify("Skyshot", "The screenshot could not be saved.");
     }
+    crate::ui::thumb::full_screen(ok, |label| thumb::show(img, screen.scale, label));
 }
 
 const HOTKEY_SCROLL_ESC: u32 = 100;
@@ -2178,7 +2183,7 @@ fn tests(args: &[String]) {
                 // not pinned a second time)
                 if let Some(png) = test_env("SKYSHOT_PIN_SEND_TEST").and_then(|p| std::fs::read(p).ok()) {
                     let before = pin::count();
-                    pin::arrived_elsewhere(png, "TestHost".to_string());
+                    pin::arrived_elsewhere(png, "TestHost".to_string(), crate::sync::Delivery::pin());
                     pin::arrived(0);
                     log(&format!("pin send test: the same picture again: pinned {before} -> {}; the note {:?}", pin::count(), toast::test_state()));
                 }

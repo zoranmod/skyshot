@@ -238,7 +238,7 @@ pub fn test_drive() {
     });
     later(7.0, move || say(format!("the chip after 1.2 s: {:?}", test_chip())));
     later(7.2, move || {
-        super::thumb::show_from(pic(), "Test PC");
+        super::thumb::show_from(pic(), "Test PC", false);
         say(format!("a picture from another computer: {:?}", super::thumb::test_sign()));
     });
     for ms in [150u32, 400, 600, 900] {

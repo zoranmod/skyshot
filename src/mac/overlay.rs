@@ -1524,12 +1524,8 @@ fn perform(act: Action) {
                 });
                 return;
             };
-            let ok = data.map(|d| write_beside(&path, &d)).unwrap_or(false);
+            let ok = output::write_file(&path, data.as_deref());
             if !ok {
-                // (a numbered name reserved for it stays empty: it goes)
-                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
-                    let _ = std::fs::remove_file(&path);
-                }
                 OV.with(|o| {
                     if let Ok(g) = o.try_borrow() {
                         if let Some(h) = g.as_ref() {
@@ -1782,16 +1778,14 @@ pub fn copy_out(img: impl Into<std::sync::Arc<output::Image>>, k: f64) -> bool {
     let img = img.into();
     // (the PNG says the density this picture was taken at, whatever was captured since)
     let Some(png) = output::encode_png_at(&img, (k * 100.0).round() as u32) else { return false };
+    let copy = crate::history::PictureCopy::now();
     if !output::copy_png(&png) {
         return false;
     }
     // (the thumbnail is made on a thread of its own)
     let share = super::clip::sharing_pictures();
     std::thread::spawn(move || {
-        crate::history::add_image(&img, &png, None);
-        if share {
-            crate::sync::send_picture(png);
-        }
+        copy.finish(&img, png, share);
     });
     true
 }
@@ -1802,16 +1796,14 @@ pub fn copy_out(img: impl Into<std::sync::Arc<output::Image>>, k: f64) -> bool {
 /// sharing is on. False when the pasteboard did not take it.
 pub fn copy_clear(img: &output::Image, k: f64) -> bool {
     let Some(png) = output::encode_png_clear_at(img, (k * 100.0).round() as u32) else { return false };
+    let copy = crate::history::PictureCopy::now();
     if !output::copy_png(&png) {
         return false;
     }
     let flat = output::on_white(img);
     let share = super::clip::sharing_pictures();
     std::thread::spawn(move || {
-        crate::history::add_image(&flat, &png, None);
-        if share {
-            crate::sync::send_picture(png);
-        }
+        copy.finish(&flat, png, share);
     });
     true
 }
@@ -1858,23 +1850,6 @@ fn selected() -> Option<output::Image> {
 fn flat(ov: &crate::ui::overlay::Overlay, marks: bool) -> Option<output::Image> {
     let img = ov.picture(marks)?;
     Some(if ov.clear() { output::on_white(&img) } else { img })
-}
-
-/// Writes `data` to `path` through a file of its own beside it, which takes the name only once
-/// it is whole on the disk: a failed save never leaves half a file under that name.
-pub fn write_beside(path: &std::path::Path, data: &[u8]) -> bool {
-    use std::io::Write;
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.part", crate::sync::proto::hex(&crate::sync::proto::random::<8>())));
-    let ok = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
-        f.write_all(data)?;
-        f.sync_all()
-    });
-    if ok.is_ok() && std::fs::rename(&tmp, path).is_ok() {
-        return true;
-    }
-    let _ = std::fs::remove_file(&tmp);
-    false
 }
 
 /// For the live test: selects the middle of the screen, draws an arrow in it, and saves what

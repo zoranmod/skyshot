@@ -6,13 +6,12 @@
 //! plays), starts late or runs a little fast or slow is still where it belongs, and the time of
 //! a pause is cut out of the sound as it is out of the picture.
 
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// The film's sound: 48 kHz, two channels.
-pub const RATE: u32 = 48_000;
-pub const CHANNELS: usize = 2;
+pub use crate::ui::recpill::{place, Piece, CHANNELS, RATE};
 
 /// The two sources, in this order wherever both are counted: what the computer plays, and the
 /// microphone.
@@ -67,50 +66,6 @@ impl PacketClock {
             self.adjusted += 1;
         }
     }
-}
-
-/// A packet placed on the film's timeline: the frame it begins at (may be before the film).
-pub struct Piece {
-    pub at: i64,
-    pub samples: Vec<f32>,
-}
-
-/// Mixes into `out` (two channels interleaved, the film's frames from `from` on) what the
-/// pieces have there. What lies wholly before `from` came too late and is
-/// dropped; a piece reaching past the end of `out` keeps its rest for the next call.
-/// Returns how many frames came too late and were dropped.
-pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32]) -> i64 {
-    let frames = (out.len() / CHANNELS) as i64;
-    let end = from + frames;
-    let mut keep = VecDeque::new();
-    let mut late = 0;
-    while let Some(p) = pieces.pop_front() {
-        let len = (p.samples.len() / CHANNELS) as i64;
-        if p.at + len <= from {
-            // Pre-roll belongs before the film and is never a late delivery.
-            late += (p.at + len).max(0) - p.at.max(0);
-            continue; // (too late: that part of the film is written)
-        }
-        late += (from - p.at.max(0)).max(0);
-        if p.at >= end {
-            keep.push_back(p);
-            continue;
-        }
-        let a = p.at.max(from);
-        let b = (p.at + len).min(end);
-        for f in a..b {
-            for c in 0..CHANNELS {
-                out[((f - from) as usize) * CHANNELS + c] += p.samples[((f - p.at) as usize) * CHANNELS + c];
-            }
-        }
-        if p.at + len > end {
-            // (the rest of it, for the next part of the film)
-            let cut = ((end - p.at) as usize) * CHANNELS;
-            keep.push_back(Piece { at: end, samples: p.samples[cut..].to_vec() });
-        }
-    }
-    *pieces = keep;
-    late
 }
 
 /// How far (frames) a packet's own moment may be from the end of the one before and still be

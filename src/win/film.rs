@@ -130,6 +130,19 @@ pub fn clip_frames(path: &Path) -> Option<(Clip, Vec<u64>)> {
     })
 }
 
+/// Size the picture only after checking its rows against the decoded sample.
+fn raster_bytes(w: usize, h: usize, row: usize, bytes: usize) -> Option<usize> {
+    (w > 0 && h > 0 && w <= row / 4 && h <= bytes / row).then(|| w * h * 4)
+}
+
+#[test]
+fn a_short_sample_cannot_choose_the_allocation_from_its_header() {
+    assert_eq!(raster_bytes(1 << 31, 1 << 31, 4, 4), None);
+    assert_eq!(raster_bytes(640, 360, 0, 4), None);
+    assert_eq!(raster_bytes(2, 2, 12, 23), None);
+    assert_eq!(raster_bytes(2, 2, 12, 24), Some(16));
+}
+
 /// A sample of pictures turned into an Image (RGB32 rows, `stride` bytes apart, bottom row
 /// first when it is below nothing).
 unsafe fn image_of(sample: &IMFSample, w: usize, h: usize, stride: i32) -> Result<Image> {
@@ -137,9 +150,12 @@ unsafe fn image_of(sample: &IMFSample, w: usize, h: usize, stride: i32) -> Resul
     let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
     buf.Lock(&mut p, None, Some(&mut len))?;
     let row = stride.unsigned_abs() as usize;
-    let ok = !p.is_null() && w > 0 && h > 0 && row >= w * 4 && len as usize >= row * h;
-    let mut px = vec![0u8; w * h * 4];
-    if ok {
+    let Some(bytes) = raster_bytes(w, h, row, len as usize).filter(|_| !p.is_null()) else {
+        let _ = buf.Unlock();
+        return Err(windows::core::Error::from_win32());
+    };
+    let mut px = vec![0u8; bytes];
+    {
         let src = std::slice::from_raw_parts(p, len as usize);
         for y in 0..h {
             let from = if stride < 0 { h - 1 - y } else { y } * row;
@@ -150,10 +166,12 @@ unsafe fn image_of(sample: &IMFSample, w: usize, h: usize, stride: i32) -> Resul
         }
     }
     let _ = buf.Unlock();
-    if !ok {
-        return Err(windows::core::Error::from_win32());
-    }
     Ok(Image { w: w as u32, h: h as u32, px })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SLOW_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Plays the film from `start_ms` to `end_ms`: each of its pictures in that part with the
@@ -175,7 +193,14 @@ pub fn play(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::atomic::A
         let (w, h) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
         let stride = got.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or((w * 4) as i32);
         seek(&r, base + start_ms as i64 * MS)?;
+        // Sound starts in parallel. Always show the first picture, then catch up on that clock.
         let t0 = std::time::Instant::now();
+        let mut shown = false;
+        #[cfg(test)]
+        if SLOW_START.take() {
+            // Longer than an entire short selection and the lateness allowed for a frame.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         while let Some((ts, sample)) = next(&r)? {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -188,16 +213,20 @@ pub fn play(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::atomic::A
                 break;
             }
             let due = std::time::Duration::from_millis(at - start_ms);
-            if let Some(wait) = due.checked_sub(t0.elapsed()) {
-                std::thread::sleep(wait);
+            if !crate::trim::wait_till(t0, due, stop) {
+                return Ok(());
             }
             // (a picture the window would show too late is skipped, so that it keeps time)
-            if t0.elapsed() > due + std::time::Duration::from_millis(120) {
+            if shown && t0.elapsed() > due + crate::trim::MAX_LATE {
                 continue;
             }
             if !each(at, image_of(&sample, w, h, stride)?) {
-                break;
+                return Ok(());
             }
+            shown = true;
+        }
+        if shown {
+            crate::trim::wait_till(t0, std::time::Duration::from_millis(end_ms.saturating_sub(start_ms)), stop);
         }
         Ok(())
     });

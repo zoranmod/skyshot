@@ -8,7 +8,6 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{GlobalFree, HWND};
 use windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_Videos, SHGetKnownFolderPath};
 
@@ -19,6 +18,8 @@ thread_local! {
     static WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// How many of the next tries to open the clipboard find it held by another program.
     static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// This thread has a clipboard of its own (a window station nobody sees), and writes for real.
+    pub(super) static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A test: another program holds the clipboard for this many tries.
@@ -38,6 +39,9 @@ pub fn test_writes() -> u32 {
 pub(super) fn test_write() -> Option<Option<u32>> {
     #[cfg(test)]
     {
+        if OWN.get() {
+            return None;
+        }
         let open = super::clip::tried(|| {
             let held = HELD.get();
             HELD.set(held.saturating_sub(1));
@@ -125,60 +129,25 @@ pub fn copy_with_png(owner: HWND, img: &Image, png: Option<&[u8]>) -> bool {
 /// from the group stays with the group). Everything is made ready before the clipboard is
 /// touched: if the mark cannot be made, what is on the clipboard stays as it is. The mark goes
 /// on in the same opening as the picture, so the picture is never there without it.
-/// Returns the clipboard's sequence number as this write left it, read while the clipboard is
-/// still held (so that it is this write's own, and no other program's that follows it); None
-/// when nothing was put there.
+/// Returns the clipboard's sequence number as this write left it (`clip::close`: this write's
+/// own, never that of another program's that follows it); None when nothing was put there.
 pub fn copy_marked(owner: HWND, img: &Image, png: Option<&[u8]>, keep_here: bool) -> Option<u32> {
     if let Some(wrote) = test_write() {
         return wrote;
     }
     unsafe {
-        let bitmap = dib(img);
-        let packed = png.map(|p| global(p)).unwrap_or(null_mut());
-        let no = if keep_here { global(&0u32.to_le_bytes()) } else { null_mut() };
-        let free = |ms: &[*mut core::ffi::c_void]| {
-            for m in ms {
-                if !m.is_null() {
-                    GlobalFree(*m);
-                }
-            }
-        };
-        if (bitmap.is_null() && packed.is_null()) || (keep_here && no.is_null()) || !super::clip::open(owner) {
-            free(&[no, bitmap, packed]);
+        use super::clip::{publish, Block};
+        let mut bitmap = Block(dib(img));
+        let mut packed = Block(png.map(|p| global(p)).unwrap_or(null_mut()));
+        if bitmap.0.is_null() && packed.0.is_null() {
             return None;
         }
-        EmptyClipboard();
-        if keep_here {
-            let name: Vec<u16> = "CanUploadToCloudClipboard\0".encode_utf16().collect();
-            if SetClipboardData(RegisterClipboardFormatW(name.as_ptr()), no).is_null() {
-                free(&[no, bitmap, packed]);
-                CloseClipboard();
-                return None;
-            }
-        }
-        let mut ok = false;
-        if !bitmap.is_null() {
-            if SetClipboardData(8 /* CF_DIB */, bitmap).is_null() {
-                GlobalFree(bitmap);
-            } else {
-                ok = true;
-            }
-        }
-        if !packed.is_null() {
-            let name: Vec<u16> = "PNG\0".encode_utf16().collect();
-            if SetClipboardData(RegisterClipboardFormatW(name.as_ptr()), packed).is_null() {
-                GlobalFree(packed);
-            } else {
-                ok = true;
-            }
-        }
-        if keep_here && !ok {
-            // (the mark alone is not left behind)
-            EmptyClipboard();
-        }
-        let seq = windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber();
-        CloseClipboard();
-        ok.then_some(seq)
+        let kind = if packed.0.is_null() { 0 } else { super::clip::format("PNG") };
+        publish(owner, keep_here, || {
+            // Offer both formats even when the first one succeeds.
+            let plain = bitmap.give(8 /* CF_DIB */);
+            packed.give(kind) || plain
+        })
     }
 }
 

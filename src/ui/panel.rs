@@ -236,11 +236,13 @@ pub fn fit_middle(t: &str, max: f32, font: Font, s: f32) -> String {
     if text::measure(t, font, s).0 as f32 / s <= max {
         return t.to_string();
     }
+    // Bound the search, but take the suffix from the actual end even for a long queue name.
     let chars: Vec<char> = t.chars().take(400).collect();
     let cut = |n: usize| {
         let tail = n * 2 / 5;
         let head: String = chars[..n - tail].iter().collect();
-        let end: String = chars[chars.len() - tail..].iter().collect();
+        let start = t.char_indices().rev().nth(tail).map_or(0, |(i, c)| i + c.len_utf8());
+        let end = &t[start..];
         format!("{}…{}", head.trim_end(), end.trim_start())
     };
     let fits = |n: usize| text::measure(&cut(n), font, s).0 as f32 / s <= max;

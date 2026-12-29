@@ -8,7 +8,6 @@ use crate::output::Image;
 use crate::trim::{self, Clip};
 use crate::ui::trim::{self as ui, Item, State, View, M, W};
 use crate::{capture, wide};
-use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -54,8 +53,9 @@ struct Trim {
 /// The timer of the buttons' light (`View::animating`).
 const T_LIT: usize = 2;
 
+const TRIM: crate::ui::lit::Control<Trim> = crate::ui::lit::Control(&CURRENT);
 thread_local! {
-    static TRIM: RefCell<Option<Trim>> = const { RefCell::new(None) };
+    static CURRENT: crate::ui::lit::Window<Trim> = const { crate::ui::lit::Window::empty() };
 }
 
 impl Trim {
@@ -308,8 +308,13 @@ fn perform(act: Act) {
                 if !t.view.changed() {
                     return Some(None);
                 }
-                t.view.state = State::Saving;
-                t.view.hover = None;
+                t.moving = None;
+                t.view.begin_save();
+                unsafe {
+                    if GetCapture() == t.hwnd {
+                        ReleaseCapture();
+                    }
+                }
                 t.render();
                 Some(Some((t.path.clone(), t.view.start_ms, t.view.end_ms, t.hwnd as isize)))
             });
@@ -343,7 +348,43 @@ fn point(lp: LPARAM) -> (i32, i32) {
     ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
 }
 
+fn can_close(hwnd: HWND) -> bool {
+    TRIM.with(|c| c.try_borrow().is_ok_and(|g| {
+        g.as_ref().is_some_and(|t| t.hwnd == hwnd && t.view.state != State::Saving)
+    }))
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    message(hwnd, msg, wp, lp)
+}
+
+fn removed(hwnd: HWND) {
+    if TRIM.when_busy(move || removed(hwnd)) {
+        return;
+    }
+    TRIM.with(|c| {
+        let mut current = c.borrow_mut();
+        if current.as_ref().is_some_and(|w| w.hwnd == hwnd) {
+            if let Some(mut w) = current.take() {
+                w.stop_playing();
+            }
+        }
+    });
+}
+
+unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        removed(hwnd);
+    }
+    // Only messages whose arguments last beyond this call. A DPI change
+    // has a borrowed rectangle and already has its own retry below.
+    if matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP |
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS | WM_KEYDOWN | WM_CLOSE |
+        WM_FRAME | WM_PLAYED | WM_SAVED)
+        && TRIM.when_busy(move || unsafe { message(hwnd, msg, wp, lp); })
+    {
+        return 0;
+    }
     match msg {
         WM_TIMER if wp == super::fade::T_FADE || wp == T_LIT => {
             TRIM.with(|c| {
@@ -483,6 +524,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut g = c.borrow_mut();
                 let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
                 let (x, y) = t.units(mx, my);
+                t.view.lit.release();
                 match t.view.item_at(x, y) {
                     Some(item @ (Item::Start | Item::End | Item::Track)) => {
                         t.stop_playing();
@@ -516,18 +558,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut g = c.borrow_mut();
                 let t = g.as_mut().filter(|t| t.hwnd == hwnd)?;
                 if t.moving.take().is_some() || t.view.drag.take().is_some() {
-                    ReleaseCapture();
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
                     t.render();
                     // (let go on a screen of another scale)
                     t.rescale_now();
                     return None;
                 }
                 let (x, y) = t.units(mx, my);
-                if t.view.lit.down_any() {
-                    t.view.lit.release();
+                let held = t.view.lit.down_any();
+                let command = t.view.release_at(x, y);
+                if held {
                     t.render();
                 }
-                match t.view.item_at(x, y) {
+                match command {
                     Some(Item::Play) => {
                         t.toggle_play();
                         None
@@ -536,7 +581,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         t.stop_playing();
                         Some(Act::Save)
                     }
-                    Some(Item::Cancel | Item::Close) if t.view.state != State::Saving => Some(Act::Close),
+                    Some(Item::Cancel | Item::Close) => Some(Act::Close),
                     _ => None,
                 }
             });
@@ -545,12 +590,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return 0;
         }
-        WM_CAPTURECHANGED => {
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
             TRIM.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
                     if let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) {
                         t.moving = None;
-                        if t.view.drag.take().is_some() {
+                        let held = t.view.lit.down_any();
+                        t.view.lit.release();
+                        if t.view.drag.take().is_some() || held {
                             t.render();
                         }
                     }
@@ -596,8 +643,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 0;
         }
         WM_CLOSE => {
-            let saving = TRIM.with(|c| c.borrow().as_ref().map(|t| t.view.state == State::Saving).unwrap_or(false));
-            if !saving {
+            if can_close(hwnd) {
                 close();
             }
             return 0;
@@ -638,6 +684,67 @@ pub fn selftest(film: &str, out: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window() -> Trim {
+        let view = View::new("example.mp4", Clip { len_ms: 3000, w: 80, h: 60, keys: vec![0, 1000, 2000] });
+        Trim {
+            hwnd: null_mut(), layer: Layer::new(4, 4).unwrap(), bd: None, s: 1.0,
+            pos: (0, 0), view, path: PathBuf::new(), pic: None, shown: None,
+            want: channel().0, moving: None, tracking: false, stop: None,
+            fade: super::super::fade::Fade::new(),
+        }
+    }
+
+    #[test]
+    fn the_closed_trim_window_retires_even_during_a_redraw() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        TRIM.with(|c| {
+            let mut guard = c.borrow_mut();
+            *guard = Some(window());
+            guard.as_mut().unwrap().stop = Some(stop.clone());
+        });
+        unsafe { message(std::ptr::dangling_mut(), WM_NCDESTROY, 0, 0) };
+        assert!(is_open());
+        TRIM.with(|c| {
+            let painting = c.borrow_mut();
+            unsafe { message(null_mut(), WM_NCDESTROY, 0, 0) };
+            // An unrelated window can finish a call in the meantime.
+            let _ = super::super::print::is_open();
+            assert!(painting.is_some());
+        });
+        let left = TRIM.with(|c| c.borrow_mut().take());
+        assert!(left.is_none() && stop.load(std::sync::atomic::Ordering::SeqCst), "playing a closed film");
+    }
+
+    #[test]
+    fn a_nested_mouse_leave_waits_for_the_trim_drawing() {
+        let delivered = std::panic::catch_unwind(|| {
+            TRIM.with(|c| {
+                let mut guard = c.borrow_mut();
+                let mut w = window();
+                w.tracking = true;
+                *guard = Some(w);
+                unsafe { message(null_mut(), WM_MOUSELEAVE, 0, 0) };
+                assert!(guard.as_ref().unwrap().tracking);
+            });
+        });
+        let window = TRIM.with(|c| c.borrow_mut().take()).unwrap();
+        assert!(delivered.is_ok() && !window.tracking, "nested Trim input");
+    }
+
+    #[test]
+    fn a_previous_trim_window_cannot_close_the_current_one() {
+        TRIM.with(|c| {
+            *c.borrow_mut() = Some(window());
+            let stale = can_close(std::ptr::dangling_mut());
+            assert!(can_close(null_mut()));
+            c.borrow_mut().as_mut().unwrap().view.state = State::Saving;
+            assert!(!can_close(null_mut()));
+            c.borrow_mut().take();
+            assert!(!stale, "stale Trim close");
+            assert!(!can_close(null_mut()));
+        });
+    }
 
     /// On a screen of another scale the film's picture is shown stretched to its new size
     /// until it is read again at that size.

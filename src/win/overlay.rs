@@ -366,33 +366,60 @@ impl Host {
     }
 }
 
+/// A cursor made here, kept for the scale it was last asked for at.
+struct OwnCursor {
+    scale: f32,
+    cur: HCURSOR,
+    /// The one of the scale before, only while it is still the pointer that shows.
+    old: HCURSOR,
+}
+
+impl OwnCursor {
+    const NONE: OwnCursor = OwnCursor { scale: 0.0, cur: null_mut(), old: null_mut() };
+
+    /// The cursor for `scale`: the one kept, or a new one (`make`; null when it cannot be made,
+    /// and the one kept stays). The one a new one takes the place of is destroyed, but never while
+    /// it is the pointer that shows (`shown`, as `GetCursor` has it): that one goes the next time.
+    fn at(&mut self, scale: f32, shown: HCURSOR, make: impl FnOnce() -> HCURSOR) -> HCURSOR {
+        let mut gone = null_mut();
+        if self.cur.is_null() || (self.scale - scale).abs() >= 0.001 {
+            let new = make();
+            if new.is_null() {
+                return new;
+            }
+            gone = std::mem::replace(&mut self.cur, new);
+            self.scale = scale;
+        }
+        // (only one of the two can be the one that shows)
+        for h in [std::mem::replace(&mut self.old, null_mut()), gone] {
+            if h.is_null() {
+                continue;
+            }
+            if h == shown {
+                self.old = h;
+            } else {
+                unsafe { DestroyCursor(h) };
+            }
+        }
+        self.cur
+    }
+}
+
 thread_local! {
-    static CROSS: Cell<(f32, HCURSOR)> = const { Cell::new((0.0, null_mut())) };
-    static DROPPER: Cell<(f32, HCURSOR)> = const { Cell::new((0.0, null_mut())) };
+    static CROSS: RefCell<OwnCursor> = const { RefCell::new(OwnCursor::NONE) };
+    static DROPPER: RefCell<OwnCursor> = const { RefCell::new(OwnCursor::NONE) };
 }
 
 /// The selection cursor: a white cross with a dark outline, clear on any background.
 pub(super) fn cross_cursor(scale: f32) -> HCURSOR {
-    let (s0, cur) = CROSS.with(|c| c.get());
-    if !cur.is_null() && (s0 - scale).abs() < 0.001 {
-        return cur;
-    }
-    let Some(pix) = cross_pixmap(scale) else { return null_mut() };
-    let cur = pixmap_cursor(&pix, pix.width() / 2, pix.height() / 2);
-    CROSS.with(|c| c.set((scale, cur)));
-    cur
+    let make = || cross_pixmap(scale).map_or(null_mut(), |pix| pixmap_cursor(&pix, pix.width() / 2, pix.height() / 2));
+    CROSS.with(|c| c.borrow_mut().at(scale, unsafe { GetCursor() }, make))
 }
 
 /// The eyedropper of "Pick from screen" (Windows has no such pointer of its own).
 fn dropper_cursor(scale: f32) -> HCURSOR {
-    let (s0, cur) = DROPPER.with(|c| c.get());
-    if !cur.is_null() && (s0 - scale).abs() < 0.001 {
-        return cur;
-    }
-    let Some((pix, hx, hy)) = dropper_pixmap(scale) else { return null_mut() };
-    let cur = pixmap_cursor(&pix, hx, hy);
-    DROPPER.with(|c| c.set((scale, cur)));
-    cur
+    let make = || dropper_pixmap(scale).map_or(null_mut(), |(pix, hx, hy)| pixmap_cursor(&pix, hx, hy));
+    DROPPER.with(|c| c.borrow_mut().at(scale, unsafe { GetCursor() }, make))
 }
 
 /// A cursor from a square picture, with its hot spot.
@@ -1861,11 +1888,8 @@ fn perform(hwnd: HWND, act: Action) {
             // Written beside its place and put there whole (a write that fails halfway leaves
             // no half file); and the picture stays open until it is saved, so that a save that
             // fails loses nothing.
-            let written = match data {
-                Some(d) => write_bytes(&d, &path),
-                None => write_out(&img, clear, ext, &path),
-            };
-            if !written {
+            let packed = data.or_else(|| if clear { output::encode_cut(&img, ext, true) } else { output::encode_as(&img, ext) });
+            if !output::write_file(&path, packed.as_deref()) {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again, or copy it.");
                 return;
@@ -1887,25 +1911,6 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
-}
-
-/// Writes packed bytes to their file, whole or not at all (as `write_out`).
-fn write_bytes(d: &[u8], path: &std::path::Path) -> bool {
-    let ok = config::write_safely(path, d);
-    if !ok && std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false) {
-        let _ = std::fs::remove_file(path);
-    }
-    ok
-}
-
-/// Writes the picture to its file, whole or not at all; false when it could not be written
-/// (the empty file that held the name, if this save made it, is taken away again).
-fn write_out(img: &output::Image, clear: bool, ext: &str, path: &std::path::Path) -> bool {
-    let ok = if clear { output::encode_cut(img, ext, true) } else { output::encode_as(img, ext) }.map(|d| config::write_safely(path, &d)).unwrap_or(false);
-    if !ok && std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false) {
-        let _ = std::fs::remove_file(path);
-    }
-    ok
 }
 
 /// The screen as it is now, for an area that is taken again.
@@ -1954,16 +1959,14 @@ struct Made {
 /// (`img` may be shared with the card that shows it: packed from the same picture, not a copy.)
 pub fn copy_out(img: impl Into<std::sync::Arc<output::Image>>) -> bool {
     let img = img.into();
+    let copy = crate::history::PictureCopy::now();
     if !output::copy_to_clipboard(crate::tray_hwnd(), &img) {
         return false;
     }
     let share = config::get().share_pictures && crate::sync::active();
     std::thread::spawn(move || {
         if let Some(png) = output::encode_png(&img) {
-            crate::history::add_image(&img, &png, None);
-            if share {
-                crate::sync::send_picture(png);
-            }
+            copy.finish(&img, png, share);
         }
     });
     true
@@ -1975,15 +1978,13 @@ pub fn copy_out(img: impl Into<std::sync::Arc<output::Image>>) -> bool {
 pub fn copy_clear(img: &output::Image) -> bool {
     let Some(png) = output::encode_png_clear(img) else { return false };
     let flat = output::on_white(img);
+    let copy = crate::history::PictureCopy::now();
     if !output::copy_with_png(crate::tray_hwnd(), &flat, Some(&png)) {
         return false;
     }
     let share = config::get().share_pictures && crate::sync::active();
     std::thread::spawn(move || {
-        crate::history::add_image(&flat, &png, None);
-        if share {
-            crate::sync::send_picture(png);
-        }
+        copy.finish(&flat, png, share);
     });
     true
 }
@@ -2209,6 +2210,55 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::corner_radius;
+
+    /// Between screens of different scaling the cursors made here do not pile up: the one of the
+    /// scale before is destroyed, unless it is the pointer that shows, which goes the next time;
+    /// and the one in hand always lives.
+    #[test]
+    fn a_cursor_of_another_scale_is_not_left_behind() {
+        use super::*;
+        // (nothing is set as the pointer: the test says itself which one shows)
+        let lives = |h: HCURSOR| unsafe {
+            let mut ii: ICONINFO = zeroed();
+            let ok = GetIconInfo(h, &mut ii) != 0;
+            for b in [ii.hbmMask, ii.hbmColor] {
+                if !b.is_null() {
+                    DeleteObject(b);
+                }
+            }
+            ok
+        };
+        let make = |scale: f32| move || cross_pixmap(scale).map_or(null_mut(), |p| pixmap_cursor(&p, p.width() / 2, p.height() / 2));
+        let mut m = OwnCursor::NONE;
+        let a = m.at(1.0, null_mut(), make(1.0));
+        assert!(lives(a) && m.at(1.0, a, || panic!("made again at the same scale")) == a);
+        // (the first still shows while the second takes its place)
+        let b = m.at(2.0, a, make(2.0));
+        assert!(b != a && lives(a) && lives(b));
+        assert_eq!(m.at(2.0, a, make(2.0)), b);
+        assert!(lives(a), "still the pointer");
+        assert_eq!(m.at(2.0, b, make(2.0)), b);
+        assert!(!lives(a) && lives(b), "gone once the new one shows");
+        // (nothing of it shows, as when the capture was closed: gone at once)
+        let c = m.at(1.5, null_mut(), make(1.5));
+        assert!(!lives(b) && lives(c));
+        // (one that cannot be made: the caller takes the system's; the one kept stays)
+        assert!(m.at(3.0, c, null_mut).is_null() && lives(c));
+        assert_eq!(m.at(1.5, c, || panic!("it was kept")), c);
+        // (there and back many times: never more than the one that shows and the one before it)
+        let mut seen = vec![c];
+        for i in 0..20 {
+            let s = if i % 2 == 0 { 1.0 } else { 1.5 };
+            let shown = *seen.last().unwrap();
+            seen.push(m.at(s, shown, make(s)));
+        }
+        assert!(seen.iter().filter(|h| lives(**h)).count() <= 2, "cursors left behind");
+        for h in [m.cur, m.old] {
+            if !h.is_null() {
+                unsafe { DestroyCursor(h) };
+            }
+        }
+    }
 
     /// Mark up while the overlay is busy: refused before the screen is taken, the picture
     /// given back as it was, and nothing said (the card or the history says it, once).

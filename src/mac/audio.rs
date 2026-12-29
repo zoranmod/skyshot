@@ -11,9 +11,8 @@ use super::ffi::{CFRelease, CMSampleBuffer, CMTime, Ref};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 
-/// The film's sound: 48 kHz, two channels.
-pub const RATE: u32 = 48_000;
-pub const CHANNELS: usize = 2;
+pub use crate::ui::recpill::{CHANNELS, RATE};
+use crate::ui::recpill::{place, Piece, SOUND_BLOCK};
 /// How long a part of the timeline stays open for packets still on their way: what is older is
 /// written out (a microphone's packets come a little later than the computer's).
 pub const OPEN_S: f64 = 0.3;
@@ -65,12 +64,67 @@ pub fn sane_moment(shift: &mut f64, heard: f64, now: f64, dur: f64) -> f64 {
     h
 }
 
+/// Give the mixer only the parts of this packet on the film, with each
+/// part's own host time for mute clicks and film time for placement.
+pub fn audible(
+    heard: f64, zero: f64, pauses: &[(f64, f64)], open: Option<f64>, samples: &mut [f32],
+    mut put: impl FnMut(f64, f64, &mut [f32]),
+) {
+    // The first stereo frame at each boundary. Converting once per click
+    // also keeps both channels on the same side of a cut.
+    let frames = samples.len() / CHANNELS;
+    let edge = |t: f64| ((t - heard) * RATE as f64).round().clamp(0.0, frames as f64) as usize;
+    let end = open.map(edge).unwrap_or(frames);
+    let mut from = edge(zero);
+    let mut cut = 0.0;
+    let mut emit = |a: usize, b: usize, removed: f64| {
+        if a < b {
+            let host = heard + a as f64 / RATE as f64;
+            put(host, (host - zero - removed).max(0.0), &mut samples[a * CHANNELS..b * CHANNELS]);
+        }
+    };
+    for &(a, b) in pauses {
+        if from >= end || edge(a) >= end {
+            break;
+        }
+        emit(from, edge(a), cut);
+        from = from.max(edge(b));
+        cut += b - a;
+    }
+    emit(from, end, cut);
+}
+
+#[test]
+fn one_sound_packet_can_cross_both_pause_clicks() {
+    let at = |i: i32| 100.0 + i as f64 / RATE as f64;
+    let frame = |t: f64| (t * RATE as f64).round() as i32;
+    let take = |first: i32, pauses: &[(f64, f64)], open: Option<f64>| {
+        let mut packet: Vec<f32> = (first..first + 10).flat_map(|x| [x as f32, -(x as f32)]).collect();
+        let mut out = Vec::new();
+        audible(at(first), at(0), pauses, open, &mut packet, |host, film, part| {
+            for (i, pair) in part.chunks_exact(CHANNELS).enumerate() {
+                assert_eq!(pair[0], -pair[1]);
+                assert_eq!(frame(host - at(0)) + i as i32, pair[0] as i32);
+                out.push((frame(film) + i as i32, pair[0] as i32));
+            }
+        });
+        out
+    };
+    let cuts = [(at(2), at(4)), (at(6), at(7))];
+    assert_eq!(take(0, &cuts, Some(at(9))), [(0, 0), (1, 1), (2, 4), (3, 5), (4, 7), (5, 8)], "paused samples reached the mixer");
+    assert_eq!(take(3, &cuts, Some(at(6))), [(2, 4), (3, 5)]);
+    assert_eq!(take(-3, &[], Some(at(2))), [(0, 0), (1, 1)]);
+    assert!(take(1, &[], Some(at(1))).is_empty());
+    assert_eq!(take(10, &cuts, None)[0], (7, 10));
+}
+
 /// The sound of a film still being made: two channels interleaved, from `start` (in samples
 /// on the film's timeline: what is before it is written) on.
 #[derive(Default)]
 pub struct Mix {
     start: i64,
-    buf: VecDeque<f32>,
+    // Keep the packets themselves. A gap needs no samples until it is written.
+    buf: VecDeque<Piece>,
     /// The end of the latest packet placed (samples).
     pub latest: i64,
 }
@@ -88,32 +142,38 @@ impl Mix {
         if first >= n {
             return;
         }
-        let need = ((pos + n - self.start) as usize) * CHANNELS;
-        if self.buf.len() < need {
-            self.buf.resize(need, 0.0);
-        }
-        for f in first..n {
-            let at = ((pos + f - self.start) as usize) * CHANNELS;
-            for c in 0..CHANNELS {
-                self.buf[at + c] += samples[f as usize * CHANNELS + c];
-            }
-        }
+        self.buf.push_back(Piece {
+            at: pos + first,
+            samples: samples[first as usize * CHANNELS..].to_vec(),
+        });
     }
 
-    /// Takes the sound up to `upto` (samples) out to be written: where it was, and the samples
+    /// Takes up to a second of the sound before `upto`: where it was, and the samples
     /// (silence where nothing was heard). None when there is nothing to take.
+    #[cfg(test)]
     pub fn take(&mut self, upto: i64) -> Option<(i64, Vec<f32>)> {
+        self.try_take(upto, |at, v| Some((at, v.to_vec())))
+    }
+
+    /// Advance only once Core Media has taken this piece.
+    pub fn try_take<T>(&mut self, upto: i64, accept: impl FnOnce(i64, &[f32]) -> Option<T>) -> Option<T> {
         if upto <= self.start {
             return None;
         }
-        let n = ((upto - self.start) as usize) * CHANNELS;
-        if self.buf.len() < n {
-            self.buf.resize(n, 0.0);
-        }
-        let out: Vec<f32> = self.buf.drain(..n).map(|v| v.clamp(-1.0, 1.0)).collect();
         let at = self.start;
-        self.start = upto;
-        Some((at, out))
+        let end = upto.min(at + SOUND_BLOCK);
+        let mut out = vec![0.0; (end - at) as usize * CHANNELS];
+        place(&mut self.buf, at, &mut out);
+        for v in &mut out {
+            *v = v.clamp(-1.0, 1.0);
+        }
+        let result = accept(at, &out);
+        if result.is_some() {
+            self.start = end;
+        } else {
+            self.buf.push_front(Piece { at, samples: out });
+        }
+        result
     }
 
     /// Where the written part ends (samples).
@@ -381,6 +441,49 @@ mod tests {
 
     fn tone(n: usize, v: f32) -> Vec<f32> {
         vec![v; n * CHANNELS]
+    }
+
+    #[test]
+    fn a_refused_sound_buffer_can_be_written_again_at_the_same_time() {
+        let mut mix = Mix::default();
+        let block = vec![0.25; 960];
+        mix.place(0, &block);
+        assert!(mix.try_take(480, |_, _| None::<()>).is_none());
+        assert_eq!(mix.written(), 0);
+        assert_eq!(mix.take(480), Some((0, block)));
+        assert!(mix.take(480).is_none());
+    }
+
+    #[test]
+    fn a_gap_keeps_only_the_sound_until_it_is_written() {
+        let mut m = Mix::default();
+        let second = RATE as i64;
+        let last = 4 * second;
+        m.place(last - 2, &tone(5, 0.5));
+        assert!(m.buf.len() <= RATE as usize * CHANNELS, "queued the entire silent gap");
+        m.place(second, &tone(1, 0.25));
+        let mut heard = Vec::new();
+        let mut next = 0;
+        while let Some((at, out)) = m.take(last + 5) {
+            assert_eq!(at, next);
+            assert!(out.len() <= RATE as usize * CHANNELS, "allocated the entire silent gap");
+            next += (out.len() / CHANNELS) as i64;
+            for (i, pair) in out.chunks_exact(CHANNELS).enumerate() {
+                if pair[0] != 0.0 {
+                    assert_eq!(pair[0], pair[1]);
+                    heard.push((at + i as i64, pair[0]));
+                }
+            }
+        }
+        assert_eq!(next, last + 5);
+        assert_eq!(heard, [(second, 0.25), (last - 2, 0.5), (last - 1, 0.5), (last, 0.5), (last + 1, 0.5), (last + 2, 0.5)]);
+    }
+
+    #[test]
+    fn silence_is_written_in_pieces_even_if_no_source_has_started() {
+        let mut m = Mix::default();
+        let (_, out) = m.take(4 * RATE as i64).unwrap();
+        assert!(out.len() <= RATE as usize * CHANNELS, "allocated the entire silent gap");
     }
 
     #[test]

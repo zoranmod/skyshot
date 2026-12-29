@@ -8,7 +8,6 @@ use crate::glass::{self, Layer};
 use crate::output::Image;
 use crate::ui::print::{self as ui, Act, Item, State, View, H, M, W};
 use crate::{capture, wide};
-use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,8 +49,9 @@ struct Print {
     ticking: bool,
 }
 
+const PRINT: crate::ui::lit::Control<Print> = crate::ui::lit::Control(&CURRENT);
 thread_local! {
-    static PRINT: RefCell<Option<Print>> = const { RefCell::new(None) };
+    static CURRENT: crate::ui::lit::Window<Print> = const { crate::ui::lit::Window::empty() };
 }
 
 impl Print {
@@ -273,7 +273,41 @@ fn point(lp: LPARAM) -> (i32, i32) {
     ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
 }
 
+fn can_close(hwnd: HWND) -> bool {
+    PRINT.with(|c| c.try_borrow().is_ok_and(|g| {
+        g.as_ref().is_some_and(|p| p.hwnd == hwnd && p.view.state != State::Printing)
+    }))
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    message(hwnd, msg, wp, lp)
+}
+
+fn removed(hwnd: HWND) {
+    if PRINT.when_busy(move || removed(hwnd)) {
+        return;
+    }
+    PRINT.with(|c| {
+        let mut current = c.borrow_mut();
+        if current.as_ref().is_some_and(|w| w.hwnd == hwnd) {
+            current.take();
+        }
+    });
+}
+
+unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        removed(hwnd);
+    }
+    // Only messages whose arguments last beyond this call. A DPI change
+    // has a borrowed rectangle and already has its own retry below.
+    if matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP |
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS | WM_KEYDOWN | WM_CLOSE |
+        WM_PRINTERS | WM_PAPER | WM_PRINTED)
+        && PRINT.when_busy(move || unsafe { message(hwnd, msg, wp, lp); })
+    {
+        return 0;
+    }
     match msg {
         // Onto a screen of another scale: drawn anew at it (`rescale`).
         super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
@@ -393,6 +427,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut g = c.borrow_mut();
                 let Some(p) = g.as_mut().filter(|p| p.hwnd == hwnd) else { return };
                 let (x, y) = p.units(mx, my);
+                p.view.lit.release();
                 if p.view.on_title(x, y) {
                     let mut at: POINT = zeroed();
                     GetCursorPos(&mut at);
@@ -418,12 +453,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return None;
                 }
                 let (x, y) = p.units(mx, my);
-                p.view.lit.release();
-                let Some(item) = p.view.item_at(x, y) else {
-                    p.render();
-                    return None;
-                };
-                let act = p.view.click(item);
+                let act = p.view.release_at(x, y);
                 p.render();
                 act
             });
@@ -432,11 +462,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return 0;
         }
-        WM_CAPTURECHANGED => {
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
             PRINT.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
                     if let Some(p) = g.as_mut().filter(|p| p.hwnd == hwnd) {
                         p.moving = None;
+                        if p.view.lit.down_any() {
+                            p.view.lit.release();
+                            p.render();
+                        }
                     }
                 }
             });
@@ -463,8 +497,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 0;
         }
         WM_CLOSE => {
-            let busy = PRINT.with(|c| c.borrow().as_ref().map(|p| p.view.state == State::Printing).unwrap_or(false));
-            if !busy {
+            if can_close(hwnd) {
                 close();
             }
             return 0;
@@ -554,6 +587,64 @@ pub fn selftest_file(picture: &str, out: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window() -> Print {
+        Print {
+            hwnd: null_mut(), layer: Layer::new(4, 4).unwrap(), bd: None, s: 1.0,
+            pos: (0, 0), view: View::new((1, 1)),
+            img: Image { w: 1, h: 1, px: vec![0; 4] }, pic: None, setup: None,
+            asked: 0, moving: None, tracking: false, ticking: false,
+        }
+    }
+
+    #[test]
+    fn the_closed_print_window_retires_even_during_a_redraw() {
+        PRINT.with(|c| {
+            let mut guard = c.borrow_mut();
+            *guard = Some(window());
+        });
+        unsafe { message(std::ptr::dangling_mut(), WM_NCDESTROY, 0, 0) };
+        assert!(is_open());
+        PRINT.with(|c| {
+            let painting = c.borrow_mut();
+            unsafe { message(null_mut(), WM_NCDESTROY, 0, 0) };
+            // An unrelated window can finish a call in the meantime.
+            let _ = super::super::trim::is_open();
+            assert!(painting.is_some());
+        });
+        let left = PRINT.with(|c| c.borrow_mut().take());
+        assert!(left.is_none(), "a closed print preview is still open");
+    }
+
+    #[test]
+    fn a_nested_mouse_leave_waits_for_the_print_drawing() {
+        let delivered = std::panic::catch_unwind(|| {
+            PRINT.with(|c| {
+                let mut guard = c.borrow_mut();
+                let mut w = window();
+                w.tracking = true;
+                *guard = Some(w);
+                unsafe { message(null_mut(), WM_MOUSELEAVE, 0, 0) };
+                assert!(guard.as_ref().unwrap().tracking);
+            });
+        });
+        let window = PRINT.with(|c| c.borrow_mut().take()).unwrap();
+        assert!(delivered.is_ok() && !window.tracking, "nested Print input");
+    }
+
+    #[test]
+    fn a_previous_print_window_cannot_close_the_current_one() {
+        PRINT.with(|c| {
+            *c.borrow_mut() = Some(window());
+            let stale = can_close(std::ptr::dangling_mut());
+            assert!(can_close(null_mut()));
+            c.borrow_mut().as_mut().unwrap().view.state = State::Printing;
+            assert!(!can_close(null_mut()));
+            c.borrow_mut().take();
+            assert!(!stale, "stale Print close");
+            assert!(!can_close(null_mut()));
+        });
+    }
 
     #[test]
     fn the_print_window_is_as_large_to_the_eye_at_any_scale() {

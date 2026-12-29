@@ -220,6 +220,10 @@ pub fn opened() {
 /// The window was closed.
 pub fn closed() {
     MOTION.with(|m| *m.borrow_mut() = None);
+    PIN_PULSE.set(None);
+    // Cached pixels belong to this window, even if the history is later cleared.
+    THUMBS.take();
+    CHROME.take();
     // (the next window starts with an empty search field)
     FIELD.with(|f| *f.borrow_mut() = Field::default());
 }
@@ -1294,6 +1298,20 @@ fn came(from: &str, ago: &str, room: f32, s: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_history_releases_cached_pictures_and_backdrop() {
+        let e = Entry { image: "cached".into(), ..Default::default() };
+        let picture = thumb_with(&e, |_| Pixmap::new(80, 48)).unwrap();
+        let held = std::rc::Rc::downgrade(&picture);
+        drop(picture);
+        CHROME.set(Some((chrome_key(2, 2, 1., None), vec![0; 16])));
+        window_pinned();
+        closed();
+        assert!(held.upgrade().is_none());
+        assert!(CHROME.with_borrow(Option::is_none));
+        assert!(!hush_pin());
+    }
 
     /// The window's own pin pulses once when clicked, as long as a pulse lasts, and stops at
     /// once before the screen is taken; a row's sign is over with its pulse; a sign waits only

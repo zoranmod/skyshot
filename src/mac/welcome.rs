@@ -574,6 +574,19 @@ pub fn event(ev: Ev) {
                 Some(i) => Act::Do(i),
                 None => Act::None,
             },
+            Ev::Wheel(dy, precise) => {
+                let step = if precise { crate::ui::welcome::SHORTCUT_H } else { 1.0 };
+                if w.view.scroll(-dy as f32 / step) {
+                    w.render();
+                }
+                Act::None
+            }
+            Ev::Key(k) if matches!(k.code, 125 | 126) => {
+                if w.view.scroll(if k.code == 125 { 1.0 } else { -1.0 }) {
+                    w.render();
+                }
+                Act::None
+            }
             // The keys as the shared welcome reads them: Esc closes (as skipping everything
             // would), Tab goes through the parts, Space or Return works the one reached, and
             // the arrows go through the steps or along a row of choices.

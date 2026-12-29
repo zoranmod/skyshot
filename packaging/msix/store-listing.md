@@ -50,9 +50,9 @@ If another screenshot tool already uses Print Screen, close it or give Skyshot o
 
 Fast screenshots and screen recording from the tray: press Print Screen, drag, mark it up, copy or save. No account, no upload.
 
-## What’s new in 2.6.4
+## What’s new in 2.6.5
 
-Paste `dist/store-2.6.4/whats-new.txt` (choosing the microphone, recordings that are not lost, and the fixes of 2.6.4).
+Paste `dist/store-2.6.5/whats-new.txt` (choosing the quality of a recording, a history that is not lost, and the fixes of 2.6.5).
 
 ## Product features (up to 20, max 200 characters each)
 

@@ -276,6 +276,8 @@ fn mp4_play(film: &Film, start: u64, end: u64, stop: &AtomicBool, mut each: impl
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
+        let mut playing = sound.is_some();
+        let mut shown = false;
         while !stop.load(Ordering::SeqCst) {
             let sb: *mut CMSampleBuffer = msg_send![&*out, copyNextSampleBuffer];
             if sb.is_null() {
@@ -284,8 +286,13 @@ fn mp4_play(film: &Film, start: u64, end: u64, stop: &AtomicBool, mut each: impl
             let ms = ms_of(CMSampleBufferGetPresentationTimeStamp(sb)).max(start);
             let pb = CMSampleBufferGetImageBuffer(sb);
             let due = std::time::Duration::from_millis(ms.saturating_sub(start));
+            // A silent preview starts on its first picture. With sound, keep
+            // the player's clock and show at least the first picture.
+            if !playing {
+                t0 = std::time::Instant::now();
+            }
             let late = t0.elapsed().saturating_sub(due);
-            let img = if pb.is_null() || ms >= end || late > std::time::Duration::from_millis(120) {
+            let img = if pb.is_null() || ms >= end || (shown && late > crate::trim::MAX_LATE) {
                 None
             } else {
                 CVPixelBufferLockBaseAddress(pb, 1);
@@ -305,20 +312,17 @@ fn mp4_play(film: &Film, start: u64, end: u64, stop: &AtomicBool, mut each: impl
                 break;
             }
             let Some(img) = img else { continue };
-            if let Some(wait) = due.checked_sub(t0.elapsed()) {
-                std::thread::sleep(wait);
-            }
-            if !each(ms, img) {
+            shown = true;
+            playing = crate::trim::wait_till(t0, due, stop) && each(ms, img);
+            if !playing {
                 break;
             }
         }
-        // (the last picture is up: the sound runs on to the end handle, unless stopped)
+        // A silent film holds the last picture for just as long.
+        if playing {
+            crate::trim::wait_till(t0, std::time::Duration::from_millis(end.saturating_sub(start)), stop);
+        }
         if let Some(p) = &sound {
-            let left = std::time::Duration::from_millis(end.saturating_sub(start)).saturating_sub(t0.elapsed());
-            let until = std::time::Instant::now() + left;
-            while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < until {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
             let _: () = msg_send![&**p, pause];
             if super::test_mode() {
                 let now: CMTime = msg_send![&**p, currentTime];
@@ -584,7 +588,8 @@ impl Win {
         });
         super::log(&format!("trim: saving {start_ms} to {end_ms} ms"));
         self.saving = Some(done);
-        self.view.state = State::Saving;
+        self.moving = None;
+        self.view.begin_save();
         self.render();
         false
     }
@@ -672,6 +677,7 @@ pub fn event(ev: Ev) {
             }
             Ev::MouseDown(x, y) => {
                 let (dx, dy) = w.at(x, y);
+                w.view.lit.release();
                 match w.view.item_at(dx, dy) {
                     Some(it @ (Item::Start | Item::End | Item::Track)) => {
                         w.stop_playing();
@@ -730,18 +736,18 @@ pub fn event(ev: Ev) {
                 Act::None
             }
             Ev::MouseUp(x, y) => {
-                w.moving = None;
-                if w.view.drag.take().is_some() {
+                if w.moving.take().is_some() || w.view.drag.take().is_some() {
                     w.render();
                     return Act::None;
                 }
                 let (dx, dy) = w.at(x, y);
-                if w.view.lit.down_any() {
-                    w.view.lit.release();
+                let held = w.view.lit.down_any();
+                let command = w.view.release_at(dx, dy);
+                if held {
                     w.render();
                 }
-                match w.view.item_at(dx, dy) {
-                    Some(Item::Close | Item::Cancel) if w.view.state != State::Saving => Act::Close,
+                match command {
+                    Some(Item::Close | Item::Cancel) => Act::Close,
                     Some(Item::Play) => {
                         w.toggle_play();
                         Act::None
@@ -796,6 +802,7 @@ pub fn event(ev: Ev) {
             Ev::ResignKey => {
                 w.moving = None;
                 w.view.drag = None;
+                w.view.lit.release();
                 Act::None
             }
             _ => Act::None,

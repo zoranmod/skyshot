@@ -9,10 +9,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, UpdateLay
 
 /// A screen's part that windows may stand on (without its taskbar).
 pub unsafe fn room_of(m: HMONITOR) -> RECT {
+    monitor_info(m).rcWork
+}
+
+pub unsafe fn monitor_info(m: HMONITOR) -> MONITORINFO {
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     GetMonitorInfoW(m, &mut mi);
-    mi.rcWork
+    mi
 }
 
 /// Every screen there is now.
@@ -38,13 +42,18 @@ pub struct Layer {
 }
 
 impl Layer {
+    pub(super) fn fits(w: i32, h: i32) -> bool {
+        // Leave room for the byte count used by the drawing code.
+        w > 0 && h > 0 && i64::from(w) * i64::from(h) <= i64::from(i32::MAX) / 4
+    }
+
     pub fn new(w: i32, h: i32) -> Option<Layer> {
-        // (its bytes are counted in 32 bits below: more than that is refused, not wrapped)
-        if w <= 0 || h <= 0 || (w as i64) * (h as i64) * 4 > i32::MAX as i64 {
+        if !Self::fits(w, h) {
             return None;
         }
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() { return None; }
             let mut bi: BITMAPINFO = zeroed();
             bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
             bi.bmiHeader.biWidth = w;
@@ -58,8 +67,17 @@ impl Layer {
                 return None;
             }
             let old = SelectObject(dc, dib);
+            if old.is_null() {
+                DeleteObject(dib);
+                DeleteDC(dc);
+                return None;
+            }
             Some(Layer { dc, dib, old, bits: bits as *mut u8, w, h })
         }
+    }
+
+    pub(super) fn dc(&self) -> HDC {
+        self.dc
     }
 
     pub fn bytes(&mut self) -> &mut [u8] {

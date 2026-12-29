@@ -42,6 +42,17 @@ pub fn named_backup(path: &Path) -> bool {
         .is_some_and(|n| n.len() == 16 && n.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
+const NOTE_MAX: u64 = 1024 * 1024;
+
+/// A note that can be read and says nothing, or is longer than any of Skyshot's. (One that cannot
+/// be read now may be whole.)
+fn damaged(note: &Path) -> bool {
+    match crate::config::read_limited(note, NOTE_MAX) {
+        Ok(data) => serde_json::from_slice::<Vec<Copied>>(&data).is_err(),
+        Err(e) => e.kind() == std::io::ErrorKind::InvalidData && note.symlink_metadata().is_ok_and(|m| m.is_file()),
+    }
+}
+
 impl Copied {
     /// A failed copy may still contain the running program. Keep it on the list until a
     /// different copy starts. A path that changed hands is never removed.
@@ -69,22 +80,35 @@ impl Copied {
         });
     }
 
-    /// All that are written down: one may still wait while the next update makes its own.
-    pub fn read(note: &Path) -> Vec<Self> {
-        std::fs::read(note).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+    fn records(note: &Path) -> Option<Vec<Self>> {
+        match crate::config::read_limited(note, NOTE_MAX) {
+            Ok(d) => serde_json::from_slice(&d).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+            Err(_) => None,
+        }
     }
 
-    /// Writes this one down beside the others, or its number once it has one.
+    #[cfg(test)]
+    pub fn read(note: &Path) -> Vec<Self> {
+        Self::records(note).unwrap_or_default()
+    }
+
+    /// Writes this one down beside the others, or its number once it has one. A damaged list is
+    /// kept under another name and a new one begun: left in its place it refused every update.
     pub fn write(&self, note: &Path) -> bool {
-        let mut all = Self::read(note);
+        let mut all = match Self::records(note) {
+            Some(all) => all,
+            None if damaged(note) && std::fs::rename(note, note.with_extension("damaged")).is_ok() => Vec::new(),
+            None => return false,
+        };
         all.retain(|c| c.path != self.path);
         all.push(self.clone());
-        serde_json::to_vec(&all).is_ok_and(|data| crate::config::write_safely(note, &data))
+        serde_json::to_vec(&all).is_ok_and(|data| data.len() as u64 <= NOTE_MAX && crate::config::write_safely(note, &data))
     }
 
     /// Strikes out those that `keep` says no to.
     pub fn retain(note: &Path, keep: impl FnMut(&Self) -> bool) {
-        let mut all = Self::read(note);
+        let Some(mut all) = Self::records(note) else { return };
         let before = all.len();
         all.retain(keep);
         if all.is_empty() {
@@ -97,8 +121,12 @@ impl Copied {
 
 impl Pair {
     pub fn read(note: &Path) -> Option<Self> {
-        let data = std::fs::read(note).ok()?;
-        let pair = serde_json::from_slice(&data).ok();
+        let pair = match crate::config::read_limited(note, NOTE_MAX) {
+            Ok(data) => serde_json::from_slice(&data).ok(),
+            // (longer than any of Skyshot's: as damaged as one that says nothing)
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
+            Err(_) => return None,
+        };
         if pair.is_none() {
             // A damaged note names no trustworthy paths. Leave both bundles alone.
             let _ = std::fs::remove_file(note);
@@ -111,7 +139,7 @@ impl Pair {
     pub fn install(&self, note: &Path, id: impl Fn(&Path) -> Option<Id>, swap: impl Fn(&Path, &Path) -> bool,
                    valid: impl FnOnce() -> bool) -> Result<bool, PathBuf> {
         let Ok(data) = serde_json::to_vec(self) else { return Ok(false) };
-        if !matches!(note.try_exists(), Ok(false)) || !crate::config::write_safely(note, &data) {
+        if data.len() as u64 > NOTE_MAX || !matches!(note.try_exists(), Ok(false)) || !crate::config::write_safely(note, &data) {
             return Ok(false);
         }
         if id(&self.app) != Some(self.old) || id(&self.backup) != Some(self.new) || !swap(&self.app, &self.backup) {
@@ -224,6 +252,50 @@ fn a_replaced_backup_or_invalid_note_cannot_block_updates() {
     assert!(!note.exists() && pair.backup.exists());
     std::fs::write(&note, b"{").unwrap();
     assert!(Pair::read(&note).is_none() && !note.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_oversized_update_record_cannot_start_a_swap() {
+    let dir = stage("too-long");
+    let note = dir.join("pending");
+    let pair = Pair { app: PathBuf::from("x".repeat(NOTE_MAX as usize)), backup: dir.join("old"), old: (1, 7), new: (1, 3) };
+    assert_eq!(pair.install(&note, |_| panic!("not saved"), |_, _| panic!("not saved"), || false), Ok(false));
+    assert!(!note.exists());
+    let mut data = b"[]".to_vec();
+    data.resize(NOTE_MAX as usize + 1, b' ');
+    std::fs::write(&note, &data).unwrap();
+    assert!(Copied::records(&note).is_none());
+    // (nor does one that is too long hold up every update after it)
+    assert!(Pair::read(&note).is_none() && !note.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_cut_list_of_copies_does_not_lose_the_paths_still_to_be_checked() {
+    let dir = stage("cut");
+    let note = dir.join("copies");
+    std::fs::write(&note, b"[{").unwrap();
+    Copied::retain(&note, |_| panic!("no complete record"));
+    // (updates go on: the cut list is kept beside the new one)
+    let next = Copied { path: dir.join("new.app"), id: None };
+    assert!(next.write(&note));
+    assert_eq!(Copied::read(&note), [next]);
+    assert_eq!(std::fs::read(note.with_extension("damaged")).unwrap(), b"[{");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_interruption_before_the_folder_number_leaves_at_most_an_empty_folder() {
+    let dir = stage("before-number");
+    let note = dir.join("copies");
+    let me = dir.join("Skyshot.app");
+    let left = Copied { path: dir.join(".Skyshot.app.old-1234567890abcdef.app"), id: None };
+    assert!(left.write(&note));
+    std::fs::create_dir(&left.path).unwrap();
+    let id = |p: &Path| Some((1, if p == me { 1 } else { 2 }));
+    Copied::sweep(&note, &me, Some(&me), Path::new(""), id);
+    assert!(!left.path.exists() && !note.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

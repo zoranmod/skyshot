@@ -17,6 +17,30 @@ pub const ZOOM_MAX: f32 = 4.0;
 /// How many pictures can be pinned at once.
 pub const MAX: usize = 12;
 
+// A busy window can be waiting for several full-size PNGs at once.
+pub const PENDING_BYTES: usize = 2 * crate::sync::proto::PICTURE_MAX;
+
+pub fn queue_remote<T>(queue: &mut Vec<(Vec<u8>, T)>, png: Vec<u8>, sender: T, budget: usize) -> bool {
+    let used: usize = queue.iter().map(|(p, _)| p.len()).sum();
+    if queue.len() >= MAX || png.len() > budget.saturating_sub(used) { return false; }
+    queue.push((png, sender));
+    true
+}
+
+#[test]
+fn pending_pins_fit_even_when_the_window_is_busy() {
+    let mut q = Vec::new();
+    let mut bytes = 0;
+    for n in crate::samples(0x838b_5731).take(4000) {
+        if n % 43 == 0 { q.clear(); bytes = 0; }
+        let size = if n & 32 == 0 { 1 } else { n as usize % 65 + 1 };
+        let fits = q.len() < MAX && bytes + size <= 128;
+        assert_eq!(queue_remote(&mut q, vec![1; size], n, 128), fits);
+        if fits { bytes += size; }
+        assert_eq!(q.iter().map(|(p, _)| p.len()).sum::<usize>(), bytes);
+    }
+}
+
 /// How much of a pinned picture has to be seen, across and down, for it to stay where it is
 /// when the screens change (pixels, points on a Mac): enough to take hold of. A smaller one has
 /// to be seen whole.

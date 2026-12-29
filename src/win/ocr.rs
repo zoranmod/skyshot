@@ -98,6 +98,13 @@ pub fn read_sharper(img: &Image, most: usize, quiet: bool) -> Option<Read> {
 
 /// The reader to use (see the top of this file).
 fn engine() -> windows::core::Result<OcrEngine> {
+    // Recognition keeps COM factories between reads. Keep their apartment alive
+    // even after the last recording worker has called CoUninitialize.
+    static MTA: std::sync::Once = std::sync::Once::new();
+    MTA.call_once(|| {
+        // SAFETY: no arguments. This one reference lasts for the process.
+        let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    });
     let english = |l: &Language| l.LanguageTag().map(|t| t.to_string().to_lowercase().starts_with("en")).unwrap_or(true);
     if let Ok(tags) = GlobalizationPreferences::Languages() {
         for tag in tags {
@@ -347,6 +354,31 @@ fn scale_into(img: &Image, n: usize, k: usize, out: &mut [u8], stride: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reader can be first used while another thread owns COM. Exercise that order
+    /// in a fresh test process so another test cannot keep the apartment alive.
+    #[test]
+    fn text_can_be_read_after_the_film_thread_ends() {
+        const CHILD: &str = "SKYSHOT_TEST_OCR_LIFETIME";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "win::ocr::tests::text_can_be_read_after_the_film_thread_ends", "--quiet"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && log.contains("1 passed"), "reader process ended with {}: {log}", result.status);
+            return;
+        }
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                let _com = super::super::film::Com::start();
+                std::thread::spawn(|| {
+                    engine().expect("the reader is still available");
+                }).join().unwrap();
+            }).join().unwrap();
+        }
+    }
 
     /// A made-up picture of `w` x `h`: black lines of text on white, drawn by Skyshot's own text
     /// (never the screen), and the words on it.

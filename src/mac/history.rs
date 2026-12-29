@@ -215,7 +215,7 @@ pub fn toggle() {
 pub fn open() {
     // (the history is off and holds nothing: there is nothing to show, and a note says why, as
     // on Windows)
-    if !crate::history::on() && crate::history::summary().is_empty() && !is_open() {
+    if !crate::history::on() && crate::history::is_empty() && !is_open() {
         crate::notify("Clipboard history is off", "Turn it on in Settings > General.");
         return;
     }
@@ -621,14 +621,17 @@ fn front_pid() -> i32 {
 /// is still the latest, and the pasteboard still holds what it put there.
 static PASTE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn paste_keys(after: f64, expect: i32, id: (bool, String)) {
+fn paste_keys(after: f64, expect: i32, id: (bool, String), board: u64) {
     let seq = PASTE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let board = super::clip::pasteboard_changes();
     super::later(after, move || unsafe {
-        if PASTE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq || super::clip::pasteboard_changes() != board {
-            // (a newer paste, or something else copied meanwhile: this one is not sent)
-            super::log("history: a paste overtaken by a newer one, or by another copy: not sent");
+        if PASTE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+            // A later choice already has its own paste pending.
+            super::log("history: a newer paste took precedence");
             said(&id, Did::Copied);
+            return;
+        }
+        if !crate::history::still_selected(board, super::clip::pasteboard_changes() as u64) {
+            crate::history::paste_changed();
             return;
         }
         if front_pid() != expect {
@@ -656,6 +659,12 @@ fn paste_keys(after: f64, expect: i32, id: (bool, String)) {
             if !said(&id, Did::Copied) {
                 crate::notify("Copied: paste it with Cmd+V", "The keys could not be sent, so nothing was pasted.");
             }
+            return;
+        }
+        if !crate::history::still_selected(board, super::clip::pasteboard_changes() as u64) {
+            CFRelease(down);
+            CFRelease(up);
+            crate::history::paste_changed();
             return;
         }
         for e in [down, up] {
@@ -862,6 +871,7 @@ fn put_and(e: Entry, paste: bool) {
         return;
     }
     // (with no app known to paste into, nothing is sent: it is only copied, and that is said)
+    let board = super::clip::last_write();
     let keys = paste && expect.is_some() && can_send_keys();
     let pinned = WIN.with(|c| {
         let mut g = c.borrow_mut();
@@ -884,7 +894,7 @@ fn put_and(e: Entry, paste: bool) {
     });
     // (the quiet click of the sign that something was done, ui/signal.rs)
     crate::sound::play(crate::sound::Sound::TextCopied);
-    let hold = Hold { paste, keys, expect, id: e.id() };
+    let hold = Hold { paste, keys, expect, id: e.id(), board };
     if !pinned {
         // The row shows the sign first, the window waiting for it; only then does it close
         // and paste (as on Windows, win/history.rs `click_then`). With nothing to show it on,
@@ -904,13 +914,14 @@ fn put_and(e: Entry, paste: bool) {
         return;
     }
     if let (true, Some(pid)) = (keys, expect) {
-        paste_keys(0.03, pid, e.id());
+        paste_keys(0.03, pid, e.id(), board);
     }
 }
 
 /// What the window that is not pinned still has to do once the sign of a click was seen.
 #[derive(Clone)]
 struct Hold {
+    board: u64,
     paste: bool,
     /// Whether Cmd+V can be sent (`can_send_keys`), to `expect`.
     keys: bool,
@@ -948,7 +959,7 @@ fn held(hold: Hold) {
     }
     if let (true, Some(pid)) = (hold.keys, hold.expect) {
         // (the app that had the keyboard needs a moment to have it back)
-        paste_keys(0.15, pid, hold.id);
+        paste_keys(0.15, pid, hold.id, hold.board);
     }
 }
 

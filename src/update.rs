@@ -4,11 +4,50 @@
 //!
 //! Nothing about the user is sent: the question is one plain request for a public page.
 
+/// Put -q first so a personal curl configuration cannot add destinations,
+/// output files, proxy credentials or weaker transport options to an update.
+pub(crate) fn curl(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.arg("-q");
+    command
+}
+
+/// Maximum size of the public release list, including the notes.
+const PAGE_MAX: u64 = 2_000_000;
+
+fn read_page(bytes: impl std::io::Read) -> Option<String> {
+    use std::io::Read;
+    let mut page = Vec::new();
+    bytes.take(PAGE_MAX + 1).read_to_end(&mut page).ok()?;
+    (page.len() as u64 <= PAGE_MAX).then(|| String::from_utf8_lossy(&page).into_owned())
+}
+
+/// Read from a pipe instead of buffering unbounded command output. A
+/// missing Content-Length or an old curl must not defeat the body limit.
+pub(crate) fn page(mut command: std::process::Command, options: &[&str], url: &str) -> Option<String> {
+    use std::process::Stdio;
+    let mut child = command.args(["-fsSL", "--max-time", "15", "--max-filesize", &PAGE_MAX.to_string(), "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"])
+        .args(options).arg("--").arg(url).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+    let body = child.stdout.take().and_then(read_page);
+    if body.is_none() { let _ = child.kill(); }
+    child.wait().ok()?.success().then_some(body).flatten()
+}
+
+#[test]
+fn a_long_update_reply_stops_at_the_first_excess_byte() {
+    assert_eq!(curl("curl").get_args().next(), Some(std::ffi::OsStr::new("-q")));
+    use std::io::Read;
+    let mut made = std::io::repeat(b' ').take(PAGE_MAX * 2);
+    assert!(read_page(&mut made).is_none());
+    assert_eq!(made.limit(), PAGE_MAX - 1);
+    assert_eq!(read_page(&b"[]"[..]).as_deref(), Some("[]"));
+}
+
 /// Where GitHub says what the latest release is.
 pub const LATEST: &str = "https://api.github.com/repos/zoranmod/skyshot/releases/latest";
 
 /// Where GitHub lists the releases, newest first, with their notes: asked where the latest one is
-/// newer than this program or of another major version (`ask`).
+/// different from this program (`ask`).
 pub const RELEASES: &str = "https://api.github.com/repos/zoranmod/skyshot/releases?per_page=40";
 
 /// One point of what is new, as pieces of (text, bold).
@@ -51,7 +90,7 @@ pub fn news_since(json: &str, have: &str, upto: &str, system: &str) -> Vec<(Stri
         if flag("draft") || flag("prerelease") {
             continue;
         }
-        let Some(version) = r.get("tag_name").and_then(|t| t.as_str()).map(|t| t.trim_start_matches('v').to_string()) else { continue };
+        let Some(version) = version_of(r) else { continue };
         let Some(n) = numbers(&version) else { continue };
         if !newer(&version, have) || newer(&version, upto) || found.iter().any(|f| f.1 == version) {
             continue;
@@ -256,16 +295,16 @@ pub fn ask(get: impl Fn(&str) -> Option<String>, asset: &str) -> Option<Release>
 /// (`ask`, for a program of version `have`)
 fn pick(latest: serde_json::Value, list: impl Fn() -> Option<(serde_json::Value, String)>, asset: &str, have: &str) -> Option<Release> {
     let version = version_of(&latest)?;
-    let major = |v: &str| numbers(v).map(|n| n[0]);
-    let own = major(&version) == major(have);
-    if own && !newer(&version, have) {
+    if version == have {
         return Some(nothing());
     }
-    let latest = release(&latest, asset).filter(|_| own);
+    // A release published last may have a lower number.
+    let latest = release(&latest, asset).filter(|_| update_for(&version, have));
     let Some((list, text)) = list() else { return latest };
     let flag = |r: &serde_json::Value, k: &str| r.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-    let others = list.as_array().into_iter().flatten().filter(|r| !flag(r, "draft") && !flag(r, "prerelease"));
-    let others = others.filter_map(|r| release(r, asset)).filter(|r| major(&r.version) == major(have) && newer(&r.version, have));
+    let Some(entries) = list.as_array() else { return latest };
+    let others = entries.iter().filter(|r| !flag(r, "draft") && !flag(r, "prerelease"));
+    let others = others.filter_map(|r| release(r, asset)).filter(|r| update_for(&r.version, have));
     let Some(mut best) = latest.into_iter().chain(others).max_by_key(|r| numbers(&r.version)) else { return Some(nothing()) };
     let news = news_since(&text, have, &best.version, SYSTEM);
     if !news.is_empty() {
@@ -276,8 +315,9 @@ fn pick(latest: serde_json::Value, list: impl Fn() -> Option<(serde_json::Value,
 
 /// A release's version: its tag without the "v".
 fn version_of(v: &serde_json::Value) -> Option<String> {
-    let version = v.get("tag_name")?.as_str()?.trim_start_matches('v').to_string();
-    numbers(&version).map(|_| version)
+    let tag = v.get("tag_name")?.as_str()?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    numbers(version).map(|_| version.to_owned())
 }
 
 /// Reads one release as GitHub describes it: its version and the download address of the file
@@ -310,8 +350,15 @@ pub fn digest_matches(release: &Release, sha256: Option<&str>) -> bool {
 
 /// "1.4.0" as numbers, for comparing; None when it is not a version.
 fn numbers(v: &str) -> Option<Vec<u32>> {
-    let parts: Option<Vec<u32>> = v.trim().split('.').map(|p| p.parse().ok()).collect();
-    parts.filter(|p| !p.is_empty())
+    // At most four decimal components, as in the version resource.
+    const PARTS: usize = 4;
+    const DIGITS: usize = 10;
+    if v.len() > PARTS * (DIGITS + 1) { return None; }
+    let parts: Option<Vec<u32>> = v.split('.').map(|p| {
+        if p.len() > DIGITS || !p.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        p.parse().ok()
+    }).collect();
+    parts.filter(|p| p.len() <= PARTS)
 }
 
 /// Whether version `found` is newer than version `have`.
@@ -398,6 +445,9 @@ mod tests {
         let all = || Some(vec![rel("2.1.0"), rel("1.6.5"), with(rel("1.6.9"), "draft", true.into()), with(rel("1.6.8"), "prerelease", true.into()), rel("2.0.0"), with(rel("1.6.7"), "assets", serde_json::json!([])), rel("1.6.4"), rel("1.6.10x"), rel("1.6.3")]);
         // (the latest is this one: one question, as ever)
         assert_eq!(look(rel("1.6.3"), all(), "1.6.3"), (none.clone(), 1));
+        // A backfilled release can have an older number than the installed one.
+        assert_eq!(look(rel("1.6.2"), all(), "1.6.3"), (said("1.6.5", &["1.6.5", "1.6.4"]), 2), "a lower release hid a newer update");
+        assert_eq!(look(rel("1.6.2"), None, "1.6.3"), (None, 2));
         // (the latest is newer, of its own series)
         assert_eq!(look(rel("1.6.5"), all(), "1.6.3"), (said("1.6.5", &["1.6.5", "1.6.4"]), 2));
         assert_eq!(look(rel("1.6.5"), None, "1.6.3"), (said("1.6.5", &["1.6.5"]), 2));
@@ -410,6 +460,9 @@ mod tests {
         // (what is not known is not called up to date)
         assert_eq!(look(rel("2.1.0"), None, "1.6.3"), (None, 2));
         assert_eq!(look(serde_json::json!({"message": "rate limit"}), all(), "1.6.3"), (None, 1));
+        let missing = || Some((serde_json::json!({"message":"try later"}), String::new()));
+        assert!(pick(rel("2.1.0"), missing, FILE, "1.6.3").is_none(), "an invalid list is not proof that the program is up to date");
+        assert_eq!(pick(rel("1.6.5"), missing, FILE, "1.6.3").unwrap().version, "1.6.5");
     }
 
     #[test]
@@ -511,6 +564,14 @@ mod tests {
         let got = news_since(&serde_json::Value::Array(many).to_string(), "2.0.0", "9.0.0", "Windows");
         assert_eq!(got.iter().map(|g| g.1.len()).sum::<usize>(), NEWS_ALL);
         assert_eq!(got[0].0, "3.39.0");
+    }
+
+    #[test]
+    fn a_release_tag_has_only_one_prefix_and_decimal_parts() {
+        for bad in ["vv2.6.4", "v2.6.4\n", "v+2.6.4", "v 2.6.4", "v2.6.4.0.0"] {
+            assert!(version_of(&serde_json::json!({"tag_name":bad})).is_none(), "{bad}");
+        }
+        assert_eq!(version_of(&serde_json::json!({"tag_name":"v2.6.4"})).as_deref(), Some("2.6.4"));
     }
 
     #[test]

@@ -9,7 +9,14 @@ rustflags = ["--cfg=curve25519_dalek_backend=\"serial\""]
 [target.x86_64-pc-windows-msvc]
 rustflags = [
     "--cfg=curve25519_dalek_backend=\"serial\"",
+    # Share large helpers across calls. Keep the compiler's full allowance for
+    # inline hints so that packing a band of PNG rows stays fast.
+    "-Cllvm-args=-inline-threshold=125",
     "-Ctarget-feature=+crt-static",
     "-Clink-arg=/NODEFAULTLIB:libucrt.lib",
     "-Clink-arg=/DEFAULTLIB:ucrt.lib",
+    # The libraries it is linked with come from System32 alone (LOAD_LIBRARY_SEARCH_SYSTEM32). The
+    # installer runs from Downloads, and then as administrator: a file named like one of them,
+    # left beside it by somebody else, was taken for Windows' own.
+    "-Clink-arg=/DEPENDENTLOADFLAG:0x800",
 ]

@@ -1,6 +1,6 @@
 //! Screen capture into a plain pixel buffer.
 
-use std::ffi::c_void;
+use super::layer::Layer;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -84,8 +84,28 @@ fn screen(with_cursor: bool) -> Option<Shot> {
     }
 }
 
+fn fits(x: i32, y: i32, w: i32, h: i32) -> bool {
+    Layer::fits(w, h) && x.checked_add(w).is_some() && y.checked_add(h).is_some()
+}
+
+#[test]
+fn seeded_capture_bounds_agree_with_wide_arithmetic() {
+    assert!(!Layer::fits(i32::MAX, i32::MAX));
+    assert!(!fits(i32::MAX - 1, 0, 2, 2));
+    for n in crate::samples(0x163b_85a3).take(20_000) {
+        let x = n as i32;
+        let y = n.rotate_right(12) as i32;
+        let w = if n & 1 == 0 { x } else { x & 16383 };
+        let h = if n & 2 == 0 { y } else { y & 16383 };
+        let max = i32::MAX as i128;
+        let surface = w > 0 && h > 0 && w as i128 * h as i128 * 4 <= max;
+        assert_eq!(Layer::fits(w, h), surface);
+        assert_eq!(fits(x, y, w, h), surface && x as i128 + w as i128 <= max && y as i128 + h as i128 <= max);
+    }
+}
+
 pub fn capture_rect(x: i32, y: i32, w: i32, h: i32, with_cursor: bool) -> Option<Shot> {
-    if w <= 0 || h <= 0 {
+    if !fits(x, y, w, h) {
         return None;
     }
     // (a window is about to be drawn over what is taken: the helpers that draw its rows start
@@ -103,23 +123,11 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32, with_cursor: bool) -> Option
             windows_sys::Win32::Graphics::Dwm::DwmFlush();
         }
     }
+    let mut layer = Layer::new(w, h)?;
+    let mem = layer.dc();
     unsafe {
         let screen = GetDC(null_mut());
-        let mem = CreateCompatibleDC(screen);
-        let mut bi: BITMAPINFO = zeroed();
-        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = w;
-        bi.bmiHeader.biHeight = -h;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        let mut bits: *mut c_void = null_mut();
-        let dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if dib.is_null() || bits.is_null() {
-            DeleteDC(mem);
-            ReleaseDC(null_mut(), screen);
-            return None;
-        }
-        let old = SelectObject(mem, dib);
+        if screen.is_null() { return None; }
         // (the screen may be gone for a moment: a display changing, a locked session. Then
         // there is no picture, not a black one)
         let got = BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0;
@@ -127,16 +135,10 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32, with_cursor: bool) -> Option
             draw_cursor(mem, x, y);
         }
         GdiFlush();
-        let n = w as usize * h as usize * 4;
-        let px = if got { std::slice::from_raw_parts(bits as *const u8, n).to_vec() } else { Vec::new() };
-
-        SelectObject(mem, old);
-        DeleteObject(dib);
-        DeleteDC(mem);
         ReleaseDC(null_mut(), screen);
         if !got {
             return None;
         }
-        Some(Shot { x, y, w, h, px })
     }
+    Some(Shot { x, y, w, h, px: layer.bytes().to_vec() })
 }

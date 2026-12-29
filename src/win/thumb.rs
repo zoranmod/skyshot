@@ -15,7 +15,7 @@ use crate::output::{self, Image};
 use crate::ui::note;
 use crate::ui::anim;
 use crate::ui::thumb::{self, Gesture, Item, Kind, View, EDGE, H, M, W};
-use crate::{capture, config, wide};
+use crate::{capture, wide};
 use std::cell::{Cell, RefCell};
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
@@ -360,10 +360,10 @@ pub fn show_film(label: &str, img: Image, file: &std::path::Path) {
 /// The card of a screenshot that came from another computer of the group and is on the
 /// clipboard now: it slides in from the screen's right edge, says where it is from, and
 /// pulses once it is in. (With less motion it is simply there.)
-pub fn show_from(img: Image, from: &str) {
+pub fn show_from(img: Image, from: &str, clear: bool) {
     // (it flies from nowhere: a capture made a moment ago is not where it comes from)
     FROM.with(|f| f.set(None));
-    show_of("Received", img.into(), Kind::Shot, None, false);
+    show_of("Received", img.into(), Kind::Shot, None, clear);
     THUMB.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
         let Some(t) = g.as_mut() else { return };
@@ -683,10 +683,7 @@ fn perform(act: Act) {
             // save dialog says, when Skyshot is set to ask); written whole or not at all.
             let (ext, data) = output::encode_for_file(&img, clear);
             let Some(path) = output::target(false, "Screenshot", ext, 0) else { return };
-            let ok = data.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
-            if !ok && std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
-                let _ = std::fs::remove_file(&path);
-            }
+            let ok = output::write_file(&path, data.as_deref());
             said_on(if ok { "Saved" } else { thumb::NOT_SAVED }, ok.then_some(Item::Save));
         }
     }
@@ -751,16 +748,9 @@ fn mark_up(can: bool, open: impl FnOnce(Image) -> Result<(), (super::overlay::Re
 /// The card stays all the while, and its time starts again after.
 fn drag_out(hwnd: HWND, grab: (i32, i32)) {
     let Some((file, img, clear, small)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone(), t.clear, t.small.clone())))) else { return };
-    let (path, png) = match file {
-        Some(f) if f.exists() => (f, None),
-        _ => match drag_file(&img, clear) {
-            Some((p, png)) => (p, Some(png)),
-            None => {
-                // (the card stays, and can still be copied, saved or pinned)
-                said("Could not drag");
-                return;
-            }
-        },
+    let Some((path, png)) = output::drag_source(file, || drag_file(&img, clear)) else {
+        said("Could not drag");
+        return;
     };
     drag_begins(hwnd);
     let ran = unsafe { run_drag(hwnd, &path, png.as_deref().map(|p| (&*img, p, clear)), &small, grab) };
@@ -1177,24 +1167,8 @@ fn drag_dir() -> std::path::PathBuf {
     }
 }
 
-/// Whether a file of that name is one Skyshot wrote for a drag ("Screenshot", the moment in
-/// milliseconds, ".png"): only those are ever taken away.
-fn drag_owned(name: &str) -> bool {
-    name.strip_prefix("Screenshot ").and_then(|n| n.strip_suffix(".png")).is_some_and(|n| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Takes away the PNGs of earlier drags in `dir` older than `age` seconds (what took them has
-/// long read them), and nothing else that is there.
-fn drag_sweep(dir: &std::path::Path, age: u64) {
-    let Ok(list) = std::fs::read_dir(dir) else { return };
-    for e in list.flatten() {
-        let ours = e.file_name().to_str().is_some_and(drag_owned) && e.file_type().is_ok_and(|t| t.is_file());
-        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > age);
-        if ours && old {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
-}
+#[cfg(test)]
+use crate::output::{drag_owned, drag_sweep};
 
 /// A PNG of the picture for a drag, named as a screenshot is, in `drag_dir`, and its bytes; the
 /// ones of earlier drags older than a day are taken away first. None when it cannot be written
@@ -1204,12 +1178,7 @@ fn drag_file(img: &Image, clear: bool) -> Option<(std::path::PathBuf, Vec<u8>)> 
 }
 
 fn drag_file_in(dir: &std::path::Path, img: &Image, clear: bool) -> Option<(std::path::PathBuf, Vec<u8>)> {
-    std::fs::create_dir_all(dir).ok()?;
-    drag_sweep(dir, 86_400);
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let path = dir.join(format!("Screenshot {stamp}.png"));
-    let png = output::encode_cut(img, "png", clear)?;
-    crate::config::write_safely(&path, &png).then_some((path, png))
+    output::drag_png(dir, output::encode_cut(img, "png", clear)?)
 }
 
 /// The card says what was just done, and stays a few seconds more.
@@ -1596,6 +1565,12 @@ mod tests {
         std::fs::write(&blocked, b"a file where the folder would be").unwrap();
         assert!(drag_file_in(&blocked.join("Drag"), &pic(), false).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn short_screenshot_names_are_not_leftovers_from_a_drag() {
+        assert!(!drag_owned("Screenshot 1.png"));
+        assert!(!drag_owned("Screenshot 0000000000000.png"));
     }
 
     /// A drag of the card goes on while the button is held, and ends the moment it is let go,

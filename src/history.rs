@@ -66,9 +66,14 @@ fn copies_wanted_by(history: bool, share_clip: bool, group: bool) -> bool {
     history || (share_clip && group)
 }
 
+// A picture decoded outside the list lock must not cross an off/on change.
+static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn set_on(v: bool) {
     on();
-    ON.get().unwrap().store(v, std::sync::atomic::Ordering::SeqCst);
+    if ON.get().unwrap().swap(v, std::sync::atomic::Ordering::SeqCst) && !v {
+        PAUSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Sets the two choices for the whole program (`settings_changed` does it from the settings).
@@ -89,7 +94,7 @@ fn mem() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<Stri
 
 /// Whether this entry's picture belongs on the disk.
 fn on_disk(e: &Entry) -> bool {
-    kept() || e.pinned
+    kept() || e.pinned || e.recovered
 }
 /// How many entries can be pinned.
 pub const MAX_PINNED: usize = 30;
@@ -130,6 +135,9 @@ pub struct Entry {
     /// is read once; never told to another computer, which reads its own copy itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
+    // The index lost the pin state. Keep this picture locally until a deliberate Clear or pin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered: bool,
 }
 
 impl Entry {
@@ -155,8 +163,15 @@ impl Entry {
 /// cut here instead, pins from another computer pushed this one's own out of the list.
 fn order(l: &mut Vec<Entry>) {
     l.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(if a.pinned { b.pin_at.cmp(&a.pin_at) } else { b.at.cmp(&a.at) }));
-    let keep = l.iter().filter(|e| e.pinned).count() + max_items();
-    l.truncate(keep);
+    let mut room = max_items();
+    l.retain(|e| {
+        if e.pinned || e.recovered { return true; }
+        if room == 0 {
+            return false;
+        }
+        room -= 1;
+        true
+    });
     // The pictures held in memory together, and those about to be taken there from the disk
     // (keeping was switched off), counted by the size of their files before any is read: the
     // oldest go while they take too much. Read first and cut after, a thousand pictures on the
@@ -179,7 +194,7 @@ fn order(l: &mut Vec<Entry>) {
 fn file_sizes(e: &Entry) -> usize {
     let size = |p: std::path::PathBuf| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len() as usize);
     match (image_path(e).and_then(size), size(thumb_path(e))) {
-        (Some(a), Some(b)) => a + b,
+        (Some(a), Some(b)) if a > 0 && b > 0 => a + b,
         _ => 0,
     }
 }
@@ -209,10 +224,10 @@ fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
             // now, but for the pinned entries. As after "Clear all", it is not taken back
             // from another computer's history either: the moment is remembered whether or
             // not anything was written (an unpinned entry never is, while this is off).
-            let at = now();
+            let at = now().max(cleared_at());
             cleared().store(at, std::sync::atomic::Ordering::SeqCst);
-            crate::config::write_safely(&cleared_file(), at.to_string().as_bytes());
-            l.retain(|e| e.pinned);
+            write_note(&cleared_file(), at.to_string().as_bytes());
+            l.retain(|e| e.pinned || e.recovered);
             order(&mut l);
             // (pictures an earlier run left on the disk go too)
             if save(&l) {
@@ -227,31 +242,148 @@ fn list() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     .unwrap_or_else(|e| e.into_inner())
 }
 
-/// The list in its file `p`, as it was written. Empty when there is none, or when it cannot
-/// be read: then it is kept aside (not a list) or left alone for this run (it would not open;
-/// see `config::hold`), and never written over with the empty one, pinned entries and all.
+const LIST_BYTES: u64 = 128 * 1024 * 1024;
+
+// Bound the number of allocations as well as the input bytes. A previous
+// recovery can leave a set of pictures alongside a full list of new copies.
+const RECOVERY_LIMIT: usize = MOST_ITEMS + MAX_PINNED;
+
+// Unix seconds through the end of year 9999. A damaged timestamp at the
+// integer limit would defeat every subsequent choice, even on this computer.
+const LAST_PIN_TIME: u64 = 253_402_300_799;
+
+fn parse_list(text: &str) -> Option<Vec<Entry>> {
+    use serde::de::{Error, SeqAccess, Visitor};
+    struct List;
+    impl<'de> Visitor<'de> for List {
+        type Value = Vec<Entry>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a history list")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut list = Vec::new();
+            let (mut pins, mut recovered, mut recent) = (0, 0, 0);
+            while let Some(mut e) = seq.next_element::<Entry>()? {
+                if e.pin_at > LAST_PIN_TIME { e.pin_at = 0; }
+                if e.at > LAST_PIN_TIME { e.at = 0; }
+                if e.pinned { pins += 1; }
+                else if e.recovered { recovered += 1; }
+                else { recent += 1; }
+                if pins > MAX_PINNED || recovered > RECOVERY_LIMIT || recent > MOST_ITEMS
+                    || e.text.len() > MAX_BYTES || e.words.as_ref().is_some_and(|w| w.len() > MAX_WORDS)
+                    || (e.recovered && !e.is_image()) || (e.is_image() && !own_name(&e.image)) {
+                    return Err(A::Error::custom("invalid history entry"));
+                }
+                list.push(e);
+            }
+            Ok(list)
+        }
+    }
+    let mut reader = serde_json::Deserializer::from_str(text);
+    let list = serde::Deserializer::deserialize_seq(&mut reader, List).ok()?;
+    reader.end().ok()?;
+    Some(list)
+}
+
+fn readable_prefix(path: &std::path::Path) -> String {
+    let Ok(mut bytes) = crate::config::read_limited(path, LIST_BYTES) else { return String::new() };
+    if let Err(e) = std::str::from_utf8(&bytes) {
+        bytes.truncate(e.valid_up_to());
+    }
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// A partial list can identify pins, but cannot authorise deletion. If any
+/// picture could not be checked, hold the index until the next start.
 fn read_list(p: &std::path::Path) -> Vec<Entry> {
     use crate::config::Found;
-    match crate::config::read_own(p) {
-        Found::Text(s) => match serde_json::from_str(&s) {
-            Ok(l) => l,
-            // (not a list: kept aside, not written over with an empty one)
-            Err(_) if !s.trim().is_empty() => {
+    let broken = match crate::config::read_until(p, LIST_BYTES) {
+        Found::Text(s) => match parse_list(&s) {
+            Some(l) => return l,
+            None => {
                 crate::config::set_aside(p);
-                Vec::new()
+                s
             }
-            Err(_) => Vec::new(),
         },
         Found::NotText => {
+            let start = readable_prefix(p);
             crate::config::set_aside(p);
-            Vec::new()
+            start
         }
         Found::Unreadable => {
             crate::config::hold(p);
-            Vec::new()
+            return Vec::new()
         }
-        Found::Missing => Vec::new(),
+        Found::Missing => {
+            // A restart between setting aside the list and writing its replacement.
+            let bad = p.with_extension("json.bad");
+            readable_prefix(&bad)
+        }
+    };
+    let mut list = Vec::new();
+    if !rebuild(&p.with_file_name("history"), &broken, &mut list) {
+        // All sweeps follow a successful write. A partial scan must never authorise one.
+        crate::config::hold(p);
     }
+    // A backup can outlive the user's decision to unpin and clear an entry.
+    if list.iter().any(|e| e.pinned) {
+        let removed = read_unpinned(&p.with_file_name("history-unpinned.json"));
+        list.retain_mut(|e| {
+            if !e.pinned || removed.is_empty() { return true; }
+            let (pic, id) = e.id();
+            if removed.iter().any(|(image, name, at)| *image == pic && *name == id && *at >= e.pin_at) {
+                e.pinned = false;
+                e.recovered = true;
+                return pic;
+            }
+            true
+        });
+    }
+    list
+}
+
+// A truncated array may still have whole entries at its start, including the pins.
+fn rebuild(dir: &std::path::Path, broken: &str, list: &mut Vec<Entry>) -> bool {
+    let mut rest = broken.trim_start().strip_prefix('[').unwrap_or("");
+    let mut pins = std::collections::HashMap::new();
+    for _ in 0..2 * RECOVERY_LIMIT {
+        let mut one = serde_json::Deserializer::from_str(rest).into_iter::<Entry>();
+        let Some(Ok(mut e)) = one.next() else { break };
+        if e.pin_at > LAST_PIN_TIME { e.pin_at = 0; }
+        if e.pinned && pins.len() + list.len() < MAX_PINNED {
+            if own_name(&e.image) {
+                pins.insert(e.image, e.pin_at.min(now()));
+            } else if !e.is_image() && !e.recovered && e.text.len() <= MAX_BYTES && !e.text.trim().is_empty() && !e.text.contains('\0') {
+                // A text pin has no separate file from which it could be recovered.
+                list.push(e);
+            }
+        }
+        let Some(next) = rest[one.byte_offset()..].trim_start().strip_prefix(',') else { break };
+        rest = next;
+    }
+    match dir.symlink_metadata() {
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) if !m.is_dir() || m.is_symlink() => return false,
+        _ => {}
+    }
+    let Ok(files) = std::fs::read_dir(dir) else { return false };
+    let mut complete = true;
+    for item in files {
+        let Ok(file) = item else { complete = false; continue };
+        let name = file.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".png")).filter(|n| own_name(n)) else { continue };
+        if list.len() >= RECOVERY_LIMIT { return false; }
+        if !file.file_type().is_ok_and(|t| t.is_file()) { complete = false; continue; }
+        let size = crate::config::read_limited(&file.path(), MAX_IMAGE_BYTES as u64).ok()
+            .and_then(|b| crate::output::png_size(&b).filter(|_| id_of(&b) == id));
+        let Some(size) = size else { complete = false; continue };
+        let at = file.metadata().and_then(|m| m.modified()).ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let pin = pins.get(id);
+        list.push(Entry { image: id.to_owned(), size, at, pinned: pin.is_some(),
+            pin_at: pin.copied().unwrap_or_default(), recovered: pin.is_none(), ..Default::default() });
+    }
+    complete
 }
 
 fn folder() -> std::path::PathBuf {
@@ -267,9 +399,28 @@ fn cleared_file() -> std::path::PathBuf {
     crate::config::dir().join("history-cleared")
 }
 
+/// The history can be cleared before the delayed list writer first runs.
+fn write_note(path: &std::path::Path, data: &[u8]) -> bool {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    crate::config::write_safely(path, data)
+}
+
+#[test]
+fn clear_can_record_its_time_before_the_first_list_write() {
+    let dir = crate::config::dir().join("first history change");
+    let file = dir.join("history-cleared");
+    assert!(!dir.exists());
+    assert!(write_note(&file, b"72"), "first Clear had no folder for its mark");
+    assert_eq!(std::fs::read(&file).unwrap(), b"72");
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 fn cleared() -> &'static std::sync::atomic::AtomicU64 {
     CLEARED.get_or_init(|| {
-        let at = std::fs::read_to_string(cleared_file()).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+        let at = std::fs::read_to_string(cleared_file()).ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|t| *t <= LAST_PIN_TIME).unwrap_or(0);
         std::sync::atomic::AtomicU64::new(at)
     })
 }
@@ -281,7 +432,13 @@ pub fn cleared_at() -> u64 {
 
 /// Where a picture entry's PNG is.
 pub fn image_path(e: &Entry) -> Option<std::path::PathBuf> {
-    e.is_image().then(|| folder().join(format!("{}.png", e.image)))
+    let dir = folder();
+    (own_name(&e.image) && picture_folder(&dir)).then(|| dir.join(format!("{}.png", e.image)))
+}
+
+// A restored folder can be a link. Do not follow it to a different set of pictures.
+fn picture_folder(dir: &std::path::Path) -> bool {
+    dir.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
 }
 
 fn thumb_path(e: &Entry) -> std::path::PathBuf {
@@ -296,18 +453,34 @@ pub fn image_png(e: &Entry) -> Option<Vec<u8>> {
     if let Some((png, _)) = mem().as_ref().and_then(|m| m.get(&e.image)) {
         return Some(png.clone());
     }
-    std::fs::read(image_path(e)?).ok()
+    // A restored history folder may hold a different file at this name.
+    // Copy and sharing must receive only the bytes this entry identifies.
+    let png = crate::config::read_limited(&image_path(e)?, MAX_IMAGE_BYTES as u64).ok()?;
+    crate::output::png_size(&png)?;
+    (id_of(&png) == e.image).then_some(png)
+}
+
+fn read_thumb(path: &std::path::Path) -> Option<Vec<u8>> {
+    if !picture_folder(path.parent()?) { return None; }
+    // The uncompressed thumbnail plus room for PNG headers and filters.
+    const THUMB_BYTES: u64 = THUMB_W as u64 * THUMB_H as u64 * 4 + 16 * 1024;
+    let bytes = crate::config::read_limited(path, THUMB_BYTES).ok()?;
+    let (w, h) = crate::output::png_size(&bytes)?;
+    (w <= THUMB_W && h <= THUMB_H).then_some(bytes)
 }
 
 /// A picture entry's thumbnail, as BGRA pixels: (width, height, pixels).
 pub fn thumb(e: &Entry) -> Option<(u32, u32, Vec<u8>)> {
-    if !e.is_image() {
+    if !own_name(&e.image) {
         return None;
     }
     let held = mem().as_ref().and_then(|m| m.get(&e.image)).map(|(_, t)| t.clone());
     let png = match held {
         Some(t) => t,
-        None => std::fs::read(thumb_path(e)).ok()?,
+        None => read_thumb(&thumb_path(e)).or_else(|| {
+            // The full picture may have reached disk before its thumbnail.
+            thumbnail(&crate::output::decode_png_flat(&image_png(e)?)?)
+        })?,
     };
     let img = crate::output::decode_png(&png)?;
     Some((img.w, img.h, img.px))
@@ -328,34 +501,41 @@ fn own_name(name: &str) -> bool {
 /// Deletes the files of picture entries that are no longer in the list: only files with a
 /// picture entry's kind of name; whatever else someone put in the folder stays. (`l` is the
 /// list, held, as it was just written.) How many pictures would not go.
-fn tidy(l: &[Entry]) -> usize {
+fn tidy(l: &[Entry]) -> Option<usize> {
     forget(l);
-    tidy_files(l, &Default::default(), own_files())
+    Some(tidy_files(l, &Default::default(), own_files_in(&folder())?))
 }
 
 /// After the list was written by the writer (`named`: the pictures the written list names):
 /// the folder is read while the list is free, and what is to go is chosen with it held. A
 /// picture copied meanwhile has its files written before its entry is in the list, both while
 /// the list is held, so it is never taken for one that left.
-fn tidy_written(named: &std::collections::HashSet<String>) -> usize {
-    let files = own_files();
+fn tidy_written(named: &std::collections::HashSet<String>) -> Option<usize> {
+    let files = own_files_in(&folder())?;
     if files.is_empty() {
-        return 0;
+        return Some(0);
     }
     let l = list();
-    tidy_files(&l, named, files)
+    Some(tidy_files(&l, named, files))
 }
 
-/// The files in the history's folder with a picture entry's kind of name: (that name, the file).
-fn own_files() -> Vec<(String, std::path::PathBuf)> {
-    let Ok(dir) = std::fs::read_dir(folder()) else { return Vec::new() };
-    dir.flatten()
-        .filter(|f| f.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .filter_map(|f| {
-            let name = f.file_name().to_string_lossy().to_string();
-            own_file(&name).map(|stem| (stem.to_string(), f.path()))
-        })
-        .collect()
+/// An incomplete scan cannot confirm that all pictures were removed.
+pub(crate) fn own_files_in(path: &std::path::Path) -> Option<Vec<(String, std::path::PathBuf)>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Ok(m) if m.is_dir() => {}
+        _ => return None,
+    }
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path).ok()? {
+        let f = entry.ok()?;
+        let name = f.file_name();
+        let Some(stem) = name.to_str().and_then(own_file) else { continue };
+        if f.file_type().ok()?.is_file() {
+            files.push((stem.to_owned(), f.path()));
+        }
+    }
+    Some(files)
 }
 
 /// Deletes those of `files` that neither the list in memory (`l`) nor the one on the disk
@@ -365,7 +545,7 @@ fn tidy_files(l: &[Entry], named: &std::collections::HashSet<String>, files: Vec
     // memory: one that could not be taken there, a thumbnail that would not read, stays)
     let held = held_names();
     let keep: std::collections::HashSet<&str> = l.iter().filter(|e| e.is_image() && (on_disk(e) || !held.contains(&e.image))).map(|e| e.image.as_str()).chain(named.iter().map(|n| n.as_str())).collect();
-    let stay = files.into_iter().filter(|(stem, path)| !keep.contains(stem.as_str()) && std::fs::remove_file(path).is_err() && path.exists());
+    let stay = files.into_iter().filter(|(stem, path)| !keep.contains(stem.as_str()) && std::fs::remove_file(path).is_err() && path.try_exists().unwrap_or(true));
     stay.map(|(stem, _)| stem).collect::<std::collections::HashSet<_>>().len()
 }
 
@@ -390,10 +570,15 @@ pub fn text_id(text: &str) -> String {
 /// copied, whether it is pinned and since when that is so.
 pub type Held = (bool, String, u64, bool, u64);
 
+pub fn is_empty() -> bool {
+    list().is_empty()
+}
+
 /// What the history holds, for another computer to see what it lacks.
 pub fn summary() -> Vec<Held> {
     list()
         .iter()
+        .filter(|e| !e.recovered)
         .map(|e| {
             let (pic, id) = e.id();
             (pic, id, e.at, e.pinned, e.pin_at)
@@ -412,9 +597,20 @@ fn unpinned_file() -> std::path::PathBuf {
     crate::config::dir().join("history-unpinned.json")
 }
 
+const UNPIN_COUNT: usize = 100;
+const UNPIN_BYTES: u64 = 64 * 1024;
+
+fn read_unpinned(path: &std::path::Path) -> Vec<(bool, String, u64)> {
+    let mut entries: Vec<(bool, String, u64)> = crate::config::read_limited(path, UNPIN_BYTES)
+        .ok().and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default();
+    entries.retain(|(_, id, at)| own_name(id) && *at <= LAST_PIN_TIME);
+    entries.truncate(UNPIN_COUNT);
+    entries
+}
+
 fn unpinned_list() -> std::sync::MutexGuard<'static, Vec<(bool, String, u64)>> {
     UNPINNED
-        .get_or_init(|| Mutex::new(std::fs::read_to_string(unpinned_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()))
+        .get_or_init(|| Mutex::new(read_unpinned(&unpinned_file())))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -429,9 +625,9 @@ fn note_unpinned(pic: bool, id: &str, at: u64) {
     u.retain(|(p, i, _)| !(*p == pic && i == id));
     u.insert(0, (pic, id.to_string(), at));
     // (few enough that what is told of the history stays a small message)
-    u.truncate(100);
+    u.truncate(UNPIN_COUNT);
     if let Ok(json) = serde_json::to_string(&*u) {
-        crate::config::write_safely(&unpinned_file(), json.as_bytes());
+        write_note(&unpinned_file(), json.as_bytes());
     }
 }
 
@@ -493,6 +689,7 @@ pub fn pin(pic: bool, id: &str, on: bool) -> Result<Entry, Refused> {
     if on && !l[i].pinned && !put_on_disk(&l[i]) {
         return Err(Refused::NotWritten);
     }
+    l[i].recovered = false;
     l[i].pinned = on;
     // (always later than the choice before it: a pin and an unpin within one second are
     // still told apart by the other computers)
@@ -518,11 +715,22 @@ fn full(l: &[Entry]) -> bool {
 /// (An entry this history does not hold: an unpinning is remembered all the same, so that it
 /// is not taken as pinned from a third computer that has not heard yet.)
 pub fn apply_pin(pic: bool, id: &str, on: bool, at: u64) {
+    // A peer can still have an earlier list of pins when history is switched off.
+    if !self::on() || !own_name(id) || at > LAST_PIN_TIME {
+        return;
+    }
     // (`at` is taken as it was said, also when the other computer's clock runs ahead of this
     // one: cut down to this clock, a choice made here straight after it was given the same
     // moment as the one it followed, and lost to it on the other computer)
     let mut l = list();
+    // A fresh copy can have the same name as an entry cleared since the
+    // last unpin. Its new list position must not erase that decision.
+    let undone = unpinned_at(pic, id);
+    if at < undone || (on && at == undone) {
+        return;
+    }
     match l.iter().position(|e| is(e, pic, id)) {
+        Some(i) if l[i].recovered => return,
         // (the later choice; made in the same second, the unpin counts, on every computer)
         Some(i) if l[i].pinned != on && (l[i].pin_at < at || (l[i].pin_at == at && !on)) => {
             // (pinned here too only with its picture on the disk, as by hand; if it cannot be
@@ -545,6 +753,9 @@ pub fn apply_pin(pic: bool, id: &str, on: bool, at: u64) {
             // (the same choice, made later: written too, or an older choice the other way
             // would count again after a restart)
             l[i].pin_at = at;
+            if !on {
+                note_unpinned(pic, id, at);
+            }
             commit(&l);
         }
         Some(_) => {}
@@ -556,12 +767,13 @@ pub fn apply_pin(pic: bool, id: &str, on: bool, at: u64) {
 /// This computer's pinned entries that the other one's history (`theirs`) does not hold.
 pub fn pinned_lacking(theirs: &[Held]) -> Vec<Entry> {
     let has: std::collections::HashSet<(bool, &str)> = theirs.iter().map(|(p, id, ..)| (*p, id.as_str())).collect();
-    list().iter().filter(|e| e.pinned).filter(|e| { let (pic, id) = e.id(); !has.contains(&(pic, id.as_str())) }).cloned().collect()
+    list().iter().filter(|e| e.pinned && !e.recovered).filter(|e| { let (pic, id) = e.id(); !has.contains(&(pic, id.as_str())) }).cloned().collect()
 }
 
 /// A pinned text from another computer (pinned there at `pin_at`): into this history, pinned,
 /// whatever its age and whenever this history was cleared. Not when it was unpinned here later.
 pub fn merge_pinned_text(text: &str, at: u64, pin_at: u64, from: &str) -> bool {
+    if pin_at > LAST_PIN_TIME { return false; }
     if !on() || text.trim().is_empty() || text.len() > MAX_BYTES {
         return false;
     }
@@ -593,6 +805,8 @@ pub fn merge_pinned_text(text: &str, at: u64, pin_at: u64, from: &str) -> bool {
 /// is its checksum): unpacking takes a while and the memory of the whole picture, and a
 /// catch-up brings many a picture that is here already.
 pub fn merge_pinned_image(png: &[u8], at: u64, pin_at: u64, from: &str, unpack: impl FnOnce() -> Option<crate::output::Image>) -> bool {
+    if pin_at > LAST_PIN_TIME { return false; }
+    let epoch = PAUSES.load(std::sync::atomic::Ordering::SeqCst);
     if !on() || png.len() > MAX_IMAGE_BYTES {
         return false;
     }
@@ -612,6 +826,7 @@ pub fn merge_pinned_image(png: &[u8], at: u64, pin_at: u64, from: &str, unpack: 
     let Some(img) = unpack().filter(|i| i.w > 0 && i.h > 0) else { return false };
     let Some(small) = thumbnail(&img) else { return false };
     let mut l = list();
+    if !on() || epoch != PAUSES.load(std::sync::atomic::Ordering::SeqCst) { return false; }
     // (the same picture may have come from another computer meanwhile)
     if let Some(done) = pin_held(&mut l, &name, pin_at) {
         return done;
@@ -638,7 +853,7 @@ pub fn merge_pinned_image(png: &[u8], at: u64, pin_at: u64, from: &str, unpack: 
 fn pin_held(l: &mut Vec<Entry>, name: &str, pin_at: u64) -> Option<bool> {
     let i = l.iter().position(|e| e.image == name)?;
     // (pinned only with its picture on the disk, and not past the limit: see `pin`)
-    if l[i].pin_at >= pin_at || (!l[i].pinned && (full(l) || !put_on_disk(&l[i]))) {
+    if l[i].recovered || l[i].pin_at >= pin_at || (!l[i].pinned && (full(l) || !put_on_disk(&l[i]))) {
         return Some(false);
     }
     l[i].pinned = true;
@@ -668,7 +883,7 @@ pub fn lacking(theirs: &[Held], since: u64, keeps: usize) -> Vec<Entry> {
     let floor = floor.max(since);
     list()
         .iter()
-        .filter(|e| !e.pinned)
+        .filter(|e| !e.pinned && !e.recovered)
         .filter(|e| e.at > floor || floor == 0)
         .filter(|e| { let (pic, id) = e.id(); !has.contains(&(pic, id.as_str())) })
         .cloned()
@@ -678,7 +893,7 @@ pub fn lacking(theirs: &[Held], since: u64, keeps: usize) -> Vec<Entry> {
 /// Whether an entry copied at `at` has a place among the unpinned ones (the list is not full
 /// of newer ones).
 fn has_place(l: &[Entry], at: u64) -> bool {
-    l.iter().filter(|e| !e.pinned && e.at >= at).count() < max_items()
+    l.iter().filter(|e| !e.pinned && !e.recovered && e.at >= at).count() < max_items()
 }
 
 /// Text from another computer's history (copied there at `at`, by `from`): it goes in at its
@@ -713,6 +928,7 @@ pub fn merge_text(text: &str, at: u64, from: &str) -> bool {
 /// already (its name is its checksum), was cleared since it was copied, or is full of newer
 /// entries. Unpacking takes a while and the memory of the whole picture.
 pub fn merge_image(png: &[u8], at: u64, from: &str, unpack: impl FnOnce() -> Option<crate::output::Image>) -> bool {
+    let epoch = PAUSES.load(std::sync::atomic::Ordering::SeqCst);
     if !on() || png.len() > MAX_IMAGE_BYTES {
         return false;
     }
@@ -725,6 +941,7 @@ pub fn merge_image(png: &[u8], at: u64, from: &str, unpack: impl FnOnce() -> Opt
     let Some(img) = unpack().filter(|i| i.w > 0 && i.h > 0) else { return false };
     let Some(small) = thumbnail(&img) else { return false };
     let mut l = list();
+    if !on() || epoch != PAUSES.load(std::sync::atomic::Ordering::SeqCst) { return false; }
     // (looked at again now that the list is held: "Clear all" may have come in between, or
     // the same picture from another computer)
     if !takes_image(&l, &name, at) {
@@ -779,15 +996,16 @@ fn keep_image(e: &Entry, png: &[u8], small: Vec<u8>) -> bool {
 /// not at all (a full disk halfway left a pinned picture cut short, in place of a whole one
 /// written before).
 fn write_image(e: &Entry, png: &[u8], small: &[u8]) -> bool {
-    let _ = std::fs::create_dir_all(folder());
-    let ok = crate::config::write_safely(&image_path(e).unwrap(), png) && crate::config::write_safely(&thumb_path(e), small);
+    if std::fs::create_dir_all(folder()).is_err() { return false; }
+    let Some(path) = image_path(e) else { return false };
+    let ok = crate::config::write_safely(&path, png) && crate::config::write_safely(&thumb_path(e), small);
     if !ok {
         return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for p in [image_path(e).unwrap(), thumb_path(e)] {
+        for p in [path, thumb_path(e)] {
             let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
         }
     }
@@ -810,18 +1028,14 @@ fn settle(l: &[Entry]) {
                 }
             }
         } else if !on_disk(e) && !held {
-            let png = image_path(e).and_then(|p| std::fs::read(p).ok());
-            let small = std::fs::read(thumb_path(e)).ok();
-            // (held only as it was written: its name is its checksum, and the thumbnail is a
-            // PNG. A copy that is not stays on the disk with its files, which go only once
-            // what is held of them is whole.)
+            let png = image_png(e);
+            let small = read_thumb(&thumb_path(e));
+            // Let go of the files only after both copies have been checked.
             if let (Some(png), Some(small)) = (png, small) {
-                if id_of(&png) == e.image && small.starts_with(b"\x89PNG") {
-                    #[cfg(test)]
-                    tests::TAKEN_IN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if let Some(m) = mem().as_mut() {
-                        m.insert(e.image.clone(), (png, small));
-                    }
+                #[cfg(test)]
+                tests::TAKEN_IN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(m) = mem().as_mut() {
+                    m.insert(e.image.clone(), (png, small));
                 }
             }
         }
@@ -830,13 +1044,16 @@ fn settle(l: &[Entry]) {
 
 /// Writes a picture entry's files from memory into the history's folder, where a pinned
 /// entry's picture has to be, and lets go of the memory. True when they are there: written
-/// now, or not held in memory to begin with (text, a picture on the disk already).
+/// now, or a file still on disk. Text needs no separate file.
 fn put_on_disk(e: &Entry) -> bool {
     if !e.is_image() {
         return true;
     }
     let pair = mem().as_ref().and_then(|m| m.get(&e.image).cloned());
-    let Some((png, small)) = pair else { return true };
+    let Some((png, small)) = pair else {
+        // The list can outlive the original file.
+        return image_png(e).is_some();
+    };
     if !write_image(e, &png, &small) {
         return false;
     }
@@ -939,70 +1156,203 @@ pub fn flush() -> bool {
     }
     // (made while the list is held, written after: the window and the clipboard wait for the
     // making only)
-    let (edit, json, named) = {
+    let (edit, json, named, dropped) = {
         let l = list();
         let edit = EDITS.load(std::sync::atomic::Ordering::SeqCst);
-        let Some((json, named)) = to_json(&l) else { return false };
-        (edit, json, named)
+        let Some((json, named, dropped)) = to_json(&l) else {
+            too_large(false);
+            return false;
+        };
+        (edit, json, named, dropped)
     };
     if !write_list(&json) {
         return false;
     }
     *written = edit;
+    if dropped != 0 {
+        let mut l = list();
+        if EDITS.load(std::sync::atomic::Ordering::SeqCst) == edit {
+            let held = held_names();
+            let mut left = dropped;
+            for i in (0..l.len()).rev() {
+                if left == 0 { break; }
+                if !l[i].pinned && !l[i].recovered && !held.contains(&l[i].image) {
+                    l.remove(i);
+                    left -= 1;
+                }
+            }
+            CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        too_large(true);
+    }
     tidy_written(&named);
     true
 }
 
-/// A screenshot Skyshot copied: to the top of the list, with a thumbnail. `png` is the same
-/// picture packed (it is what is kept). The same picture again goes to the top, once.
+/// Captured before publishing the copy, carried through encoding and the outbound queue.
+#[derive(Clone, Copy, PartialEq)]
+pub struct PictureCopy {
+    epoch: u64,
+    pub(crate) group: u64,
+    sharing: u64,
+    saving: bool,
+}
+
+impl PictureCopy {
+    pub fn now() -> Self {
+        let epoch = PAUSES.load(std::sync::atomic::Ordering::SeqCst);
+        let (group, sharing) = crate::sync::picture_session();
+        Self { epoch, group, sharing, saving: on() }
+    }
+
+    fn current(self, now: Self) -> bool {
+        self == now
+    }
+
+    pub(crate) fn valid(self) -> bool {
+        self.current(Self::now())
+    }
+
+    pub fn finish(self, img: &crate::output::Image, png: Vec<u8>, share: bool) {
+        add_picture(img, &png, None, self);
+        if share && self.valid() {
+            crate::sync::send_picture_in(png, self);
+        }
+    }
+}
+
+#[test]
+fn a_delayed_picture_cannot_cross_clear_pause_or_a_new_group() {
+    let copied = PictureCopy { epoch: 2, group: 3, sharing: 9, saving: true };
+    assert!(copied.current(copied));
+    assert!(!copied.current(PictureCopy { epoch: 3, ..copied }));
+    assert!(!copied.current(PictureCopy { group: 4, ..copied }));
+    assert!(!copied.current(PictureCopy { sharing: 10, ..copied }));
+    assert!(!copied.current(PictureCopy { saving: false, ..copied }));
+}
+
 pub fn add_image(img: &crate::output::Image, png: &[u8], from: Option<&str>) {
-    if !on() || png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 {
+    add_picture(img, png, from, PictureCopy::now());
+}
+
+pub(crate) fn add_picture(img: &crate::output::Image, png: &[u8], from: Option<&str>, copy: PictureCopy) {
+    if !copy.saving || !copy.valid() || png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 {
         return;
     }
     let name = id_of(png);
     let mut l = list();
+    // Clear and changes to history take this lock too. Recheck after waiting for it.
+    if !copy.valid() { return; }
     if let Some(i) = l.iter().position(|e| e.image == name) {
+        // A new copy can restore a missing file without losing its pin or
+        // adding another entry for the same picture.
+        if on_disk(&l[i]) && file_sizes(&l[i]) == 0 && !store_image(&l[i], img, png) {
+            return;
+        }
         let mut e = l.remove(i);
         e.at = now();
         // (it says where it came from last: this computer, or the one that sent it now)
         e.from = from.unwrap_or_default().to_string();
-        l.insert(0, e);
+        put_newest(&mut l, e);
     } else {
         let e = Entry { at: now(), from: from.unwrap_or_default().to_string(), image: name, size: (img.w, img.h), ..Default::default() };
         if !store_image(&e, img, png) {
             return;
         }
-        l.insert(0, e);
+        put_newest(&mut l, e);
     }
-    // (a pinned one stays among the pinned)
-    order(&mut l);
     commit(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // (its words are read in the background, for the search of the history's window)
     wake_reader();
 }
 
+// The clock can move back. Tie a new copy with the newest ordinary copy:
+// the stable sort then keeps it first, even at the history limit.
+fn put_newest(l: &mut Vec<Entry>, mut e: Entry) {
+    if let Some(latest) = l.iter().find(|p| !p.pinned && !p.recovered) {
+        e.at = e.at.max(latest.at);
+    }
+    l.insert(0, e);
+    order(l);
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Writes the list at once; false when it could not be written (the file is then as it was).
+fn too_large(trimmed: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !cfg!(test) && !WARNED.swap(true, Ordering::Relaxed) {
+        crate::history_full(trimmed);
+    }
+}
+
+pub fn size_note(trimmed: bool) {
+    crate::notify("History is full", if trimmed {
+        "The oldest unpinned items were removed to keep saving new copies."
+    } else {
+        "History is too large to save. Remove some large items and try again."
+    });
+}
+
 fn save(l: &[Entry]) -> bool {
-    to_json(l).map(|(json, _)| write_list(&json)).unwrap_or(false)
+    match to_json(l) {
+        Some((json, _, 0)) => write_list(&json),
+        _ => { too_large(false); false }
+    }
 }
 
 /// The list as it is written, and the pictures it names.
-fn to_json(l: &[Entry]) -> Option<(String, std::collections::HashSet<String>)> {
+fn to_json(l: &[Entry]) -> Option<(String, std::collections::HashSet<String>, usize)> {
     // (not kept from one run to the next: only the pinned entries are ever written. Nor a
     // picture held only in memory, whose file could not be written: named in the list, it
     // would be an entry without its picture after a restart.)
     let held = held_names();
-    let out: Vec<&Entry> = l.iter().filter(|e| kept() || e.pinned).filter(|e| !e.is_image() || !held.contains(&e.image)).collect();
-    let named = out.iter().filter(|e| e.is_image()).map(|e| e.image.clone()).collect();
-    serde_json::to_string(&out).ok().map(|json| (json, named))
+    let out: Vec<&Entry> = l.iter().filter(|e| on_disk(e)).filter(|e| !e.is_image() || !held.contains(&e.image)).collect();
+    let (json, n) = fitting(&out, LIST_BYTES as usize)?;
+    let named = write_order(&out).take(n).filter(|e| e.is_image()).map(|e| e.image.clone()).collect();
+    Some((json, named, out.len() - n))
 }
 
-/// Writes the list's file.
+// An unclassified picture may have been pinned before the file was torn.
+// Write it before the expendable entries, without changing the order on screen.
+fn write_order<'a>(out: &'a [&'a Entry]) -> impl Iterator<Item = &'a Entry> {
+    out.iter().copied().filter(|e| e.pinned || e.recovered)
+        .chain(out.iter().copied().filter(|e| !e.pinned && !e.recovered))
+}
+
+// The list is ordered, pins first. End the array at the last complete item,
+// allowing for escaped text and the closing bracket without a second encoding.
+fn fitting(entries: &[&Entry], limit: usize) -> Option<(String, usize)> {
+    struct Output { data: Vec<u8>, limit: usize }
+    impl std::io::Write for Output {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > self.limit - self.data.len() {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    if limit < 2 { return None; }
+    let mut out = Output { data: vec![b'['], limit: limit - 1 };
+    let mut n = 0;
+    for e in write_order(entries) {
+        let before = out.data.len();
+        if (n > 0 && std::io::Write::write_all(&mut out, b",").is_err()) || serde_json::to_writer(&mut out, e).is_err() {
+            if e.pinned || e.recovered { return None; }
+            out.data.truncate(before);
+            break;
+        }
+        n += 1;
+    }
+    out.data.push(b']');
+    Some((String::from_utf8(out.data).ok()?, n))
+}
+
 fn write_list(json: &str) -> bool {
     write_list_to(&file(), json)
 }
@@ -1010,14 +1360,11 @@ fn write_list(json: &str) -> bool {
 fn write_list_to(p: &std::path::Path, json: &str) -> bool {
     // (a list that could not be read at the start is not written over in this run: false, as
     // for any write that failed, so that nothing it names loses its picture either)
-    if crate::config::held(p) {
+    if json.len() as u64 > LIST_BYTES || crate::config::held(p) {
         return false;
     }
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     // (written beside and put in place: a write that fails halfway leaves the list as it was)
-    let ok = crate::config::write_safely(p, json.as_bytes());
+    let ok = write_note(p, json.as_bytes());
     #[cfg(test)]
     if ok {
         tests::WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1066,8 +1413,7 @@ pub fn add(text: &str, from: Option<&str>) {
         l.remove(i);
     }
     // (in front: copied in the same second as the one before it, it is still the newer)
-    l.insert(0, Entry { text: text.to_string(), at: now(), from: from.unwrap_or_default().to_string(), ..Default::default() });
-    order(&mut l);
+    put_newest(&mut l, Entry { text: text.to_string(), at: now(), from: from.unwrap_or_default().to_string(), ..Default::default() });
     commit(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
@@ -1090,6 +1436,7 @@ pub fn entries() -> Vec<Entry> {
 pub enum Uncleared {
     /// The emptied list could not be written: nothing was cleared.
     NotWritten,
+    Unreadable,
     /// The list is empty, but the files of so many pictures would not go.
     Left(usize),
 }
@@ -1099,6 +1446,7 @@ impl Uncleared {
     pub fn message(self) -> String {
         match self {
             Uncleared::NotWritten => "The history could not be cleared. Try again.".into(),
+            Uncleared::Unreadable => "The list is cleared. Some pictures may still be on disk because the history folder could not be read.".into(),
             Uncleared::Left(n) => format!("The list is cleared, but {} still on the disk: another program has {} open. Skyshot tries again over the next minutes and whenever you copy something.", if n == 1 { "one of its pictures is".into() } else { format!("{n} of its pictures are") }, if n == 1 { "it" } else { "them" }),
         }
     }
@@ -1119,17 +1467,18 @@ pub fn clear() -> Result<(), Uncleared> {
     // is not brought back from the other computers when they connect. If it cannot be
     // written, nothing is cleared (a list emptied without it came back at the next start).
     let before = cleared_at();
-    let at = now();
-    if !crate::config::write_safely(&cleared_file(), at.to_string().as_bytes()) {
+    let at = now().max(before);
+    if !write_note(&cleared_file(), at.to_string().as_bytes()) {
         return Err(Uncleared::NotWritten);
     }
     if !save(&kept) {
         // (the list stays as it was, so the moment goes back to what it was too: the two
         // are changed together or not at all)
-        crate::config::write_safely(&cleared_file(), before.to_string().as_bytes());
+        write_note(&cleared_file(), before.to_string().as_bytes());
         return Err(Uncleared::NotWritten);
     }
     cleared().store(at, std::sync::atomic::Ordering::SeqCst);
+    PAUSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *l = kept;
     // (what is on the disk is the list now, every change before it included)
     *written = EDITS.load(std::sync::atomic::Ordering::SeqCst);
@@ -1137,26 +1486,26 @@ pub fn clear() -> Result<(), Uncleared> {
     // (one that is just being read, by a virus scanner say, goes a moment later)
     let mut left = tidy(&l);
     for _ in 0..2 {
-        if left > 0 {
+        if left != Some(0) {
             std::thread::sleep(std::time::Duration::from_millis(50));
             left = tidy(&l);
         }
     }
     let _ = std::fs::remove_dir(folder());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if left == 0 {
+    if left == Some(0) {
         return Ok(());
     }
     std::thread::spawn(|| {
         for secs in CLEAR_AGAIN {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             // (what the list names is written first: only then does anything lose its files)
-            if flush() && tidy_written(&Default::default()) == 0 {
+            if flush() && tidy_written(&Default::default()) == Some(0) {
                 break;
             }
         }
     });
-    Err(Uncleared::Left(left))
+    Err(left.map_or(Uncleared::Unreadable, Uncleared::Left))
 }
 
 /// The settings of the history changed (how many entries, kept or not): the list is cut to
@@ -1358,6 +1707,180 @@ pub fn age(at: u64) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_history_limits_never_drop_a_recovered_picture() {
+        let pin = Entry { pinned: true, text: "pin".into(), ..Default::default() };
+        let photo = Entry { recovered: true, image: "a".repeat(24), ..Default::default() };
+        for v in crate::samples(0x48b3_77d2).take(3000) {
+            let text = Entry { text: "Ž\n\t".repeat((v as usize % 140) + 1), ..Default::default() };
+            let min = serde_json::to_string(&[&pin, &photo]).unwrap().len();
+            let limit = min + (v >> 12) as usize % 800;
+            let (json, n) = fitting(&[&pin, &text, &photo], limit).expect("protected entries fit");
+            let back: Vec<Entry> = serde_json::from_str(&json).unwrap();
+            assert!(json.len() <= limit);
+            assert_eq!(n, back.len());
+            assert!(back.iter().any(|e| e.pinned && e.text == pin.text));
+            assert!(back.iter().any(|e| e.image == photo.image), "case {v}");
+            let fits = serde_json::to_string(&[&pin, &text, &photo]).unwrap().len() <= limit;
+            assert_eq!(n, if fits { 3 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn a_full_history_keeps_pins_and_the_newest_entries_that_fit() {
+        let pin = Entry { pinned: true, text: "anchor".into(), ..Default::default() };
+        let latest = Entry { text: "\n".repeat(100), ..Default::default() };
+        let first = Entry { text: "older".into(), ..Default::default() };
+        let want = serde_json::to_string(&[&pin, &latest]).unwrap();
+        let (json, kept) = fitting(&[&pin, &latest, &first], want.len()).expect("writing stopped");
+        assert_eq!(json, want);
+        assert_eq!(kept, 2);
+        assert!(fitting(&[&pin], 2).is_none());
+    }
+
+    #[test]
+    fn a_restored_list_stops_at_the_entry_limits() {
+        let dir = std::env::temp_dir().join(format!("history-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        let small = Entry { text: "item".into(), ..Default::default() };
+        for entries in [
+            vec![small.clone(); MOST_ITEMS + MAX_PINNED + 1],
+            vec![Entry { text: "x".repeat(MAX_BYTES + 1), ..Default::default() }],
+            vec![Entry { text: "broken".into(), pinned: true, ..Default::default() }; MAX_PINNED + 1],
+        ] {
+            std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+            let back = read_list(&path);
+            assert!(back.len() < entries.len());
+            assert!(crate::config::held(&path) || path.with_extension("json.bad").exists());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn seeded_torn_lists_keep_complete_text_pins_only() {
+        let dir = std::env::temp_dir().join(format!("missing-history-{}", std::process::id()));
+        let pin = Entry { pinned: true, pin_at: 20, text: "pinned ž\n🌕".into(), ..Default::default() };
+        let ordinary = Entry { text: "private".into(), ..Default::default() };
+        let json = serde_json::to_string(&[&pin, &ordinary, &ordinary]).unwrap();
+        let end = 1 + serde_json::to_string(&pin).unwrap().len();
+        for v in crate::samples(0xa596_57b2).take(2048) {
+            let cut = v as usize % json.len();
+            let bytes = &json.as_bytes()[..cut];
+            let n = std::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len);
+            let mut l = Vec::new();
+            assert!(rebuild(&dir, &json[..n], &mut l));
+            assert_eq!(l.len(), usize::from(n >= end), "cut at {cut}");
+            assert!(l.iter().all(|e| e.pinned && e.text == pin.text));
+        }
+    }
+
+    #[test]
+    fn seeded_new_copies_survive_a_clock_correction_even_in_a_full_history() {
+        let _one = one();
+        let mut list = Vec::new();
+        let mut expected = std::collections::VecDeque::new();
+        let mut at = 1_760_000_000u64;
+        for (i, n) in crate::samples(0x71c5_0731).take(4096).enumerate() {
+            at = match n % 5 { 0 => at - 3600, 1 => at + 60, _ => at };
+            if n % 97 == 0 {
+                list.clear();
+                expected.clear();
+            }
+            let mut e = Entry { at, ..Default::default() };
+            if n & 4 == 0 {
+                e.text = i.to_string();
+            } else {
+                e.image = format!("{i:024x}");
+            }
+            expected.push_front((e.text.clone(), e.image.clone()));
+            expected.truncate(max_items());
+            put_newest(&mut list, e);
+            let seen = list.iter().map(|e| (&e.text, &e.image));
+            assert!(seen.eq(expected.iter().map(|(text, image)| (text, image))), "step {i} at {at}");
+        }
+    }
+
+    #[test]
+    fn clearing_twice_after_a_clock_correction_keeps_the_first_boundary() {
+        let _one = one();
+        fresh();
+        let before = now() + 3600;
+        cleared().store(before, std::sync::atomic::Ordering::SeqCst);
+        let cleared_again = clear();
+        let returned = merge_text("copy before clear", before - 10, "peer");
+        fresh();
+        assert!(cleared_again.is_ok() && !returned);
+    }
+
+    #[test]
+    fn a_damaged_timestamp_cannot_undo_a_new_pin() {
+        let _one = one();
+        fresh();
+        let text = "pin after a clock reset";
+        add(text, None);
+        let id = text_id(text);
+        apply_pin(false, &id, false, u64::MAX);
+        let local = set_pin(false, &id, true).unwrap();
+        apply_pin(false, &id, false, u64::MAX);
+        let kept = pinned(text);
+        set_pin(false, &id, false);
+        fresh();
+        assert!(kept && local.pin_at < u64::MAX);
+        let broken = Entry { pin_at: u64::MAX, ..local };
+        let l = parse_list(&serde_json::to_string(&[broken]).unwrap()).unwrap();
+        assert!(l[0].pinned && l[0].pin_at == 0);
+    }
+
+    #[test]
+    fn an_old_backup_does_not_share_text_unpinned_since_then() {
+        let dir = crate::config::dir().join("old saved list");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin = Entry { pinned: true, text: "old pin".into(), pin_at: 21, ..Default::default() };
+        let path = dir.join("history.json");
+        std::fs::write(path.with_extension("json.bad"), format!("[{},", serde_json::to_string(&pin).unwrap())).unwrap();
+        let changes = dir.join("history-unpinned.json");
+        for (at, count) in [(20, 1), (21, 0), (22, 0)] {
+            std::fs::write(&changes, serde_json::to_vec(&[(false, text_id(&pin.text), at)]).unwrap()).unwrap();
+            assert_eq!(read_list(&path).len(), count);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_torn_history_recovers_pins_and_pictures_before_cleaning() {
+        let dir = std::env::temp_dir().join(format!("skyshot-rebuild-{}", std::process::id()));
+        let pictures = dir.join("history");
+        std::fs::create_dir_all(&pictures).unwrap();
+        let file = dir.join("history.json");
+        let image = |value| {
+            let img = crate::output::Image { w: 2, h: 3, px: [value, 0, 0, 255].repeat(6) };
+            let png = crate::output::encode_png(&img).unwrap();
+            let id = id_of(&png);
+            std::fs::write(pictures.join(format!("{id}.png")), &png).unwrap();
+            id
+        };
+        let pin = Entry { pinned: true, pin_at: 7, image: image(75), ..Default::default() };
+        let other = image(90);
+        std::fs::write(&file, format!("[{},{{", serde_json::to_string(&pin).unwrap())).unwrap();
+        let list = read_list(&file);
+        assert!(list.iter().any(|e| e.image == pin.image && e.pinned && e.pin_at == 7));
+        assert!(list.iter().any(|e| e.image == other && e.size == (2, 3)));
+        assert!(write_list_to(&file, &serde_json::to_string(&list).unwrap()));
+        assert_eq!(read_list(&file).len(), 2);
+        // A power loss in the middle of a non-ASCII letter still leaves the
+        // entire first record readable.
+        let mut torn = format!("[{},{{\"text\":\"Ž", serde_json::to_string(&pin).unwrap()).into_bytes();
+        torn.pop();
+        std::fs::write(&file, torn).unwrap();
+        assert!(read_list(&file).iter().any(|e| e.image == pin.image && e.pinned && e.pin_at == 7));
+        std::fs::write(&file, "[").unwrap();
+        std::fs::write(pictures.join(format!("{other}.png")), b"busy").unwrap();
+        let _ = read_list(&file);
+        assert!(!write_list_to(&file, "[]"), "a partial recovery allowed a sweep");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// Turns the history on or off, as Settings does, without the settings file.
     pub fn switch(on: bool) {
@@ -2177,6 +2700,31 @@ pub mod tests {
     }
 
     #[test]
+    fn a_later_unpin_survives_clearing_and_copying_again() {
+        let _one = one();
+        fresh();
+        let text = "history test: unpinned elsewhere while still here";
+        let id = text_id(text);
+        let at = now() + 100;
+        add(text, None);
+        apply_pin(false, &id, false, at);
+        let remembered = unpinned_at(false, &id);
+        assert!(flush());
+        clear().unwrap();
+        add(text, None);
+        apply_pin(false, &id, true, at - 1);
+        let stale = pinned(text);
+        apply_pin(false, &id, true, at);
+        let tie = pinned(text);
+        apply_pin(false, &id, true, at + 1);
+        let newer = pinned(text);
+        set_pin(false, &id, false);
+        fresh();
+        assert!(!stale && !tie && newer, "an older pin overruled the unpin");
+        assert_eq!(remembered, at);
+    }
+
+    #[test]
     fn a_later_pin_from_another_computer_counts() {
         let _one = one();
         let text = "history test: pinned again elsewhere, later";
@@ -2197,6 +2745,73 @@ pub mod tests {
         let a = set_pin(false, &id, true).expect("pinned");
         apply_pin(false, &id, false, a.pin_at - 1);
         assert!(pinned(text));
+    }
+
+    #[test]
+    fn remote_pin_messages_leave_a_disabled_history_alone() {
+        let _one = one();
+        let before = on();
+        switch(true);
+        let text = "local pin while history is disabled";
+        let id = text_id(text);
+        add(text, None);
+        let pinned = set_pin(false, &id, true).unwrap();
+        switch(false);
+        apply_pin(false, &id, false, pinned.pin_at + 1);
+        switch(true);
+        let stayed = entries().iter().any(|e| e.text == text && e.pinned && e.pin_at == pinned.pin_at);
+        set_pin(false, &id, false);
+        let _ = clear();
+        switch(before);
+        assert!(stayed, "a peer changed a pin while history was off");
+    }
+
+    #[test]
+    fn a_copy_waiting_for_its_png_cannot_return_after_clear_or_restart() {
+        let _one = one();
+        fresh();
+        switch(true);
+        let (img, png) = picture(237);
+        let id = id_of(&png);
+        let found = || entries().iter().any(|e| e.image == id);
+        let before_clear = PictureCopy::now();
+        assert!(clear().is_ok());
+        before_clear.finish(&img, png.clone(), false);
+        assert!(!found());
+        let before_pause = PictureCopy::now();
+        switch(false);
+        switch(true);
+        before_pause.finish(&img, png.clone(), false);
+        assert!(!found());
+        PictureCopy::now().finish(&img, png, false);
+        assert!(found());
+        fresh();
+    }
+
+    #[test]
+    fn disabling_history_during_unpack_cancels_old_and_pinned_images() {
+        let _one = one();
+        switch(true);
+        let mut took = Vec::new();
+        for (seed, pinned) in [(186, false), (187, true)] {
+            let (img, png) = picture(seed);
+            let at = now().max(cleared_at()).saturating_add(1);
+            let unpack = || {
+                switch(false);
+                switch(true);
+                Some(img)
+            };
+            let merged = if pinned {
+                merge_pinned_image(&png, at, at, "peer", unpack)
+            } else {
+                merge_image(&png, at, "peer", unpack)
+            };
+            let id = id_of(&png);
+            let present = entries().iter().any(|e| e.image == id);
+            if pinned && present { set_pin(true, &id, false); }
+            took.push((merged, present));
+        }
+        assert_eq!(took, [(false, false), (false, false)]);
     }
 
     /// Back to a history kept, of the usual length, cleared, with nothing cleared a moment ago
@@ -2321,6 +2936,145 @@ pub mod tests {
     }
 
     #[test]
+    fn a_redirected_history_folder_cannot_supply_pictures_or_be_swept() {
+        let root = crate::config::dir().join("redirected history");
+        let (dir, other) = (root.join("history"), root.join("other"));
+        std::fs::create_dir_all(&other).unwrap();
+        let file = other.join("0123456789abcdef01234567-t.png");
+        std::fs::write(&file, picture(17).1).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&other, &dir).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&other, &dir).is_ok();
+        if linked {
+            assert!(!picture_folder(&dir));
+            assert!(read_thumb(&dir.join(file.file_name().unwrap())).is_none());
+            assert!(own_files_in(&dir).is_none());
+            #[cfg(windows)]
+            std::fs::remove_dir(&dir).unwrap();
+            #[cfg(unix)]
+            std::fs::remove_file(&dir).unwrap();
+        }
+        assert!(picture_folder(&other));
+        assert_eq!(own_files_in(&other).unwrap().len(), 1);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(other).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_history_folder_is_not_an_empty_folder() {
+        let path = crate::config::dir().join("unavailable history");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(own_files_in(&path), Some(Vec::new()));
+        std::fs::write(&path, b"unavailable").unwrap();
+        assert_eq!(own_files_in(&path), None);
+        assert!(!picture_folder(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"unavailable");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_recovered_picture_has_no_shared_pin_until_pinned_here() {
+        let _one = one();
+        fresh();
+        let (img, png) = picture(117);
+        let name = id_of(&png);
+        add_image(&img, &png, None);
+        flush();
+        list().iter_mut().find(|e| e.image == name).unwrap().recovered = true;
+        let shared = summary().iter().any(|h| h.1 == name);
+        apply_pin(true, &name, true, now() + 10);
+        let by_id = pinned_lacking(&[]).iter().any(|e| e.image == name);
+        let by_file = merge_pinned_image(&png, now(), now() + 20, "peer", || Some(img));
+        let local = pin(true, &name, true).is_ok();
+        let pinned = pinned_lacking(&[]).iter().any(|e| e.image == name);
+        set_pin(true, &name, false);
+        fresh();
+        assert!(!shared && !by_id && !by_file);
+        assert!(local && pinned);
+    }
+
+    #[test]
+    fn a_missing_picture_cannot_be_pinned_by_its_old_list_entry() {
+        let _one = one();
+        fresh();
+        let (img, png) = picture(62);
+        let id = id_of(&png);
+        add_image(&img, &png, None);
+        flush();
+        let file = folder().join(format!("{id}.png"));
+        std::fs::remove_file(&file).unwrap();
+        let missing = pin(true, &id, true).err();
+        std::fs::write(&file, []).unwrap();
+        apply_pin(true, &id, true, now() + 10);
+        let pinned = entries().iter().any(|e| e.image == id && e.pinned);
+        std::fs::write(&file, &png).unwrap();
+        if pinned {
+            set_pin(true, &id, false);
+        }
+        fresh();
+        assert_eq!(missing, Some(Refused::NotWritten), "an absent picture was pinned");
+        assert!(!pinned, "an empty file was pinned");
+    }
+
+    #[test]
+    fn a_restored_thumbnail_must_fit_and_have_a_picture_name() {
+        let _one = one();
+        let e = Entry { image: "../picture".into(), ..Default::default() };
+        assert!(image_path(&e).is_none() && thumb(&e).is_none());
+        let e = Entry { image: id_of(&picture(144).1), ..Default::default() };
+        let path = thumb_path(&e);
+        std::fs::create_dir_all(folder()).unwrap();
+        let img = crate::output::Image { w: THUMB_W + 1, h: 1, px: vec![255; 4 * (THUMB_W + 1) as usize] };
+        std::fs::write(&path, crate::output::encode_png(&img).unwrap()).unwrap();
+        assert!(thumb(&e).is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_history_entry_cannot_supply_a_different_picture_from_its_file() {
+        let _one = one();
+        fresh();
+        let (img, png) = picture(63);
+        let name = id_of(&png);
+        add_image(&img, &png, None);
+        flush();
+        let e = entries().into_iter().find(|e| e.image == name).unwrap();
+        let path = image_path(&e).unwrap();
+        std::fs::write(&path, picture(64).1).unwrap();
+        let other = image_png(&e);
+        std::fs::write(&path, &png).unwrap();
+        let original = image_png(&e);
+        fresh();
+        assert!(other.is_none(), "another picture was supplied for copy or sharing");
+        assert_eq!(original, Some(png));
+    }
+
+    #[test]
+    fn copying_the_same_picture_restores_missing_history_files() {
+        let _one = one();
+        fresh();
+        let (img, png) = picture(65);
+        let name = id_of(&png);
+        add_image(&img, &png, None);
+        let pinned = pin(true, &name, true).unwrap();
+        flush();
+        std::fs::remove_file(image_path(&pinned).unwrap()).unwrap();
+        add_image(&img, &png, None);
+        let restored = image_png(&pinned);
+        std::fs::remove_file(thumb_path(&pinned)).unwrap();
+        add_image(&img, &png, None);
+        let small = thumb(&pinned);
+        let pins: Vec<_> = entries().into_iter().filter(|e| e.image == name && e.pinned).map(|e| e.pin_at).collect();
+        set_pin(true, &name, false);
+        fresh();
+        assert_eq!(restored, Some(png), "copying again left the picture missing");
+        assert!(small.is_some(), "the thumbnail was not restored");
+        assert_eq!(pins, [pinned.pin_at]);
+    }
+
+    #[test]
     fn a_picture_whose_file_cannot_be_written_is_not_pinned() {
         let _one = one();
         fresh();
@@ -2363,4 +3117,20 @@ pub mod tests {
             assert_eq!(same(a, b), a.replace("\r\n", "\n") == b.replace("\r\n", "\n"), "{a:?} and {b:?}");
         }
     }
+}
+
+/// The write can be overtaken while the target application recovers focus.
+pub fn still_selected(written: u64, now: u64) -> bool {
+    written != 0 && written == now
+}
+
+#[test]
+fn a_later_copy_cannot_be_pasted_on_behalf_of_history() {
+    assert!(still_selected(77, 77));
+    assert!(!still_selected(77, 78));
+    assert!(!still_selected(0, 0));
+}
+
+pub fn paste_changed() {
+    crate::notify("Nothing pasted", "The clipboard changed. Choose the item again.");
 }

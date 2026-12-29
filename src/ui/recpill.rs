@@ -26,6 +26,58 @@ pub const SND_W: f32 = 44.0;
 /// the dot and the clock).
 const SND_X: f32 = 110.0;
 
+/// The film's sound: 48 kHz, two channels.
+pub const RATE: u32 = 48_000;
+pub const CHANNELS: usize = 2;
+/// The largest mix buffer is one second, even after hours of silence.
+pub const SOUND_BLOCK: i64 = RATE as i64;
+
+use std::collections::VecDeque;
+
+/// A packet placed on the film's timeline: the frame it begins at (may be before the film).
+pub struct Piece {
+    pub at: i64,
+    pub samples: Vec<f32>,
+}
+
+/// Mixes into `out` (two channels interleaved, the film's frames from `from` on) what the
+/// pieces have there. What lies wholly before `from` came too late and is
+/// dropped; a piece reaching past the end of `out` keeps its rest for the next call.
+/// Returns how many frames came too late and were dropped.
+pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32]) -> i64 {
+    let frames = (out.len() / CHANNELS) as i64;
+    let end = from + frames;
+    let mut late = 0;
+    pieces.retain_mut(|p| {
+        let len = (p.samples.len() / CHANNELS) as i64;
+        if p.at + len <= from {
+            // Pre-roll belongs before the film and is never a late delivery.
+            late += (p.at + len).max(0) - p.at.max(0);
+            return false;
+        }
+        late += (from - p.at.max(0)).max(0);
+        if p.at >= end {
+            return true;
+        }
+        let a = p.at.max(from);
+        let b = (p.at + len).min(end);
+        for f in a..b {
+            for c in 0..CHANNELS {
+                out[((f - from) as usize) * CHANNELS + c] += p.samples[((f - p.at) as usize) * CHANNELS + c];
+            }
+        }
+        if p.at + len > end {
+            // (the rest of it, for the next part of the film)
+            let cut = ((end - p.at) as usize) * CHANNELS;
+            p.samples.drain(..cut);
+            p.at = end;
+            return true;
+        }
+        false
+    });
+    late
+}
+
 /// The sounds of the recording that runs, for its control: which there are, how loud each is
 /// now and whether it is muted for this recording. The system's sound capture tells it what
 /// it hears (`heard`); the control reads it.
@@ -36,6 +88,8 @@ pub struct Sounds {
     /// When each was muted and brought back, in turn, on the clock the system stamps its packets
     /// by (100 ns): sound reaches the film some time after it was heard.
     turns: [Mutex<Vec<u64>>; 2],
+    // Left by the recorder for its own completion, even if the film is later discarded.
+    warning: Mutex<Option<(&'static str, &'static str)>>,
 }
 
 /// So much before a click that mutes and after one that brings back is left out with it (100 ns):
@@ -60,16 +114,22 @@ impl Sounds {
             level: [AtomicU32::new(0), AtomicU32::new(0)],
             at: [AtomicU64::new(0), AtomicU64::new(0)],
             turns: [Mutex::new(Vec::new()), Mutex::new(Vec::new())],
+            warning: Mutex::new(None),
         }
     }
 
     /// A recording begins with these sounds (none: its control is as it was), none muted.
     pub fn reset(&self, on: [bool; 2]) {
+        *self.warning() = None;
         for i in 0..2 {
             self.on[i].store(on[i], Ordering::SeqCst);
             self.turns(i).clear();
             self.level[i].store(0, Ordering::Relaxed);
         }
+    }
+
+    pub fn warning(&self) -> MutexGuard<'_, Option<(&'static str, &'static str)>> {
+        self.warning.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The loudest sample (0 to 1) of what sound `i` just gave.
@@ -153,13 +213,47 @@ pub const SOUND_MIC_SILENT: (&str, &str) = (
 /// `MIC_SILENT_AFTER_S` seconds.
 pub const MIC_SILENT_PEAK: f32 = 0.0005;
 pub const MIC_SILENT_AFTER_S: f64 = 3.0;
+/// Only a completed frame or a departed control may retire the timer.
+pub fn arrived<T>(control: &std::cell::RefCell<Option<T>>, advance: impl FnOnce(&mut T) -> bool) -> bool {
+    let Ok(mut g) = control.try_borrow_mut() else { return false };
+    g.as_mut().is_none_or(advance)
+}
 
-/// The one note after a recording that was saved: why it ended early, when it did, which matters
-/// most; else that it is not in the folder chosen for it; else why it has less sound than was
-/// asked for.
+#[test]
+fn an_arrival_tick_during_painting_keeps_the_timer() {
+    let control = std::cell::RefCell::new(Some(2));
+    let step = |left: &mut i32| {
+        *left -= 1;
+        *left == 0
+    };
+    {
+        let _painting = control.borrow_mut();
+        assert!(!arrived(&control, step), "a nested tick retired the timer");
+    }
+    assert!(!arrived(&control, step));
+    assert!(arrived(&control, step));
+    control.borrow_mut().take();
+    assert!(arrived(&control, step));
+}
+
+/// Reopen a countdown selection after Stop or to retry an unsuitable area.
+/// A lost screen or a broken recording must not start a fresh capture.
+pub fn selection_after<T>(area: Option<T>, why: crate::steady::Why) -> Option<T> {
+    use crate::steady::Why;
+    area.filter(|_| matches!(why, Why::Fine | Why::Setup))
+}
+
+/// Keep the location on a line of its own so it can still be opened.
+/// An early stop takes priority over a sound warning.
 pub fn saved_note(why: crate::steady::Why, sound: Option<(&'static str, &'static str)>) -> Option<(&'static str, String)> {
-    let (elsewhere, said) = (crate::output::film_elsewhere(), |n: (&'static str, &str)| (n.0, n.1.to_string()));
-    crate::steady::ended_note(why, true).map(said).or(elsewhere).or(sound.map(said))
+    let elsewhere = crate::output::film_elsewhere();
+    let warning = crate::steady::ended_note(why, true).or(sound);
+    match (warning, elsewhere) {
+        (Some((title, words)), Some((_, path))) if why != crate::steady::Why::Fine => Some((title, format!("{words} {path}"))),
+        (Some((title, _)), Some((_, path))) => Some((title, path)),
+        (Some((title, words)), None) => Some((title, words.to_string())),
+        (None, note) => note,
+    }
 }
 
 /// How long the control is, in units, with `n` sounds.
@@ -394,6 +488,18 @@ pub fn render_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, secs: u64, paused: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_recording_does_not_take_a_fresh_capture() {
+        use crate::steady::Why::*;
+        for reason in [DiskFull, Broke, ScreenGone, Refused] {
+            assert_eq!(selection_after(Some(42), reason), None, "{reason:?}");
+        }
+        for reason in [Fine, Setup] {
+            assert_eq!(selection_after(Some(42), reason), Some(42));
+            assert_eq!(selection_after(None::<u32>, reason), None);
+        }
+    }
 
     /// With sounds the control is longer by a button for each, between the clock and Pause:
     /// a click on one is that sound (to mute it), Pause and Stop stay at the right end; a quiet

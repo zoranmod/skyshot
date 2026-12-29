@@ -119,7 +119,7 @@ fn pick(room_l: f32, room_r: f32) -> Option<(bool, f32)> {
 /// The side of the Settings window `parent` the preview stands on, and how wide it is there,
 /// by the room on the screen the window is on (without the menu bar and the Dock).
 fn place(parent: &SkyWindow) -> Option<(bool, f32)> {
-    let (f, vis) = frames(parent)?;
+    let (f, vis, _) = frames(parent)?;
     // (the Settings panel's own edges: its window has room for its shadow round it)
     let (l, r) = (f.origin.x + M as f64, f.origin.x + f.size.width - M as f64);
     pick((l - vis.origin.x) as f32, (vis.origin.x + vis.size.width - r) as f32)
@@ -127,7 +127,10 @@ fn place(parent: &SkyWindow) -> Option<(bool, f32)> {
 
 /// How high the free part of the screen is that the Settings window `parent` is on (points).
 pub fn free_height(parent: &Surface) -> Option<f32> {
-    frames(&parent.win).map(|(_, vis)| as_low(vis.size.height) as f32)
+    let (_, vis, (w, h)) = frames(&parent.win)?;
+    // Only the main window commits the screen used to draw its size estimate.
+    crate::ui::settings::set_screen(w, h);
+    Some(as_low(vis.size.height) as f32)
 }
 
 /// That height, or less of it for a live test (`SKYSHOT_LOW_SCREEN=points`: as on a low screen).
@@ -137,7 +140,7 @@ pub fn as_low(high: f64) -> f64 {
 
 /// The frame of the Settings window `parent`, and the part of its screen that is free (without
 /// the menu bar and the Dock).
-fn frames(parent: &SkyWindow) -> Option<(NSRect, NSRect)> {
+fn frames(parent: &SkyWindow) -> Option<(NSRect, NSRect, (i32, i32))> {
     unsafe {
         let f: NSRect = msg_send![parent, frame];
         let screen: Option<Retained<AnyObject>> = msg_send![parent, screen];
@@ -150,7 +153,11 @@ fn frames(parent: &SkyWindow) -> Option<(NSRect, NSRect)> {
                 cx >= r.origin.x && cx < r.origin.x + r.size.width && cy >= r.origin.y && cy < r.origin.y + r.size.height
             })
         });
-        Some((f, msg_send![&*screen?, visibleFrame]))
+        let screen = screen?;
+        let all: NSRect = msg_send![&*screen, frame];
+        let scale: f64 = msg_send![&*screen, backingScaleFactor];
+        let pixels = ((all.size.width * scale).round() as i32, (all.size.height * scale).round() as i32);
+        Some((f, msg_send![&*screen, visibleFrame], pixels))
     }
 }
 

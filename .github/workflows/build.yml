@@ -19,7 +19,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo build --release --locked
+      - name: Check the Windows release
+        run: |
+          $where = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $paths = "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$where=deps','--remap-path-prefix=$PWD=.']"
+          cargo build --release --locked --config $paths
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $file = Get-Item -LiteralPath target/release/skyshot.exe
+          if ($file.Length -ge 4194304) { throw 'The release is too large' }
+          $text = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($file.FullName))
+          if ($text.Contains($where) -or $text.Contains($PWD.Path) -or $text.Contains($HOME)) { throw 'The release contains a local build path' }
       - name: Test (a test that fails only beside the others is run again on its own)
         shell: bash
         run: bash .github/test.sh

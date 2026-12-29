@@ -7457,6 +7457,7 @@ fn now_and_auto_are_icons_alone_and_the_rest_keep_their_words() {
 
 /// The red of a pixel against its blue, summed over a part of a frame: what is lit in red
 /// has much more red than blue, what is lit in blue the other way.
+#[cfg(not(feature = "appstore"))]
 fn red_and_blue(f: &[u8], w: i32, r: R) -> (i64, i64) {
     let (mut red, mut blue) = (0i64, 0i64);
     for y in r.t..r.b {

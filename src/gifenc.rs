@@ -33,6 +33,8 @@ pub struct Recorder<W: Write + Send + 'static> {
     to_maker: Option<SyncSender<(Picture, Duration)>>,
     free: Receiver<Picture>,
     made: usize,
+    // Stay here until submitted. A dropped screen read must not lose a pool slot.
+    current: Option<Picture>,
     len: usize,
     maker: Option<JoinHandle<Option<W>>>,
 }
@@ -45,14 +47,21 @@ impl<W: Write + Send + 'static> Recorder<W> {
         let (to_maker, pictures) = sync_channel::<(Picture, Duration)>(1);
         let (give_back, free) = sync_channel::<Picture>(PICTURES);
         let maker = std::thread::Builder::new().name("gif frames".into()).spawn(move || make(enc, w as usize, h as usize, pictures, give_back)).ok()?;
-        Some(Recorder { to_maker: Some(to_maker), free, made: 0, len: w as usize * h as usize, maker: Some(maker) })
+        Some(Recorder { to_maker: Some(to_maker), free, made: 0, current: None, len: w as usize * h as usize, maker: Some(maker) })
     }
 
     /// A picture to fill. None when every one is still being made into a frame: the machine
     /// is behind, and this moment is better left out than waited for (the frame before then
     /// shows until the next one, so the GIF keeps its time). With `wait`, it waits all the
     /// same (the last picture of a recording is never left out).
-    pub fn picture(&mut self, wait: bool) -> Option<Picture> {
+    pub fn picture(&mut self, wait: bool) -> Option<&mut [u32]> {
+        if self.current.is_none() {
+            self.current = self.next_picture(wait);
+        }
+        self.current.as_deref_mut()
+    }
+
+    fn next_picture(&mut self, wait: bool) -> Option<Picture> {
         if let Ok(p) = self.free.try_recv() {
             return Some(p);
         }
@@ -68,7 +77,8 @@ impl<W: Write + Send + 'static> Recorder<W> {
 
     /// Hands over a picture taken at `at` (from the start of the recording, pauses left out).
     /// False when the GIF can no longer be written (a full disk): the recording should end.
-    pub fn push(&mut self, p: Picture, at: Duration) -> bool {
+    pub fn push(&mut self, at: Duration) -> bool {
+        let Some(p) = self.current.take() else { return false };
         self.to_maker.as_ref().is_some_and(|t| t.send((p, at)).is_ok())
     }
 
@@ -136,7 +146,7 @@ fn make<W: Write + Send + 'static>(enc: gif::Encoder<W>, w: usize, h: usize, pic
 
 /// The least and the most a frame shows, in hundredths of a second: players take less for a
 /// tenth of a second, and a GIF has no number for more (655.35 s).
-const SHOWS: (u64, u64) = (2, u16::MAX as u64);
+pub(crate) const SHOWS: (u64, u64) = (2, u16::MAX as u64);
 
 /// Hands a frame to the writer, to be shown for `long` hundredths of a second: what one frame
 /// cannot say goes into further ones of a single see-through pixel. False when the GIF can no
@@ -667,6 +677,16 @@ mod tests {
         assert_eq!(changed(&a, &c, 64), Some((0, 47, 1, 1)));
     }
 
+    /// A failed screen read on Windows or an unavailable pixel buffer on a Mac
+    /// leaves the picture unused. The next read still needs somewhere to go.
+    #[test]
+    fn missed_reads_cannot_exhaust_the_gif_pictures() {
+        let mut rec = Recorder::new(Vec::new(), 16, 16).unwrap();
+        for attempt in 0..=PICTURES {
+            assert!(rec.picture(false).is_some(), "no room after {attempt} missed reads");
+        }
+    }
+
     /// A picture that stands for longer than one frame can say (655.35 s) stands that long all
     /// the same, in the middle of a GIF and at its end; nothing changes on the way.
     #[test]
@@ -676,9 +696,9 @@ mod tests {
         for (second, end) in [(700_000, 2_100_000), (655_360, 1_310_730), (655_350, 1_000_000)] {
             let mut rec = Recorder::new(std::fs::File::create(&d).unwrap(), w as u16, h as u16).unwrap();
             for (c, at) in [(0x20_40_80u32, 0), (0xc0_30_10, second)] {
-                let mut p = rec.picture(true).unwrap();
+                let p = rec.picture(true).unwrap();
                 p.fill(c);
-                assert!(rec.push(p, Duration::from_millis(at)));
+                assert!(rec.push(Duration::from_millis(at)));
             }
             rec.finish(Duration::from_millis(end)).unwrap();
             let clip = crate::trim::gif_clip(&d).unwrap();
@@ -714,9 +734,9 @@ mod tests {
         }
         let mut rec = Recorder::new(Vec::new(), w as u16, h as u16).unwrap();
         for (i, p) in pics.iter().enumerate() {
-            let mut q = rec.picture(true).unwrap();
+            let q = rec.picture(true).unwrap();
             q.copy_from_slice(p);
-            assert!(rec.push(q, Duration::from_millis(i as u64 * 80)));
+            assert!(rec.push(Duration::from_millis(i as u64 * 80)));
         }
         let gif = rec.finish(Duration::from_millis(pics.len() as u64 * 80)).unwrap();
 

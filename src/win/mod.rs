@@ -596,6 +596,8 @@ fn post_until(post: impl Fn() -> bool, there: impl Fn() -> bool) -> bool {
     }
 }
 
+pub fn history_full(trimmed: bool) { clip::history_full(trimmed); }
+
 pub fn tray_hwnd() -> HWND {
     TRAY.with(|t| t.get())
 }
@@ -630,7 +632,7 @@ pub fn check_updates(manual: bool) {
 /// Opens the clipboard history (the panel's fourth action, and its shortcut): win/history.rs.
 pub fn open_history() {
     // (off and empty: there is nothing to show, and the note says how to turn it on)
-    if !crate::history::on() && crate::history::summary().is_empty() && !history::is_open() {
+    if !crate::history::on() && crate::history::is_empty() && !history::is_open() {
         notify("Clipboard history is off", "Turn it on in Settings > General.");
         return;
     }
@@ -759,11 +761,7 @@ pub fn full_save() {
         // (no save window, or a portable copy whose own folder cannot be made: said, and the
         // picture stays on its card, to copy or to save again)
         Err(why) => {
-            if let Some((title, words)) = output::no_place(&why) {
-                crate::sound::play(crate::sound::Sound::Error);
-                notify(title, &words);
-                thumb::show(crate::ui::thumb::NOT_SAVED, img);
-            }
+            output::unsaved_capture(&why, |label| thumb::show(label, img));
             return;
         }
     };
@@ -774,11 +772,11 @@ pub fn full_save() {
         config::count(config::Counted::Shot);
         crate::sound::play(crate::sound::Sound::Shutter);
         thumb::fly_from(shot.x, shot.y, shot.w, shot.h);
-        thumb::show("Saved", img);
     } else {
         crate::sound::play(crate::sound::Sound::Error);
         notify("Skyshot", "The screenshot could not be saved.");
     }
+    crate::ui::thumb::full_screen(ok, |label| thumb::show(label, img));
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -880,6 +878,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // Sharing copied text with the other computers (clip.rs).
         clip::WM_CLIPBOARDUPDATE => {
             clip::changed();
+            0
+        }
+        clip::WM_HISTORY_FULL => {
+            crate::history::size_note(wp != 0);
             0
         }
         clip::WM_SYNC_CLIP => {

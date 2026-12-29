@@ -380,6 +380,7 @@ pub fn event(ev: Ev) {
             }
             Ev::MouseDown(x, y) => {
                 let (ux, uy) = p.units(x, y);
+                p.view.lit.release();
                 if p.view.on_title(ux, uy) {
                     let (mx, my) = capture::mouse();
                     p.moving = Some((mx, my, p.x, p.y));
@@ -420,12 +421,7 @@ pub fn event(ev: Ev) {
                     return None;
                 }
                 let (ux, uy) = p.units(x, y);
-                p.view.lit.release();
-                let Some(item) = p.view.item_at(ux, uy) else {
-                    p.render();
-                    return None;
-                };
-                let act = p.view.click(item);
+                let act = p.view.release_at(ux, uy);
                 p.render();
                 act
             }
@@ -447,6 +443,7 @@ pub fn event(ev: Ev) {
             }
             Ev::ResignKey => {
                 p.moving = None;
+                p.view.lit.release();
                 None
             }
             _ => None,

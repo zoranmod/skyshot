@@ -42,7 +42,7 @@ pub(super) static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Set by the temporary Carbon `Esc` hotkey while auto-scroll is active.
 static USER_STOP_REQ: AtomicBool = AtomicBool::new(false);
 /// The most picture the capture holds, whatever the height: as on Windows.
-pub(super) const MAX_BYTES: usize = 600_000_000;
+pub(super) const MAX_BYTES: usize = crate::output::MAX_PAGE_BYTES;
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
@@ -237,6 +237,7 @@ pub fn finished(ptr: usize) {
         return;
     };
     let t0 = std::time::Instant::now();
+    let copy = crate::history::PictureCopy::now();
     let copied = output::copy_png(&png);
     super::log(&format!("scroll: {} MB on the clipboard ({copied}) in {:.0} ms", png.len() / 1_000_000, t0.elapsed().as_secs_f64() * 1000.0));
     if copied {
@@ -247,11 +248,7 @@ pub fn finished(ptr: usize) {
             let img = page.clone();
             let png = png.clone();
             std::thread::spawn(move || {
-                crate::history::add_image(&img, &png, None);
-                // (send_picture keeps to its own limit)
-                if share {
-                    crate::sync::send_picture(png);
-                }
+                copy.finish(&img, png, share);
             });
         }
     }
@@ -259,15 +256,11 @@ pub fn finished(ptr: usize) {
     let (ext, file) = if crate::config::get().save_format == 0 { ("png", Some(png.clone())) } else { output::encode_for_file_at(&page, false, (scale * 100.0).round() as u32) };
     let filed = match output::place(false, "Screenshot", ext, 0) {
         Ok(path) => {
-            let written = file.as_deref().map(|d| crate::config::write_safely(&path, d)).unwrap_or(false);
+            let written = output::write_file(&path, file.as_deref());
             super::log(&format!("scroll: file written ({written}) {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
             if written {
                 Filed::Written
             } else {
-                // (the empty file that held the name)
-                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
-                    let _ = std::fs::remove_file(&path);
-                }
                 Filed::Failed
             }
         }

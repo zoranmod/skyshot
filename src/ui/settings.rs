@@ -228,6 +228,8 @@ pub enum Item {
     ShadowLvl(u8),
     /// Sound in recordings: 0 the computer's, 1 the microphone.
     RecSound(u8),
+    QualityRow,
+    Quality(u8),
     /// "Microphone" under them: the row (it says which device is in use), and its drop-down
     /// (`Dropdown::Mic`), whose list has the system's default and every input (ui/mics.rs).
     MicRow,
@@ -274,6 +276,34 @@ pub fn next_quality() {
         let at = QUALITIES.iter().position(|q| *q == c.jpeg_quality).unwrap_or(1);
         c.jpeg_quality = QUALITIES[(at + 1) % QUALITIES.len()];
     });
+}
+
+pub fn pick_quality(i: u8) {
+    crate::config::update(|c| c.rec_quality = crate::filmsize::settled(i));
+}
+
+thread_local! {
+    static SCREEN: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((1920, 1080)) };
+}
+
+pub fn set_screen(w: i32, h: i32) {
+    if w > 0 && h > 0 {
+        SCREEN.set((w, h));
+    }
+}
+
+pub fn screen() -> (i32, i32) {
+    SCREEN.get()
+}
+
+fn quality_says() -> String {
+    let (w, h) = screen();
+    #[cfg(windows)]
+    let (w, h) = crate::rec::encoded_size(w, h);
+    let c = crate::config::get();
+    let sound = if c.rec_sound || c.rec_mic { crate::filmsize::SOUND_BITS } else { 0 };
+    let bits = crate::filmsize::bits(w, h, c.rec_quality) + sound;
+    format!("Full screen target · {} per minute", crate::filmsize::a_minute(bits))
 }
 
 /// A switch of sound in recordings is clicked (0 the computer's, 1 the microphone).
@@ -1033,7 +1063,7 @@ pub struct View {
 /// (not the tabs: Ctrl+Tab and the arrows go through those).
 pub fn focusable(v: &View, s: f32) -> Vec<Item> {
     // (the two sliders too: Left, Right, Home and End move the one reached, `slider_key`)
-    items(v, s).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Tab(_) | Item::Close | Item::Row(_))).collect()
+    items(v, s).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Tab(_) | Item::Close | Item::Row(_) | Item::QualityRow | Item::MicRow)).collect()
 }
 
 /// The next part for Tab (Shift+Tab: the one before), round the tab.
@@ -1245,9 +1275,16 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
                 it.push((Item::DesktopMenu, [cx, TOP + CAPTURE_ROWS * ROW, cw, desk]));
             }
             let y = TOP + CAPTURE_ROWS * ROW + desk + GAP;
-            // Sound in recordings: the computer's and the microphone's.
             if REC_SOUND {
-                cards.push([y, 3.0 * ROW]);
+                cards.push([y, 4.0 * ROW]);
+                let widths = crate::filmsize::QUALITIES.map(|q| chip(q.0));
+                let mut x = cx + cw - 12.0 - widths.iter().sum::<f32>();
+                for (i, w) in widths.into_iter().enumerate() {
+                    it.push((Item::Quality(i as u8), [x, y + (ROW - 26.0) / 2.0, w, 26.0]));
+                    x += w;
+                }
+                it.push((Item::QualityRow, [cx, y, cw, ROW]));
+                let y = y + ROW;
                 for i in 0..2u8 {
                     it.push((Item::RecSound(i), [cx, y + i as f32 * ROW, cw, ROW]));
                 }
@@ -2444,24 +2481,26 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     let wide = NAME_CHIPS.iter().sum::<f32>();
                     fill_rrect(&mut pm, u(x + w - 12.0 - wide - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (wide + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
                 }
-                Item::NameFmt(i) => {
-                    let chosen = crate::config::get().file_names.min(2) == *i;
-                    if chosen {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
-                    } else {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
-                    }
-                    let name = NAME_KINDS[*i as usize];
-                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                Item::QualityRow => {
+                    line(&mut pm, y);
+                    labels.push(("Video quality".into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((quality_says(), x + 12.0, y + SUB_Y, Font::Small, muted()));
+                    let wide = its.iter().filter(|(i, _)| matches!(i, Item::Quality(_))).map(|(_, r)| r[2]).sum::<f32>();
+                    fill_rrect(&mut pm, u(x + w - 12.0 - wide - 2.0), u(y + (h - 26.0) / 2.0 - 2.0), (wide + 4.0) * s, 30.0 * s, 8.0 * s, layer(), la(18));
                 }
-                Item::SaveFmt(i) => {
-                    let chosen = crate::config::get().save_format.min(2) == *i;
+                Item::NameFmt(i) | Item::SaveFmt(i) | Item::Quality(i) => {
+                    let c = crate::config::get();
+                    let (chosen, name) = match item {
+                        Item::Quality(_) => (c.rec_quality, crate::filmsize::QUALITIES[*i as usize].0),
+                        Item::NameFmt(_) => (c.file_names.min(2), NAME_KINDS[*i as usize]),
+                        _ => (c.save_format.min(2), SAVE_KINDS[*i as usize]),
+                    };
+                    let chosen = chosen == *i;
                     if chosen {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
                     } else {
                         hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
                     }
-                    let name = SAVE_KINDS[*i as usize];
                     labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
                 }
                 Item::SaveQ => {
@@ -3346,6 +3385,53 @@ mod tests {
         assert!(!names.contains(&"Menu"));
         assert_eq!((TABS[LOOK_TAB].0, TABS[KEYS_TAB].0, TABS[DEVICES_TAB].0, TABS[ABOUT_TAB].0), ("Appearance", "Shortcuts", "Devices", "About"));
         assert!(TABS.iter().enumerate().all(|(i, a)| TABS.iter().skip(i + 1).all(|b| a.1 != b.1)), "no two tabs share an icon");
+    }
+
+    #[test]
+    fn video_quality_is_reachable_and_the_estimate_fits_at_each_scale() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (before, was) = (screen(), crate::config::get());
+        crate::config::update(|c| c.rec_sound = true);
+        for (w, h) in [(1920, 1080), (2160, 3840), (5120, 2880)] {
+            set_screen(w, h);
+            for s in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.5] {
+                let v = view(CAPTURE_TAB);
+                let its = items(&v, s);
+                let at = |i| its.iter().find(|(item, _)| *item == i).unwrap().1;
+                let row = at(Item::QualityRow);
+                assert_eq!(row[1] + ROW, at(Item::RecSound(0))[1]);
+                let targets = focusable(&v, s);
+                assert!(!targets.contains(&Item::QualityRow));
+                let mut said = Vec::new();
+                for i in 0..3 {
+                    let item = Item::Quality(i);
+                    assert!(targets.contains(&item));
+                    let [x, y, width, height] = at(item);
+                    let (mx, my) = (x + width / 2.0, y + height / 2.0);
+                    let hit = its.iter().find(|(_, r)| mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3]);
+                    assert_eq!(hit.map(|p| p.0), Some(item));
+                    pick_quality(i);
+                    assert_eq!(crate::config::get().rec_quality, i);
+                    let line = quality_says();
+                    assert!(line.contains("target"), "{line}");
+                    let len = text::measure(&line, Font::Small, s).0 as f32 / s;
+                    assert!(row[0] + 12.0 + len + 8.0 <= at(Item::Quality(0))[0], "{line} at {s}");
+                    said.push(line);
+                }
+                assert!(said[0] != said[1] && said[1] != said[2]);
+            }
+        }
+        set_screen(1920, 1080);
+        pick_quality(crate::filmsize::HIGH);
+        let sound = quality_says();
+        crate::config::update(|c| { c.rec_sound = false; c.rec_mic = false; });
+        let silent = quality_says();
+        crate::config::update(|c| c.rec_mic = true);
+        let mic = quality_says();
+        set_screen(before.0, before.1);
+        crate::config::update(|c| *c = was);
+        assert_ne!(silent, sound);
+        assert_eq!(mic, sound);
     }
 
     /// Nothing the Settings had before the tabs were rearranged is lost: every option of the
@@ -4890,7 +4976,7 @@ mod tests {
                 let (row, chip, mic) = (at(Item::MicRow), at(Item::Mic), at(Item::RecSound(1)));
                 // (right under the microphone's switch, the last row of the same card)
                 assert_eq!((row[0], row[1], row[2], row[3]), (cx, mic[1] + ROW, cw, ROW));
-                assert!(cards.iter().any(|c| c[0] == mic[1] - ROW && c[1] == 3.0 * ROW), "{cards:?}");
+                assert!(cards.iter().any(|c| c[0] == mic[1] - 2.0 * ROW && c[1] == 4.0 * ROW), "{cards:?}");
                 assert!(chip[0] + chip[2] <= cx + cw - 12.0 + 0.01 && chip[1] > row[1] && chip[1] + chip[3] < row[1] + row[3]);
                 assert!((MIC_WIDE[0]..=MIC_WIDE[1]).contains(&chip[2]), "{}", chip[2]);
                 // (a click on the button finds the button, not the row)

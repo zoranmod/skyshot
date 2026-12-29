@@ -387,6 +387,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(i) => Act::Do(i),
                 None => Act::None,
             }),
+            WM_MOUSEWHEEL => {
+                if w.view.scroll(-((wp >> 16) as i16 as f32) / WHEEL_DELTA as f32) {
+                    w.render();
+                }
+                Some(Act::None)
+            }
+            WM_KEYDOWN if matches!(wp as u16, VK_UP | VK_DOWN) => {
+                if w.view.scroll(if wp as u16 == VK_UP { -1.0 } else { 1.0 }) {
+                    w.render();
+                }
+                Some(Act::None)
+            }
             // Esc closes (as skipping everything would); Enter and the arrows go through the
             // steps; Tab (Shift+Tab back) goes through the parts of a step, Space or Enter works
             // the one reached, and on a row of choices the arrows take the one beside.

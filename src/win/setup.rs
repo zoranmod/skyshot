@@ -65,7 +65,7 @@ pub fn is_setup_name() -> bool {
 
 /// Runs this exe again as administrator with the given arguments and waits for it.
 /// None when the consent prompt was declined.
-fn elevated(args: &str, wait: bool) -> Option<u32> {
+fn elevated(args: &str) -> Option<u32> {
     let exe = std::env::current_exe().ok()?;
     unsafe {
         let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(args));
@@ -79,13 +79,12 @@ fn elevated(args: &str, wait: bool) -> Option<u32> {
         if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
             return None;
         }
+        // Leave time for other copies to finish writing a recording.
+        const WAIT_MS: u32 = 120_000;
         let mut code = 0u32;
-        if wait {
-            WaitForSingleObject(info.hProcess, 120_000);
-            GetExitCodeProcess(info.hProcess, &mut code);
-        }
+        let finished = WaitForSingleObject(info.hProcess, WAIT_MS) == WAIT_OBJECT_0 && GetExitCodeProcess(info.hProcess, &mut code) != 0;
         CloseHandle(info.hProcess);
-        Some(code)
+        Some(if finished { code } else { 1 })
     }
 }
 
@@ -168,33 +167,50 @@ fn stop_others(keep: u32) -> bool {
     true
 }
 
-/// Deletes a folder with everything in it a moment from now, once the programs in it have
-/// quit (the installed program's own folder, when Skyshot is removed).
-fn remove_dir_later(dir: &Path) {
-    // (every program by its full path, and the system folder as the working folder: cmd looks
-    // for "ping" in its working folder first)
-    let sys = crate::output::system_tool("");
-    let _ = std::process::Command::new(crate::output::system_tool("cmd.exe"))
-        .raw_arg(format!("/c \"\"{}\" -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"\"", crate::output::system_tool("PING.EXE").display(), dir.display()))
+/// Remove only the file we saw, even if an installation follows immediately.
+const CLEANUP: &str = r#"
+for ($attempt = 0; $attempt -lt 60; $attempt++) {
+    [System.Threading.Thread]::Sleep(250)
+    try {
+        $f = [System.IO.FileInfo]::new($env:SKYSHOT_REMOVE_FILE)
+        if (!$f.Exists) { return }
+        for ($p = $f; $null -ne $p; ) {
+            if ($p.LinkType -eq 'Junction' -or $p.LinkType -eq 'SymbolicLink') { return }
+            if ($p -is [System.IO.FileInfo]) { $p = $p.Directory } else { $p = $p.Parent }
+        }
+        $stamp = '{0}-{1}-{2}' -f $f.CreationTimeUtc.ToFileTimeUtc(), $f.LastWriteTimeUtc.ToFileTimeUtc(), $f.Length
+        if ($stamp -ne $env:SKYSHOT_REMOVE_STAMP) { return }
+        [System.IO.File]::Delete($f.FullName)
+        try { [System.IO.Directory]::Delete($f.DirectoryName) } catch {}
+        return
+    } catch {}
+}
+"#;
+
+fn cleanup_command(file: &Path) -> Option<std::process::Command> {
+    use std::os::windows::fs::MetadataExt;
+    let name = file.file_name()?.to_str()?;
+    if !["skyshot.exe", "Skyshot-Setup.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+        || !plain_directory(file.parent()?) {
+        return None;
+    }
+    let m = std::fs::symlink_metadata(file).ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    let stamp = format!("{}-{}-{}", m.creation_time(), m.last_write_time(), m.file_size());
+    let mut command = std::process::Command::new(crate::output::system_tool(r"WindowsPowerShell\v1.0\powershell.exe"));
+    command
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", CLEANUP])
+        .env("SKYSHOT_REMOVE_FILE", file)
+        .env("SKYSHOT_REMOVE_STAMP", stamp)
         .creation_flags(NO_WINDOW)
-        .current_dir(&sys)
-        .spawn();
+        .current_dir(crate::output::system_tool(""));
+    Some(command)
 }
 
-/// Deletes this installer a moment from now, once it has quit, and its folder if nothing else
-/// is in it (the folder an update was downloaded into). Nothing else there is touched.
-fn remove_download_later(file: &Path, dir: &Path) {
-    let sys = crate::output::system_tool("");
-    let _ = std::process::Command::new(crate::output::system_tool("cmd.exe"))
-        .raw_arg(format!(
-            "/c \"\"{}\" -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\"\"",
-            crate::output::system_tool("PING.EXE").display(),
-            file.display(),
-            dir.display()
-        ))
-        .creation_flags(NO_WINDOW)
-        .current_dir(&sys)
-        .spawn();
+fn remove_dir_later(dir: &Path) -> bool {
+    cleanup_command(&dir.join("skyshot.exe")).is_some_and(|mut cmd| cmd.spawn().is_ok())
 }
 
 fn shortcut(link: &Path, target: &Path) {
@@ -230,6 +246,81 @@ unsafe fn reg_num(name: &str, value: u32) {
     RegSetKeyValueW(HKEY_LOCAL_MACHINE, wide(UNINSTALL_KEY).as_ptr(), wide(name).as_ptr(), REG_DWORD, &value as *const u32 as *const _, 4);
 }
 
+/// Install from the running installer. Only a file we created may be
+/// written or removed. A neighbour named skyshot.new may belong to someone else.
+fn replace_program(new: &Path, target: &Path, tries: usize) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    if !target.parent().is_some_and(plain_directory) { return false; }
+    const READ_ONLY: u32 = 1; // FILE_SHARE_READ, no writing or replacement during the copy.
+    let Ok(mut source) = std::fs::OpenOptions::new().read(true).share_mode(READ_ONLY).open(new) else { return false };
+    let Ok(info) = source.metadata() else { return false };
+    if !info.is_file() || info.len() == 0 {
+        return false;
+    }
+    install_bytes(&mut source, info.len(), target, tries)
+}
+
+/// Rename the exact file being filled. Closing it to rename by path
+/// would allow the name to start designating another file meanwhile.
+fn publish_program(file: &std::fs::File, target: &Path) -> bool {
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO};
+    if !target.is_absolute() { return false; }
+    let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let bytes = std::mem::size_of_val(name.as_slice());
+    let Ok(len) = u32::try_from(size_of::<FILE_RENAME_INFO>() + bytes) else { return false };
+    // The variable-length UTF-16 name follows the pointer-aligned header.
+    // A null RootDirectory uses the absolute name. Lengths are in bytes.
+    let mut data = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+    let info = data.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = 1;
+        (*info).FileNameLength = bytes as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(), name.len());
+        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info.cast(), len) != 0
+    }
+}
+
+/// A staged installer or program stays exclusive until it is complete.
+/// DELETE permits publication and cleanup by handle without reopening a path.
+fn new_part(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    std::fs::File::options().write(true).create_new(true)
+        .access_mode(GENERIC_WRITE | DELETE).share_mode(0).open(path)
+}
+
+fn discard_part(file: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO};
+    let discard = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo, std::ptr::from_ref(&discard).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32);
+    }
+}
+
+fn install_bytes(source: &mut impl std::io::Read, size: u64, target: &Path, tries: usize) -> bool {
+    // Flush the exact number of bytes on the destination volume before
+    // the single rename. A short read is a failed copy too.
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+    let suffix = u64::from_le_bytes(crate::sync::proto::random());
+    let part = target.with_file_name(format!(".Skyshot-{suffix:016x}.part"));
+    let Ok(mut file) = new_part(&part) else { return false };
+    let whole = std::io::copy(source, &mut file).is_ok_and(|n| n == size) && file.sync_all().is_ok();
+    if whole {
+        for attempt in 0..tries {
+            if attempt > 0 {
+                std::thread::sleep(RETRY);
+            }
+            if publish_program(&file, target) {
+                return true;
+            }
+        }
+    }
+    discard_part(&file);
+    false
+}
+
 /// The administrator's part of installing (`--install-elevated <pid of the asking process>`).
 /// Returns the process exit code: 0 when it worked.
 pub fn install_elevated(asker: u32) -> i32 {
@@ -246,11 +337,7 @@ pub fn install_elevated(asker: u32) -> i32 {
     if !same(&exe, &dst) {
         // (copied whole beside it first, then put in its place: a failure halfway leaves the
         // installed program as it was)
-        let new = dst.with_extension("new");
-        if std::fs::copy(&exe, &new).is_err() || std::fs::rename(&new, &dst).is_err() {
-            let _ = std::fs::remove_file(&new);
-            return 1;
-        }
+        if !replace_program(&exe, &dst, 1) { return 1; }
     }
     shortcut(&common_shortcut(), &dst);
     unsafe {
@@ -269,7 +356,7 @@ pub fn install_elevated(asker: u32) -> i32 {
 /// (0 when it worked), or None when permission was declined. (Called from the installer
 /// window's working thread.)
 pub fn install_admin() -> Option<u32> {
-    elevated(&format!("--install-elevated {}", std::process::id()), true)
+    elevated(&format!("--install-elevated {}", std::process::id()))
 }
 
 /// Whether Skyshot runs for this user now (it has its icon by the clock).
@@ -365,9 +452,8 @@ fn install_quietly() -> i32 {
     let code = if running_as_admin() {
         install_elevated(std::process::id())
     } else {
-        match elevated(&format!("--install-elevated {}", std::process::id()), true) {
+        match elevated(&format!("--install-elevated {}", std::process::id())) {
             None => return 2,
-            // (still at work after two minutes: STILL_ACTIVE, 259, counts as failed)
             Some(c) if c > 3 => return 1,
             Some(c) => c as i32,
         }
@@ -396,11 +482,7 @@ fn install_for_user() -> i32 {
     }
     if !same(&exe, &dst) {
         // (copied whole beside it first, then put in its place, as for Program Files)
-        let new = dst.with_extension("new");
-        if std::fs::copy(&exe, &new).is_err() || std::fs::rename(&new, &dst).is_err() {
-            let _ = std::fs::remove_file(&new);
-            return 1;
-        }
+        if !replace_program(&exe, &dst, 1) { return 1; }
     }
     shortcut(&user_shortcut(), &dst);
     unsafe {
@@ -518,38 +600,34 @@ fn clear_download() {
         tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_hexdigit()) && in_temp
     };
     if let (Some(d), Ok(exe)) = (exe_dir().filter(own), std::env::current_exe()) {
-        remove_download_later(&exe, &d);
+        if exe.parent() == Some(&d) {
+            if let Some(mut cmd) = cleanup_command(&exe) { let _ = cmd.spawn(); }
+        }
     }
 }
 
-/// Whether `target` is a portable copy that may be replaced by an update: a program file
-/// with its folder "Skyshot data" beside it. (Nothing else is ever written over: the path
-/// comes from a command line.)
+fn plain_directory(dir: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    // Check parents before children. Cloud files can have reparse points without redirecting the path.
+    dir.is_absolute() && matches!(dir.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && !dir.components().any(|c| c == Component::ParentDir)
+        && dir.ancestors().collect::<Vec<_>>().into_iter().rev().all(|d| d.symlink_metadata().is_ok_and(|m| m.is_dir()))
+}
+
 pub fn portable_target(target: &Path) -> bool {
-    let exe = target.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("exe")).unwrap_or(false);
-    exe && target.is_absolute() && target.is_file() && crate::config::portable_beside(target).is_some()
+    target.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("skyshot.exe"))
+        && target.parent().is_some_and(plain_directory)
+        && target.symlink_metadata().is_ok_and(|m| m.is_file())
+        && target.parent().is_some_and(|p| plain_directory(&p.join(crate::config::PORTABLE_FOLDER)))
 }
 
 /// Puts the program `new` in the place of the portable copy `target`: copied whole beside it
 /// first, then put in its place, so that a failure halfway leaves the copy as it was. The
 /// copy may still be quitting: tried again for a few seconds.
 pub fn replace_portable(new: &Path, target: &Path) -> bool {
-    if !portable_target(target) {
-        return false;
-    }
-    let part = target.with_extension("new");
-    if std::fs::copy(new, &part).is_err() {
-        let _ = std::fs::remove_file(&part);
-        return false;
-    }
-    for _ in 0..20 {
-        if std::fs::rename(&part, target).is_ok() {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-    let _ = std::fs::remove_file(&part);
-    false
+    // A portable copy can still be quitting for five seconds.
+    const TRIES: usize = 20;
+    portable_target(target) && replace_program(new, target, TRIES)
 }
 
 /// Opened by a running portable Skyshot that downloaded this installer to update itself
@@ -574,16 +652,14 @@ pub fn run_update_portable(target: &Path) {
 
 /// The administrator's part of removing (`--uninstall-elevated <pid of the asking process>`).
 pub fn uninstall_elevated(asker: u32) -> i32 {
-    // (the asking process quits by itself right after starting this one)
-    std::thread::sleep(std::time::Duration::from_millis(600));
     if !stop_others(asker) {
         return 3;
     }
+    if !remove_dir_later(&program_dir()) { return 1; }
     unsafe {
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, wide(UNINSTALL_KEY).as_ptr());
     }
     let _ = std::fs::remove_file(common_shortcut());
-    remove_dir_later(&program_dir());
     0
 }
 
@@ -614,6 +690,15 @@ fn removing(in_program_files: bool, recording: bool) -> &'static [Step] {
     }
 }
 
+/// Do not run the user cleanup if the administrator declined, could not
+/// stop a recording, or failed after the helper had started.
+fn removed_by_admin(run: impl FnOnce(&str) -> Option<u32>) -> Result<(), Option<u32>> {
+    match run(&format!("--uninstall-elevated {}", std::process::id())) {
+        Some(0) => Ok(()),
+        other => Err(other),
+    }
+}
+
 /// Removes Skyshot from this PC after asking: the autostart entry, the Start menu entry, the
 /// settings and the program folder. Screenshots and recordings are left alone.
 pub fn uninstall() {
@@ -627,10 +712,13 @@ pub fn uninstall() {
     }
     for step in steps {
         match step {
-            // (permission was declined: nothing is removed)
-            Step::Elevated if elevated(&format!("--uninstall-elevated {}", std::process::id()), false).is_none() => return,
+            Step::Elevated => match removed_by_admin(elevated) {
+                Ok(()) => {}
+                Err(Some(3)) => return not_removed(),
+                Err(_) => return,
+            },
             Step::StopOthers if !stop_others(std::process::id()) => return not_removed(),
-            Step::Elevated | Step::StopOthers => {}
+            Step::StopOthers => {}
             Step::Traces => remove_traces(),
             Step::Program => {
                 if let Some(d) = exe_dir().filter(|d| same(d, &old_dir())) {
@@ -667,12 +755,87 @@ fn remove_traces() {
     }
     // (the settings folder itself: `config::dir` could be a portable copy's, which is the
     // user's own folder and is never removed; an installed copy is never portable)
-    let _ = std::fs::remove_dir_all(env_dir("APPDATA").join("Skyshot"));
+    let data = env_dir("APPDATA").join("Skyshot");
+    let drops = std::env::temp_dir().join("Skyshot drag");
+    let mut left = Vec::new();
+    if !remove_data(&data) { left.push(data.display().to_string()); }
+    if !remove_drags(&drops) { left.push(drops.display().to_string()); }
+    if !left.is_empty() {
+        let note = format!("Some files could not be removed. Close any apps using them and check these locations.\n\n{}", left.join("\n"));
+        unsafe { MessageBoxW(std::ptr::null_mut(), wide(&note).as_ptr(), wide("Skyshot").as_ptr(), MB_OK | MB_ICONWARNING); }
+    }
+}
+
+fn remove_drags(dir: &Path) -> bool {
+    if !plain_directory(dir) { return matches!(dir.try_exists(), Ok(false)); }
+    let done = crate::output::drag_sweep(dir, 0);
+    let _ = std::fs::remove_dir(dir);
+    done
+}
+
+/// Someone can save a picture right beside the settings. Remove only files
+/// owned by this installation and do not descend into a redirected folder.
+fn remove_data(dir: &Path) -> bool {
+    if !plain_directory(dir) {
+        return matches!(dir.try_exists(), Ok(false));
+    }
+    let mut done = true;
+    for name in [
+        "config.json", "config.json.bad", "config.json.replaced", "history.json", "history.json.bad",
+        "history-cleared", "history-unpinned.json", "sync.json", "sync.json.bad", "group.key",
+    ] {
+        if let Err(e) = std::fs::remove_file(dir.join(name)) {
+            done &= e.kind() == std::io::ErrorKind::NotFound;
+        }
+    }
+    let history = dir.join("history");
+    if plain_directory(&history) {
+        let Some(files) = crate::history::own_files_in(&history) else { return false };
+        for (_, path) in files {
+            done &= std::fs::remove_file(path).is_ok();
+        }
+        let _ = std::fs::remove_dir(history);
+    } else if history.try_exists().unwrap_or(true) {
+        done = false;
+    }
+    let _ = std::fs::remove_dir(dir);
+    done
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_forgets_a_fresh_drop_and_reports_one_still_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("recent drops");
+        let recent = dir.join("Screenshot 1789000000001.png");
+        let busy = dir.join("Screenshot 1789000000002.png");
+        let own = dir.join("My picture.png");
+        for p in [&recent, &busy, &own] { std::fs::write(p, b"picture").unwrap(); }
+        let held = std::fs::File::options().read(true).share_mode(0).open(&busy).unwrap();
+        assert!(!remove_drags(&dir));
+        assert!(!recent.exists() && busy.exists());
+        drop(held);
+        assert!(remove_drags(&dir));
+        assert!(!busy.exists());
+        assert_eq!(std::fs::read(&own).unwrap(), b"picture");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removal_reports_a_settings_file_that_is_still_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = folder("still in use");
+        let file = dir.join("history.json");
+        std::fs::write(&file, b"copied text").unwrap();
+        let busy = std::fs::File::options().read(true).share_mode(0).open(&file).unwrap();
+        assert!(!remove_data(&dir));
+        drop(busy);
+        assert!(remove_data(&dir));
+        assert!(!file.exists());
+    }
 
     fn folder(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("skyshot-setup-tests-{}-{name}", std::process::id()));
@@ -728,6 +891,141 @@ mod tests {
         assert_eq!(e["UninstallString"], format!("\"{}\" --uninstall", dst.display()));
         // (one entry per user is in the user's own folder, as winget's per-user install puts it)
         assert!(old_dir().ends_with("Programs\\Skyshot"));
+    }
+
+    #[test]
+    fn an_install_in_progress_keeps_its_staging_file_exclusive() {
+        struct Source<'a> { dir: &'a Path, checked: bool, writable: bool, moved: bool }
+        impl std::io::Read for Source<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.checked || buf.is_empty() { return Ok(0); }
+                self.checked = true;
+                let staging = std::fs::read_dir(self.dir)?.flatten()
+                    .map(|e| e.path()).find(|p| p.extension().is_some_and(|ext| ext == "part")).unwrap();
+                self.writable = std::fs::OpenOptions::new().write(true).open(&staging).is_ok();
+                self.moved = std::fs::rename(&staging, self.dir.join("aside")).is_ok();
+                buf[0] = 7;
+                Ok(1)
+            }
+        }
+        let d = folder("stage-access");
+        let dst = d.join("skyshot.exe");
+        std::fs::write(&dst, [4]).unwrap();
+        let mut bytes = Source { dir: &d, checked: false, writable: false, moved: false };
+        let complete = install_bytes(&mut bytes, 1, &dst, 1);
+        assert!(bytes.checked && !bytes.writable && !bytes.moved);
+        assert!(complete && std::fs::read(&dst).unwrap() == [7]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_update_keeps_other_files_beside_the_program() {
+        let d = folder("neighbour");
+        let (exe, update) = (d.join("skyshot.exe"), d.join("download.exe"));
+        std::fs::create_dir(d.join(crate::config::PORTABLE_FOLDER)).unwrap();
+        let neighbour = d.join("skyshot.new");
+        assert!(!portable_target(&update));
+        assert!(!portable_target(&d.join(crate::config::PORTABLE_FOLDER).join("..").join("skyshot.exe")));
+        std::fs::write(&exe, b"MZ old").unwrap();
+        std::fs::write(&neighbour, b"other work").unwrap();
+        let failed = !replace_portable(&update, &exe);
+        let after_failure = std::fs::read(&neighbour).ok();
+        std::fs::write(&neighbour, b"other work").unwrap();
+        std::fs::write(&update, b"MZ new").unwrap();
+        assert!(!portable_target(&update));
+        let done = replace_portable(&update, &exe);
+        let after_success = std::fs::read(&neighbour).ok();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new");
+        std::fs::write(&update, []).unwrap();
+        let refused_empty = !replace_portable(&update, &exe);
+        let current = std::fs::read(&exe).unwrap();
+        let count = std::fs::read_dir(&d).unwrap().count();
+        let _ = std::fs::remove_dir_all(d);
+        assert!(failed && done);
+        assert_eq!(after_failure.as_deref(), Some(&b"other work"[..]), "an unsuccessful update deleted a neighbour");
+        assert_eq!(after_success, after_failure, "a successful update replaced a neighbour");
+        assert!(refused_empty && current == b"MZ new", "an empty download replaced a program");
+        assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn removing_the_program_does_not_expand_a_path_or_schedule_recursive_deletion() {
+        let dir = folder("literal-uninstall");
+        let parent = dir.join("work %TEMP% & notes");
+        std::fs::create_dir(&parent).unwrap();
+        let program = parent.join("skyshot.exe");
+        std::fs::write(&program, b"MZ fake").unwrap();
+        // Inspect only. Never start a child or invoke the system shell.
+        let command = cleanup_command(&program).unwrap();
+        let args = command.get_args().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" ");
+        assert!(!args.contains("%TEMP%") && !args.contains("rmdir /s"));
+        assert!(!Path::new(command.get_program()).ends_with("cmd.exe"));
+        let other = parent.join("holiday.mp4");
+        std::fs::write(&other, b"saved here").unwrap();
+        assert!(cleanup_command(&other).is_none());
+        assert!(command.get_envs().any(|(k, v)| k == "SKYSHOT_REMOVE_FILE" && v == Some(program.as_os_str())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Read from the program as it lies in memory: a build without the word to the linker
+    /// (.cargo/config.toml) takes a version.dll that lies beside the installer.
+    #[test]
+    fn the_libraries_it_is_linked_with_come_from_system32_alone() {
+        const SEARCH_SYSTEM32: u16 = 0x800;
+        // (of a 64-bit program: where its header lies, the tenth directory in it, and the flags there)
+        const HEADER: usize = 0x3c;
+        const LOAD_CONFIG: usize = 24 + 112 + 10 * 8;
+        const FLAGS: usize = 78;
+        unsafe {
+            let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as *const u8;
+            let word = |at: usize| base.add(at).cast::<u32>().read_unaligned() as usize;
+            let config = word(word(HEADER) + LOAD_CONFIG);
+            assert!(config != 0 && word(config) > FLAGS);
+            assert_eq!(base.add(config + FLAGS).cast::<u16>().read_unaligned(), SEARCH_SYSTEM32);
+        }
+    }
+
+    #[test]
+    fn uninstall_leaves_captures_and_neighbours_in_the_settings_folder() {
+        let d = folder("owned data");
+        let history = d.join("history");
+        std::fs::create_dir(&history).unwrap();
+        let settings = ["config.json", "config.json.bad", "history.json", "history-cleared", "history-unpinned.json", "sync.json", "group.key"];
+        for name in settings {
+            std::fs::write(d.join(name), b"settings").unwrap();
+        }
+        let picture = history.join("0123456789abcdef01234567.png");
+        let small = history.join("0123456789abcdef01234567-t.png");
+        std::fs::write(&picture, b"private").unwrap();
+        std::fs::write(&small, b"private").unwrap();
+        let mine = [d.join("Screenshot 7.png"), d.join("Recording 2.mp4"), history.join("notes.txt")];
+        for p in &mine {
+            std::fs::write(p, b"keep").unwrap();
+        }
+        remove_data(&d);
+        assert!(mine.iter().all(|p| std::fs::read(p).is_ok_and(|v| v == b"keep")), "uninstall removed unrelated files");
+        assert!(!picture.exists() && !small.exists());
+        assert!(settings.iter().all(|n| !d.join(n).exists()));
+        for p in mine {
+            std::fs::remove_file(p).unwrap();
+        }
+        remove_data(&d);
+        assert!(!d.exists(), "empty folders are removed");
+    }
+
+    #[test]
+    fn a_failed_admin_removal_never_clears_settings() {
+        for code in [None, Some(1), Some(3), Some(259), Some(0)] {
+            let result = removed_by_admin(|args| {
+                assert!(args.starts_with("--uninstall-elevated "));
+                code
+            });
+            if code == Some(3) {
+                assert_eq!(result, Err(Some(3)));
+            }
+            let clear = result.is_ok();
+            assert_eq!(clear, code == Some(0), "started is not finished: {code:?}");
+        }
     }
 
     #[test]

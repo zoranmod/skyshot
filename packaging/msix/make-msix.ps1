@@ -22,7 +22,7 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force "$stage\Assets" | Out-Null
 Copy-Item "$root\target\release\skyshot.exe" $stage
 Copy-Item "$here\Assets\*" "$stage\Assets"
-(Get-Content "$here\AppxManifest.xml" -Raw).Replace('{VERSION}', $version) |
+(Get-Content "$here\AppxManifest.xml" -Raw -Encoding utf8).Replace('{VERSION}', $version) |
     Set-Content "$stage\AppxManifest.xml" -Encoding utf8
 
 # The resource index, so that Windows picks the icon of the right size and scale.

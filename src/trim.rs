@@ -70,7 +70,7 @@ pub fn save(film: &Path, cut: impl FnOnce(&Path) -> bool) -> Option<PathBuf> {
     let ext = film.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let part = output::part_name(film.parent().unwrap_or(Path::new("")), PART_HEAD, &ext);
     SAVING.fetch_add(1, Ordering::SeqCst);
-    let at = if cut(&part) { land(&part, film, &ext) } else { None };
+    let at = if cut(&part) && part.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0) { land(&part, film, &ext) } else { None };
     if at.is_none() {
         let _ = std::fs::remove_file(&part);
     }
@@ -78,16 +78,13 @@ pub fn save(film: &Path, cut: impl FnOnce(&Path) -> bool) -> Option<PathBuf> {
     at
 }
 
-/// Gives a trimmed film that is whole its name (taken first, by making the file: never one that
-/// is there). None when it could not leave its hidden one.
+/// A complete cut takes its name only at the final move.
 fn land(part: &Path, film: &Path, ext: &str) -> Option<PathBuf> {
     let stem = film.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let name = |n: u32| film.with_file_name(if n == 1 { format!("{stem} (trimmed){ext}") } else { format!("{stem} (trimmed {n}){ext}") });
-    let free = |to: &PathBuf| std::fs::OpenOptions::new().write(true).create_new(true).open(to).is_ok();
-    let to = (1..10_000).map(name).find(free)?;
+    let to = (1..10_000).map(name).find(|p| matches!(p.try_exists(), Ok(false)))?;
     let at = output::settle(part, &to);
-    if at == part || !at.exists() {
-        output::free(&to);
+    if at == part || !std::fs::metadata(&at).is_ok_and(|m| m.is_file() && m.len() > 0) {
         return None;
     }
     Some(at)
@@ -122,7 +119,8 @@ fn gif_reader(path: &Path, output: gif::ColorOutput, skip: bool) -> Option<gif::
     let mut o = gif::DecodeOptions::new();
     o.set_color_output(output);
     o.skip_frame_decoding(skip);
-    o.read_info(std::io::BufReader::new(std::fs::File::open(path).ok()?)).ok()
+    let d = o.read_info(std::io::BufReader::new(std::fs::File::open(path).ok()?)).ok()?;
+    output::canvas_fits(d.width().into(), d.height().into()).then_some(d)
 }
 
 /// How long a frame shows, in milliseconds (a frame that names no time shows a tenth of a
@@ -139,10 +137,17 @@ fn shows(delay: u16) -> u64 {
 /// has no frame. (Here and below a frame that cannot be read is the end: one cut off by a crash
 /// or a full disk plays up to there.)
 pub fn gif_clip(path: &Path) -> Option<Clip> {
+    // Bound the index even for a file made of one-pixel changes.
+    const DAY_AT_100_FPS: usize = 24 * 60 * 60 * 100;
+    gif_index(path, DAY_AT_100_FPS)
+}
+
+fn gif_index(path: &Path, limit: usize) -> Option<Clip> {
     let mut d = gif_reader(path, gif::ColorOutput::Indexed, true)?;
     let (w, h) = (d.width() as u32, d.height() as u32);
     let (mut at, mut keys) = (0u64, Vec::new());
     while let Ok(Some(f)) = d.read_next_frame() {
+        if keys.len() == limit { return None; }
         keys.push(at);
         at += shows(f.delay);
     }
@@ -176,6 +181,23 @@ pub fn gif_frame(path: &Path, ms: u64) -> Option<Image> {
     any.then_some(Image { w: w as u32, h: h as u32, px })
 }
 
+/// How late a decoded picture may be before preview skips it to catch up.
+pub const MAX_LATE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Wait for a preview frame without making Stop wait for an entire still picture.
+pub fn wait_till(start: std::time::Instant, due: std::time::Duration, stop: &std::sync::atomic::AtomicBool) -> bool {
+    // Maximum sleep before checking Stop again, even on a long GIF frame.
+    const POLL: std::time::Duration = std::time::Duration::from_millis(10);
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        let left = due.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(POLL));
+    }
+    false
+}
+
 /// Plays a GIF from `start_ms` to `end_ms`: each of its pictures in that part, as it is shown
 /// (each laid over the ones before it), with the moment it begins, at its own time. Stops when
 /// `stop` is set, or when `each` says false.
@@ -188,7 +210,7 @@ pub fn gif_play(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::atomi
     let mut at = 0u64;
     while let Ok(Some(f)) = d.read_next_frame() {
         if stop.load(Ordering::SeqCst) || at >= end_ms {
-            return;
+            break;
         }
         let (fw, fh, l, t) = (f.width as usize, f.height as usize, f.left as usize, f.top as usize);
         for y in 0..fh.min(h.saturating_sub(t)) {
@@ -207,13 +229,15 @@ pub fn gif_play(path: &Path, start_ms: u64, end_ms: u64, stop: &std::sync::atomi
         }
         // (at its own time, counted from where the part begins)
         let due = std::time::Duration::from_millis(begins.max(start_ms) - start_ms);
-        if let Some(wait) = due.checked_sub(t0.elapsed()) {
-            std::thread::sleep(wait);
+        if !wait_till(t0, due, stop) {
+            return;
         }
         if !each(begins.max(start_ms), Image { w: w as u32, h: h as u32, px: px.clone() }) {
             return;
         }
     }
+    // The last picture has a duration too, even when the selection ends inside it.
+    wait_till(t0, std::time::Duration::from_millis(at.min(end_ms).saturating_sub(start_ms)), stop);
 }
 
 /// Writes the frames of a GIF that begin in [start_ms, end_ms) into a new GIF, as they are:
@@ -255,7 +279,8 @@ pub fn gif_cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
             }
             kept += 1;
         }
-        if kept == 0 {
+        // The drive may have lost the end since the user selected it.
+        if kept == 0 || at < end_ms {
             return None;
         }
         let file = e.into_inner().ok()?.into_inner().ok()?;
@@ -289,6 +314,38 @@ mod tests {
             f.delay = delay;
             e.write_frame(&f).unwrap();
         }
+    }
+
+    #[test]
+    fn giant_gif_canvases_are_refused_before_preview() {
+        let d = folder("large canvas");
+        let path = d.join("small.gif");
+        film(&path, 1, 2, 2, 1);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[6..10].fill(255);
+        std::fs::write(&path, bytes).unwrap();
+        // Only ask for pixels after verifying the header check.
+        assert!(gif_clip(&path).is_none());
+        assert!(gif_frame(&path, 0).is_none());
+        assert!(!gif_cut(&path, &d.join("cut.gif"), 0, 10));
+    }
+
+    #[test]
+    fn a_cut_cannot_claim_a_part_of_the_gif_that_disappeared() {
+        let d = folder("shortened");
+        let (file, out) = (d.join("film.gif"), d.join("part.gif"));
+        film(&file, 8, 16, 16, 25);
+        assert!(gif_index(&file, 7).is_none());
+        assert_eq!(gif_index(&file, 8).unwrap().keys.len(), 8);
+        let end = gif_clip(&file).unwrap().len_ms;
+        let data = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &data[..data.len() * 2 / 3]).unwrap();
+        let left = gif_clip(&file).unwrap().len_ms;
+        assert!(left > 250 && left < end);
+        assert!(!gif_cut(&file, &out, 250, end));
+        assert!(!out.exists());
+        assert!(gif_cut(&file, &out, 250, left));
+        assert_eq!(gif_clip(&out).unwrap().len_ms, left - 250);
     }
 
     fn colour(img: &Image) -> [u8; 3] {
@@ -339,6 +396,19 @@ mod tests {
         assert_eq!(saved(&d.join("film")), "film (trimmed)");
         assert_eq!(names(&d), ["Recording 1 (trimmed 2).mp4", "Recording 1 (trimmed 3).mp4", "Recording 1 (trimmed).mp4", "Recording 1.mp4", "film (trimmed)"]);
         assert!(is_gif(&d.join("a.GIF")) && !is_gif(&rec) && !is_gif(&d.join("gif")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_trim_with_no_output_cannot_claim_a_saved_file() {
+        let d = folder("no output");
+        let original = d.join("Recording.mp4");
+        std::fs::write(&original, b"the film").unwrap();
+        let absent = save(&original, |_| true);
+        let empty = save(&original, |part| std::fs::write(part, []).is_ok());
+        assert_eq!((absent, empty), (None, None));
+        assert_eq!(names(&d), ["Recording.mp4"]);
+        assert_eq!(std::fs::read(original).unwrap(), b"the film");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -441,6 +511,50 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_during_a_long_gif_still_suppresses_the_next_picture() {
+        let d = folder("stop in a still");
+        let p = d.join("still.gif");
+        film(&p, 2, 6, 4, 50);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut times = Vec::new();
+        std::thread::scope(|scope| {
+            let (begun, wait) = std::sync::mpsc::channel();
+            let signal = &stop;
+            scope.spawn(move || {
+                if wait.recv_timeout(std::time::Duration::from_secs(3)).is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    signal.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            gif_play(&p, 0, 1000, &stop, |ms, _| {
+                times.push(ms);
+                let _ = begun.send(());
+                true
+            });
+        });
+        let _ = std::fs::remove_dir_all(d);
+        assert_eq!(times, [0], "a picture arrived after Stop");
+    }
+
+    #[test]
+    fn preview_keeps_the_last_gif_picture_until_the_end_handle() {
+        let d = folder("last picture");
+        let p = d.join("still.gif");
+        film(&p, 1, 6, 4, 50);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let t0 = std::time::Instant::now();
+        let mut times = Vec::new();
+        gif_play(&p, 120, 320, &stop, |ms, _| {
+            times.push(ms);
+            true
+        });
+        let shown = t0.elapsed();
+        let _ = std::fs::remove_dir_all(d);
+        assert_eq!(times, [120]);
+        assert!(shown >= std::time::Duration::from_millis(190), "the last picture ended at {shown:?}");
+    }
+
+    #[test]
     fn a_gif_plays_its_part_in_order_and_on_time() {
         let d = folder("play");
         let p = d.join("a.gif");
@@ -485,9 +599,9 @@ mod tests {
                     pic[y * w + x] = [0xff_c0_00, 0x00_c0_ff][k % 2];
                 }
             }
-            let mut q = rec.picture(true).unwrap();
+            let q = rec.picture(true).unwrap();
             q.copy_from_slice(&pic);
-            assert!(rec.push(q, std::time::Duration::from_millis(k as u64 * 200)));
+            assert!(rec.push(std::time::Duration::from_millis(k as u64 * 200)));
         }
         rec.finish(std::time::Duration::from_millis(1_600)).unwrap();
         assert!(gif_cut(&p, &out, 600, 1_400));

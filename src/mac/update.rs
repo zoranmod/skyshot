@@ -26,6 +26,7 @@ struct Win {
     bd: Option<Pixmap>,
     s: f32,
     view: View,
+    pressed: Option<(Page, Item)>,
     release: Release,
     started: Instant,
     /// What is new, laid out for this window's scale (empty when the notes do not say), and
@@ -97,16 +98,8 @@ fn ask() -> Option<Release> {
 /// GitHub's answer at `url` as text; None when it could not be had. (At most 2 MB; https all
 /// the way, redirects included, unless a test points at its own made-up answer.)
 fn get(url: &str) -> Option<String> {
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args(["-fsSL", "--max-time", "15", "--max-filesize", "2000000", "-A", "Skyshot", "-H", "Accept: application/vnd.github+json"]);
-    if url.starts_with("https://") {
-        cmd.args(["--proto", "=https", "--proto-redir", "=https"]);
-    }
-    let out = cmd.arg(url).output().ok()?;
-    if out.stdout.len() > 2_000_000 || !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let options: &[&str] = if url.starts_with("https://") { &["--proto", "=https", "--proto-redir", "=https"] } else { &[] };
+    upd::page(upd::curl("/usr/bin/curl"), options, url)
 }
 
 /// The look is over (on the main thread).
@@ -179,7 +172,7 @@ fn open(release: Release) {
     let view = View { page: Page::Offer, hover: None, phase: 0.0 };
     // (the pages start afresh)
     crate::ui::update::closed();
-    let mut w = Win { surface, bd, s, view, release, started: Instant::now(), news, scroll: 0, wheel: 0.0, frames: None };
+    let mut w = Win { surface, bd, s, view, pressed: None, release, started: Instant::now(), news, scroll: 0, wheel: 0.0, frames: None };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -275,13 +268,21 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
-            Ev::Exited => {
+            Ev::Exited | Ev::ResignKey => {
+                w.pressed = None;
                 if w.view.hover.take().is_some() {
                     w.render();
                 }
                 Act::None
             }
-            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i)).unwrap_or(Act::None),
+            Ev::MouseDown(x, y) => {
+                w.pressed = w.item_at(x, y).map(|i| (w.view.page, i));
+                Act::None
+            }
+            Ev::MouseUp(x, y) => {
+                let over = w.item_at(x, y).map(|i| (w.view.page, i));
+                crate::ui::lit::clicked(w.pressed.take(), over).map(|(_, i)| click(w, i)).unwrap_or(Act::None)
+            }
             // Return is the coloured button, Esc the other one (not while it is downloading).
             Ev::Key(k) if w.view.page != Page::Working => match k.code {
                 36 | 76 => click(w, Item::Primary),
@@ -435,7 +436,7 @@ fn fetch_and_replace(release: &Release) -> bool {
     let ok = (|| -> Option<()> {
         let zip = dir.join("Skyshot-mac.zip");
         // (at most 100 MB, over https only, redirects included)
-        Command::new("/usr/bin/curl")
+        upd::curl("/usr/bin/curl")
             .args(["-fsSL", "--max-time", "180", "--max-filesize", "100000000", "--proto", "=https", "--proto-redir", "=https", "-A", "Skyshot", "-o"])
             .arg(&zip)
             .arg(url)
@@ -966,7 +967,10 @@ mod signer_tests {
         let signer = signer(&new).unwrap();
         assert!(!replace(&me, &new, &signer, "0.0.2"));
         assert!(number(&me) == old && !copied().exists());
+        // (a list of copies that was cut short does not end all updates)
+        std::fs::write(copied(), b"[{").unwrap();
         assert!(replace(&me, &new, &signer, "0.0.1"));
+        std::fs::remove_file(copied().with_extension("damaged")).unwrap();
         let pair = INSTALLED.lock().unwrap().take().unwrap();
         assert_eq!((number(&me), number(&pair.backup)), (Some(pair.new), old));
         launch_refused(&pair);

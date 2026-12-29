@@ -192,10 +192,10 @@ fn show_of(img: impl Into<Arc<Image>>, k: f64, label: &str, card: Card, file: Op
 /// The card of a screenshot that came from another computer of the group and is on the
 /// pasteboard now: it slides in from the screen's right edge, says where it is from, and
 /// pulses once it is in. (With less motion it is simply there.) As on Windows.
-pub fn show_from(img: impl Into<Arc<Image>>, from: &str) {
+pub fn show_from(img: impl Into<Arc<Image>>, from: &str, clear: bool) {
     // (it flies from nowhere: a capture made a moment ago is not where it comes from)
     let _ = fly::take_from();
-    show(img, 2.0, "Received");
+    show_of(img, 2.0, "Received", Card::Shot, None, clear);
     THUMB.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
         let Some(t) = g.as_mut() else { return };
@@ -524,23 +524,12 @@ thread_local! {
 /// screenshot, a PNG written for it into Skyshot's own temporary folder (anything there older
 /// than a day goes).
 fn drag_file(file: Option<PathBuf>, img: &Image, k: f64, clear: bool) -> Option<PathBuf> {
-    if let Some(f) = file.filter(|f| f.exists()) {
-        return Some(f);
-    }
+    output::drag_source(file, || drag_png(img, k, clear)).map(|(path, _)| path)
+}
+
+fn drag_png(img: &Image, k: f64, clear: bool) -> Option<(PathBuf, Vec<u8>)> {
     let dir = std::env::temp_dir().join("Skyshot drag");
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(list) = std::fs::read_dir(&dir) {
-        for e in list.flatten() {
-            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 86_400).unwrap_or(false);
-            if old {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let path = dir.join(format!("Screenshot {stamp}.png"));
-    let png = output::encode_cut_at(img, "png", clear, (k * 100.0).round() as u32)?;
-    super::overlay::write_beside(&path, &png).then_some(path)
+    output::drag_png(&dir, output::encode_cut_at(img, "png", clear, (k * 100.0).round() as u32)?)
 }
 
 /// The card's picture dragged into another program, as its file (macOS runs the drag from
@@ -664,15 +653,12 @@ fn perform(item: Item) {
                 // (packed first: the format in Settings decides the file's kind)
                 let (ext, data) = output::encode_for_file_at(&img, clear, (k * 100.0).round() as u32);
                 let Some(path) = output::target(false, "Screenshot", ext, 0) else { return };
-                let ok = data.map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+                let ok = output::write_file(&path, data.as_deref());
                 // (the capture was counted when it was taken: saving it again from its card is
                 // no new one, as on Windows)
                 if ok {
                     "Saved"
                 } else {
-                    if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
-                        let _ = std::fs::remove_file(&path);
-                    }
                     thumb::NOT_SAVED
                 }
             };

@@ -32,6 +32,9 @@ use crate::ui::settings::{ROW_PAD, SUB_Y, TITLE_Y};
 /// The footer's buttons.
 const FOOT_Y: f32 = H - 54.0;
 const BTN_H: f32 = 32.0;
+const LIST_TOP: f32 = 136.0;
+pub const SHORTCUT_H: f32 = 35.0;
+const VISIBLE: usize = ((FOOT_Y - 12.0 - LIST_TOP) / SHORTCUT_H) as usize;
 /// The menu step: its three tiles (the picture in each, and the whole tile), the rows of
 /// chips under them and the row of the switch, and how wide a chip of each row is.
 const PIC_H: f32 = 80.0;
@@ -133,6 +136,8 @@ pub enum Item {
 pub struct View {
     /// Which of `pages()`.
     pub page: usize,
+    // Keep partial wheel steps. Both passes draw only complete rows.
+    first: f32,
     pub hover: Option<Item>,
     /// How far the hover highlight has faded in, 0 to 1.
     pub hover_a: f32,
@@ -164,7 +169,16 @@ pub struct View {
 
 impl View {
     pub fn new() -> View {
-        View { page: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 3], screen_name: "Screen Recording", pop: [0.0; 3], warn: false, focus: None }
+        View { page: 0, first: 0.0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 3], screen_name: "Screen Recording", pop: [0.0; 3], warn: false, focus: None }
+    }
+
+    pub fn scroll(&mut self, rows: f32) -> bool {
+        if self.current() != Page::Ready {
+            return false;
+        }
+        let old = self.first.round();
+        self.first = (self.first + rows).clamp(0.0, ACTS.len().saturating_sub(VISIBLE) as f32);
+        old != self.first.round()
     }
 
     pub fn current(&self) -> Page {
@@ -865,13 +879,16 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 big.push((title.into(), (W - bw(title, 22.0)) / 2.0 + dx, 80.0, 22.0, ink()));
                 let sub = if mac { "Click its icon for the panel and Settings." } else { "Right-click its icon for the panel and Settings." };
                 labels.push((sub.into(), (W - tw(sub, Font::Body)) / 2.0 + dx, 111.0, Font::Body, muted(), 255));
-                // (six rows: lower each than the panel's, so that they end well above the
-                // buttons at the foot)
-                let (top, row) = (136.0, 35.0);
-                card(&mut pm, top, ACTS.len() as f32 * row);
-                for (i, (name, what, icon, tint)) in ACTS.iter().enumerate() {
-                    let y = top + i as f32 * row;
-                    if i > 0 {
+                let first = v.first.round() as usize;
+                let height = ACTS.len().min(VISIBLE) as f32 * SHORTCUT_H;
+                card(&mut pm, LIST_TOP, height);
+                if ACTS.len() > VISIBLE {
+                    let unit = height / ACTS.len() as f32;
+                    fill_rrect(&mut pm, u(W - P + dx + 4.0), u(LIST_TOP + unit * first as f32), 4.0 * s, unit * VISIBLE as f32 * s, 2.0 * s, muted(), 140);
+                }
+                for (i, (name, what, icon, tint)) in ACTS.iter().enumerate().skip(first).take(VISIBLE) {
+                    let y = LIST_TOP + (i - first) as f32 * SHORTCUT_H;
+                    if i > first {
                         line(&mut pm, y);
                     }
                     let tint = tinted(*tint);
@@ -970,6 +987,41 @@ mod tests {
         let (px, py) = (((M + x) * s).round() as i32, ((M + y) * s).round() as i32);
         let i = ((py * lw + px) * 4) as usize;
         [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    #[test]
+    fn ready_scroll_keeps_focus_and_reaches_the_last_key() {
+        let mut v = View::new();
+        assert!(!v.scroll(1.0));
+        v.page = pages().len() - 1;
+        v.focus = Some(Item::Next);
+        assert!(LIST_TOP + VISIBLE as f32 * SHORTCUT_H < FOOT_Y);
+        assert!(!v.scroll(0.3));
+        assert!(v.scroll(0.3));
+        v.scroll(100.0);
+        assert_eq!(v.first as usize + VISIBLE, ACTS.len());
+        assert!(!v.scroll(1.0));
+        assert_eq!(key(&mut v, 1.0, Key::Enter), Press::Step(1));
+        assert!(v.scroll(-100.0));
+        assert_eq!(v.first, 0.0);
+    }
+
+    #[test]
+    fn ready_shortcuts_stay_out_of_the_footer() {
+        let mut v = View::new();
+        v.page = pages().len() - 1;
+        v.time = STILL;
+        for s in [1., 1.25, 1.5, 2.] {
+            let (w, h) = (((W + 2. * M) * s) as i32, ((H + 2. * M) * s) as i32);
+            let mut a = vec![0; (w * h * 4) as usize];
+            let mut b = a.clone();
+            v.slide = 0.;
+            draw(&mut a, w, h, s, &v, None);
+            v.slide = 12.;
+            draw(&mut b, w, h, s, &v, None);
+            let foot = ((M + FOOT_Y - 4.) * s) as usize * w as usize * 4;
+            assert!(a[foot..] == b[foot..], "moving content behind buttons at {s}");
+        }
     }
 
     /// Moving off Next, Skip, Back or the ×, its highlight fades out over 120 ms rather than

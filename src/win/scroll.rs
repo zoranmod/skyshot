@@ -33,7 +33,7 @@ pub const WM_SCROLL_DONE: u32 = WM_APP + 3;
 /// Mac's limit is in points): about sixty screens of page.
 const MAX_HEIGHT: f64 = 60_000.0;
 /// And never more than this much picture in memory, however wide the area is.
-const MAX_BYTES: usize = 600_000_000;
+const MAX_BYTES: usize = crate::output::MAX_PAGE_BYTES;
 const MAX_STEPS: usize = 400;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -108,12 +108,12 @@ pub fn finished() {
         crate::notify("Skyshot", "The page could not be captured.");
         return;
     };
+    let copy = crate::history::PictureCopy::now();
     let copied = output::copy_with_png(crate::tray_hwnd(), &img, png.as_deref());
     if copied {
         crate::config::count(crate::config::Counted::Page);
         if let Some(p) = png.as_deref() {
-            crate::history::add_image(&img, p, None);
-            super::clip::share_picture(p.to_vec());
+            copy.finish(&img, p.to_vec(), crate::config::get().share_pictures && crate::sync::active());
         }
     }
     // (as Settings' format says; the PNG made for the clipboard serves when it is PNG)
@@ -121,13 +121,9 @@ pub fn finished() {
     let filed = match output::place(false, "Screenshot", ext, 0) {
         Ok(path) => {
             // (written whole or not at all: a picture that is replaced survives a full disk)
-            if file.as_deref().map(|d| crate::config::write_safely(&path, d)).unwrap_or(false) {
+            if output::write_file(&path, file.as_deref()) {
                 Filed::Written
             } else {
-                // (the empty file that held the name)
-                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
-                    let _ = std::fs::remove_file(&path);
-                }
                 Filed::Failed
             }
         }

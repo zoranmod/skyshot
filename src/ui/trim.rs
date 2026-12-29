@@ -168,6 +168,11 @@ impl View {
         self.items().into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
     }
 
+    /// Ends a button press at the pointer's current position.
+    pub fn release_at(&self, x: f32, y: f32) -> Option<Item> {
+        self.lit.release_over(self.item_at(x, y)).filter(|_| self.state != State::Saving)
+    }
+
     /// Whether (x, y) is on the title strip, where the window is moved by.
     pub fn on_title(&self, x: f32, y: f32) -> bool {
         (0.0..W).contains(&x) && (0.0..HEAD_H).contains(&y) && self.item_at(x, y).is_none()
@@ -217,6 +222,14 @@ impl View {
             self.set(which, self.ms_at(x));
         }
         true
+    }
+
+    /// Enter can hand the selection to the writer during a drag.
+    pub fn begin_save(&mut self) {
+        self.drag = None;
+        self.hover = None;
+        self.lit.release();
+        self.state = State::Saving;
     }
 
     /// The mouse moved to `x` while it holds a handle. True when the handle moved.
@@ -426,6 +439,31 @@ mod tests {
     }
 
     #[test]
+    fn trim_commands_need_a_press_on_the_button_that_was_released() {
+        let mut v = view();
+        for (item, [x, y, w, h]) in v.items() {
+            if matches!(item, Item::Start | Item::End | Item::Track) {
+                continue;
+            }
+            let p = (x + w / 2.0, y + h / 2.0);
+            assert_eq!(v.release_at(p.0, p.1), None, "unpaired Trim command");
+            v.lit.press(Some(if item == Item::Save { Item::Cancel } else { Item::Save }));
+            assert_eq!(v.release_at(p.0, p.1), None);
+            assert!(!v.lit.down_any());
+            v.lit.press(Some(item));
+            v.lit.release();
+            assert_eq!(v.release_at(p.0, p.1), None);
+            v.lit.press(Some(item));
+            assert_eq!(v.release_at(p.0, p.1), Some(item));
+            assert_eq!(v.release_at(p.0, p.1), None);
+            v.lit.press(Some(item));
+            v.state = State::Saving;
+            assert_eq!(v.release_at(p.0, p.1), None);
+            v.state = State::Ready;
+        }
+    }
+
+    #[test]
     fn the_window_opens_with_the_whole_film_kept() {
         let v = view();
         assert_eq!((v.start_ms, v.end_ms), (0, 10_500));
@@ -531,6 +569,23 @@ mod tests {
         // (without them the end stands on the same stops as the start)
         let plain = view();
         assert_eq!(plain.ends, plain.stops);
+    }
+
+    #[test]
+    fn saving_with_enter_ends_a_drag_at_the_range_sent_to_the_writer() {
+        let mut v = view();
+        assert!(v.press(Item::Start, 0.0));
+        assert!(v.dragged(v.x_at(2_000)));
+        let sent = (v.start_ms, v.end_ms);
+        v.begin_save();
+        assert!(!v.dragged(v.x_at(5_000)), "drag changed the range during Save");
+        assert_eq!(v.drag, None);
+        assert_eq!(sent, (v.start_ms, v.end_ms));
+        v.state = State::Failed;
+        assert!(!v.dragged(v.x_at(7_000)));
+        assert!(v.press(Item::End, 0.0));
+        v.begin_save();
+        assert!(!v.dragged(v.x_at(6_000)));
     }
 
     #[test]

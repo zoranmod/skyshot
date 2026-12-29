@@ -384,6 +384,12 @@ impl View {
         self.items().into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
     }
 
+    /// Ends a press and performs the click, if any.
+    pub fn release_at(&mut self, x: f32, y: f32) -> Option<Act> {
+        let item = self.lit.release_over(self.item_at(x, y))?;
+        self.click(item)
+    }
+
     /// Whether (x, y) is on the title strip, where the window is moved by.
     pub fn on_title(&self, x: f32, y: f32) -> bool {
         (0.0..W).contains(&x) && (0.0..HEAD).contains(&y) && self.item_at(x, y).is_none()
@@ -596,7 +602,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         (_, Some(n)) => n.to_string(),
                         _ => "No printer".to_string(),
                     };
-                    let name = crate::ui::panel::fit_end(&name, w - 32.0 - 28.0, Font::Body, s);
+                    let name = crate::ui::panel::fit_middle(&name, w - 32.0 - 28.0, Font::Body, s);
                     labels.push((name, x + 32.0, y + (h - th(Font::Body)) / 2.0, Font::Body, if v.printer().is_some() { ink() } else { muted() }));
                 }
                 Item::Settings => {
@@ -801,6 +807,26 @@ mod tests {
             }
         }
         assert!(v.on_title(100.0, 10.0) && !v.on_title(100.0, HEAD + 4.0));
+    }
+
+    #[test]
+    fn releasing_over_print_cannot_start_a_job_without_its_own_press() {
+        let mut v = ready((1600, 1000));
+        let (_, [x, y, w, h]) = v.items().into_iter().find(|(i, _)| *i == Item::Print).unwrap();
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        assert_eq!(v.release_at(x, y), None, "unpaired print job");
+        v.lit.press(Some(Item::Cancel));
+        assert_eq!(v.release_at(x, y), None);
+        assert!(!v.lit.down_any());
+        v.lit.press(Some(Item::Print));
+        v.lit.release();
+        assert_eq!(v.release_at(x, y), None);
+        v.lit.press(Some(Item::Print));
+        assert_eq!(v.release_at(x, y), Some(Act::Print));
+        assert_eq!(v.release_at(x, y), None);
+        v.lit.press(Some(Item::Print));
+        v.state = State::Printing;
+        assert_eq!(v.release_at(x, y), None);
     }
 
     #[test]

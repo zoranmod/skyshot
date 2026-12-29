@@ -165,7 +165,7 @@ static OUTBOX: OnceLock<std::sync::mpsc::SyncSender<(u64, Out)>> = OnceLock::new
 /// What waits to go out.
 enum Out {
     Text(String),
-    Picture(Vec<u8>),
+    Picture(crate::history::PictureCopy, Vec<u8>),
     /// A picture to be pinned on one computer's screen.
     Pin(Id, Vec<u8>),
 }
@@ -186,22 +186,27 @@ pub fn cancel_join() {
 /// Puts a screenshot that arrived on this computer's clipboard (given by the system, as for
 /// text: it hands the PNG over to its main thread).
 /// (with the name of the computer it came from, as this one shows it; empty when unknown)
-static DELIVER_PICTURE: OnceLock<fn(Vec<u8>, String)> = OnceLock::new();
+static DELIVER_PICTURE: OnceLock<fn(Vec<u8>, String, crate::history::PictureCopy)> = OnceLock::new();
 /// Whether screenshots that come are taken ("Share copied screenshots"; the system says).
 static TAKE_PICTURES: AtomicBool = AtomicBool::new(true);
 
 /// The system tells whether "Share copied screenshots" is on (at the start and when it changes).
+static PICTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 pub fn take_pictures(on: bool) {
     TAKE_PICTURES.store(on, Ordering::SeqCst);
+    if !on { PICTURE_EPOCH.fetch_add(1, Ordering::SeqCst); }
 }
 
 /// Shows a picture another computer asked this one to pin (given by the system: it hands the
 /// PNG and that computer's name over to its main thread). Such a picture is shown when
 /// "Share copied screenshots" is on here, as a copied screenshot is taken.
-static DELIVER_PIN: OnceLock<fn(Vec<u8>, String)> = OnceLock::new();
+static DELIVER_PIN: OnceLock<fn(Vec<u8>, String, Delivery)> = OnceLock::new();
 /// Whether a picture another computer pins on this one is shown ("Show pictures pinned from
 /// my other computers"; the system says).
 static TAKE_PINS: AtomicBool = AtomicBool::new(true);
+static PIN_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// The system tells whether pictures pinned from the other computers are shown (at the start
 /// and when it changes). The computers connected now are told at once, so that they no longer
@@ -210,6 +215,7 @@ pub fn take_pins(on: bool) {
     if TAKE_PINS.swap(on, Ordering::SeqCst) == on {
         return;
     }
+    PIN_EPOCH.fetch_add(1, Ordering::SeqCst);
     // (told by the thread that tells, in turn: the switch is in the window, and a connection
     // may be busy with a picture of 25 MB that its word would wait behind)
     tell(Tell::Hello);
@@ -242,7 +248,7 @@ pub fn history_is_on() {
 }
 
 /// Gives the function that pins a picture that came to be pinned.
-pub fn on_pin(f: fn(Vec<u8>, String)) {
+pub fn on_pin(f: fn(Vec<u8>, String, Delivery)) {
     let _ = DELIVER_PIN.set(f);
 }
 
@@ -275,8 +281,31 @@ pub fn send_pin(to: &str, png: Vec<u8>) -> bool {
     }
 }
 
+/// A window can stay busy while sharing is turned off and back on.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Delivery(u64, u64);
+
+impl Delivery {
+    fn now(epoch: &AtomicU64) -> Self {
+        Self(GROUP_GEN.load(Ordering::SeqCst), epoch.load(Ordering::SeqCst))
+    }
+
+    pub fn pin() -> Self { Self::now(&PIN_EPOCH) }
+    pub fn text() -> Self { Self::now(&TEXT_EPOCH) }
+}
+
+#[test]
+fn queued_deliveries_require_the_original_group_and_permission() {
+    let epoch = AtomicU64::new(7);
+    let old = Delivery::now(&epoch);
+    epoch.fetch_add(2, Ordering::SeqCst);
+    assert!(old != Delivery::now(&epoch));
+    assert!(old != Delivery(old.0.wrapping_add(1), old.1));
+}
+
 /// (on a connection's thread) A picture came to be pinned on this screen.
 fn received_pin(png: Vec<u8>, from: &Id) {
+    let when = Delivery::pin();
     if !TAKE_PINS.load(Ordering::SeqCst) {
         log("a picture came to be pinned, and is not shown (that is switched off here)");
         return;
@@ -292,7 +321,7 @@ fn received_pin(png: Vec<u8>, from: &Id) {
     let name = lock().peers.get(from).map(|p| p.shown()).unwrap_or_default();
     log(&format!("a picture came to be pinned from {} ({} bytes)", hex(from), png.len()));
     if let Some(f) = DELIVER_PIN.get() {
-        f(png, name);
+        f(png, name, when);
     }
 }
 
@@ -301,7 +330,9 @@ static TAKE_TEXT: AtomicBool = AtomicBool::new(true);
 
 /// The system tells whether "Share copied text" is on (at the start and when it changes).
 pub fn take_text(on: bool) {
-    TAKE_TEXT.store(on, Ordering::SeqCst);
+    if TAKE_TEXT.swap(on, Ordering::SeqCst) != on {
+        TEXT_EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// One picture is unpacked at a time: several arriving together would each need the memory
@@ -320,7 +351,7 @@ static TEST_LOOPBACK: AtomicBool = AtomicBool::new(false);
 /// Puts a clip that arrived on this computer's clipboard (given by the system; it hands the
 /// text over to its main thread).
 /// (with the name of the computer it came from, as this one shows it; empty when unknown)
-static DELIVER: OnceLock<fn(String, String)> = OnceLock::new();
+static DELIVER: OnceLock<fn(String, String, Delivery)> = OnceLock::new();
 /// The checksum of the last copied text that came in, and when: putting it on the clipboard
 /// changes the clipboard, and that change is not sent back. (Only for a few seconds: copied
 /// again later by hand, the same text goes out like any other.)
@@ -1397,7 +1428,7 @@ fn read_frame_by(s: &mut TcpStream, max: usize, deadline: Instant) -> std::io::R
 // ---- copied text ----
 
 /// Gives the function that puts a clip that arrived on this computer's clipboard.
-pub fn on_clip(f: fn(String, String)) {
+pub fn on_clip(f: fn(String, String, Delivery)) {
     let _ = DELIVER.set(f);
 }
 
@@ -1418,7 +1449,7 @@ pub fn send_text(text: &str) -> bool {
         return false;
     }
     let t = lf(text);
-    if t.trim().is_empty() || t.len() > CLIP_MAX {
+    if t.trim().is_empty() || t.len() > CLIP_MAX || t.contains('\0') {
         return false;
     }
     let d = digest(&t);
@@ -1438,6 +1469,15 @@ pub fn send_text(text: &str) -> bool {
 /// the group that take screenshots. False when it did not go (not in a group, too large, or
 /// the very picture that just came in).
 pub fn send_picture(png: Vec<u8>) -> bool {
+    send_picture_in(png, crate::history::PictureCopy::now())
+}
+
+pub(crate) fn picture_session() -> (u64, u64) {
+    (GROUP_GEN.load(Ordering::SeqCst), PICTURE_EPOCH.load(Ordering::SeqCst))
+}
+
+pub(crate) fn send_picture_in(png: Vec<u8>, copy: crate::history::PictureCopy) -> bool {
+    if !copy.valid() { return false; }
     if !active() || png.len() > PICTURE_MAX || !png.starts_with(b"\x89PNG") {
         return false;
     }
@@ -1449,13 +1489,13 @@ pub fn send_picture(png: Vec<u8>) -> bool {
         }
     }
     match OUTBOX.get() {
-        Some(tx) => tx.try_send((GROUP_GEN.load(Ordering::SeqCst), Out::Picture(png))).is_ok(),
+        Some(tx) => tx.try_send((copy.group, Out::Picture(copy, png))).is_ok(),
         None => false,
     }
 }
 
 /// Gives the function that puts a screenshot that arrived on this computer's clipboard.
-pub fn on_picture(f: fn(Vec<u8>, String)) {
+pub fn on_picture(f: fn(Vec<u8>, String, crate::history::PictureCopy)) {
     let _ = DELIVER_PICTURE.set(f);
 }
 
@@ -1467,6 +1507,7 @@ fn digest_bytes(b: &[u8]) -> [u8; 32] {
 /// (on a connection's thread) A screenshot came from another computer: into the history, and
 /// onto the clipboard.
 fn received_picture(png: Vec<u8>, from: &Id) {
+    let copy = crate::history::PictureCopy::now();
     if !TAKE_PICTURES.load(Ordering::SeqCst) {
         log("a screenshot came, and is not taken (Share copied screenshots is off)");
         return;
@@ -1488,12 +1529,13 @@ fn received_picture(png: Vec<u8>, from: &Id) {
         log("a picture came that is not one");
         return;
     };
+    if !copy.valid() { return; }
     *LAST_PICTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((digest_bytes(&png), Instant::now()));
     log(&format!("a screenshot came from {} ({} x {}, {} bytes)", hex(from), img.w, img.h, png.len()));
     let name = lock().peers.get(from).map(|p| p.shown()).unwrap_or_default();
-    crate::history::add_image(&img, &png, Some(&name));
+    crate::history::add_picture(&img, &png, Some(&name), copy);
     if let Some(f) = DELIVER_PICTURE.get() {
-        f(png, name);
+        f(png, name, copy);
     }
 }
 
@@ -1512,6 +1554,7 @@ struct Wants {
 /// (a thread of its own) Sends the other computer what its history lacks of this one's:
 /// text if both share text, screenshots if both share screenshots; newest first.
 fn send_past(conn: Arc<Link>, g: Group, gen: u64, wants: Wants, theirs: Vec<crate::history::Held>) {
+    let session = crate::history::PictureCopy::now();
     let Wants { text, pictures, since, pins, keeps } = wants;
     let my_name = lock().name.clone();
     let mut sent = (0usize, 0usize);
@@ -1520,7 +1563,7 @@ fn send_past(conn: Arc<Link>, g: Group, gen: u64, wants: Wants, theirs: Vec<crat
     let pinned = if pins { crate::history::pinned_lacking(&theirs) } else { Vec::new() };
     for e in pinned.into_iter().chain(crate::history::lacking(&theirs, since, keeps)) {
         // (switched off meanwhile, too: nothing more of it goes)
-        if !alive(gen) || lock().group.as_ref() != Some(&g) || !tells_history() {
+        if !session.valid() || !alive(gen) || lock().group.as_ref() != Some(&g) || !tells_history() {
             return;
         }
         let from = if e.from.is_empty() { my_name.clone() } else { e.from.clone() };
@@ -1540,7 +1583,7 @@ fn send_past(conn: Arc<Link>, g: Group, gen: u64, wants: Wants, theirs: Vec<crat
                 Msg::PastPicture { at: e.at, from, png }
             }
         } else {
-            if !text || !TAKE_TEXT.load(Ordering::SeqCst) || e.text.len() > CLIP_MAX {
+            if !text || !TAKE_TEXT.load(Ordering::SeqCst) || e.text.len() > CLIP_MAX || e.text.contains('\0') {
                 continue;
             }
             sent.0 += 1;
@@ -1550,7 +1593,8 @@ fn send_past(conn: Arc<Link>, g: Group, gen: u64, wants: Wants, theirs: Vec<crat
                 Msg::Past { at: e.at, from, text: lf(&e.text) }
             }
         };
-        if send_to(&conn, &msg).is_err() {
+        // The picture read can outlast a Clear or a change of group.
+        if !session.valid() || send_to(&conn, &msg).is_err() {
             return;
         }
     }
@@ -1656,7 +1700,9 @@ fn deliver_out(group: u64, o: Out) {
         log("a picture went to be pinned on another computer");
         return;
     }
-    let pictures = matches!(o, Out::Picture(_));
+    let copy = match &o { Out::Picture(at, _) => Some(*at), _ => None };
+    if copy.is_some_and(|at| !at.valid()) { return; }
+    let pictures = copy.is_some();
     // (it waited: the group may have changed since, or that kind of sharing been switched off)
     let wanted = if pictures { TAKE_PICTURES.load(Ordering::SeqCst) } else { TAKE_TEXT.load(Ordering::SeqCst) };
     if group != GROUP_GEN.load(Ordering::SeqCst) || !wanted {
@@ -1669,10 +1715,11 @@ fn deliver_out(group: u64, o: Out) {
     };
     let msg = match o {
         Out::Text(t) => Msg::Clip { text: t },
-        Out::Picture(png) => Msg::Picture { png },
+        Out::Picture(_, png) => Msg::Picture { png },
         Out::Pin(..) => return,
     };
     for c in &conns {
+        if copy.is_some_and(|at| !at.valid()) { return; }
         if send_to(c, &msg).is_err() {
             c.close();
         }
@@ -1682,6 +1729,7 @@ fn deliver_out(group: u64, o: Out) {
 
 /// Copied text came from another computer (on that connection's thread).
 fn received(text: String, from: &Id) {
+    let when = Delivery::text();
     // (before anything is kept of it: not into the history either)
     if !TAKE_TEXT.load(Ordering::SeqCst) {
         log("copied text came, and is not taken (Share copied text is off)");
@@ -1695,9 +1743,10 @@ fn received(text: String, from: &Id) {
     *LAST_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((digest(&t), Instant::now()));
     log(&format!("copied text came from {} ({} bytes)", hex(from), t.len()));
     let name = lock().peers.get(from).map(|p| p.shown()).unwrap_or_default();
+    if when != Delivery::text() { return; }
     crate::history::add(&t, Some(&name));
     if let Some(f) = DELIVER.get() {
-        f(t, name);
+        f(t, name, when);
     }
 }
 
@@ -1854,7 +1903,7 @@ pub fn test_main() {
     }
     // (a file stands in for the clipboard: what arrives is appended to it)
     if crate::test_env("SKYSHOT_SYNC_CLIP").is_some() {
-        on_clip(|t, _from| {
+        on_clip(|t, _from, _when| {
             if let Some(f) = crate::test_env("SKYSHOT_SYNC_CLIP") {
                 if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
                     let _ = writeln!(out, "{t}");
@@ -1871,7 +1920,7 @@ pub fn test_main() {
     let mut to_send = std::env::var("SKYSHOT_SYNC_TEXT").ok();
     let mut picture = crate::test_env("SKYSHOT_SYNC_PICTURE").and_then(|p| std::fs::read(p).ok());
     if crate::test_env("SKYSHOT_SYNC_CLIP").is_some() {
-        on_picture(|png, _from| {
+        on_picture(|png, _from, _copy| {
             if let Some(f) = crate::test_env("SKYSHOT_SYNC_CLIP") {
                 let _ = std::fs::write(format!("{f}.png"), &png);
             }
@@ -1883,7 +1932,7 @@ pub fn test_main() {
     // the file that stands in for the clipboard, as "….pin.png")
     let mut to_pin = crate::test_env("SKYSHOT_SYNC_PIN").and_then(|p| std::fs::read(p).ok());
     if crate::test_env("SKYSHOT_SYNC_CLIP").is_some() {
-        on_pin(|png, from| {
+        on_pin(|png, from, _when| {
             if let Some(f) = crate::test_env("SKYSHOT_SYNC_CLIP") {
                 let _ = std::fs::write(format!("{f}.pin.png"), &png);
             }

@@ -668,13 +668,12 @@ fn send_to(pin: u32, img: Image, k: f64, clear: bool, (id, name): (String, Strin
 
 /// The pictures other computers of the group asked this one to pin, on their way to the main
 /// thread.
-static ARRIVED: std::sync::Mutex<Vec<(Vec<u8>, String)>> = std::sync::Mutex::new(Vec::new());
+static ARRIVED: std::sync::Mutex<Vec<(Vec<u8>, (String, crate::sync::Delivery))>> = std::sync::Mutex::new(Vec::new());
 
 /// (a connection's thread) A picture to pin came: it is handed to the main thread.
-pub fn arrived_elsewhere(png: Vec<u8>, from: String) {
+pub fn arrived_elsewhere(png: Vec<u8>, from: String, when: crate::sync::Delivery) {
     let first = ARRIVED.lock().map(|mut a| {
-        a.push((png, from));
-        a.len() == 1
+        crate::ui::pin::queue_remote(&mut a, png, (from, when), crate::ui::pin::PENDING_BYTES) && a.len() == 1
     });
     if first.unwrap_or(false) {
         super::pin_arrived(0);
@@ -685,11 +684,11 @@ pub fn arrived_elsewhere(png: Vec<u8>, from: String) {
 /// pixel of the screen) in the middle of the screen the pointer is on, with a note that says
 /// where it is from. Never into the clipboard nor the history.
 pub fn arrived(_ptr: usize) {
-    let came: Vec<(Vec<u8>, String)> = ARRIVED.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
-    for (png, from) in came {
+    let came = ARRIVED.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+    for (png, (from, when)) in came {
         // (the switch may have been turned off while it was on its way)
         // (also when "Show pictures pinned from my other computers" was turned off meanwhile)
-        if !config::get().share_pins || !crate::sync::active() {
+        if when != crate::sync::Delivery::pin() || !config::get().share_pins || !crate::sync::active() {
             continue;
         }
         // (a freeform area keeps its see-through outside here too)
@@ -836,11 +835,8 @@ fn perform(id: u32, act: Act) {
             // (packed first: the format in Settings decides the file's kind)
             let (ext, data) = output::encode_for_file_at(&img, clear, (k * 100.0).round() as u32);
             let Some(path) = output::target(false, "Screenshot", ext, 0) else { return };
-            let ok = data.map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+            let ok = output::write_file(&path, data.as_deref());
             if !ok {
-                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
-                    let _ = std::fs::remove_file(&path);
-                }
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be saved. It is still pinned: try again, or copy it.");
                 return;

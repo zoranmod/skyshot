@@ -9,6 +9,7 @@
 
 mod config;
 mod draw;
+mod filmsize;
 mod gifenc;
 mod glass;
 mod history;
@@ -35,6 +36,17 @@ mod win;
 use mac::*;
 #[cfg(windows)]
 use win::*;
+
+/// Repeatable inputs for the capture, history and recording tests.
+#[cfg(test)]
+fn samples(mut seed: u32) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        Some(seed)
+    })
+}
 
 fn main() {
     // (sharing between computers without any window, for tests: see sync::test_main)

@@ -102,6 +102,8 @@ pub struct Config {
     /// The clipboard history is kept at all (on by default). Off: nothing new enters it, from
     /// this computer or the others, and its pictures are not read.
     pub history_on: bool,
+    /// The share of the video bit rate selected in Capture.
+    pub rec_quality: u8,
     /// Recordings (MP4) take what the computer plays (off by default).
     pub rec_sound: bool,
     /// Recordings (MP4) take the microphone (off by default).
@@ -353,6 +355,7 @@ impl Config {
 
     /// The kind in use keeps the values in use (after any change of them).
     fn settle(&mut self) {
+        self.rec_quality = crate::filmsize::settled(self.rec_quality);
         self.menus[self.capture_menu.min(2) as usize] = self.menu();
     }
 }
@@ -581,6 +584,7 @@ impl Default for Config {
             update_check_ok: false,
             update_available: String::new(),
             history_on: true,
+            rec_quality: crate::filmsize::HIGH,
             rec_sound: false,
             rec_mic: false,
             rec_mic_id: String::new(),
@@ -801,17 +805,31 @@ fn path() -> PathBuf {
 /// Writes a file whole or not at all: into a temporary file beside it, then put in its place
 /// (a crash or a full disk halfway leaves the old file as it was).
 pub fn write_safely(p: &std::path::Path, data: &[u8]) -> bool {
-    // (a name of its own beside the file: "picture.tmp" may be somebody's file, and it was
-    // written over and then taken away)
-    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = p.with_file_name(format!(".{name}.{:016x}.part", u64::from_le_bytes(crate::sync::proto::random())));
+    write_whole(p, data, true)
+}
+
+/// The final name may already occupy the entire directory entry.
+pub(crate) fn writing_beside(path: &std::path::Path) -> PathBuf {
+    path.with_file_name(format!(".skyshot-{:016x}.part", u64::from_le_bytes(crate::sync::proto::random())))
+}
+
+/// Commit a complete file. Automatic captures never replace an existing file.
+pub fn write_whole(p: &std::path::Path, data: &[u8], replace: bool) -> bool {
+    let tmp = writing_beside(p);
     use std::io::Write;
     // (made new: a file that already has that name is somebody else's, and is left alone,
     // also when this write is given up)
     let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) else { return false };
     let ok = f.write_all(data).and_then(|_| f.sync_all()).is_ok();
     drop(f);
-    if ok && std::fs::rename(&tmp, p).is_ok() {
+    let move_into_place = || {
+        if replace {
+            std::fs::rename(&tmp, p).is_ok()
+        } else {
+            crate::rec::move_new(&tmp, p)
+        }
+    };
+    if ok && move_into_place() {
         return true;
     }
     let _ = std::fs::remove_file(&tmp);
@@ -844,10 +862,10 @@ fn load() -> Config {
 fn load_from(p: &std::path::Path) -> Config {
     rescue(p);
     let bad = bad_of(p);
-    match read_own(p) {
+    match read_until(p, SETTINGS_MAX) {
         // (kept aside when it was last looked for, and nothing changed since: what could be read of
         // it still counts. Taken for a new user's, it shared again what someone had switched off)
-        Found::Missing if bad.exists() => read_by_field(&std::fs::read_to_string(bad).unwrap_or_default()).0,
+        Found::Missing if bad.exists() => read_by_field(&read_limited(&bad, SETTINGS_MAX).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()).0,
         Found::Missing => {
             FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
             // (a new user starts with the Premium preset)
@@ -918,12 +936,36 @@ pub enum Found {
 const READ_TRIES: u32 = 5;
 const READ_REST: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// Settings and device lists normally take a few KiB. Leave a much larger
+/// or unreadable file in place, without adopting it or writing over it.
+pub(crate) const SETTINGS_MAX: u64 = 4 * 1024 * 1024;
+
+/// Check the open file, then limit the actual read as well. A file can
+/// grow between the two. Do not reserve space from an untrusted length.
+pub(crate) fn read_limited(p: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{ErrorKind, Read};
+    let file = std::fs::File::open(p)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit { return Err(ErrorKind::InvalidData.into()); }
+    Ok(bytes)
+}
+
 /// Reads one of Skyshot's own files (the settings, the history, sharing's list). A read that
 /// fails is tried again for a moment: taken for a missing file, the usual values were written
 /// over the real file later, pinned entries and the computer's group included.
 pub fn read_own(p: &std::path::Path) -> Found {
+    read_until(p, u64::MAX)
+}
+
+pub(crate) fn read_until(p: &std::path::Path, limit: u64) -> Found {
     for n in 1..=READ_TRIES {
-        match std::fs::read(p) {
+        match read_limited(p, limit) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Found::Unreadable,
             Ok(b) => return String::from_utf8(b).map(Found::Text).unwrap_or(Found::NotText),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Found::Missing,
             Err(_) if n < READ_TRIES => std::thread::sleep(READ_REST),
@@ -1006,7 +1048,6 @@ pub fn set_aside(file: &std::path::Path) {
 fn aside(file: &std::path::Path, then: &str) {
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
     let bad = bad_of(file);
-    let _ = std::fs::remove_file(&bad);
     if std::fs::rename(file, &bad).is_ok() {
         notice(format!("{name} was kept as {name}.bad. {then}"));
     }
@@ -1052,7 +1093,7 @@ fn shadow_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> 
 fn rescue(file: &std::path::Path) {
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
     let bad = bad_of(file);
-    let Ok(text) = std::fs::read_to_string(&bad) else { return };
+    let Some(text) = read_limited(&bad, SETTINGS_MAX).ok().and_then(|b| String::from_utf8(b).ok()) else { return };
     if fields(&text).is_none_or(|(_, lost)| !lost.is_empty()) {
         return;
     }
@@ -1064,9 +1105,18 @@ fn rescue(file: &std::path::Path) {
                 (Ok(now), Ok(aside)) if now < aside => {}
                 _ => return,
             }
-            // (copied, not moved: the settings stay in their place until the rename below
-            // puts the others there in one step, so no moment is left without a file)
-            if std::fs::copy(file, file.with_file_name(format!("{name}.replaced"))).is_err() {
+            // Claim the backup exclusively. An existing rescue (including
+            // a link to another file) keeps all three files in place.
+            use std::io::Write;
+            let Ok(bytes) = read_limited(file, SETTINGS_MAX) else { return };
+            let backup = file.with_file_name(format!("{name}.replaced"));
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let Ok(mut f) = options.write(true).create_new(true).open(&backup) else { return };
+            if f.write_all(&bytes).and_then(|_| f.sync_all()).is_err() {
+                drop(f);
+                let _ = std::fs::remove_file(backup);
                 return;
             }
         }
@@ -1144,8 +1194,16 @@ pub fn recent_color(list: &mut Vec<u32>, c: u32) {
     list.truncate(RECENT_COLORS);
 }
 
+#[inline(never)]
 pub fn get() -> Config {
     CFG.with(|c| c.borrow().clone())
+}
+
+// Share the same settling and writing code among the many different edits.
+#[inline(never)]
+fn store_changed(c: &mut Config) {
+    c.settle();
+    write_soon(path(), c.clone());
 }
 
 /// Changes the settings. The change holds at once; the file is written by a thread of its
@@ -1161,8 +1219,7 @@ pub fn update(f: impl FnOnce(&mut Config)) {
     CFG.with(|c| {
         let mut c = c.borrow_mut();
         f(&mut c);
-        c.settle();
-        write_soon(path(), c.clone());
+        store_changed(&mut c);
     });
     // (in the tests each change waits for its write, as it always did, but for the tests that
     // ask otherwise: hundreds of tests side by side, none of them waiting, kept the disk and
@@ -1257,6 +1314,29 @@ fn writer() {
     }
 }
 
+// Only the local file inherits unfamiliar fields. They do not enter the settings sent to peers.
+fn preserve(current: &mut serde_json::Value, old: serde_json::Value) {
+    use serde_json::Value;
+    match (current, old) {
+        (Value::Object(now), Value::Object(before)) => {
+            for (name, value) in before {
+                // A usage counter is data, so removing a key from that map is intentional.
+                if name == "menu_uses" { continue; }
+                match now.get_mut(&name) {
+                    Some(field) => preserve(field, value),
+                    None => { now.insert(name, value); }
+                }
+            }
+        }
+        (Value::Array(now), Value::Array(before)) if now.len() == before.len() => {
+            for (field, value) in now.iter_mut().zip(before) {
+                preserve(field, value);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn write_file(p: &std::path::Path, c: &Config) -> bool {
     // (the file could not be read at the start: written now, the usual settings would take
     // the place of the user's own; the user was told so at the start)
@@ -1266,8 +1346,22 @@ fn write_file(p: &std::path::Path, c: &Config) -> bool {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    match serde_json::to_string_pretty(c) {
-        Ok(s) => write_safely(p, s.as_bytes()),
+    let mut data = match serde_json::to_value(c) {
+        Ok(data) => data,
+        Err(_) => return false,
+    };
+    match read_limited(p, SETTINGS_MAX) {
+        Ok(bytes) => if let Ok(old) = serde_json::from_slice(&bytes) { preserve(&mut data, old); },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The first write after repair has the same source as load_from.
+            if let Some(old) = read_limited(&bad_of(p), SETTINGS_MAX).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+                preserve(&mut data, old);
+            }
+        }
+        Err(_) => return false,
+    }
+    match serde_json::to_string_pretty(&data) {
+        Ok(s) => s.len() as u64 <= SETTINGS_MAX && write_safely(p, s.as_bytes()),
         Err(_) => true,
     }
 }
@@ -1324,6 +1418,24 @@ fn unsaved() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writing_settings_keeps_unrecognised_fields_at_each_level() {
+        let dir = folder("keep-fields");
+        let file = dir.join("config.json");
+        let mut data = serde_json::to_value(Config::default()).unwrap();
+        data["extra"] = serde_json::json!({"words": ["ž", null], "number": 5});
+        data["stats"]["extra"] = serde_json::json!(77);
+        std::fs::write(&file, data.to_string()).unwrap();
+        let mut current = load_from(&file);
+        current.ask_save = true;
+        assert!(write_file(&file, &current));
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["ask_save"], true);
+        assert_eq!(saved["extra"], data["extra"]);
+        assert_eq!(saved["stats"]["extra"], 77);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_presets_are_what_the_owner_decided() {
@@ -1526,6 +1638,17 @@ mod tests {
         PRESETS[0].apply(&mut c);
         let calm = read(&serde_json::to_string(&c).unwrap());
         assert_eq!(preset_of(&calm), Some(0));
+    }
+
+    #[test]
+    fn a_damaged_setting_keeps_the_other_local_fields_after_repair() {
+        let p = folder("preserve after repair").join("config.json");
+        std::fs::write(&p, br#"{"history_max":"bad","extra":{"mode":17}}"#).unwrap();
+        let c = load_from(&p);
+        assert!(write_file(&p, &c));
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert!(saved["history_max"].is_number());
+        assert_eq!(saved["extra"]["mode"], 17);
     }
 
     fn folder(name: &str) -> PathBuf {
@@ -1893,6 +2016,58 @@ mod tests {
     fn aged(p: &std::path::Path, secs: u64) {
         let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
         std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn the_quality_of_a_recording_is_kept() {
+        for quality in 0..crate::filmsize::QUALITIES.len() as u8 {
+            let c = Config { rec_quality: quality, ..Config::default() };
+            assert_eq!(read(&serde_json::to_string(&c).unwrap()).rec_quality, quality);
+        }
+        for old in ["{\"rec_mic\":true}", "{\"rec_quality\":3}", "{\"rec_quality\":\"best\"}"] {
+            assert_eq!(read(old).rec_quality, crate::filmsize::HIGH, "{old}");
+        }
+    }
+
+    #[test]
+    fn a_quality_change_is_settled_before_it_is_saved() {
+        let _one = PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = get();
+        update(|c| c.rec_quality = 2);
+        assert_eq!(get().rec_quality, 2);
+        update(|c| c.rec_quality = u8::MAX);
+        let after = get().rec_quality;
+        update(|c| *c = before);
+        assert_eq!(after, crate::filmsize::HIGH);
+    }
+
+    #[test]
+    fn oversized_settings_are_left_alone_without_turning_sharing_on() {
+        let dir = folder("overlong-settings");
+        let path = dir.join("config.json");
+        let mut bytes = br#"{"share_clip":true}"#.to_vec();
+        bytes.resize(4 * 1024 * 1024 + 1, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        let c = load_from(&path);
+        assert!(!c.share_clip && !c.share_pictures && !c.share_pins && !c.history_on);
+        assert!(held(&path));
+        write_file(&path, &c);
+        assert!(std::fs::read(&path).is_ok_and(|b| b == bytes));
+    }
+
+    #[test]
+    fn a_second_settings_rescue_cannot_overwrite_the_previous_backup() {
+        let dir = folder("second-rescue");
+        let file = dir.join("config.json");
+        let bad = bad_of(&file);
+        let previous = dir.join("config.json.replaced");
+        std::fs::write(&previous, b"first rescue").unwrap();
+        std::fs::write(&file, br#"{"history_max":7}"#).unwrap();
+        std::fs::write(&bad, br#"{"history_max":9}"#).unwrap();
+        aged(&file, 3600);
+        rescue(&file);
+        assert_eq!(std::fs::read(&previous).unwrap(), b"first rescue");
+        assert!(bad.exists() && std::fs::read(&file).unwrap() == br#"{"history_max":7}"#);
     }
 
     /// Settings kept aside are put back only in place of none, or of older ones: settings

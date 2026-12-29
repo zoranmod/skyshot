@@ -22,6 +22,7 @@ struct Win {
     bd: Option<Pixmap>,
     s: f32,
     view: View,
+    pressed: Option<(Page, Item)>,
     started: Instant,
     /// How often the window's timer gives it frames now (s), if it runs: at the screen's rate
     /// while the switch's knob slides, the installed check pops or a failure's words fade in
@@ -93,7 +94,7 @@ pub fn open() {
     let view = View { mode: Mode::Install, page: Page::Ask, update: installed_copy().exists(), autostart: true, hover: None, phase: 0.0 };
     // (the switch and the pages start afresh)
     crate::ui::setup::closed();
-    let mut w = Win { surface, bd, s, view, started: Instant::now(), frames: None };
+    let mut w = Win { surface, bd, s, view, pressed: None, started: Instant::now(), frames: None };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     // (it appears as Update does: fading in and rising 8 points, as on Windows)
@@ -182,13 +183,21 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
-            Ev::Exited => {
+            Ev::Exited | Ev::ResignKey => {
+                w.pressed = None;
                 if w.view.hover.take().is_some() {
                     w.render();
                 }
                 Act::None
             }
-            Ev::MouseUp(x, y) => w.item_at(x, y).map(|i| click(w, i)).unwrap_or(Act::None),
+            Ev::MouseDown(x, y) => {
+                w.pressed = w.item_at(x, y).map(|i| (w.view.page, i));
+                Act::None
+            }
+            Ev::MouseUp(x, y) => {
+                let over = w.item_at(x, y).map(|i| (w.view.page, i));
+                crate::ui::lit::clicked(w.pressed.take(), over).map(|(_, i)| click(w, i)).unwrap_or(Act::None)
+            }
             // Return is the coloured button, Esc the other one (not while the files are copied).
             Ev::Key(k) if w.view.page != Page::Working => match k.code {
                 36 | 76 => click(w, Item::Primary),

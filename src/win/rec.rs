@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_REC_DONE: u32 = WM_APP + 2;
-const FPS: u32 = 30;
+const FPS: u32 = crate::filmsize::FPS;
 
 struct Rec {
     stop: Arc<AtomicBool>,
@@ -58,8 +58,8 @@ struct Rec {
     /// `IN_FILM_S`).
     note: Option<(super::count::Pane, Instant)>,
     stopping: bool,
-    /// Tells the recording thread to hold on.
-    paused: Arc<AtomicBool>,
+    /// Pause and resume clicks sent to the recording thread.
+    paused: Arc<Pauses>,
     paused_since: Option<Instant>,
     paused_total: std::time::Duration,
     /// Held from the start of the recording until its file is written: an installer that is
@@ -162,8 +162,9 @@ pub fn recording_somewhere() -> bool {
     held(BUSY)
 }
 
+const REC: crate::ui::lit::Control<Rec> = crate::ui::lit::Control(&CURRENT);
 thread_local! {
-    static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
+    static CURRENT: crate::ui::lit::Window<Rec> = const { crate::ui::lit::Window::empty() };
     /// A film's writer made ready for the area being chosen (`prepare`).
     static READY: RefCell<Option<mf::Ready>> = const { RefCell::new(None) };
     static LEAVING: RefCell<Option<Leaving>> = const { RefCell::new(None) };
@@ -197,8 +198,7 @@ pub fn prepare(l: i32, t: i32, r: i32, b: i32) {
     if (cfg!(test) || crate::test_mode()) && crate::test_env("SKYSHOT_REC_FAKE").is_none() {
         return;
     }
-    let sound = mf::wants_sound();
-    if READY.with(|c| c.borrow().as_ref().is_some_and(|r| (r.w, r.h, r.sound) == (w, h, sound))) {
+    if READY.with(|c| c.borrow().as_ref().is_some_and(|r| r.matches(w, h))) {
         return;
     }
     unprepare();
@@ -218,6 +218,8 @@ fn plays(film: &std::path::Path) -> bool {
 /// written to its end plays up to where it broke.
 fn gif_end(written: Result<(), i32>, film: &std::path::Path, first: &AtomicBool) -> (Outcome, Why) {
     match written {
+        // The GIF header and trailer can be written without a single picture.
+        Ok(()) if !first.load(Ordering::SeqCst) => (Outcome::Nothing, Why::Setup),
         Ok(()) => (Outcome::Plays, Why::Fine),
         Err(code) => {
             let framed = first.load(Ordering::SeqCst);
@@ -226,7 +228,24 @@ fn gif_end(written: Result<(), i32>, film: &std::path::Path, first: &AtomicBool)
     }
 }
 
+/// A prepared writer already has a file of its own. Give a GIF or an
+/// unprepared film the same protection until the encoder has closed it.
+fn write_recording(to: &std::path::Path, ready: bool, write: impl FnOnce(&std::path::Path) -> (Outcome, Why)) -> (Outcome, Why) {
+    if ready {
+        return write(to);
+    }
+    let dir = to.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let part = mf::part_name(dir, crate::trim::is_gif(to));
+    let result = write(&part);
+    if !mf::land(&part, to) && result.0 == Outcome::Plays {
+        return (Outcome::Nothing, Why::Broke);
+    }
+    result
+}
+
 pub use mf::{move_new, set_hidden};
+pub(crate) use mf::encoded_size;
+pub(crate) use mf::is_part;
 
 /// Whether another program still writes `part`. (Which has it open then: Windows says that
 /// better than the program's number.)
@@ -375,7 +394,7 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
     crate::ui::recpill::SOUNDS.reset([c.rec_sound && !gif, c.rec_mic && !gif]);
     let (w, h) = film_size(l, t, r, b);
     // (made for this film: its size and its sound; any other goes, its file with it)
-    let ready = ready.filter(|r| !gif && (r.w, r.h, r.sound) == (w, h, mf::wants_sound()));
+    let ready = ready.filter(|r| !gif && r.matches(w, h));
     if w < 32 || h < 32 {
         crate::notify("Skyshot", "That area is too small to record.");
         return;
@@ -492,7 +511,7 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
 
         let path = output::begin_film(if gif { "gif" } else { "mp4" });
         let stop = Arc::new(AtomicBool::new(false));
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(Pauses::default());
         let first = Arc::new(AtomicBool::new(false));
         let (stop2, paused2, first2, path2, tray) = (stop.clone(), paused.clone(), first.clone(), path.clone(), crate::tray_hwnd() as isize);
         let done = Arc::new(std::sync::Mutex::new(None));
@@ -500,23 +519,25 @@ pub fn start_with(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         // (the sound chosen now, chips included: the film's thread does not see the settings)
         let sources = mf::Sources::chosen();
         let thread = std::thread::spawn(move || {
-            let (left, why) = if gif {
-                gif_end(gif_rec::record(l, t, w, h, &path2, &stop2, &paused2, &first2), &path2, &first2)
-            } else {
-                let made = match ready {
-                    Some(r) => r.record(l, t, &path2, stop2.clone(), paused2.clone(), first2.clone(), sources),
-                    None => mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2, sources),
-                };
-                match made {
-                    Ok(()) => (Outcome::Plays, Why::Fine),
-                    // (what was recorded until it broke stays, and is said to be saved when it can
-                    // be played)
-                    Err(e) => {
-                        let at = mf::landed_at(&path2);
-                        (Outcome::of(e.framed, || plays(&at), || empty_film(&at)), e.why)
+            let (left, why) = write_recording(&path2, ready.is_some() && !gif, |file| {
+                if gif {
+                    gif_end(gif_rec::record(l, t, w, h, file, &stop2, &paused2, &first2), file, &first2)
+                } else {
+                    let made = match ready {
+                        Some(r) => r.record(l, t, file, stop2.clone(), paused2.clone(), first2.clone(), sources),
+                        None => mf::record(l, t, w, h, file, &stop2, &paused2, &first2, sources),
+                    };
+                    match made {
+                        Ok(()) => (Outcome::Plays, Why::Fine),
+                        // (what was recorded until it broke stays, and is said to be saved when it can
+                        // be played)
+                        Err(e) => {
+                            let at = mf::landed_at(file);
+                            (Outcome::of(e.framed, || plays(&at), || empty_film(&at)), e.why)
+                        }
                     }
                 }
-            };
+            });
             // (over, with or without a frame: whatever waits for the first need not)
             first2.store(true, Ordering::SeqCst);
             *done2.lock().unwrap_or_else(|e| e.into_inner()) = Some((left, why));
@@ -643,6 +664,13 @@ fn locked() -> bool {
 
 /// The screens are `now`: a recording whose own is gone ends, and says so.
 fn screens_are(now: &[(String, R)]) {
+    // The settling timer has already stopped. Keep this display list if the
+    // notification arrived inside a call to the window manager.
+    if REC.with(|c| c.try_borrow_mut().is_err()) {
+        let screens = now.to_vec();
+        REC.when_busy(move || screens_are(&screens));
+        return;
+    }
     let gone = REC.with(|c| {
         let mut g = c.try_borrow_mut().ok()?;
         let r = g.as_mut().filter(|r| !r.stopping)?;
@@ -656,6 +684,9 @@ fn screens_are(now: &[(String, R)]) {
 
 /// Asks the recording to finish; `finished` follows once the file is written.
 pub fn stop() {
+    if REC.when_busy(stop) {
+        return;
+    }
     REC.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(r) = g.as_mut() {
@@ -681,9 +712,9 @@ fn saved(path: &std::path::Path, why: Why) {
     match first {
         Some(img) => {
             super::thumb::fly_from_film();
-            super::thumb::show_film(crate::ui::thumb::film_title(why), img, path)
+            super::thumb::show_film(output::recording_title(crate::ui::thumb::film_title(why)), img, path)
         }
-        None => super::toast::show_trim(crate::ui::thumb::film_title(why), path),
+        None => super::toast::show_trim(output::recording_title(crate::ui::thumb::film_title(why)), path),
     }
 }
 
@@ -792,7 +823,7 @@ pub fn selftest_saved(path: &std::path::Path) {
 /// For the tests: records the top left 480 x 320 of the screen for `ms` milliseconds into
 /// `path` (a GIF when it ends in .gif), with no window and no note.
 pub fn selftest_record(path: &std::path::Path, ms: u64) {
-    let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false), AtomicBool::new(false));
+    let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Pauses::default(), AtomicBool::new(false));
     let s2 = stop.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -818,6 +849,9 @@ pub fn finished_quietly(left: Outcome) {
 }
 
 fn finish(left: Outcome, why: Why, quiet: bool) {
+    if REC.when_busy(move || finish(left, why, quiet)) {
+        return;
+    }
     let Some(mut rec) = REC.with(|c| c.borrow_mut().take()) else { return };
     if let Some(t) = rec.thread.take() {
         let _ = t.join();
@@ -880,14 +914,8 @@ fn finish(left: Outcome, why: Why, quiet: bool) {
     wrap_up(left, why, std::mem::take(&mut rec.path), rec.again.take());
 }
 
-/// Why the last recording's sound is not what was asked for, said once it is saved (set by the
-/// recording thread, taken on the main one): the title and the line of a note.
-static SOUND_NOTE: std::sync::Mutex<Option<(&'static str, &'static str)>> = std::sync::Mutex::new(None);
-
-// (the notes it can hold: ui/recpill.rs `SOUND_*`, the same on the Mac but for where to look)
-
 fn sound_note(n: (&'static str, &'static str)) {
-    *SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(n);
+    *recpill::SOUNDS.warning() = Some(n);
 }
 
 pub use crate::steady::{empty_film, ended_note, Outcome, Why};
@@ -954,18 +982,18 @@ fn low_space(path: &std::path::Path) -> bool {
 /// then has the overlay back over its area, once the control has left: on a fresh picture of the
 /// screen, with nothing of Skyshot in it.
 pub(super) fn wrap_up(left: Outcome, why: Why, path: PathBuf, again: Option<Again>) {
+    let sound = recpill::SOUNDS.warning().take();
     if left == Outcome::Plays {
         match output::ask_where_recording(path) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
                 crate::sound::play(crate::sound::Sound::RecordStop);
                 saved(&path, why);
-                let sound = SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some((title, line)) = recpill::saved_note(why, sound) {
                     crate::notify(title, &line);
                 }
             }
-            None => crate::notify("Recording discarded", ""),
+            None => crate::notify("Skyshot", "The recording moved or became unavailable. Check the recordings folder."),
         }
     } else if left == Outcome::Unsure {
         crate::sound::play(crate::sound::Sound::Error);
@@ -977,7 +1005,7 @@ pub(super) fn wrap_up(left: Outcome, why: Why, path: PathBuf, again: Option<Agai
         let (title, line) = ended_note(why, false).unwrap_or(("Skyshot", "The recording could not be saved."));
         crate::notify(title, line);
     }
-    if let Some(a) = again {
+    if let Some(a) = recpill::selection_after(again, why) {
         if LEAVING.with(|l| l.borrow().is_some()) {
             BACK.with(|b| b.set(Some(a)));
         } else {
@@ -1018,10 +1046,11 @@ fn leave_now() {
 }
 
 /// One frame of the control's way out; true once it is gone.
-fn leave_frame() -> bool {
+fn leave_frame(hwnd: HWND) -> bool {
     let done = LEAVING.with(|l| {
-        let mut g = l.borrow_mut();
-        let Some(lv) = g.as_mut() else { return true };
+        // A call into Windows may dispatch the next tick while drawing this one.
+        let Ok(mut g) = l.try_borrow_mut() else { return false };
+        let Some(lv) = g.as_mut().filter(|lv| lv.pill == hwnd) else { return false };
         let k = lv.t0.elapsed().as_secs_f32() / LEAVE;
         if k >= 1.0 {
             return true;
@@ -1049,7 +1078,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE
         WM_TIMER if wp == T_LEAVE => {
-            leave_frame();
+            leave_frame(hwnd);
             return 0;
         }
         WM_LBUTTONDOWN => {
@@ -1057,9 +1086,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // meanwhile)
             REC.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(r) = g.as_mut() {
+                    if let Some(r) = g.as_mut().filter(|r| r.pill == hwnd && !r.stopping) {
                         let b = button_at_xy((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32, r.scale);
-                        r.press.down(b.filter(|_| !r.stopping));
+                        r.press.down(b);
                         if b.is_some() {
                             SetCapture(hwnd);
                         }
@@ -1073,7 +1102,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // (the press was taken away: it eases back, nothing is done)
             REC.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
-                    if let Some(r) = g.as_mut() {
+                    if let Some(r) = g.as_mut().filter(|r| r.pill == hwnd) {
                         if r.press.held().is_some() {
                             r.press.release();
                             r.render();
@@ -1094,7 +1123,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 0;
         }
         WM_TIMER if wp == T_INTRO => {
-            let done = REC.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|r| r.intro_frame())).unwrap_or(true));
+            let done = REC.with(|c| recpill::arrived(c, |r| r.pill != hwnd || r.intro_frame()));
             if done {
                 KillTimer(hwnd, T_INTRO);
             }
@@ -1104,15 +1133,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Which of the two round buttons was clicked, in design units from the control's
             // left edge.
             // (let go over the button that was pressed: it is done; over another, or beside
-            // them, nothing. One whose press was not seen counts as before)
+            // them, nothing. Losing capture cancels the click.)
             let over = REC.with(|c| {
                 let Ok(mut g) = c.try_borrow_mut() else { return None };
-                let r = g.as_mut()?;
+                let r = g.as_mut().filter(|r| r.pill == hwnd)?;
                 let at = button_at_xy((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32, r.scale);
                 let held = r.press.held();
                 r.press.release();
                 r.render();
-                at.filter(|b| held.is_none_or(|h| h == *b))
+                crate::ui::lit::clicked(held, at).filter(|_| !r.stopping)
             });
             if GetCapture() == hwnd {
                 ReleaseCapture();
@@ -1164,6 +1193,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// Pauses the recording, or carries on with it. The paused time is left out of the file.
 pub fn toggle_pause() {
+    if REC.when_busy(toggle_pause) {
+        return;
+    }
     REC.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(r) = g.as_mut() {
@@ -1171,15 +1203,10 @@ pub fn toggle_pause() {
                     return;
                 }
                 match r.paused_since.take() {
-                    Some(since) => {
-                        r.paused_total += since.elapsed();
-                        r.paused.store(false, Ordering::SeqCst);
-                    }
-                    None => {
-                        r.paused_since = Some(Instant::now());
-                        r.paused.store(true, Ordering::SeqCst);
-                    }
+                    Some(since) => r.paused_total += since.elapsed(),
+                    None => r.paused_since = Some(Instant::now()),
                 }
+                r.paused.change(r.paused_since.is_some(), super::audio::now_100ns);
                 // (the state and the clock change at once; only the glyph crosses over)
                 r.swap = if crate::ui::anim::reduced() { 1.0 } else { 1.0 - r.swap };
                 r.render();
@@ -1316,6 +1343,102 @@ fn look_of(swap: f32, hot: [f32; 4], press: &crate::ui::anim::Press<Button>) -> 
     recpill::Look { swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)], sound_lit: [lit(2, Button::Sound(0)), lit(3, Button::Sound(1))], bars: [0.0; 2], t: 0.0 }
 }
 
+/// Pause and resume on the same 100 ns clock as the pictures and sound. A writer
+/// waiting for the encoder can miss both clicks if it only checks a flag.
+#[derive(Default)]
+struct Pauses(std::sync::Mutex<Vec<(bool, u64)>>);
+
+impl Pauses {
+    fn change(&self, on: bool, now: impl FnOnce() -> u64) {
+        let mut clicks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        clicks.push((on, now()));
+    }
+}
+
+/// Time to leave out of both kinds of recording, including any pause still open.
+#[derive(Default)]
+struct FilmClock {
+    held: u64,
+    since: Option<u64>,
+}
+
+impl FilmClock {
+    /// Date a frame under the same lock as the clicks. Before frame zero only
+    /// the last state counts. Notify the sound track of each actual change.
+    fn read(&mut self, paused: &Pauses, t0: u64, mut cut: impl FnMut(bool, u64)) -> u64 {
+        let mut clicks = paused.0.lock().unwrap_or_else(|e| e.into_inner());
+        let first = clicks.partition_point(|&(_, at)| at < t0).saturating_sub(1);
+        for &(on, at) in &clicks[first..] {
+            if on == self.since.is_some() {
+                continue;
+            }
+            let at = at.max(t0);
+            if let Some(start) = self.since.take() {
+                self.held += at - start;
+            } else {
+                self.since = Some(at);
+            }
+            cut(on, at);
+        }
+        clicks.clear();
+        super::audio::now_100ns()
+    }
+
+    fn elapsed(&self, at: u64, t0: u64) -> u64 {
+        self.since.unwrap_or(at).saturating_sub(t0).saturating_sub(self.held)
+    }
+}
+
+#[test]
+fn seeded_pause_batches_match_the_time_spent_recording() {
+    let (clicks, mut clock) = (Pauses::default(), FilmClock::default());
+    let (mut at, mut live, mut paused) = (100_u64, 0, false);
+    for v in crate::samples(0x59b3_acd1).take(20_000) {
+        // Tied clicks, a late frame and wake from a long sleep.
+        let gap = match v % 8 { 0 => 0, 1 => 36_000_000_000, _ => (v >> 4) as u64 };
+        at += gap;
+        if !paused { live += gap; }
+        if v & 8 != 0 {
+            paused = !paused;
+            clicks.change(paused, || at);
+        }
+        if v & 32 != 0 {
+            clock.read(&clicks, 100, |_, _| {});
+            assert_eq!(clock.elapsed(at, 100), live, "case {v}");
+        }
+    }
+}
+
+/// A blocked writer sees both ends, even when Stop follows the second click.
+#[test]
+fn a_pause_entirely_between_frames_keeps_both_clicks() {
+    let paused = Pauses::default();
+    let mut clock = FilmClock::default();
+    let mut changes = Vec::new();
+    for (on, at) in [(true, 10), (false, 30), (true, 40), (false, 45)] {
+        paused.change(on, || at);
+    }
+    clock.read(&paused, 20, |on, at| changes.push((on, at)));
+    assert_eq!(changes, [(true, 20), (false, 30), (true, 40), (false, 45)]);
+    assert_eq!((clock.held, clock.since), (15, None));
+    clock.read(&paused, 20, |_, _| panic!("a click was counted twice"));
+}
+
+#[test]
+fn a_gif_leaves_out_a_pause_shorter_than_one_step() {
+    let paused = Pauses::default();
+    let mut clock = FilmClock::default();
+    const MS: u64 = 10_000; // 100 ns ticks in one millisecond
+    paused.change(true, || 20 * MS);
+    paused.change(false, || 50 * MS);
+    clock.read(&paused, 0, |_, _| {});
+    assert_eq!(clock.elapsed(80 * MS, 0), 50 * MS);
+    paused.change(true, || 90 * MS);
+    clock.read(&paused, 0, |_, _| {});
+    assert_eq!(clock.since, Some(90 * MS));
+    assert_eq!(clock.elapsed(5_000 * MS, 0), 60 * MS);
+}
+
 /// The GIF loop: about 12 frames a second. The screen is read here; the frames are made and
 /// written on the encoder's own threads (`gifenc`), each with only what changed.
 mod gif_rec {
@@ -1328,11 +1451,11 @@ mod gif_rec {
     use windows_sys::Win32::Graphics::Gdi as gdi;
 
     /// Err: the code of why the file could not be made (`why_of`), 0 for anything else.
-    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> Result<(), i32> {
+    pub(super) fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &super::Pauses, first: &AtomicBool) -> Result<(), i32> {
         if w > 65535 || h > 65535 {
             return Err(0);
         }
-        let file = std::fs::File::create(path).map_err(|e| super::file_code(&e).0)?;
+        let file = std::fs::File::create_new(path).map_err(|e| super::file_code(&e).0)?;
         let mut gif = crate::gifenc::Recorder::new(std::io::BufWriter::new(file), w as u16, h as u16).ok_or(0)?;
         unsafe {
             let screen = gdi::GetDC(null_mut());
@@ -1355,43 +1478,42 @@ mod gif_rec {
                 }
                 let step = Duration::from_millis(80);
                 let mut fake = crate::test_env("SKYSHOT_REC_FAKE").map(|v| Fake::new(w as usize, h as usize, v == "motion"));
-                let t0 = Instant::now();
-                // (the time spent paused, left out of the GIF's)
-                let mut held = Duration::ZERO;
-                // (when the last picture was taken: the GIF ends one step after it)
+                let t0 = super::super::audio::now_100ns();
+                let mut clock = super::FilmClock::default();
+                // A slow disk or encoder can leave the last picture standing for many steps.
                 let mut last_at = None;
                 let mut room = crate::steady::Room::default();
                 #[cfg(test)]
                 let mut given = 0;
-                let end = |gif: crate::gifenc::Recorder<_>, last_at: Option<Duration>| -> Option<()> {
-                    let file: std::io::BufWriter<std::fs::File> = gif.finish(last_at.map_or(Duration::ZERO, |a| a + step))?;
+                let end = |gif: crate::gifenc::Recorder<_>, last_at: Option<Duration>, now: Duration| -> Option<()> {
+                    const MINIMUM: Duration = Duration::from_millis(crate::gifenc::SHOWS.0 * 10);
+                    let until = last_at.map_or(Duration::ZERO, |a| now.max(a + MINIMUM));
+                    let file: std::io::BufWriter<std::fs::File> = gif.finish(until)?;
                     // (the end of the file written and on the disk, or it does not count)
                     file.into_inner().ok()?.sync_all().ok()
                 };
                 loop {
-                    // Paused: no frames, and the wait does not count towards the next one.
-                    if paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
-                        let from = Instant::now();
-                        std::thread::sleep(Duration::from_millis(30));
-                        held += from.elapsed();
+                    let last = stop.load(Ordering::SeqCst);
+                    let tick = Instant::now();
+                    let grab = clock.read(paused, t0, |_, _| {});
+                    let at = Duration::from_nanos(clock.elapsed(grab, t0) * 100);
+                    if clock.since.is_none() && room.is_gone(|| super::free_space(path)) {
+                        full = true;
+                        return end(gif, last_at, at);
+                    }
+                    if clock.since.is_some() {
+                        if last {
+                            return end(gif, last_at, at);
+                        }
+                        // How often a paused GIF looks for Resume or Stop.
+                        const PAUSE_POLL: Duration = Duration::from_millis(30);
+                        std::thread::sleep(PAUSE_POLL);
                         continue;
                     }
-                    let last = stop.load(Ordering::SeqCst);
-                    if last && paused.load(Ordering::SeqCst) {
-                        // Stopped while paused: what is on the screen now was not meant to be
-                        // recorded. The file ends with the frames it has.
-                        return end(gif, last_at);
-                    }
-                    // (the drive is nearly full: over, while there is room to finish the GIF)
-                    if room.is_gone(|| super::free_space(path)) {
-                        full = true;
-                        return end(gif, last_at);
-                    }
-                    let tick = Instant::now();
                     // (the frames before this one are still being made: the machine is behind,
                     // and this moment is left out rather than waited for; the frame before
                     // shows until the next, so the GIF keeps its time. The last is waited for)
-                    let Some(mut pic) = gif.picture(last) else {
+                    let Some(pic) = gif.picture(last) else {
                         std::thread::sleep(step.saturating_sub(tick.elapsed()).max(Duration::from_millis(5)));
                         continue;
                     };
@@ -1401,7 +1523,7 @@ mod gif_rec {
                     // (a frame Windows did not give is left out, not written again as the last one)
                     } else if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
                         if last {
-                            return end(gif, last_at);
+                            return end(gif, last_at, at);
                         }
                         std::thread::sleep(step);
                         continue;
@@ -1415,20 +1537,22 @@ mod gif_rec {
                     for (d, s) in pic.iter_mut().zip(px.iter()) {
                         *d = s & 0x00ff_ffff;
                     }
-                    let at = tick.duration_since(t0).saturating_sub(held);
-                    if !gif.push(pic, at) {
+                    if !gif.push(at) {
                         return None;
                     }
                     #[cfg(test)]
                     {
                         given += 1;
+                        if given == 1 && crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("gif-stalled") {
+                            std::thread::sleep(crate::steady::ROOM_EVERY + step);
+                        }
                         if super::mf::FAIL_AFTER.load(Ordering::SeqCst) == given {
                             return None;
                         }
                     }
                     last_at = Some(at);
                     if last {
-                        return end(gif, last_at);
+                        return end(gif, last_at, at);
                     }
                     let used = tick.elapsed();
                     if used < step {
@@ -1544,12 +1668,12 @@ pub(super) mod mf {
 
     /// Records the area into `path` on this thread, the film's writer made first.
     #[allow(clippy::too_many_arguments)]
-    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool, sources: Sources) -> std::result::Result<(), Ended> {
+    pub(super) fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &super::Pauses, first: &AtomicBool, sources: Sources) -> std::result::Result<(), Ended> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 Ok(()) => {
-                    let r = run(open(path, w, h, sources.any()), x, y, w, h, path, stop, paused, first, &sources);
+                    let r = run(open(path, w, h, sources.any(), sources.quality), x, y, w, h, path, stop, paused, first, &sources);
                     let _ = MFShutdown();
                     r
                 }
@@ -1560,10 +1684,10 @@ pub(super) mod mf {
         }
     }
 
-    /// Whether a film's sound stream is made for the sound chosen now (a test's made-up
-    /// recording always has one).
-    pub fn wants_sound() -> bool {
-        Sources::chosen().any()
+    /// Both choices are fixed when the encoder opens. Read them together on the settings thread.
+    fn writer_settings() -> (bool, u8) {
+        let s = Sources::chosen();
+        (s.any(), s.quality)
     }
 
     /// The sound a film records: the computer's, the microphone's (which one: empty for the
@@ -1571,6 +1695,7 @@ pub(super) mod mf {
     /// handed to the film's thread: that thread has its own copy of the settings, from when it
     /// was made, which a chip clicked since does not reach.
     pub struct Sources {
+        pub quality: u8,
         pub system: bool,
         pub mic: bool,
         pub mic_id: String,
@@ -1580,7 +1705,7 @@ pub(super) mod mf {
     impl Sources {
         pub fn chosen() -> Sources {
             let c = crate::config::get();
-            Sources { system: c.rec_sound, mic: c.rec_mic, mic_id: c.rec_mic_id, mic_name: c.rec_mic_name }
+            Sources { quality: c.rec_quality, system: c.rec_sound, mic: c.rec_mic, mic_id: c.rec_mic_id, mic_name: c.rec_mic_name }
         }
 
         /// A sound stream is wanted (a test's made-up recording has one but where it is to be
@@ -1599,6 +1724,7 @@ pub(super) mod mf {
     /// recording starts at once. Dropped without `record`, the thread throws the writer away
     /// and removes its file.
     pub struct Ready {
+        quality: u8,
         pub w: i32,
         pub h: i32,
         /// Made with a sound stream (`wants_sound` when it was made).
@@ -1617,7 +1743,7 @@ pub(super) mod mf {
         /// The film's own name, reserved when Record was pressed.
         to: std::path::PathBuf,
         stop: std::sync::Arc<AtomicBool>,
-        paused: std::sync::Arc<AtomicBool>,
+        paused: std::sync::Arc<super::Pauses>,
         first: std::sync::Arc<AtomicBool>,
         sources: Sources,
     }
@@ -1627,7 +1753,7 @@ pub(super) mod mf {
     const PART_HEAD: &str = ".Skyshot film ";
     const PART_TAIL: &str = ".part";
 
-    fn is_part(name: &str) -> bool {
+    pub(crate) fn is_part(name: &str) -> bool {
         super::output::part_of(name, PART_HEAD, &[PART_TAIL]).is_some()
     }
 
@@ -1639,9 +1765,9 @@ pub(super) mod mf {
         }).map(|e| e.path()).collect()
     }
 
-    /// A new hidden file's name in `dir`, for a film made ready.
-    fn part_name(dir: &Path) -> std::path::PathBuf {
-        super::output::part_name(dir, PART_HEAD, PART_TAIL)
+    /// A writer's own file. Partial GIFs need their extension for the playback check.
+    pub(super) fn part_name(dir: &Path, gif: bool) -> std::path::PathBuf {
+        super::output::part_name(dir, PART_HEAD, if gif { ".gif" } else { PART_TAIL })
     }
 
     /// Takes away the hidden files of films made ready in `dir` that are older than `age` and
@@ -1684,18 +1810,33 @@ pub(super) mod mf {
         LANDED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(t, _)| t == to).map(|(_, at)| at.clone()).unwrap_or_else(|| to.to_path_buf())
     }
 
+    /// Remember the actual path even on a failed start. Cleanup must follow
+    /// the file, never another recording that has since taken its name.
+    pub(super) fn land(part: &Path, to: &Path) -> bool {
+        let at = super::output::settle(part, to);
+        let present = !super::empty_film(&at);
+        if at != to {
+            *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some((to.to_path_buf(), at));
+        }
+        present
+    }
+
+    fn settle(part: &Path, to: &Path, made: std::result::Result<(), Ended>) -> std::result::Result<(), Ended> {
+        if !land(part, to) && made.is_ok() { Err(Ended { framed: false, why: super::Why::Broke }) } else { made }
+    }
+
     /// Starts making the writer of a `w` x `h` film, into a hidden file of its own in `dir`.
     pub fn prepare(dir: &Path, w: i32, h: i32) -> Option<Ready> {
         let (go, wait) = std::sync::mpsc::channel::<Go>();
-        let path = part_name(dir);
+        let path = part_name(dir, false);
         let path2 = path.clone();
-        let sound = wants_sound();
+        let (sound, quality) = writer_settings();
         READY_THREADS.fetch_add(1, Ordering::SeqCst);
         let thread = std::thread::Builder::new().name("film".into()).spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let r = match MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 Ok(()) => {
-                    let opened = open(&path2, w, h, sound);
+                    let opened = open(&path2, w, h, sound, quality);
                     // (hidden once it is made: Media Foundation makes the file anew, which a
                     // hidden one already there would refuse)
                     set_hidden(&path2, true);
@@ -1704,11 +1845,7 @@ pub(super) mod mf {
                             // (Media Foundation holds the file open, without leave to rename it, until
                             // the writer is let go inside `run`: so only then)
                             let r = run(opened, g.x, g.y, w, h, &path2, &g.stop, &g.paused, &g.first, &g.sources);
-                            let at = super::output::settle(&path2, &g.to);
-                            if at != g.to {
-                                *LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some((g.to.clone(), at));
-                            }
-                            Some(r)
+                            Some(settle(&path2, &g.to, r))
                         }
                         // Not recorded after all: the writer goes with nothing in it, and its
                         // file with it (once the writer has let go of it).
@@ -1720,7 +1857,7 @@ pub(super) mod mf {
                     let _ = MFShutdown();
                     r
                 }
-                Err(e) => wait.recv().ok().map(|_| Err(ended(&e, &path2, false))),
+                Err(e) => wait.recv().ok().map(|g| settle(&path2, &g.to, Err(ended(&e, &path2, false)))),
             };
             CoUninitialize();
             let r = r.unwrap_or_else(|| {
@@ -1736,7 +1873,7 @@ pub(super) mod mf {
             r
         });
         match thread {
-            Ok(t) => Some(Ready { w, h, sound, part: path, go: Some(go), thread: Some(t) }),
+            Ok(t) => Some(Ready { w, h, sound, quality, part: path, go: Some(go), thread: Some(t) }),
             Err(_) => {
                 READY_THREADS.fetch_sub(1, Ordering::SeqCst);
                 let _ = std::fs::remove_file(&path);
@@ -1746,10 +1883,15 @@ pub(super) mod mf {
     }
 
     impl Ready {
+        // The writer is prepared during the countdown. Settings may have changed since.
+        pub(super) fn matches(&self, w: i32, h: i32) -> bool {
+            (self.w, self.h) == (w, h) && (self.sound, self.quality) == writer_settings()
+        }
+
         /// Records the area at (x, y) with the writer made ready, until `stop`, into `to` (a
         /// name already reserved); on the writer's own thread, waited for here.
         #[allow(clippy::too_many_arguments)]
-        pub fn record(mut self, x: i32, y: i32, to: &Path, stop: std::sync::Arc<AtomicBool>, paused: std::sync::Arc<AtomicBool>, first: std::sync::Arc<AtomicBool>, sources: Sources) -> std::result::Result<(), Ended> {
+        pub(super) fn record(mut self, x: i32, y: i32, to: &Path, stop: std::sync::Arc<AtomicBool>, paused: std::sync::Arc<super::Pauses>, first: std::sync::Arc<AtomicBool>, sources: Sources) -> std::result::Result<(), Ended> {
             let go = self.go.take().expect("not sent before");
             let thread = self.thread.take().expect("not taken before");
             let _ = go.send(Go { x, y, to: to.to_path_buf(), stop, paused, first, sources });
@@ -1817,6 +1959,56 @@ pub(super) mod mf {
         }
     }
 
+    /// Feed the same moving pattern straight to each MP4 writer, with no capture devices.
+    #[test]
+    #[ignore = "cargo test --release recorded_quality -- --ignored --nocapture --test-threads=1"]
+    fn recorded_quality() {
+        const W: i32 = 1280;
+        const H: i32 = 720;
+        const SIZE: u32 = (W * H * 4) as u32;
+        const COUNT: u32 = FPS * 4;
+        let path = std::env::temp_dir().join(format!("skyshot-quality-{}.mp4", std::process::id()));
+        let mut sizes = [0; 3];
+        for (q, size) in sizes.iter_mut().enumerate() {
+            let made = unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+                MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+                let made = (|| -> Result<()> {
+                    let (mut writer, stream, _, _) = open(&path, W, H, false, q as u8)?;
+                    let mut pictures = Pictures { stream, shown: None };
+                    let mut noise = crate::samples(0x3482_c3af);
+                    for t in 0..COUNT {
+                        let buf = MFCreateMemoryBuffer(SIZE)?;
+                        let mut p = null_mut();
+                        buf.Lock(&mut p, None, None)?;
+                        for (i, pixel) in std::slice::from_raw_parts_mut(p, SIZE as usize).chunks_exact_mut(4).enumerate() {
+                            let x = i as u32 % W as u32;
+                            let y = i as u32 / W as u32;
+                            let n = noise.next().unwrap() >> 27;
+                            pixel.copy_from_slice(&[(x + t * 7 + n) as u8, (y + n) as u8, (x ^ y ^ t) as u8, 255]);
+                        }
+                        buf.Unlock()?;
+                        buf.SetCurrentLength(SIZE)?;
+                        pictures.show(&writer, buf, t as i64 * 10_000_000 / FPS as i64)?;
+                    }
+                    writer.finish()
+                })();
+                let _ = MFShutdown();
+                CoUninitialize();
+                made
+            };
+            made.unwrap();
+            let (_, frames) = super::super::film::clip_frames(&path).unwrap();
+            let last = super::super::film::frame(&path, 3950);
+            *size = std::fs::metadata(&path).unwrap().len();
+            std::fs::remove_file(&path).unwrap();
+            eprintln!("{}: {} frames, {} bytes", crate::filmsize::QUALITIES[q].0, frames.len(), size);
+            assert_eq!(frames.len(), COUNT as usize);
+            assert!(last.is_some());
+        }
+        assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], "{sizes:?}");
+    }
+
     /// Pictures read at uneven moments, some missed, one a second late: at every place of the
     /// film the picture shows that was the last one read by then (to the nearest place), never
     /// the one that came after. No clock: the moments are given.
@@ -1829,7 +2021,7 @@ pub(super) mod mf {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
             let made = (|| -> Result<()> {
-                let (mut writer, stream, _, _) = open(&path, 320, 240, false)?;
+                let (mut writer, stream, _, _) = open(&path, 320, 240, false, crate::filmsize::HIGH)?;
                 let mut pictures = Pictures { stream, shown: None };
                 for (i, t) in ms.iter().enumerate() {
                     let buf = MFCreateMemoryBuffer(SIZE)?;
@@ -1862,6 +2054,10 @@ pub(super) mod mf {
     #[cfg(test)]
     pub static READ: std::sync::Mutex<(i64, Vec<(i64, bool)>)> = std::sync::Mutex::new((0, Vec::new()));
 
+    /// Tests: how far the mixer got before Stop, without a final flush.
+    #[cfg(test)]
+    pub static MIXED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
     /// Tests: the picture after which writing fails as on a full disk (0: none fails).
     #[cfg(test)]
     pub static FAIL_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1884,7 +2080,7 @@ pub(super) mod mf {
         };
         let out = kind(&MFAudioFormat_AAC)?;
         // (192 kbit/s: clear speech and music)
-        out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+        out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, crate::filmsize::SOUND_BITS / 8)?;
         let s = writer.AddStream(&out)?;
         let inp = kind(&MFAudioFormat_PCM)?;
         inp.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, (2 * CHANNELS) as u32)?;
@@ -2121,10 +2317,26 @@ pub(super) mod mf {
         /// Mixes the sound up to frame `upto` and hands it to `out`: its samples, its moment and
         /// its length in the film (100 ns).
         fn put(&mut self, upto: i64, out: &mut dyn FnMut(&[i16], i64, i64) -> Result<()>) -> Result<()> {
-            use super::super::audio::{place, to_i16, CHANNELS, RATE};
-            if upto <= self.cuts.read {
-                return Ok(());
+            use super::super::audio::CHANNELS;
+            use crate::ui::recpill::SOUND_BLOCK;
+            while self.cuts.read < upto {
+                let from = self.cuts.read;
+                if let Some(pause) = self.cuts.pauses.iter().find(|p| p.contains(&from)) {
+                    // Retire packets inside the pause without making silence for the entire gap.
+                    let to = pause.end.min(upto);
+                    for (_, packets, _) in &mut self.pieces {
+                        packets.retain(|p| p.at + (p.samples.len() / CHANNELS) as i64 > to);
+                    }
+                    self.cuts.read = to;
+                } else {
+                    self.put_piece(upto.min(from + SOUND_BLOCK), out)?;
+                }
             }
+            Ok(())
+        }
+
+        fn put_piece(&mut self, upto: i64, out: &mut dyn FnMut(&[i16], i64, i64) -> Result<()>) -> Result<()> {
+            use super::super::audio::{place, to_i16, CHANNELS, RATE};
             let frames = (upto - self.cuts.read) as usize;
             let mut mix = vec![0.0f32; frames * CHANNELS];
             for (which, q, _) in &mut self.pieces {
@@ -2150,6 +2362,41 @@ pub(super) mod mf {
             self.written = end;
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_long_gap_does_not_make_one_giant_audio_buffer() {
+        use super::super::audio::{Piece, CHANNELS, MIC, RATE};
+        let _one = super::tests::RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        const SECOND: i64 = RATE as i64;
+        crate::ui::recpill::SOUNDS.reset([false, false]);
+        let mut ear = Ear::default();
+        ear.cuts.pauses.push_back(SECOND..4 * SECOND);
+        let tone = |at| Piece { at, samples: vec![0.5; CHANNELS] };
+        ear.pieces.push((MIC, [tone(500), tone(2 * SECOND), tone(5 * SECOND + 500)].into(), Default::default()));
+        let (mut next, mut largest, mut heard) = (0, 0, Vec::new());
+        ear.put(6 * SECOND, &mut |pcm, at, duration| {
+            assert_eq!(at, next);
+            next += duration;
+            largest = largest.max(pcm.len() / CHANNELS);
+            for (i, frame) in pcm.chunks_exact(CHANNELS).enumerate() {
+                if frame[0] != 0 {
+                    heard.push(at * SECOND / 10_000_000 + i as i64);
+                }
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(next, 30_000_000);
+        assert_eq!(heard, [500, 2 * SECOND + 500]);
+        assert!(largest <= RATE as usize, "{largest} frames in one buffer");
+
+        // An open pause also retires queued packets. They must never reach the mixer.
+        ear.cuts.pauses.push_back(6 * SECOND..i64::MAX);
+        ear.pieces[0].1.push_back(tone(7 * SECOND));
+        ear.first_loud = None;
+        ear.put(8 * SECOND, &mut |_, _, _| panic!("sound in a pause")).unwrap();
+        assert!(ear.pieces[0].1.is_empty());
+        assert_eq!(ear.first_loud, None);
     }
 
     /// A microphone brought back while sound from before that click still waits: what was said
@@ -2260,7 +2507,7 @@ pub(super) mod mf {
 
     /// The sink writer for the film, its picture's stream and its sound's (when it has sound);
     /// and whether sound was chosen but could not be had (no AAC encoder).
-    unsafe fn open(path: &Path, w: i32, h: i32, want: bool) -> Result<(Writer, u32, Option<u32>, bool)> {
+    unsafe fn open(path: &Path, w: i32, h: i32, want: bool, quality: u8) -> Result<(Writer, u32, Option<u32>, bool)> {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 2)?;
         let attrs = attrs.unwrap();
@@ -2271,7 +2518,7 @@ pub(super) mod mf {
         std::fs::File::create(path).map_err(|e| super::file_code(&e))?;
         let url = HSTRING::from(path.as_os_str());
         let writer = MFCreateSinkWriterFromURL(&url, None, &attrs)?;
-        let stream = video_stream(&writer, w, h)?;
+        let stream = video_stream(&writer, w, h, quality)?;
         // The sound, when it is chosen: its own stream beside the picture's. (No AAC encoder,
         // as on Windows "N" without its media pack: the film is made without sound.)
         // (tests: a made-up screen and sound, see audio::fake_flash)
@@ -2281,7 +2528,7 @@ pub(super) mod mf {
 
     /// Fit oversized selections inside a UHD frame, turned for portrait. The input stays
     /// full size so that Media Foundation scales the cursor and all four edges together.
-    pub(super) fn encoded_size(w: i32, h: i32) -> (i32, i32) {
+    pub(crate) fn encoded_size(w: i32, h: i32) -> (i32, i32) {
         // Bounds accepted by the H.264 encoder in either orientation.
         const LONG: i32 = 3840;
         const SHORT: i32 = 2160;
@@ -2300,10 +2547,10 @@ pub(super) mod mf {
 
     /// The stream of a film's pictures: H.264 out, RGB32 in (the bottom row first), `FPS` of
     /// them a second and a key frame every second.
-    pub(in crate::win) unsafe fn video_stream(writer: &IMFSinkWriter, w: i32, h: i32) -> Result<u32> {
+    pub(in crate::win) unsafe fn video_stream(writer: &IMFSinkWriter, w: i32, h: i32, quality: u8) -> Result<u32> {
         let (ow, oh) = encoded_size(w, h);
         let out = video_type(&MFVideoFormat_H264, ow, oh)?;
-        let bitrate = ((ow as f64 * oh as f64 * FPS as f64 * 0.18) as u32).clamp(1_500_000, 40_000_000);
+        let bitrate = crate::filmsize::bits(ow, oh, quality);
         out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
         // (a key frame every second: a recording can be trimmed there without being encoded
         // again, see trim.rs)
@@ -2323,11 +2570,8 @@ pub(super) mod mf {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn run(opened: Result<(Writer, u32, Option<u32>, bool)>, x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool, sources: &Sources) -> std::result::Result<(), Ended> {
+    unsafe fn run(opened: Result<(Writer, u32, Option<u32>, bool)>, x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &super::Pauses, first: &AtomicBool, sources: &Sources) -> std::result::Result<(), Ended> {
         let (mut writer, stream, sound, no_aac) = opened.map_err(|e| ended(&e, path, false))?;
-        // (said when this recording starts: a writer made ahead must not touch the note of
-        // the recording before it)
-        *super::SOUND_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if no_aac {
             super::sound_note(crate::ui::recpill::SOUND_NO_AAC);
         }
@@ -2364,7 +2608,7 @@ pub(super) mod mf {
             if fake {
                 *READ.lock().unwrap() = ((t0q - super::super::audio::FAKE_EPOCH.load(Ordering::SeqCst)) as i64, Vec::new());
             }
-            let mut held = 0u64;
+            let mut clock = super::FilmClock::default();
             let mut last_ts = 0i64;
             let mut end = 0;
             let frame = Duration::from_nanos(1_000_000_000 / FPS as u64);
@@ -2378,47 +2622,38 @@ pub(super) mod mf {
             // film: what was recorded until then is finished below and kept if it plays.
             let mut went = (|| -> Result<()> {
                 loop {
-                    if paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
-                        let start = now_100ns();
-                        let cut = frame_of(start, t0q, 0);
-                        ear.cuts.pauses.push_back(cut..i64::MAX);
-                        while paused.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
-                            std::thread::sleep(Duration::from_millis(10));
-                            // Keep draining. Packets still in flight can belong before the cut.
-                            if let (Some(s), Some(cap)) = (sound, &capture) {
-                                let now = frame_of(now_100ns(), t0q, 0);
-                                ear.write_to(&writer, s, cap, now - SOUND_LAG)?;
-                            }
-                        }
-                        if stop.load(Ordering::SeqCst) {
-                            end = cut;
-                            break;
-                        }
-                        let resume = now_100ns();
-                        held += resume - start;
-                        ear.cuts.pauses.back_mut().unwrap().end = frame_of(resume, t0q, 0);
-                        continue;
-                    }
-                    let last = stop.load(Ordering::SeqCst);
-                    if last && paused.load(Ordering::SeqCst) {
-                        // Stopped while paused: what is on the screen now was not meant to be
-                        // recorded. The film ends with the frames it has.
-                        break;
-                    }
-                    // (the drive is nearly full: over, while there is room to finish the film)
-                    if room.is_gone(|| super::free_space(path)) {
+                    // Check the drive before dating a picture, since that too can take time.
+                    if clock.since.is_none() && room.is_gone(|| super::free_space(path)) {
                         return Err(windows::core::HRESULT(super::DISK_FULL as i32).into());
                     }
-                    // The picture's moment is when its reading begins: what comes back is the screen
-                    // as it stood then or a little later, and reading a large area takes tens of
-                    // milliseconds. Stamped once it was read, every picture lay that much late in
-                    // the film, behind its sound.
-                    let grab = now_100ns();
-                    let ts = (grab - t0q - held) as i64;
-                    if fake {
+                    let last = stop.load(Ordering::SeqCst);
+                    let grab = clock.read(paused, t0q, |on, at| {
+                        let frame = frame_of(at, t0q, 0);
+                        if on {
+                            ear.cuts.pauses.push_back(frame..i64::MAX);
+                        } else {
+                            ear.cuts.pauses.back_mut().unwrap().end = frame;
+                        }
+                    });
+                    if let Some(start) = clock.since {
+                        if last {
+                            end = frame_of(start, t0q, 0);
+                            break;
+                        }
+                        // A packet delivered during the pause can still precede its first click.
+                        if let (Some(s), Some(cap)) = (sound, &capture) {
+                            ear.write_to(&writer, s, cap, frame_of(grab, t0q, 0) - SOUND_LAG)?;
+                        }
+                        // How often to drain sound while waiting for Resume or Stop.
+                        const PAUSE_POLL: Duration = Duration::from_millis(10);
+                        std::thread::sleep(PAUSE_POLL);
+                        continue;
+                    }
+                    let ts = clock.elapsed(grab, t0q) as i64;
+                    let given = if fake {
                         let v = if super::super::audio::fake_flash(grab) { 0xff } else { 0 };
                         #[cfg(test)]
-                        READ.lock().unwrap().1.push(((grab - t0q - held) as i64, v != 0));
+                        READ.lock().unwrap().1.push((ts, v != 0));
                         std::ptr::write_bytes(bits as *mut u8, v, len as usize);
                         #[cfg(test)]
                         if crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("edges") {
@@ -2436,8 +2671,25 @@ pub(super) mod mf {
                         if fake_pc {
                             std::thread::sleep(Duration::from_millis(super::super::audio::FAKE_GRAB_MS));
                         }
-                    // (a frame Windows did not give is left out, not written again as the last one)
-                    } else if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                        #[cfg(test)]
+                        let given = framed == 0 || crate::test_env("SKYSHOT_REC_FAKE").as_deref() != Some("one-picture");
+                        #[cfg(not(test))]
+                        let given = true;
+                        given
+                    } else {
+                        gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) != 0
+                    };
+                    if !given {
+                        // A failed read may be followed by many more. Keep writing the
+                        // previous picture and drain the sound even if Stop comes first.
+                        pictures.hold(&writer, Pictures::place(ts))?;
+                        if let Some((at, _)) = &pictures.shown {
+                            last_ts = at * 10_000_000 / FPS as i64;
+                            end = frame_of(grab, t0q, 0) + RATE as i64 / FPS as i64;
+                        }
+                        if let (Some(s), Some(cap)) = (sound, &capture) {
+                            ear.write_to(&writer, s, cap, frame_of(grab, t0q, 0) - SOUND_LAG)?;
+                        }
                         if last {
                             break;
                         }
@@ -2468,14 +2720,15 @@ pub(super) mod mf {
                     // (the sound up to a little before now: what was heard until then has come)
                     if let (Some(s), Some(cap)) = (sound, &capture) {
                         let now = frame_of(now_100ns(), t0q, 0);
-                        ear.write_to(&writer, s, cap, end.min(now - SOUND_LAG))?;
+                        // A click during a slow write has not yet reached the sound cuts.
+                        ear.write_to(&writer, s, cap, frame_of(grab, t0q, 0).min(now - SOUND_LAG))?;
                     }
                     if last {
                         break;
                     }
 
                     // Sleep to the next frame; when the machine fell behind, skip the missed ones.
-                    let elapsed = now_100ns() - t0q - held;
+                    let elapsed = clock.elapsed(now_100ns(), t0q);
                     n = n.max(elapsed * FPS as u64 / 10_000_000) + 1;
                     let next = n * 10_000_000 / FPS as u64;
                     if next > elapsed {
@@ -2484,6 +2737,8 @@ pub(super) mod mf {
                 }
                 Ok(())
             })();
+            #[cfg(test)]
+            MIXED.store(ear.cuts.read, Ordering::SeqCst);
             // The sound to the end of the last frame: what was heard last is waited for, then
             // the sources stop (after a failure too: the microphone is not left open).
             if let (Some(s), Some(cap)) = (sound, capture) {
@@ -2496,7 +2751,10 @@ pub(super) mod mf {
                 ear.report(&sources, last_ts, &grabs);
             }
             match went {
-                Ok(()) => writer.finish().map_err(|e| Ended { framed: framed > 0, ..ended(&e, path, true) }),
+                // Stopped before the first picture. Closing the empty writer can itself
+                // fail, but no part of a recording has been lost.
+                Ok(()) if framed == 0 => Err(Ended { framed: false, why: super::why_of(0, super::low_space(path), false) }),
+                Ok(()) => writer.finish().map_err(|e| ended(&e, path, true)),
                 Err(e) => {
                     let e = ended(&e, path, framed > 0);
                     // (finished with what it had until then, or it would not play)
@@ -2538,6 +2796,48 @@ pub(super) mod tests {
     /// process's, and one recording without them would read the real screen and sound.
     pub(in crate::win) static RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[test]
+    fn a_gif_stopped_before_the_first_picture_is_not_a_saved_film() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        let path = std::env::temp_dir().join(format!("skyshot-empty-{}.gif", std::process::id()));
+        let (stop, paused, first) = (AtomicBool::new(true), Pauses::default(), AtomicBool::new(false));
+        paused.change(true, || 0);
+        let made = gif_rec::record(0, 0, 320, 240, &path, &stop, &paused, &first);
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        let result = gif_end(made, &path, &first);
+        assert!(!first.load(Ordering::SeqCst) && !plays(&path));
+        let _ = std::fs::remove_file(path);
+        assert_eq!(result, (Outcome::Nothing, Why::Setup));
+    }
+
+    #[test]
+    fn a_film_stopped_before_the_first_picture_is_not_saved() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        let path = std::env::temp_dir().join(format!("skyshot-empty-{}.mp4", std::process::id()));
+        let (stop, paused, first) = (AtomicBool::new(true), Pauses::default(), AtomicBool::new(false));
+        paused.change(true, || 0);
+        let silent = mf::Sources { quality: crate::filmsize::HIGH, system: false, mic: false, mic_id: String::new(), mic_name: String::new() };
+        let made = mf::record(0, 0, 320, 240, &path, &stop, &paused, &first, silent);
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        assert!(!first.load(Ordering::SeqCst) && !plays(&path));
+        let _ = std::fs::remove_file(path);
+        let e = made.expect_err("no frames");
+        assert_eq!((e.why, e.framed), (Why::Setup, false));
+    }
+
+    #[test]
+    fn a_gif_does_not_inherit_a_discarded_films_sound_warning() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        sound_note(recpill::SOUND_MIC_FAILED);
+        recpill::SOUNDS.reset([false, false]);
+        let warning = recpill::SOUNDS.warning().take();
+        assert_eq!(warning, None, "a warning from a previous recording");
+    }
+
     /// A GIF recorded from made-up pictures: about 12 frames a second, the first one whole and
     /// the rest only what changed, its length the time recorded, and readable by the trimmer.
     #[test]
@@ -2546,7 +2846,7 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_TESTS", "1");
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
         let path = std::env::temp_dir().join(format!("skyshot-gif-rec-{}.gif", std::process::id()));
-        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
         let made = std::thread::scope(|sc| {
             sc.spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(1_000));
@@ -2579,7 +2879,7 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
         for (w, h, made) in [(1920, 1080, false), (1920, 1080, false), (3840, 2160, false), (1920, 1080, true), (1920, 1080, true), (3840, 2160, true)] {
             let path = std::env::temp_dir().join(format!("skyshot-start-{}.mp4", std::process::id()));
-            let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(Pauses::default()), Arc::new(AtomicBool::new(false)));
             // (made ready while the area is chosen: a second, as a person takes at least)
             let ready = made.then(|| mf::prepare(&std::env::temp_dir(), w, h).unwrap());
             if made {
@@ -2606,6 +2906,61 @@ pub(super) mod tests {
             println!("{w}x{h} {}: first picture {:.0} ms after the call", if made { "made ready" } else { "made then" }, took.as_secs_f64() * 1000.0);
         }
         std::env::remove_var("SKYSHOT_REC_FAKE");
+    }
+
+    #[test]
+    fn trim_shows_the_first_picture_even_if_the_decoder_takes_its_time() {
+        use super::super::film;
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "pictures");
+        let dir = folder("short preview");
+        let path = dir.join("short.mp4");
+        let (stop, first) = (AtomicBool::new(false), AtomicBool::new(false));
+        let sources = mf::Sources { quality: crate::filmsize::HIGH, system: false, mic: false, mic_id: String::new(), mic_name: String::new() };
+        let made = std::thread::scope(|s| {
+            s.spawn(|| {
+                super::super::audio::wait_for(|| first.load(Ordering::SeqCst), std::time::Duration::from_secs(5));
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                stop.store(true, Ordering::SeqCst);
+            });
+            mf::record(0, 0, 320, 240, &path, &stop, &Pauses::default(), &first, sources)
+        });
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        made.expect("a short film");
+        let mut pictures = Vec::new();
+        film::SLOW_START.set(true);
+        film::play(&path, 0, 50, &AtomicBool::new(false), |ms, _| {
+            pictures.push(ms);
+            true
+        });
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(pictures.first(), Some(&0), "slow decoder skipped the whole selection");
+    }
+
+    #[test]
+    fn an_unprepared_recording_does_not_take_an_occupied_name() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = folder("direct save");
+        for ext in ["gif", "mp4"] {
+            let path = output::reserve(&dir, "Recording", ext);
+            std::fs::write(&path, b"somebody else's file").unwrap();
+            let result = write_recording(&path, false, |file| {
+                std::fs::write(file, b"our film").unwrap();
+                (Outcome::Plays, Why::Fine)
+            });
+            let landed = mf::landed_at(&path);
+            mf::LANDED.lock().unwrap_or_else(|e| e.into_inner()).take();
+            assert_eq!(std::fs::read(&path).unwrap(), b"somebody else's file", "recording replaced an occupied name");
+            assert_eq!(result, (Outcome::Plays, Why::Fine));
+            assert_eq!(std::fs::read(&landed).unwrap(), b"our film");
+            assert_eq!(landed.extension().unwrap(), ext);
+            let result = write_recording(&path, false, |_| (Outcome::Nothing, Why::Setup));
+            assert_eq!(result.0, Outcome::Nothing);
+            assert_ne!(mf::landed_at(&path), path, "cleanup would delete an unrelated file");
+            mf::LANDED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Waits up to 5 s for every prepared writer's thread to end.
@@ -2644,11 +2999,17 @@ pub(super) mod tests {
         let dir = folder("ready");
         let ready = mf::prepare(&dir, 320, 240).expect("made ready");
         assert_eq!((ready.w, ready.h, ready.sound), (320, 240, true));
+        let was = crate::config::get().rec_quality;
+        assert!(ready.matches(320, 240));
+        crate::config::update(|c| c.rec_quality = (was + 1) % 3);
+        let stale = ready.matches(320, 240);
+        crate::config::update(|c| c.rec_quality = was);
+        assert!(!stale && ready.matches(320, 240));
         std::thread::sleep(std::time::Duration::from_millis(1_500));
         let before = names(&dir);
         let was_hidden = hidden(&ready.part);
         let path = output::reserve(&dir, "Recording", "mp4");
-        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(Pauses::default()), Arc::new(AtomicBool::new(false)));
         let t0 = Instant::now();
         let (made, took) = std::thread::scope(|sc| {
             let waiter = sc.spawn(|| {
@@ -2676,6 +3037,27 @@ pub(super) mod tests {
         assert!(ready_threads_end(), "the writer's thread did not end");
     }
 
+    #[test]
+    fn a_failed_prepared_writer_never_owns_a_reused_name() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "pictures");
+        let dir = folder("missing-prepared");
+        let ready = mf::prepare(&dir.join("gone"), 320, 240).unwrap();
+        let part = ready.part.clone();
+        let name = output::reserve(&dir, "Recording", "mp4");
+        std::fs::write(&name, b"another file").unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let result = ready.record(0, 0, &name, stop, Arc::default(), Arc::default(), mf::Sources::chosen());
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        let cleanup = mf::landed_at(&name);
+        mf::LANDED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        assert!(!result.unwrap_err().framed);
+        assert_eq!(cleanup, part, "failed recording would remove another file");
+        assert_eq!(std::fs::read(&name).unwrap(), b"another file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The sound chosen when Record is pressed is the sound recorded, even with a writer made
     /// ready before: switching the microphone off with its chip after the area was chosen
     /// keeps it out of the film (and the other way round): the computer beeps as the made-up
@@ -2694,7 +3076,7 @@ pub(super) mod tests {
             crate::config::update(|c| (c.rec_sound, c.rec_mic) = after);
             *super::super::audio::STARTED_WITH.lock().unwrap() = None;
             let path = output::reserve(&dir, "Recording", "mp4");
-            let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(Pauses::default()), Arc::new(AtomicBool::new(false)));
             let made = std::thread::scope(|sc| {
                 sc.spawn(|| {
                     super::super::audio::wait_for(|| first.load(Ordering::SeqCst), std::time::Duration::from_secs(5));
@@ -2762,12 +3144,12 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_REC_FAKE", "edges");
         let dir = folder("large");
         let stop = Arc::new(AtomicBool::new(true));
-        let off = Arc::new(AtomicBool::new(false));
+        let off = Arc::new(Pauses::default());
         let first = Arc::new(AtomicBool::new(false));
         let mut films = Vec::new();
         for (i, (w, h)) in [(5120, 2880), (7680, 4320), (5120, 1440)].into_iter().enumerate() {
             let path = output::reserve(&dir, "Recording", "mp4");
-            let silent = mf::Sources { system: false, mic: false, mic_id: String::new(), mic_name: String::new() };
+            let silent = mf::Sources { quality: crate::filmsize::HIGH, system: false, mic: false, mic_id: String::new(), mic_name: String::new() };
             let made = if i == 0 {
                 mf::record(0, 0, w, h, &path, &stop, &off, &first, silent)
             } else {
@@ -2805,7 +3187,7 @@ pub(super) mod tests {
         let next = dir.join("next.mp4");
         let record = |path: &std::path::Path| {
             let stop = AtomicBool::new(true);
-            let off = AtomicBool::new(false);
+            let off = Pauses::default();
             mf::record(0, 0, 320, 240, path, &stop, &off, &AtomicBool::new(false), mf::Sources::chosen())
         };
         *FULL_AT_END.lock().unwrap() = Some(first.clone());
@@ -2969,7 +3351,7 @@ pub(super) mod tests {
             for mode in ["window", "motion"] {
                 std::env::set_var("SKYSHOT_REC_FAKE", mode);
                 let path = std::env::temp_dir().join(format!("skyshot-gif-speed-{}.gif", std::process::id()));
-                let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+                let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
                 let secs = 4.0;
                 let (t0, c0) = (Instant::now(), cpu());
                 std::thread::scope(|sc| {
@@ -2997,6 +3379,38 @@ pub(super) mod tests {
         std::env::remove_var("SKYSHOT_REC_FAKE");
     }
 
+    /// Stop during a run of failed reads. The last picture and the sound must run
+    /// to the last attempt, even if there is never another successful read.
+    #[test]
+    fn a_missing_screen_does_not_leave_the_sound_waiting() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "one-picture");
+        let path = std::env::temp_dir().join(format!("skyshot-missing-{}.mp4", std::process::id()));
+        let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
+        mf::READ.lock().unwrap().1.clear();
+        let made = std::thread::scope(|s| {
+            s.spawn(|| {
+                super::super::audio::wait_for(|| mf::READ.lock().unwrap().1.len() >= 14, std::time::Duration::from_secs(15));
+                stop.store(true, Ordering::SeqCst);
+            });
+            mf::record(0, 0, 320, 240, &path, &stop, &paused, &first, mf::Sources::chosen())
+        });
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        let last = mf::READ.lock().unwrap().1.last().unwrap().0 as u64 / 10_000;
+        let video = super::super::film::clip_frames(&path);
+        let sound = super::super::film::sound_samples(&path);
+        let _ = std::fs::remove_file(&path);
+        made.expect("the film still plays");
+        let (_, frames) = video.unwrap();
+        let (samples, rate) = sound.unwrap();
+        let heard = samples.len() as u64 * 1000 / rate as u64;
+        let shown = frames.last().copied().unwrap();
+        assert!(mf::MIXED.load(Ordering::SeqCst) > 0, "all sound still queued at Stop");
+        assert!(shown.abs_diff(last) <= 40, "last attempt at {last} ms, last picture at {shown} ms");
+        assert!(heard.abs_diff(last) <= 100, "last attempt at {last} ms, sound ends at {heard} ms");
+    }
+
     /// A recording whose writing fails halfway, as on a full disk (`mf::FAIL_AFTER`): the film
     /// is finished with what it had and plays, the note says the disk is full (not "Try a
     /// smaller area"), and its sound's sources are stopped (they ran on, the microphone open).
@@ -3006,7 +3420,7 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_TESTS", "1");
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
         let path = std::env::temp_dir().join(format!("skyshot-broken-{}.mp4", std::process::id()));
-        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
         mf::FAIL_AFTER.store(20, Ordering::SeqCst);
         // (a stop all the same, should it not break)
         let stopper = std::thread::scope(|sc| {
@@ -3035,20 +3449,13 @@ pub(super) mod tests {
         assert_eq!(ended_note(e.why, true).unwrap().0, "Recording stopped early");
     }
 
-    /// A recording whose screen is unplugged is stopped there, and says so once it is saved; not
-    /// when another screen goes. What may be a film is then still there, whatever is known of it.
-    #[test]
-    fn a_recording_on_a_screen_that_goes_stops_and_says_so() {
+    fn test_control(path: PathBuf) -> Rec {
         let mine = |name: &str, l| (name.to_string(), R { l, t: 0, r: l + 1920, b: 1080 });
-        let stop = Arc::new(AtomicBool::new(false));
-        let dir = folder("screen-gone");
-        let film = dir.join("Recording 1.mp4");
-        std::fs::write(&film, b"not to its end").unwrap();
-        let rec = Rec {
-            stop: stop.clone(),
+        Rec {
+            stop: Arc::default(),
             thread: None,
             done: Default::default(),
-            path: film.clone(),
+            path,
             frame: null_mut(),
             pill: null_mut(),
             layer: Layer::new(400, 80).unwrap(),
@@ -3072,7 +3479,104 @@ pub(super) mod tests {
             area: R { l: 200, t: 150, r: 700, b: 480 },
             screens: vec![mine("1", 0), mine("2", 1920)],
             screen_gone: false,
+        }
+    }
+
+    #[test]
+    fn an_old_timer_cannot_dismiss_a_new_recording_control() {
+        let leaving = Leaving {
+            pill: null_mut(),
+            layer: Layer::new(4, 4).unwrap(),
+            pos: (0, 0),
+            scale: 1.0,
+            t0: Instant::now() - std::time::Duration::from_secs(2),
         };
+        LEAVING.with(|l| *l.borrow_mut() = Some(leaving));
+        // A different address identifies a stale message. No window is presented.
+        unsafe { wndproc(std::ptr::dangling_mut(), WM_TIMER, T_LEAVE, 0) };
+        let kept = LEAVING.with(|l| l.borrow_mut().take().is_some());
+        assert!(kept, "another control's timer ended the current exit");
+    }
+
+    #[test]
+    fn a_second_departure_tick_waits_for_the_outer_frame() {
+        LEAVING.with(|l| {
+            let _drawing = l.borrow_mut();
+            assert!(!leave_frame(null_mut()));
+        });
+    }
+
+    #[test]
+    fn losing_a_display_while_painting_still_stops_the_recording() {
+        REC.with(|c| {
+            let mut painting = c.borrow_mut();
+            *painting = Some(test_control(PathBuf::new()));
+            screens_are(&[]);
+        });
+        let r = REC.with(|c| c.borrow_mut().take()).unwrap();
+        assert!(r.screen_gone && r.stop.load(Ordering::SeqCst), "display change lost");
+    }
+
+    /// Windows can dispatch a second command while the control is being drawn.
+    /// No later timer tick should be needed to deliver it.
+    #[test]
+    fn painting_the_control_cannot_drop_pause_stop_or_completion() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = test_control(PathBuf::new());
+        let stop_requested = rec.stop.clone();
+        REC.with(|c| *c.borrow_mut() = Some(rec));
+        REC.with(|c| {
+            let _painting = c.borrow_mut();
+            toggle_pause();
+            stop();
+            toggle_pause();
+        });
+        let paused = REC.with(|c| c.borrow().as_ref().unwrap().paused_since.is_some());
+        let closed = std::panic::catch_unwind(|| REC.with(|c| {
+            let _painting = c.borrow_mut();
+            finished_quietly(Outcome::Unsure);
+        }));
+        let done = !active();
+        REC.with(|c| c.borrow_mut().take());
+        assert!(paused && stop_requested.load(Ordering::SeqCst), "Pause or Stop lost while painting");
+        assert!(closed.is_ok() && done, "nested completion failed");
+    }
+
+    #[test]
+    fn a_release_alone_cannot_stop_or_pause_a_recording() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = test_control(PathBuf::new());
+        let stop = rec.stop.clone();
+        REC.with(|c| *c.borrow_mut() = Some(rec));
+        let up = |distance: f32| {
+            let x = (recpill::PM + recpill::pill_w() - distance).round() as isize;
+            let y = (recpill::PM + recpill::PH / 2.0).round() as isize;
+            unsafe { wndproc(null_mut(), WM_LBUTTONUP, 0, x | (y << 16)) };
+        };
+        up(54.0);
+        up(20.0);
+        let untouched = !stop.load(Ordering::SeqCst) && REC.with(|c| c.borrow().as_ref().unwrap().paused_since.is_none());
+        REC.with(|c| c.borrow_mut().as_mut().unwrap().press.down(Some(Button::Stop)));
+        unsafe { wndproc(null_mut(), WM_CAPTURECHANGED, 0, 0) };
+        up(20.0);
+        let cancelled = !stop.load(Ordering::SeqCst);
+        REC.with(|c| c.borrow_mut().as_mut().unwrap().press.down(Some(Button::Stop)));
+        up(20.0);
+        REC.with(|c| c.borrow_mut().take());
+        assert!(untouched && cancelled, "a release with no press acted on the recording");
+        assert!(stop.load(Ordering::SeqCst), "a matching click still works");
+    }
+
+    /// A recording whose screen is unplugged is stopped there, and says so once it is saved; not
+    /// when another screen goes. What may be a film is then still there, whatever is known of it.
+    #[test]
+    fn a_recording_on_a_screen_that_goes_stops_and_says_so() {
+        let mine = |name: &str, l| (name.to_string(), R { l, t: 0, r: l + 1920, b: 1080 });
+        let dir = folder("screen-gone");
+        let film = dir.join("Recording 1.mp4");
+        std::fs::write(&film, b"not to its end").unwrap();
+        let rec = test_control(film.clone());
+        let stop = rec.stop.clone();
         assert!(screens().iter().all(|(name, s)| !name.is_empty() && s.l < s.r && s.t < s.b));
         REC.with(|c| *c.borrow_mut() = Some(rec));
         let ended_for = |why| REC.with(|c| c.borrow().as_ref().unwrap().ended_for(why));
@@ -3115,6 +3619,25 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_stalled_gif_runs_to_the_space_check() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "gif-stalled");
+        let dir = folder("gif-stalled");
+        let path = dir.join("Recording 1.gif");
+        *FREE.lock().unwrap() = Some(10 << 20);
+        let made = gif_rec::record(0, 0, 128, 96, &path, &AtomicBool::new(false), &Pauses::default(), &AtomicBool::new(false));
+        *FREE.lock().unwrap() = None;
+        std::env::remove_var("SKYSHOT_REC_FAKE");
+        assert_eq!(made, Err(DISK_FULL as i32));
+        let clip = crate::trim::gif_clip(&path).unwrap();
+        assert_eq!(clip.keys.len(), 1);
+        assert!(clip.len_ms as u128 >= crate::steady::ROOM_EVERY.as_millis());
+        assert_eq!(std::fs::read(path).unwrap().last(), Some(&0x3b));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A GIF whose writing fails halfway is kept with what it had, and the note says that the
     /// writing broke. (All of it was thrown away, with "Try a smaller area".)
     #[test]
@@ -3124,7 +3647,7 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
         let dir = folder("broken-gif");
         let path = dir.join("film.gif");
-        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
         mf::FAIL_AFTER.store(12, Ordering::SeqCst);
         let made = gif_rec::record(0, 0, 320, 240, &path, &stop, &paused, &first);
         mf::FAIL_AFTER.store(0, Ordering::SeqCst);
@@ -3154,7 +3677,7 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
         let path = std::env::temp_dir().join(format!("skyshot-full-{}.mp4", std::process::id()));
         let gif = path.with_extension("gif");
-        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
         *FREE.lock().unwrap() = Some(10 << 20);
         let (made, gif_made) = std::thread::scope(|sc| {
             // (a stop all the same, should it not stop by itself)
@@ -3228,12 +3751,12 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_TESTS", "1");
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
         let dir = folder("no-file");
-        let (stop, off, first) = (AtomicBool::new(true), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, off, first) = (AtomicBool::new(true), Pauses::default(), AtomicBool::new(false));
         // (the folder itself as the film's name: "access denied"; and one in no folder at all)
         for film in [dir.clone(), dir.join("none").join("a")] {
             let gif = gif_rec::record(0, 0, 320, 240, &film, &stop, &off, &first).expect_err("a GIF");
             assert_eq!(why_of(gif, false, false), Why::Refused, "{gif:#x}");
-            let silent = mf::Sources { system: false, mic: false, mic_id: String::new(), mic_name: String::new() };
+            let silent = mf::Sources { quality: crate::filmsize::HIGH, system: false, mic: false, mic_id: String::new(), mic_name: String::new() };
             let mp4 = mf::record(0, 0, 320, 240, &film, &stop, &off, &first, silent).expect_err("a film");
             assert_eq!((mp4.why, mp4.framed), (Why::Refused, false));
         }
@@ -3279,14 +3802,14 @@ pub(super) mod tests {
             c.rec_mic = false;
         });
         let path = std::env::temp_dir().join(format!("skyshot-pause-{}.mp4", std::process::id()));
-        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
                 ms(1300);
-                paused.store(true, Ordering::SeqCst);
+                paused.change(true, super::super::audio::now_100ns);
                 ms(500);
-                paused.store(false, Ordering::SeqCst);
+                paused.change(false, super::super::audio::now_100ns);
                 ms(1100);
                 stop.store(true, Ordering::SeqCst);
             });
@@ -3315,7 +3838,7 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_TESTS", "1");
         std::env::set_var("SKYSHOT_REC_FAKE", "tone");
         let path = std::env::temp_dir().join(format!("skyshot-tone-{}.mp4", std::process::id()));
-        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Pauses::default(), AtomicBool::new(false));
         let s2 = stop.clone();
         let t = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(3000));
@@ -3346,7 +3869,7 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_REC_FAKE", "future");
         super::super::audio::FUTURE.store(true, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("skyshot-clock-{}.mp4", std::process::id()));
-        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let limit = Instant::now() + std::time::Duration::from_secs(10);
@@ -3384,14 +3907,14 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_TESTS", "1");
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
         let path = std::env::temp_dir().join(format!("skyshot-sound-{}.mp4", std::process::id()));
-        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(Pauses::default()), AtomicBool::new(false));
         let (s2, p2) = (stop.clone(), paused.clone());
         let t = std::thread::spawn(move || {
             let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
             ms(1600);
-            p2.store(true, Ordering::SeqCst);
+            p2.change(true, super::super::audio::now_100ns);
             ms(800);
-            p2.store(false, Ordering::SeqCst);
+            p2.change(false, super::super::audio::now_100ns);
             ms(2600);
             s2.store(true, Ordering::SeqCst);
         });
@@ -3433,7 +3956,7 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_REC_FAKE", "1");
         let dir = folder("beside");
         let film = dir.join("a.mp4");
-        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
         let made = std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(4500));
@@ -3472,7 +3995,7 @@ pub(super) mod tests {
         let film = |name: &str, fake: &str| {
             std::env::set_var("SKYSHOT_REC_FAKE", fake);
             let film = dir.join(name);
-            let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+            let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
             let made = std::thread::scope(|s| {
                 s.spawn(|| {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -3511,7 +4034,7 @@ pub(super) mod tests {
         std::env::set_var("SKYSHOT_TESTS", "1");
         std::env::set_var("SKYSHOT_REC_FAKE", "pc");
         let path = std::env::temp_dir().join(format!("skyshot-lips-{}.mp4", std::process::id()));
-        let (stop, paused, first) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let (stop, paused, first) = (AtomicBool::new(false), Pauses::default(), AtomicBool::new(false));
         // (the moments, on the film, of the first white picture read of each flash)
         let whites = || -> Vec<i64> {
             let read = &mf::READ.lock().unwrap().1;

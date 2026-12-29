@@ -306,7 +306,7 @@ fn is_name(id: &str) -> bool {
 fn unpast(b: &[u8]) -> Option<(u64, String, &[u8])> {
     let at = u64::from_le_bytes(b.get(..8)?.try_into().ok()?);
     let n = u16::from_le_bytes(b.get(8..10)?.try_into().ok()?) as usize;
-    let name = String::from_utf8_lossy(b.get(10..10 + n)?).chars().take(64).collect();
+    let name = std::str::from_utf8(b.get(10..10 + n)?).ok()?.chars().take(64).collect();
     Some((at, name, b.get(10 + n..)?))
 }
 
@@ -349,7 +349,7 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
             let (at, rest) = (u64::from_le_bytes(b.get(1..9)?.try_into().ok()?), b.get(9..)?);
             let (pin_at, from, body) = unpast(rest)?;
             if b[0] == 8 {
-                (body.len() <= CLIP_MAX).then(|| Msg::PinnedText { at, pin_at, from, text: String::from_utf8_lossy(body).into_owned() })
+                Some(Msg::PinnedText { at, pin_at, from, text: copied_text(body)? })
             } else {
                 (body.len() <= PICTURE_MAX && body.starts_with(b"\x89PNG")).then(|| Msg::PinnedPicture { at, pin_at, from, png: body.to_vec() })
             }
@@ -361,7 +361,7 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
         }
         6 => {
             let (at, from, body) = unpast(&b[1..])?;
-            (body.len() <= CLIP_MAX).then(|| Msg::Past { at, from, text: String::from_utf8_lossy(body).into_owned() })
+            Some(Msg::Past { at, from, text: copied_text(body)? })
         }
         7 => {
             let (at, from, body) = unpast(&b[1..])?;
@@ -386,15 +386,43 @@ pub fn decode(b: &[u8]) -> Option<Msg> {
         }
         11 if b.len() - 1 <= PICTURE_MAX && b[1..].starts_with(b"\x89PNG") => Some(Msg::Pin { png: b[1..].to_vec() }),
         2 => Some(Msg::Ping),
-        3 if b.len() - 1 <= CLIP_MAX => Some(Msg::Clip { text: String::from_utf8_lossy(&b[1..]).into_owned() }),
+        3 => Some(Msg::Clip { text: copied_text(&b[1..])? }),
         4 if b.len() - 1 <= PICTURE_MAX && b[1..].starts_with(b"\x89PNG") => Some(Msg::Picture { png: b[1..].to_vec() }),
         _ => None,
     }
 }
 
+// Replacing invalid bytes changes the copy and can triple its size. Windows
+// would also stop at an embedded zero while the history showed the rest.
+fn copied_text(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > CLIP_MAX || bytes.contains(&0) { return None; }
+    Some(std::str::from_utf8(bytes).ok()?.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_shared_text_arrives_whole_or_is_refused() {
+        for v in crate::samples(0x349a_2814).take(3000) {
+            let text = format!("Ž 🌍\n{}{}", "文".repeat(v as usize % 24), v);
+            let from = "Computer".to_string();
+            let m = match v % 3 {
+                0 => Msg::Clip { text },
+                1 => Msg::Past { at: 7, from, text },
+                _ => Msg::PinnedText { at: 7, pin_at: 9, from, text },
+            };
+            let mut bytes = encode(&m);
+            assert_eq!(encode(&decode(&bytes).unwrap()), bytes);
+            let n = bytes.len() - 2;
+            bytes[n] = if v & 8 == 0 { 0 } else { 0xff };
+            assert!(decode(&bytes).is_none(), "case {v}");
+        }
+        let mut damaged = past(6, 2, "A", b"hello");
+        damaged[11] = 0xff;
+        assert!(decode(&damaged).is_none());
+    }
 
     #[test]
     fn frames_open_only_with_the_right_key_and_in_order() {

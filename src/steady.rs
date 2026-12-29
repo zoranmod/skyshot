@@ -223,7 +223,7 @@ const LOW_SPACE: u64 = 32 << 20;
 /// drive that was full to the end the whole film was lost.
 const INDEX_ROOM: u64 = 16 << 20;
 /// How often that is looked at.
-const ROOM_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const ROOM_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Whether a drive with `free` bytes left (None when it does not say) is full.
 pub fn low_space(free: Option<u64>) -> bool {
@@ -262,6 +262,38 @@ mod tests {
 
     /// A film is stopped only where it is then said to be for a full disk, and not on a drive
     /// that does not tell what it has left.
+    #[test]
+    fn seeded_interruptions_keep_written_frames_and_watch_the_microphone() {
+        let mut watch = MicWatch::default();
+        let (mut elapsed, mut last, mut next, mut opening) = (0u64, None, 0, false);
+        for n in crate::samples(0xb2c4_0123).take(12_000) {
+            elapsed += match n % 5 { 0 => 0, 1 => 3_600_000, _ => (n % 2000) as u64 };
+            if n & 8 == 0 {
+                last = Some(elapsed);
+                watch.heard(elapsed as f64 / 1000.);
+                next = elapsed + 3001;
+                opening = false;
+            }
+            let action = watch.turn(elapsed as f64 / 1000.);
+            let gone = last.is_some_and(|t| elapsed - t > 3000);
+            if !gone || (!opening && elapsed < next) {
+                assert_eq!(action, None, "case {n}");
+            } else {
+                assert_eq!(action, Some(opening), "case {n}");
+                if !opening { next = elapsed + 6000; }
+                opening = !opening;
+            }
+            let (frames, written, plays) = ((n % 8) as u64, n & 16 != 0, n & 32 != 0);
+            let failed = n & 64 != 0;
+            let low = n & 128 != 0;
+            let stop = (n & 256 != 0).then_some(USER_STOPPED);
+            let (kept, why) = ended(frames, written, || plays, || false, stop, failed, low);
+            assert_eq!(kept == Outcome::Nothing, frames == 0);
+            assert_eq!(kept == Outcome::Plays, frames > 0 && (written || plays));
+            if (failed || !written) && low { assert_eq!(why, Why::DiskFull); }
+        }
+    }
+
     #[test]
     fn a_recording_stops_while_its_drive_has_room_for_the_end() {
         assert!(no_room(Some(INDEX_ROOM - 1)) && low_space(Some(INDEX_ROOM - 1)));
@@ -376,3 +408,39 @@ mod tests {
         assert_eq!(turns(&mut m, 33, 34), [(33.25, false), (33.5, true)]);
     }
 }
+
+/// The part of an area (x, y, w, h) that one screen can give: which of the `screens` has the
+/// larger part of it, that part, and whether anything of the area is left out. None when it is
+/// on none of them. (A Mac recording has one screen's stream: an area over two of them filmed
+/// one, and the rest of the picture was empty.)
+#[cfg(any(target_os = "macos", test))]
+pub fn on_one_screen(area: [f64; 4], screens: &[[f64; 4]]) -> Option<(usize, [f64; 4], bool)> {
+    let [x, y, w, h] = area;
+    let part = |s: &[f64; 4]| {
+        let (l, t) = (x.max(s[0]), y.max(s[1]));
+        [l, t, (x + w).min(s[0] + s[2]) - l, (y + h).min(s[1] + s[3]) - t]
+    };
+    let mut best: Option<(usize, [f64; 4])> = None;
+    for (i, p) in screens.iter().map(part).enumerate().filter(|(_, p)| p[2] > 0.0 && p[3] > 0.0) {
+        if best.is_none_or(|(_, b)| p[2] * p[3] > b[2] * b[3]) {
+            best = Some((i, p));
+        }
+    }
+    // (less than a point over the edge is a rounding, and nothing to speak of)
+    best.map(|(i, p)| (i, p, w - p[2] >= 1.0 || h - p[3] >= 1.0))
+}
+
+    /// An area over two screens is cut to the one with its larger part, and that is known; one
+    /// on a single screen stays as it is.
+    #[test]
+    fn an_area_over_two_screens_is_cut_to_the_larger_part() {
+        // (the second one beside the first, higher and smaller)
+        let screens = [[0.0, 0.0, 1440.0, 900.0], [1440.0, -200.0, 1000.0, 600.0]];
+        assert_eq!(on_one_screen([100.0, 100.0, 400.0, 300.0], &screens), Some((0, [100.0, 100.0, 400.0, 300.0], false)));
+        assert_eq!(on_one_screen([1340.0, 100.0, 400.0, 200.0], &screens), Some((1, [1440.0, 100.0, 300.0, 200.0], true)));
+        assert_eq!(on_one_screen([1140.0, 100.0, 400.0, 200.0], &screens), Some((0, [1140.0, 100.0, 300.0, 200.0], true)));
+        // (its middle on neither screen: below the smaller one)
+        assert_eq!(on_one_screen([1400.0, 350.0, 900.0, 500.0], &screens), Some((1, [1440.0, 350.0, 860.0, 50.0], true)));
+        assert_eq!(on_one_screen([1200.5, 0.0, 240.0, 100.0], &screens), Some((0, [1200.5, 0.0, 239.5, 100.0], false)));
+        assert_eq!(on_one_screen([5000.0, 0.0, 100.0, 100.0], &screens), None);
+    }

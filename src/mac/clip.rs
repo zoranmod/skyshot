@@ -46,7 +46,11 @@ pub fn pasteboard() -> Retained<AnyObject> {
     }
 }
 
-/// The pasteboard's change count now (it moves on with every copy, here or elsewhere).
+/// The change count from the write, before the target application gets the keyboard back.
+pub fn last_write() -> u64 {
+    OURS.with(|o| o.get()) as u64
+}
+
 pub fn pasteboard_changes() -> isize {
     change_count(&pasteboard())
 }
@@ -166,35 +170,26 @@ pub fn copy_again(text: &str) -> bool {
         let kind = NSString::from_str("public.utf8-plain-text");
         msg_send![&*pb, setString: &*NSString::from_str(text), forType: &*kind]
     };
-    let n = change_count(&pb);
-    OURS.with(|o| o.set(n));
-    SEEN.with(|s| s.set(n));
-    if ok {
+    if accepted(ok, || change_count(&pb)) {
         copied(text);
     }
     ok
 }
 
 /// Puts a screenshot from the clipboard history back on the pasteboard, as a PNG; it goes to
-/// the top of the history again. (Pictures are not sent to the other computers.)
+/// the top of the history again, and to the group when sharing is on.
 pub fn copy_image_again(e: &crate::history::Entry) -> bool {
     let Some(png) = crate::history::image_png(e) else { return false };
     let Some(img) = crate::output::decode_png_flat(&png) else { return false };
+    let copy = crate::history::PictureCopy::now();
     let pb = pasteboard();
     let ok: bool = unsafe {
         let _: isize = msg_send![&*pb, clearContents];
         let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
         msg_send![&*pb, setData: &*data, forType: &*NSString::from_str("public.png")]
     };
-    let n = change_count(&pb);
-    OURS.with(|o| o.set(n));
-    SEEN.with(|s| s.set(n));
-    if ok {
-        crate::history::add_image(&img, &png, None);
-        // (to the other computers too, as text copied again from the history is)
-        if sharing_pictures() {
-            crate::sync::send_picture(png);
-        }
+    if accepted(ok, || change_count(&pb)) {
+        copy.finish(&img, png, sharing_pictures());
     }
     ok
 }
@@ -222,9 +217,9 @@ fn tell_once() {
 
 /// A clip arrived from another computer (on a connection's thread): to the main thread, with
 /// that computer's name (`from`), for the sign of it.
-fn arrived(text: String, from: String) {
+fn arrived(text: String, from: String, when: crate::sync::Delivery) {
     // (only the newest waits: the clipboard holds one thing, so older ones are let go)
-    let was = PENDING_TEXT.lock().map(|mut p| p.replace((text, from)).is_some()).unwrap_or(true);
+    let was = PENDING_TEXT.lock().map(|mut p| p.replace((text, from, when)).is_some()).unwrap_or(true);
     if !was {
         super::clip_arrived(0);
     }
@@ -232,8 +227,8 @@ fn arrived(text: String, from: String) {
 
 /// What came from another computer and waits for the main thread: at most one text and one
 /// screenshot, the newest of each, however fast they come.
-static PENDING_TEXT: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
-static PENDING_PICTURE: std::sync::Mutex<Option<(Vec<u8>, String)>> = std::sync::Mutex::new(None);
+static PENDING_TEXT: std::sync::Mutex<Option<(String, String, crate::sync::Delivery)>> = std::sync::Mutex::new(None);
+static PENDING_PICTURE: std::sync::Mutex<Option<(Vec<u8>, String, crate::history::PictureCopy)>> = std::sync::Mutex::new(None);
 
 /// Empties the pasteboard for what came from the group, and says it stays on this Mac: not
 /// handed on by Universal Clipboard to other Apple devices outside the group.
@@ -246,35 +241,58 @@ fn prepare_local(pb: &AnyObject) {
 
 /// A screenshot arrived from another computer (on a connection's thread; sync has already put
 /// it in the history): to the main thread.
-fn arrived_picture(png: Vec<u8>, from: String) {
-    let was = PENDING_PICTURE.lock().map(|mut p| p.replace((png, from)).is_some()).unwrap_or(true);
+fn arrived_picture(png: Vec<u8>, from: String, copy: crate::history::PictureCopy) {
+    let was = PENDING_PICTURE.lock().map(|mut p| p.replace((png, from, copy)).is_some()).unwrap_or(true);
     if !was {
         super::picture_arrived(0);
     }
 }
 
+/// Suppress the local change and report delivery only if the pasteboard
+/// accepted the content.
+fn accepted(ok: bool, count: impl FnOnce() -> isize) -> bool {
+    if !ok {
+        return false;
+    }
+    let n = count();
+    OURS.with(|o| o.set(n));
+    SEEN.with(|s| s.set(n));
+    true
+}
+
+#[test]
+fn a_refused_paste_does_not_claim_the_next_copy() {
+    let previous = (OURS.replace(10), SEEN.replace(11));
+    let told = accepted(false, || 12);
+    let after = (OURS.get(), SEEN.get());
+    let put = accepted(true, || 13);
+    let now = (OURS.replace(previous.0), SEEN.replace(previous.1));
+    assert!(!told && after == (10, 11), "a refused write announced success and hid another copy");
+    assert!(put && now == (13, 13));
+}
+
 /// Puts a screenshot that arrived on the pasteboard, as a PNG (on the main thread); with the
 /// notes on, its card slides in at the corner and says where it came from (as on Windows).
 pub fn put_picture(_ptr: usize) {
-    let Some((png, from)) = PENDING_PICTURE.lock().ok().and_then(|mut p| p.take()) else { return };
+    let Some((png, from, copy)) = PENDING_PICTURE.lock().ok().and_then(|mut p| p.take()) else { return };
     // (the switch may have been turned off while the picture was on its way)
-    if !config::get().share_pictures || !crate::sync::active() {
+    if !copy.valid() || !config::get().share_pictures || !crate::sync::active() {
         return;
     }
     let pb = pasteboard();
     prepare_local(&pb);
-    unsafe {
+    let ok: bool = unsafe {
         let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
-        let _: bool = msg_send![&*pb, setData: &*data, forType: &*NSString::from_str("public.png")];
+        msg_send![&*pb, setData: &*data, forType: &*NSString::from_str("public.png")]
+    };
+    if !accepted(ok, || change_count(&pb)) {
+        return;
     }
-    let n = change_count(&pb);
-    OURS.with(|o| o.set(n));
-    SEEN.with(|s| s.set(n));
     super::log(&format!("sharing: a screenshot of {} KB put on the pasteboard", png.len() / 1024));
     if config::get().toasts && super::signal::may_show() {
-        if let Some(img) = crate::output::decode_png_flat(&png) {
+        if let Some((img, clear)) = crate::output::received(&png) {
             crate::sound::play(crate::sound::Sound::TextCopied);
-            super::thumb::show_from(img, &from);
+            super::thumb::show_from(img, &from, clear);
         }
     }
     // (for the tests: what the pasteboard now holds, into SKYSHOT_SYNC_CLIP + ".png")
@@ -293,21 +311,21 @@ pub fn sharing_pictures() -> bool {
 /// With the notes on, a small chip near the corner says where it came from (nothing more: text
 /// comes often, and must not be in the way). As on Windows.
 pub fn put(_ptr: usize) {
-    let Some((text, from)) = PENDING_TEXT.lock().ok().and_then(|mut p| p.take()) else { return };
+    let Some((text, from, when)) = PENDING_TEXT.lock().ok().and_then(|mut p| p.take()) else { return };
     // (sharing may have been switched off, or the group left, while the clip was on its way)
-    if !config::get().share_clip || !crate::sync::active() {
+    if when != crate::sync::Delivery::text() || !config::get().share_clip || !crate::sync::active() {
         return;
     }
     let pb = pasteboard();
     prepare_local(&pb);
-    unsafe {
+    let ok: bool = unsafe {
         let kind = NSString::from_str("public.utf8-plain-text");
-        let _: bool = msg_send![&*pb, setString: &*NSString::from_str(&text), forType: &*kind];
-    }
+        msg_send![&*pb, setString: &*NSString::from_str(&text), forType: &*kind]
+    };
     // (the change this causes is not sent back: send_text would refuse it anyway)
-    let n = change_count(&pb);
-    OURS.with(|o| o.set(n));
-    SEEN.with(|s| s.set(n));
+    if !accepted(ok, || change_count(&pb)) {
+        return;
+    }
     // (text comes with every copy over there: no sound for it, only the quiet chip, as on
     // Windows; a picture that arrives keeps its click)
     if config::get().toasts {

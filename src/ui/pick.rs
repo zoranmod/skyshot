@@ -118,6 +118,11 @@ impl View {
         self.marks.get(i).copied().unwrap_or(false)
     }
 
+    fn label(&self, i: usize, s: f32) -> String {
+        let room = W - PAD - 36.0 - 14.0 - if self.marked(i) { 20.0 } else { 0.0 };
+        crate::ui::panel::fit_middle(&self.rows[i], room, Font::Body, s)
+    }
+
     /// The list's height, in design units.
     pub fn height(&self) -> f32 {
         HEAD_H + self.rows.len() as f32 * ROW_H + PAD
@@ -178,9 +183,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     }
     let title = crate::ui::panel::fit_end(&v.title, W - 28.0, Font::Small, s);
     text::draw(buf, lw, lh, (o + 14.0 * s).round() as i32, (o + (HEAD_H - 2.0 - th(Font::Small)) / 2.0 * s).round() as i32, &title, Font::Small, muted(), 255, s);
-    for (i, name) in v.rows.iter().enumerate() {
+    for i in 0..v.rows.len() {
         let y = HEAD_H + i as f32 * ROW_H;
-        let name = crate::ui::panel::fit_end(name, W - PAD - 36.0 - 14.0 - if v.marked(i) { 20.0 } else { 0.0 }, Font::Body, s);
+        let name = v.label(i, s);
         text::draw(buf, lw, lh, (o + (PAD + 36.0) * s).round() as i32, (o + (y + (ROW_H - th(Font::Body)) / 2.0) * s).round() as i32, &name, Font::Body, if v.hover == Some(i) { ink() } else { soft() }, 255, s);
     }
 }
@@ -204,6 +209,27 @@ mod tests {
         assert_eq!(v.row_at(2.0, HEAD_H + 10.0), None);
         assert_eq!(v.row_at(W + 5.0, HEAD_H + 10.0), None);
         assert!((v.height() - (HEAD_H + 3.0 * ROW_H + PAD)).abs() < 0.01);
+    }
+
+    #[test]
+    fn destinations_keep_their_endings_with_or_without_a_tick() {
+        for prefix in ["Office Colour Laser Printer, Floor ".to_string(), "Ž色".repeat(220)] {
+            let rows = ["A", "B"].map(|end| format!("{prefix}{end}"));
+            for marked in [true, false] {
+                let mut v = View::new("Destination", &rows).with_marks(&[marked; 2]);
+                for s in [1., 1.25, 1.5, 2.] {
+                    for (i, tail) in ["A", "B"].into_iter().enumerate() {
+                        v.step(true);
+                        let name = v.label(i, s);
+                        assert!(name.ends_with(tail), "{name} at {s}");
+                        let width = text::measure(&name, Font::Body, s).0 as f32;
+                        assert!(width <= s * if marked { 156. } else { 176. });
+                        assert_eq!(v.hover, Some(i));
+                        assert_eq!(v.rows[i], rows[i]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

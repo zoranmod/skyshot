@@ -486,7 +486,9 @@ impl Win {
     /// Tells how high the panel may be on the screen the window is on, and gives the part of
     /// that screen that is free.
     fn look_room(&self) -> RECT {
-        let free = unsafe { super::layer::room_of(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST)) };
+        let info = unsafe { super::layer::monitor_info(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST)) };
+        let (all, free) = (info.rcMonitor, info.rcWork);
+        crate::ui::settings::set_screen(all.right - all.left, all.bottom - all.top);
         roll::set_room((free.bottom - free.top) as f32 / self.s);
         free
     }
@@ -703,7 +705,8 @@ fn perform(act: Act) {
                 Item::ShadowLvl(i) => crate::ui::settings::pick_mark_shadow(i),
                 Item::RecSound(i) => crate::ui::settings::toggle_rec_sound(i),
                 Item::Mic => crate::ui::settings::drop_toggle(item),
-                Item::MicRow => {}
+                Item::Quality(i) => crate::ui::settings::pick_quality(i),
+                Item::QualityRow | Item::MicRow => {}
                 Item::SaveFmt(i) => crate::ui::settings::pick_save_format(i),
                 Item::SaveQ => crate::ui::settings::next_quality(),
                 Item::SaveRow | Item::NameRow => {}
@@ -1004,13 +1007,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             EXIT_MOVE => {
                 w.dragging = false;
                 // (on a lower or a higher screen the panel's height goes with it)
-                let was = roll::room();
+                let was = (roll::room(), crate::ui::settings::screen());
                 w.look_room();
-                if roll::room() != was {
+                if (roll::room(), crate::ui::settings::screen()) != was {
                     w.render();
                 } else {
                     w.render_side();
                 }
+                None
+            }
+            WM_DISPLAYCHANGE => {
+                w.render();
                 None
             }
             // Onto a screen of another scale: drawn anew at it, where Windows puts it.

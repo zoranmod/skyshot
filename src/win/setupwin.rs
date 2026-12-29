@@ -45,6 +45,7 @@ struct Win {
     y: i32,
     view: View,
     tracking: bool,
+    pressed: Option<(Page, Item)>,
     /// Since when the administrator's part runs: its bar starts at the same place each time.
     working: Instant,
     /// Its arrival: it fades in and rises a little, as the update window does (win/fade.rs).
@@ -92,11 +93,36 @@ impl Win {
         self.render();
     }
 
+    fn released(&mut self, mx: i32, my: i32) -> Option<Item> {
+        let over = self.item_at(mx, my).map(|i| (self.view.page, i));
+        crate::ui::lit::clicked(self.pressed.take(), over).map(|(_, i)| i)
+    }
+
     /// The item under a point of the window, in pixels.
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
         items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
     }
+}
+
+#[test]
+fn removal_requires_its_own_press() {
+    let view = View { mode: Mode::Remove, page: Page::Ask, update: false, autostart: false, hover: None, phase: 0.0 };
+    let (_, r) = items(&view).into_iter().find(|(i, _)| *i == Item::Primary).unwrap();
+    let (x, y) = ((M + r[0] + r[2] / 2.0) as i32, (M + r[1] + r[3] / 2.0) as i32);
+    let mut w = Win {
+        hwnd: null_mut(), layer: Layer::new(1, 1).unwrap(), bd: None, s: 1.0, x: 0, y: 0, view,
+        tracking: false, pressed: None, fade: super::fade::Fade::new(), working: Instant::now(),
+    };
+    assert!(w.item_at(x, y) == Some(Item::Primary));
+    assert!(w.released(x, y).is_none(), "a foreign release activated the primary button");
+    w.pressed = Some((w.view.page, Item::Toggle));
+    assert!(w.released(x, y).is_none());
+    w.pressed = Some((Page::Failed, Item::Primary));
+    assert!(w.released(x, y).is_none());
+    w.pressed = Some((w.view.page, Item::Primary));
+    assert!(w.released(x, y) == Some(Item::Primary));
+    assert!(w.released(x, y).is_none());
 }
 
 /// Starts the administrator's part on a thread of its own: Windows' prompt and the copying
@@ -165,6 +191,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(false)
             }
             WM_MOUSELEAVE => {
+                w.pressed = None;
                 w.tracking = false;
                 if w.view.hover.take().is_some() {
                     w.render();
@@ -175,7 +202,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetCursor(LoadCursorW(null_mut(), if w.view.hover.is_some() { IDC_HAND } else { IDC_ARROW }));
                 Some(false)
             }
-            WM_LBUTTONUP => Some(w.item_at(mx, my).map(|i| click(w, i)).unwrap_or(false)),
+            WM_LBUTTONDOWN => {
+                w.pressed = w.item_at(mx, my).map(|i| (w.view.page, i));
+                Some(false)
+            }
+            WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => {
+                w.pressed = None;
+                None
+            }
+            WM_LBUTTONUP => Some(w.released(mx, my).map(|i| click(w, i)).unwrap_or(false)),
             WM_KEYDOWN if w.view.page != Page::Working => match wp as u16 {
                 VK_RETURN => Some(click(w, Item::Primary)),
                 VK_ESCAPE => Some(true),
@@ -288,7 +323,7 @@ pub fn run(mode: Mode, autostart: bool, now: bool) -> Outcome {
         let update = setup::program_dir().join("skyshot.exe").exists();
         let view = View { mode, page: Page::Ask, update, autostart, hover: None, phase: 0.0 };
         crate::ui::setup::closed();
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, working: Instant::now(), fade: super::fade::Fade::new() };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, pressed: None, working: Instant::now(), fade: super::fade::Fade::new() };
         w.render();
         OUTCOME.with(|o| *o.borrow_mut() = None);
         WIN.with(|c| *c.borrow_mut() = Some(w));

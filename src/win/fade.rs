@@ -10,6 +10,24 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, SystemPar
 /// The timer that asks for frames while a window arrives. Its window draws itself on it.
 pub const T_FADE: usize = 0xFADE;
 
+/// The interval of the window's existing fade timer, in milliseconds.
+const FRAME_MS: u32 = 15;
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_TIMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn frame_timer(hwnd: HWND) -> usize {
+    #[cfg(test)]
+    if REFUSE_TIMER.get() {
+        return 0;
+    }
+    unsafe {
+        if hwnd.is_null() { SetTimer(hwnd, 0, FRAME_MS, Some(ghost_tick)) } else { SetTimer(hwnd, T_FADE, FRAME_MS, None) }
+    }
+}
+
 /// Asks Windows whether less motion is wanted, and tells everything that moves. Before any
 /// window shows: the capture overlay too (its first opening used to move whatever was set,
 /// until Settings or the panel had been opened once).
@@ -50,13 +68,10 @@ impl Fade {
             return (255, 0);
         }
         let t = anim::progress(self.start.elapsed().as_secs_f32(), anim::ARRIVE_S);
-        unsafe {
-            if t >= 1.0 {
-                self.done = true;
-                KillTimer(hwnd, T_FADE);
-                return (255, 0);
-            }
-            SetTimer(hwnd, T_FADE, 15, None);
+        if t >= 1.0 || frame_timer(hwnd) == 0 {
+            self.done = true;
+            unsafe { KillTimer(hwnd, T_FADE) };
+            return (255, 0);
         }
         let a = anim::ease_out(t);
         ((a * 255.0) as u8, ((1.0 - a) * anim::RISE * s) as i32)
@@ -140,12 +155,17 @@ fn linger(hwnd: HWND, layer: super::layer::Layer, x: i32, y: i32, alpha: u8) -> 
         // (its own frames end: only its alpha changes from here)
         KillTimer(hwnd, T_FADE);
     }
-    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(hwnd as isize);
-    GHOSTS.with(|g| g.borrow_mut().push(Ghost { hwnd, layer, x, y, from: alpha, at: Instant::now() }));
     if GHOST_TIMER.get() == 0 {
-        let id = unsafe { SetTimer(std::ptr::null_mut(), 0, 15, Some(ghost_tick)) };
+        let id = frame_timer(std::ptr::null_mut());
+        if id == 0 {
+            // Without a tick the window would never close and its message loop could not end.
+            unsafe { DestroyWindow(hwnd) };
+            return false;
+        }
         GHOST_TIMER.set(id);
     }
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(hwnd as isize);
+    GHOSTS.with(|g| g.borrow_mut().push(Ghost { hwnd, layer, x, y, from: alpha, at: Instant::now() }));
     true
 }
 
@@ -227,6 +247,24 @@ pub fn hush() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_timer_cannot_leave_a_window_half_open_or_prevent_exit() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 4, 4, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null())
+        };
+        assert!(!hwnd.is_null());
+        REFUSE_TIMER.set(true);
+        let arrival = Fade::new().step(hwnd, 1.0);
+        let leaving = linger(hwnd, super::super::layer::Layer::new(4, 4).unwrap(), 0, 0, 200);
+        REFUSE_TIMER.set(false);
+        let stuck = lingering();
+        hush();
+        assert_eq!((arrival, leaving, stuck), ((255, 0), false, false));
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+    }
 
     /// The way out: from where the window is, fast at first, gone by 110 ms.
     #[test]

@@ -108,7 +108,7 @@ mod tests {
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
             let to = MFCreateSinkWriterFromURL(&HSTRING::from(part.as_os_str()), None, &attrs)?;
-            let stream = mf::video_stream(&to, w, h)?;
+            let stream = mf::video_stream(&to, w, h, crate::filmsize::HIGH)?;
             Ok((Writer::begin(to, stream)?, stream))
         }
     }

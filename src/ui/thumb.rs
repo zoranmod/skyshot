@@ -248,6 +248,21 @@ pub const NOT_COPIED: &str = "Could not copy";
 /// The same of one that could not be saved.
 pub const NOT_SAVED: &str = "Could not save";
 
+/// A full screen capture has no other window in which to keep its picture.
+pub fn full_screen(saved: bool, show: impl FnOnce(&'static str)) {
+    show(if saved { "Saved" } else { NOT_SAVED });
+}
+
+#[test]
+fn a_failed_full_screen_write_keeps_the_picture_for_retry() {
+    let mut card = None;
+    full_screen(false, |label| card = Some(label));
+    assert_eq!(card, Some(NOT_SAVED), "the only copy was dropped");
+    assert!(failed(card.unwrap()));
+    full_screen(true, |label| card = Some(label));
+    assert_eq!(card, Some("Saved"));
+}
+
 /// A playable recording can still be missing its end. Keep Trim available and show the warning.
 pub fn film_title(why: crate::steady::Why) -> &'static str {
     use crate::steady::Why;

@@ -196,7 +196,12 @@ pub fn with_edge(img: &Image, pts: &[(f32, f32)], kind: u8, s: f32) -> Image {
 /// The picture laid on white: what has no see-through pixels (a bitmap on the clipboard, a
 /// PDF, paper) shows a freeform area this way.
 pub fn on_white(img: &Image) -> Image {
-    let mut px = img.px.clone();
+    let mut flat = img.clone();
+    lay_on_white(&mut flat.px);
+    flat
+}
+
+fn lay_on_white(px: &mut [u8]) {
     for p in px.chunks_exact_mut(4) {
         let a = p[3] as u32;
         if a < 255 {
@@ -206,7 +211,6 @@ pub fn on_white(img: &Image) -> Image {
             p[3] = 255;
         }
     }
-    Image { w: img.w, h: img.h, px }
 }
 
 /// A freeform area as PNG: with its see-through pixels (RGBA), at the density of the last
@@ -352,73 +356,67 @@ fn encode_rows(img: &Image, scale: u32, alpha: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The largest whole page either recorder can produce, in BGRA bytes.
+pub const MAX_PAGE_BYTES: usize = 600_000_000;
+
+pub fn canvas_fits(w: u32, h: u32) -> bool {
+    w != 0 && h != 0 && u64::from(w) * u64::from(h) <= (MAX_PAGE_BYTES / 4) as u64
+}
+
+// Check the header before the decoder reserves even one row.
+fn png_reader(data: &[u8]) -> Option<png::Reader<std::io::Cursor<&[u8]>>> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(data));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let info = dec.read_header_info().ok()?;
+    if !canvas_fits(info.width, info.height) || info.interlaced {
+        return None;
+    }
+    dec.read_info().ok()
+}
+
 /// The width and height a PNG says it has, without unpacking it.
 pub fn png_size(data: &[u8]) -> Option<(u32, u32)> {
-    let reader = png::Decoder::new(std::io::Cursor::new(data)).read_info().ok()?;
-    let info = reader.info();
-    Some((info.width, info.height))
+    let reader = png_reader(data)?;
+    Some((reader.info().width, reader.info().height))
 }
 
-/// A PNG back to a picture (BGRA); None when it is not one this can read. Unpacked a row at
-/// a time, so that only the picture itself is held, not a second copy in the file's own layout.
-pub fn decode_png(data: &[u8]) -> Option<Image> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(data));
-    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = dec.read_info().ok()?;
+// Read each row once. Keep straight alpha for a cutout, or its original colours
+// under opaque pixels for a caller that requests just the colour channels.
+fn png_pixels(data: &[u8], keep_alpha: bool) -> Option<(Image, bool)> {
+    let mut reader = png_reader(data)?;
     let (w, h) = (reader.info().width, reader.info().height);
-    if reader.info().interlaced {
-        // (rows of an interlaced picture do not come in order; Skyshot never writes one)
-        return None;
-    }
     let (color, _) = reader.output_color_type();
-    let n = match color {
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        _ => return None,
+    let mut px = Vec::<[u8; 4]>::new();
+    px.try_reserve_exact(w as usize * h as usize).ok()?;
+    let mut clear = false;
+    let mut alpha = |a| {
+        let a = if keep_alpha { a } else { 255 };
+        clear |= a != 255;
+        a
     };
-    let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    let mut px = Vec::new();
-    px.try_reserve_exact(bytes).ok()?;
     for _ in 0..h {
         let row = reader.next_row().ok()??;
-        for p in row.data().chunks_exact(n).take(w as usize) {
-            let (r, g, b) = if n >= 3 { (p[0], p[1], p[2]) } else { (p[0], p[0], p[0]) };
-            px.extend_from_slice(&[b, g, r, 255]);
+        let bytes = row.data();
+        if bytes.len() != w as usize * color.samples() { return None; }
+        match color {
+            png::ColorType::Rgb => px.extend(bytes.as_chunks::<3>().0.iter().map(|&[r, g, b]| [b, g, r, 255])),
+            png::ColorType::Rgba => px.extend(bytes.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| [b, g, r, alpha(a)])),
+            png::ColorType::Grayscale => px.extend(bytes.iter().map(|&v| [v, v, v, 255])),
+            png::ColorType::GrayscaleAlpha => px.extend(bytes.as_chunks::<2>().0.iter().map(|&[v, a]| [v, v, v, alpha(a)])),
+            _ => return None,
         }
     }
-    if px.len() != bytes {
-        return None;
-    }
-    Some(Image { w, h, px })
+    // The last row can precede the checksum and the end of the file.
+    reader.finish().ok()?;
+    Some((Image { w, h, px: px.into_flattened() }, clear))
 }
 
-/// A PNG back to a picture that keeps its see-through pixels (alpha, not premultiplied), and
-/// whether it has any: a freeform area that came from another computer. A picture with none
-/// is the same as `decode_png` gives.
+pub fn decode_png(data: &[u8]) -> Option<Image> {
+    png_pixels(data, false).map(|(img, _)| img)
+}
+
 pub fn decode_png_clear(data: &[u8]) -> Option<(Image, bool)> {
-    let mut img = decode_png(data)?;
-    let mut dec = png::Decoder::new(std::io::Cursor::new(data));
-    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = dec.read_info().ok()?;
-    let (color, _) = reader.output_color_type();
-    let n = match color {
-        png::ColorType::Rgba => 4,
-        png::ColorType::GrayscaleAlpha => 2,
-        _ => return Some((img, false)),
-    };
-    let w = img.w as usize;
-    let mut clear = false;
-    for y in 0..img.h as usize {
-        let Ok(Some(row)) = reader.next_row() else { return Some((img, false)) };
-        for (x, p) in row.data().chunks_exact(n).take(w).enumerate() {
-            let a = p[n - 1];
-            img.px[(y * w + x) * 4 + 3] = a;
-            clear |= a < 255;
-        }
-    }
-    Some((img, clear))
+    png_pixels(data, true)
 }
 
 /// A PNG back to a picture with nothing see-through: laid on white where it is (`on_white`), as
@@ -426,8 +424,26 @@ pub fn decode_png_clear(data: &[u8]) -> Option<(Image, bool)> {
 /// picture of it are made from (`decode_png` shows what lies under a see-through pixel, which
 /// for a shadow or a freeform area is black).
 pub fn decode_png_flat(data: &[u8]) -> Option<Image> {
-    let (img, clear) = decode_png_clear(data)?;
-    Some(if clear { on_white(&img) } else { img })
+    let (mut img, clear) = decode_png_clear(data)?;
+    if clear { lay_on_white(&mut img.px); }
+    Some(img)
+}
+
+/// A received picture can be saved or copied again from its card.
+pub fn received(png: &[u8]) -> Option<(Image, bool)> {
+    decode_png_clear(png)
+}
+
+#[test]
+fn received_cutouts_still_have_their_alpha_when_saved_again() {
+    let img = Image { w: 2, h: 1, px: vec![1, 2, 3, 0, 22, 33, 44, 150] };
+    let png = encode_png_clear_at(&img, 100).unwrap();
+    let (card, clear) = received(&png).unwrap();
+    let copy = encode_cut_at(&card, "png", clear, 100).unwrap();
+    let (back, alpha) = decode_png_clear(&copy).unwrap();
+    assert!(alpha);
+    assert_eq!(back.px, img.px);
+    assert_eq!(decode_png_flat(&copy).unwrap().px, on_white(&img).px);
 }
 
 /// The picture made smaller to fit in max_w x max_h (each new pixel the average of the ones
@@ -549,9 +565,6 @@ pub fn numbered(dir: &std::path::Path, prefix: &str, ext: &str) -> String {
     format!("{} {}.{}", prefix, top.saturating_add(1), ext)
 }
 
-/// The next free numbered name in `dir`, taken by creating the file at once (empty): two
-/// Skyshots saving into the same folder at the same moment, on one computer or two sharing
-/// a folder, cannot pick the same name.
 /// The app that was in front when the capture or the recording began, for file names
 /// (`Config::file_names` 2): each system's host says it; empty when not known.
 static APP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -593,14 +606,29 @@ pub fn name_now(kind: u8, prefix: &str, app: &str) -> String {
 }
 
 pub fn reserve(dir: &std::path::Path, prefix: &str, ext: &str) -> PathBuf {
-    // (by the date, or by the app and the date: that name, or "(2)", "(3)"... when it is taken)
-    let kind = crate::config::get().file_names;
+    next_path(dir, prefix, ext, crate::config::get().file_names)
+}
+
+/// Check availability for a useful suggested name. Only the final move claims it.
+/// A zero-byte file can belong to somebody else, even if we created one here earlier.
+pub fn automatic(dir: &std::path::Path, prefix: &str, ext: &str, kind: u8) -> SavePath {
+    SavePath { path: next_path(dir, prefix, ext, kind), chosen: false }
+}
+
+fn next_path(dir: &std::path::Path, prefix: &str, ext: &str, kind: u8) -> PathBuf {
+    let try_name = |p: &std::path::Path| -> std::io::Result<()> {
+        if p.try_exists()? {
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        } else {
+            Ok(())
+        }
+    };
     if kind != 0 {
         let app = APP.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let base = name_now(kind, prefix, &app);
         for n in 1..100u32 {
             let p = dir.join(if n == 1 { format!("{base}.{ext}") } else { format!("{base} ({n}).{ext}") });
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            match try_name(&p) {
                 Ok(_) => return p,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return p,
@@ -609,7 +637,7 @@ pub fn reserve(dir: &std::path::Path, prefix: &str, ext: &str) -> PathBuf {
     }
     for _ in 0..50 {
         let p = dir.join(numbered(dir, prefix, ext));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+        match try_name(&p) {
             Ok(_) => return p,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             // (the folder cannot be written: the save that follows says so)
@@ -621,7 +649,7 @@ pub fn reserve(dir: &std::path::Path, prefix: &str, ext: &str) -> PathBuf {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     for n in 0..1000u32 {
         let p = dir.join(format!("{prefix} {secs}-{n}.{ext}"));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+        match try_name(&p) {
             Ok(_) => return p,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return p,
@@ -642,82 +670,142 @@ pub fn part_name(dir: &std::path::Path, head: &str, tail: &str) -> PathBuf {
 /// (Up to 2.6.3 the number was a short one.)
 pub fn part_of(name: &str, head: &str, tails: &[&str]) -> Option<u32> {
     let (pid, rest) = name.strip_prefix(head)?.split_once('-')?;
+    // Neither a sign nor a leading zero can come from a process number we wrote.
+    if pid.starts_with('0') || !pid.bytes().all(|b| b.is_ascii_digit()) { return None; }
     let n = rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len());
     let ours = (1..=16).contains(&n) && tails.iter().any(|t| rest[n..].eq_ignore_ascii_case(t));
     pid.parse().ok().filter(|_| ours)
 }
 
-/// Lets go of the name `to`: the file that `reserve` made to hold it goes, as long as it is empty.
-/// One that anybody has put something into since, or is writing, stays.
-pub fn free(to: &std::path::Path) {
-    let mut look = std::fs::OpenOptions::new();
-    look.read(true);
-    #[cfg(windows)]
-    {
-        // (FILE_SHARE_READ | FILE_SHARE_DELETE: while it is looked at nobody can write into it)
-        std::os::windows::fs::OpenOptionsExt::share_mode(&mut look, 1 | 4);
+// When a scanner prevents the move, copy beside the destination. Until
+// the last move the final name is never ours, even to clean up on failure.
+fn copy_locked(to: &std::path::Path, write: impl FnOnce(&mut std::fs::File) -> bool) -> bool {
+    let Some(dir) = to.parent() else { return false };
+    let tmp = part_name(dir, ".Skyshot copy ", ".part");
+    let Ok(mut new) = std::fs::File::create_new(&tmp) else { return false };
+    let whole = write(&mut new);
+    drop(new);
+    if whole && crate::rec::move_new(&tmp, to) {
+        return true;
     }
-    let held = look.open(to);
-    if held.as_ref().ok().and_then(|f| f.metadata().ok()).is_some_and(|m| m.is_file() && m.len() == 0) {
-        let _ = std::fs::remove_file(to);
-    }
+    let _ = std::fs::remove_file(tmp);
+    false
 }
 
-/// The finished film `part`, out of its hidden file and under its own name `to`, in place of the
-/// empty file that reserved the name; where it is then. Another file that took the name meanwhile
-/// is never touched. Waits a little for a virus scanner that looks at the new file; copies it
-/// when it cannot be moved.
+/// The final move claims the name. Even a zero-length file there belongs to someone else.
 pub fn settle(part: &std::path::Path, to: &std::path::Path) -> PathBuf {
     use crate::rec::move_new;
     if !part.exists() {
-        return to.to_path_buf();
+        // The writer never made its file, or lost it. The name may be taken.
+        return part.to_path_buf();
     }
     crate::rec::set_hidden(part, false);
-    let taken = || std::fs::metadata(to).is_ok_and(|m| m.len() > 0);
+    let taken = || to.exists();
     for _ in 0..20 {
         if taken() {
             break;
         }
-        free(to);
         if move_new(part, to) {
             return to.to_path_buf();
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    // (a copy counts only when it is whole)
-    if let Ok(mut new) = std::fs::OpenOptions::new().write(true).create_new(true).open(to) {
-        let whole = std::fs::File::open(part).and_then(|mut f| Ok(std::io::copy(&mut f, &mut new)? == f.metadata()?.len())).unwrap_or(false) && new.sync_all().is_ok();
-        drop(new);
-        let _ = std::fs::remove_file(if whole { part } else { to });
-        if whole {
-            return to.to_path_buf();
+    if !taken() {
+        if let Ok(mut input) = std::fs::File::open(part) {
+            if copy_locked(to, |new| copy_film(&mut input, new).is_ok()) {
+                retire_source(&input, part);
+                return to.to_path_buf();
+            }
         }
     }
     // Neither: another program holds the name. The film goes whole under another name beside it
-    // ("Recording 5 (2).mp4"), and the empty file that held the name goes if it can. Failing that
+    // ("Recording 5 (2).mp4"), leaving even an empty file alone. Failing that
     // too, the film stays where it is, no longer hidden, and that is where it is said to be.
     let stem = to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = to.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     for n in 2..50 {
         let other = to.with_file_name(format!("{stem} ({n}){ext}"));
         if move_new(part, &other) {
-            free(to);
             return other;
         }
     }
     part.to_path_buf()
 }
 
-/// Writes a picture's file (`data`, None when it could not be packed) to `path`, whole or not
-/// at all. False when it was not written: then the empty file that `reserve` made to hold the
-/// name goes again, or every failed save left an empty "Screenshot 7.png" behind. (Only an
-/// empty one: a file the save dialog chose keeps whatever it held.)
-pub fn write_file(path: &std::path::Path, data: Option<&[u8]>) -> bool {
-    let ok = data.map(|d| crate::config::write_safely(path, d)).unwrap_or(false);
-    if !ok && std::fs::metadata(path).map(|m| m.is_file() && m.len() == 0).unwrap_or(false) {
-        let _ = std::fs::remove_file(path);
+/// A name obtained from the save dialog can replace its old contents. An
+/// automatic save needs a free name at the moment of the move.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub struct SavePath {
+    path: PathBuf,
+    chosen: bool,
+}
+
+impl std::ops::Deref for SavePath {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.path
     }
-    ok
+}
+
+impl AsRef<std::path::Path> for SavePath {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+/// Whether a file of that name is one Skyshot wrote for a drag ("Screenshot", the moment in
+/// milliseconds, ".png"): only those are ever taken away.
+pub(crate) fn drag_owned(name: &str) -> bool {
+    name.strip_prefix("Screenshot ").and_then(|n| n.strip_suffix(".png")).is_some_and(|n| (13..=20).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Takes away the PNGs of earlier drags in `dir` older than `age` seconds (what took them has
+/// long read them), and nothing else that is there.
+pub(crate) fn drag_sweep(dir: &std::path::Path, age: u64) -> bool {
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
+    let Ok(list) = std::fs::read_dir(dir) else { return false };
+    let mut done = true;
+    for entry in list {
+        let Ok(e) = entry else { done = false; continue };
+        if !e.file_name().to_str().is_some_and(drag_owned) { continue; }
+        if !e.file_type().is_ok_and(|t| t.is_file()) { done = false; continue; }
+        // Removal also covers the most recent drag, even if the clock changed.
+        if age == 0 || e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > age) {
+            done &= std::fs::remove_file(e.path()).is_ok();
+        }
+    }
+    done
+}
+
+pub fn drag_png(dir: &std::path::Path, png: Vec<u8>) -> Option<(PathBuf, Vec<u8>)> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    std::fs::create_dir_all(dir).ok()?;
+    if !dir.symlink_metadata().ok()?.is_dir() { return None; }
+    drag_sweep(dir, 86_400);
+    drag_at(dir, stamp, &png).map(|path| (path, png))
+}
+
+// Two drags can have the same clock reading. Neither can replace the first file.
+fn drag_at(dir: &std::path::Path, stamp: u128, png: &[u8]) -> Option<PathBuf> {
+    for offset in 0..100 {
+        let path = dir.join(format!("Screenshot {}.png", stamp + offset));
+        if path.try_exists().ok()? { continue; }
+        if crate::config::write_whole(&path, png, false) { return Some(path); }
+        if !path.try_exists().ok()? { break; }
+    }
+    None
+}
+
+/// A card can carry a real file or a picture that needs a temporary PNG.
+pub fn drag_source(file: Option<PathBuf>, make: impl FnOnce() -> Option<(PathBuf, Vec<u8>)>) -> Option<(PathBuf, Option<Vec<u8>>)> {
+    if let Some(path) = file {
+        return path.is_file().then_some((path, None));
+    }
+    make().map(|(p, png)| (p, Some(png)))
+}
+
+pub fn write_file(to: &SavePath, data: Option<&[u8]>) -> bool {
+    data.is_some_and(|d| crate::config::write_whole(to, d, to.chosen))
 }
 
 /// What the save dialog came to.
@@ -746,7 +834,7 @@ pub enum Unplaced {
 /// in that folder with that name filled in). None when the dialog was cancelled, or when a
 /// portable copy's own folder cannot be made (that is said here).
 /// `owner` is the window the dialog belongs to (0 for none).
-pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<PathBuf> {
+pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<SavePath> {
     match place(videos, prefix, ext, owner) {
         Ok(p) => Some(p),
         Err(Unplaced::Unavailable(dir)) => {
@@ -758,7 +846,7 @@ pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<Pat
 }
 
 /// `target`, saying why there is no place.
-pub fn place(videos: bool, prefix: &str, ext: &str, owner: isize) -> Result<PathBuf, Unplaced> {
+pub fn place(videos: bool, prefix: &str, ext: &str, owner: isize) -> Result<SavePath, Unplaced> {
     let ask_save = crate::config::get().ask_save;
     if let Some((title, line)) = elsewhere(videos) {
         crate::notify(title, &line);
@@ -772,12 +860,12 @@ pub fn place(videos: bool, prefix: &str, ext: &str, owner: isize) -> Result<Path
     if ask_save {
         let name = numbered(&dir, prefix, ext);
         match save_dialog(&dir, &name, ext, owner) {
-            Saved::To(p) => Ok(p),
+            Saved::To(path) => Ok(SavePath { path, chosen: true }),
             Saved::Cancelled => Err(Unplaced::Cancelled),
             Saved::Failed => Err(Unplaced::NoDialog),
         }
     } else {
-        Ok(reserve(&dir, prefix, ext))
+        Ok(automatic(&dir, prefix, ext, crate::config::get().file_names))
     }
 }
 
@@ -803,10 +891,17 @@ pub fn begin_film(ext: &str) -> PathBuf {
     reserve(&videos_dir(), "Recording", ext)
 }
 
-/// What is said of the last recording's folder once it is saved, once. (Asked where each file
-/// goes, the person chose the place.)
+const KEPT: &str = "The recording was kept here.";
+
+pub fn recording_title(usual: &'static str) -> &'static str {
+    let note = FILM_ELSEWHERE.take();
+    let kept = note.as_ref().is_some_and(|(title, _)| *title == KEPT);
+    FILM_ELSEWHERE.set(note);
+    if kept && usual != crate::ui::thumb::EARLY { "Recording kept" } else { usual }
+}
+
 pub fn film_elsewhere() -> Option<(&'static str, String)> {
-    FILM_ELSEWHERE.take().filter(|_| !crate::config::get().ask_save)
+    FILM_ELSEWHERE.take().filter(|(title, _)| *title == KEPT || !crate::config::get().ask_save)
 }
 
 /// Says that a portable copy's own folder `dir` cannot be made, so nothing was put there.
@@ -817,6 +912,24 @@ pub fn unavailable(dir: &std::path::Path) {
 
 fn unavailable_words(dir: &std::path::Path) -> (&'static str, String) {
     ("Can't write to Skyshot data", format!("{} could not be made, so nothing was saved there. Choose a folder in Settings.", dir.display()))
+}
+
+/// A quick capture has no editor to return to when the save window closes.
+pub fn unsaved_capture(why: &Unplaced, show: impl FnOnce(&'static str)) {
+    if let Some((title, words)) = no_place(why) {
+        crate::sound::play(crate::sound::Sound::Error);
+        crate::notify(title, &words);
+        show(crate::ui::thumb::NOT_SAVED);
+    } else {
+        show("Not saved");
+    }
+}
+
+#[test]
+fn cancelling_save_only_returns_the_picture_without_an_error() {
+    let mut label = None;
+    unsaved_capture(&Unplaced::Cancelled, |text| label = Some(text));
+    assert_eq!(label, Some("Not saved"));
 }
 
 /// "Full screen" has no overlay that keeps its picture: what is said (a title and a text) when
@@ -830,16 +943,31 @@ pub fn no_place(why: &Unplaced) -> Option<(&'static str, String)> {
     }
 }
 
-/// A recording is written into the recordings folder as it goes. With "Ask where to save each
-/// file" on, the finished file is moved to where the save dialog says. Cancelling the dialog
-/// means the recording is not wanted: it is deleted. (A dialog that failed is not a cancel:
-/// the recording stays in the folder.) Returns where the file is now, or None when it was
-/// thrown away.
+/// The file is already complete. Cancelling changes only where to keep it.
 pub fn ask_where_recording(path: PathBuf) -> Option<PathBuf> {
     if !crate::config::get().ask_save {
         return Some(path);
     }
     ask_where(path, |dir, name, ext| save_dialog(dir, name, ext, 0))
+}
+
+// A file can be moved while locked. Keep the handle so even a replacement of
+// the same length under the same waiting name is not used for Save or Cancel.
+fn same_film(a: &std::fs::File, b: &std::fs::File) -> bool {
+    #[cfg(windows)]
+    let id = |file: &std::fs::File| unsafe {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        (GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0)
+            .then_some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    };
+    #[cfg(target_os = "macos")]
+    let id = |file: &std::fs::File| {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    };
+    id(a).is_some_and(|first| id(b) == Some(first))
 }
 
 /// `ask_where_recording`, `ask` being the dialog: the folder it opens in, the name filled in and
@@ -853,24 +981,30 @@ fn ask_where(path: PathBuf, ask: impl FnOnce(&std::path::Path, &str, &str) -> Sa
     // (a name of its own each time: a recording left waiting by a dialog that never came
     // back, with the same name, was written over by the next one)
     let held = dir.join(format!(".{name}.{:016x}{WAITING_TAIL}", u64::from_le_bytes(crate::sync::proto::random())));
-    let parked = std::fs::rename(&path, &held).is_ok();
+    let asked = std::fs::File::open(&path).ok()?;
+    let _ = asked.try_lock();
+    let parked = crate::rec::move_new(&path, &held);
     let from = if parked { held } else { path.clone() };
     // (its own name back, when it waited under another: never over a file that took the name
     // meanwhile, such as the next recording)
     let back = || if parked { put_back(&from, &path).unwrap_or(from.clone()) } else { from.clone() };
     // (held locked while it is asked about: another Skyshot that starts now leaves it alone,
     // `put_waiting_back`)
-    let asked = std::fs::File::open(&from).ok().filter(|f| f.try_lock().is_ok());
     let said = ask(&dir, &name, &ext);
+    if !same_film(&asked, &std::fs::File::open(&from).ok()?) {
+        return None;
+    }
     drop(asked);
     match said {
         // (the folder and name it had: as putting it back)
         Saved::To(to) if to == path && parked => Some(back()),
         Saved::To(to) if to != from && (std::fs::rename(&from, &to).is_ok() || copy_whole(&from, &to)) => Some(to),
-        Saved::Cancelled if std::fs::remove_file(&from).is_ok() || !from.exists() => None,
-        // (the dialog failed, or it could not go where it was sent, or not be deleted: it stays
-        // in its folder under its own name, or where it waited, and the note says where)
-        Saved::To(_) | Saved::Cancelled | Saved::Failed => Some(back()),
+        Saved::To(_) | Saved::Cancelled | Saved::Failed => {
+            let at = back();
+            if !at.is_file() { return None; }
+            FILM_ELSEWHERE.set(Some((KEPT, at.to_string_lossy().into_owned())));
+            Some(at)
+        }
     }
 }
 
@@ -882,9 +1016,19 @@ const WAITING_TAIL: &str = ".saving";
 fn waiting_in(dir: &std::path::Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + use<'_> {
     let own = |file: &str| {
         let (name, n) = file.strip_prefix('.')?.strip_suffix(WAITING_TAIL)?.rsplit_once('.')?;
-        (!name.is_empty() && n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit())).then(|| dir.join(name))
+        if name.contains([':', '/', '\\']) || n.len() != 16 || !n.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let film = name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && (ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("gif")));
+        // A prepared recording can still have its working name if the move failed.
+        #[cfg(windows)]
+        let film = film || crate::rec::is_part(name);
+        film.then(|| dir.join(name))
     };
-    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(move |e| Some((e.path(), own(e.file_name().to_str()?)?)))
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(move |e| {
+        let target = own(e.file_name().to_str()?)?;
+        e.file_type().ok()?.is_file().then(|| (e.path(), target))
+    })
 }
 
 /// Whether a recording waits in `dir` for its save dialog.
@@ -897,13 +1041,15 @@ pub fn any_waiting(dir: &std::path::Path) -> bool {
 /// back under its own name (or the next free one beside it): where each is now, and whether it
 /// `plays`. One that a Skyshot still asks about is locked, and stays.
 pub fn put_waiting_back(dir: &std::path::Path, plays: impl Fn(&std::path::Path) -> bool) -> Vec<(PathBuf, bool)> {
+    // A large restored directory must not make startup inspect every film at once.
+    // Files beyond this round stay in place for the next start.
+    const BATCH: usize = 64;
     let mut films = Vec::new();
-    for (from, path) in waiting_in(dir).collect::<Vec<_>>() {
-        let asked = || std::fs::File::open(&from).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
-        if asked() {
-            continue;
-        }
+    for (from, path) in waiting_in(dir).take(BATCH).collect::<Vec<_>>() {
+        let Ok(held) = std::fs::File::open(&from) else { continue };
+        if held.try_lock().is_err() { continue; }
         if let Some(at) = put_back(&from, &path) {
+            drop(held);
             let plays = plays(&at);
             films.push((at, plays));
         }
@@ -917,23 +1063,18 @@ pub fn put_waiting_back(dir: &std::path::Path, plays: impl Fn(&std::path::Path) 
 fn put_back(from: &std::path::Path, path: &std::path::Path) -> Option<PathBuf> {
     let stem = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    // Move in one step so there is no placeholder to replace or to clean up.
     let mut to = path.to_path_buf();
-    for n in 2..=100 {
-        // (the name is taken by making an empty file there, which fails when one exists:
-        // then the recording is moved onto its own empty file, and onto nothing else)
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
-            Ok(reserved) => {
-                // (closed first: not every disk lets a file be moved onto one that is open)
-                drop(reserved);
-                if std::fs::rename(from, &to).is_ok() {
-                    return Some(to);
-                }
-                let _ = std::fs::remove_file(&to);
-                return None;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => to = path.with_file_name(format!("{stem} ({n}){ext}")),
-            Err(_) => return None,
+    // A folder shared with another writer must not keep startup busy forever.
+    const ATTEMPTS: u32 = 1000;
+    for n in 2..=ATTEMPTS + 1 {
+        if crate::rec::move_new(from, &to) {
+            return Some(to);
         }
+        if !to.exists() {
+            return None;
+        }
+        to = path.with_file_name(format!("{stem} ({n}){ext}"));
     }
     None
 }
@@ -941,18 +1082,36 @@ fn put_back(from: &std::path::Path, path: &std::path::Path) -> Option<PathBuf> {
 /// Copies a file to another disk: into a temporary file beside the place it goes, then put
 /// in place; only then is the original removed. A failure halfway leaves both as they were.
 fn copy_whole(from: &std::path::Path, to: &std::path::Path) -> bool {
-    // (a name of its own beside the place it goes, so that no file already there is touched)
-    let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let part = to.with_file_name(format!(".{name}.{:016x}.part", u64::from_le_bytes(crate::sync::proto::random())));
-    // (opened for writing to be put on the disk: Windows refuses that through a read-only handle)
-    let on_disk = |p: &std::path::Path| std::fs::OpenOptions::new().write(true).open(p).and_then(|f| f.sync_all()).is_ok();
-    let ok = std::fs::copy(from, &part).is_ok() && on_disk(&part) && std::fs::rename(&part, to).is_ok();
-    if !ok {
-        let _ = std::fs::remove_file(&part);
-        return false;
+    let part = crate::config::writing_beside(to);
+    let Ok(mut out) = std::fs::File::create_new(&part) else { return false };
+    let input = std::fs::File::open(from).and_then(|mut input| {
+        copy_film(&mut input, &mut out)?;
+        Ok(input)
+    });
+    drop(out);
+    if let Ok(source) = input {
+        if std::fs::rename(&part, to).is_ok() {
+            retire_source(&source, from);
+            return true;
+        }
     }
-    let _ = std::fs::remove_file(from);
-    true
+    let _ = std::fs::remove_file(&part);
+    false
+}
+
+fn copy_film(input: &mut std::fs::File, out: &mut std::fs::File) -> std::io::Result<()> {
+    let size = input.metadata()?.len();
+    if std::io::copy(input, out)? != size || input.metadata()?.len() != size {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    out.sync_all()
+}
+
+// A long copy can outlive the original name. Leave an uncertain source alone.
+fn retire_source(input: &std::fs::File, from: &std::path::Path) {
+    if std::fs::File::open(from).is_ok_and(|f| same_film(input, &f)) {
+        let _ = std::fs::remove_file(from);
+    }
 }
 
 fn chosen(dir: &str) -> Option<PathBuf> {
@@ -964,6 +1123,9 @@ fn chosen(dir: &str) -> Option<PathBuf> {
         return None;
     }
     let p = PathBuf::from(dir);
+    if !p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir) {
+        return None;
+    }
     std::fs::create_dir_all(&p).ok().map(|_| p)
 }
 
@@ -1005,19 +1167,263 @@ fn place_of(chosen_dir: &str, videos: bool) -> Result<PathBuf, PathBuf> {
 mod tests {
     use super::*;
 
-    /// A save that fails leaves no empty "Screenshot N.png" behind: the file `reserve` made to
-    /// hold the name goes again. A save that works writes the file whole, and a file that
-    /// already held something keeps it when the save fails.
+    #[test]
+    fn long_names_work_for_whole_pictures_and_films() {
+        let dir = folder("long names");
+        let name = "a".repeat(238);
+        let shot = dir.join(format!("字-{name}.png"));
+        let film = dir.join(format!("Č-{name}.mp4"));
+        let source = dir.join("source.mp4");
+        std::fs::write(&shot, b"old").unwrap();
+        std::fs::write(&film, b"old").unwrap();
+        std::fs::write(&source, b"film").unwrap();
+        let picture = crate::config::write_safely(&shot, b"picture");
+        let copied = copy_whole(&source, &film);
+        assert!(picture && copied, "picture {picture}, film {copied}");
+        assert_eq!(std::fs::read(&shot).unwrap(), b"picture");
+        assert_eq!(std::fs::read(&film).unwrap(), b"film");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn an_automatic_movie_save_leaves_an_empty_neighbours_file_alone() {
+        let dir = folder("neighbour");
+        let part = dir.join("film.part");
+        let to = reserve(&dir, "Recording", "mp4");
+        let _ = std::fs::remove_file(&to);
+        std::fs::File::create_new(&to).unwrap();
+        std::fs::write(&part, b"movie").unwrap();
+        let at = settle(&part, &to);
+        assert_ne!(at, to);
+        assert_eq!(std::fs::read(&at).unwrap(), b"movie");
+        assert_eq!(std::fs::read(&to).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_automatic_picture_save_leaves_even_an_empty_replacement_alone() {
+        let dir = folder("another empty file");
+        for data in [Some(b"our picture".as_slice()), None] {
+            let file = automatic(&dir, "Screenshot", "pdf", 0);
+            let _ = std::fs::remove_file(&file);
+            std::fs::File::create_new(&file).unwrap();
+            assert!(!write_file(&file, data));
+            assert_eq!(std::fs::read(&file).unwrap(), b"");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_replacement_during_a_film_copy_is_not_the_source_to_remove() {
+        let dir = folder("source changed");
+        let (source, to) = (dir.join("source.mp4"), dir.join("copy.mp4"));
+        std::fs::write(&source, b"ours").unwrap();
+        let mut input = std::fs::File::open(&source).unwrap();
+        assert!(copy_locked(&to, |new| {
+            std::fs::rename(&source, dir.join("moved.mp4")).unwrap();
+            std::fs::write(&source, b"else").unwrap();
+            copy_film(&mut input, new).is_ok()
+        }));
+        retire_source(&input, &source);
+        assert_eq!(std::fs::read(&to).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&source).unwrap(), b"else");
+        assert_eq!(std::fs::read(dir.join("moved.mp4")).unwrap(), b"ours");
+    }
+
+    #[test]
+    fn a_renamed_recording_does_not_give_its_replacement_to_the_save_dialog() {
+        for cancel in [false, true] {
+            let dir = folder(if cancel { "cancel after move" } else { "save after move" });
+            let original = dir.join("Recording 1.mp4");
+            let moved = dir.join("moved.mp4");
+            let to = dir.join("target.mp4");
+            std::fs::write(&original, b"ours").unwrap();
+            std::fs::write(&to, b"keep").unwrap();
+            let mut replacement = PathBuf::new();
+            let result = ask_where(original, |dir, _, _| {
+                replacement = waiting_in(dir).next().unwrap().0;
+                std::fs::rename(&replacement, &moved).unwrap();
+                std::fs::write(&replacement, b"else").unwrap();
+                if cancel { Saved::Cancelled } else { Saved::To(to.clone()) }
+            });
+            assert!(result.is_none(), "{result:?}");
+            assert_eq!(std::fs::read(moved).unwrap(), b"ours");
+            assert_eq!(std::fs::read(to).unwrap(), b"keep");
+            assert_eq!(std::fs::read(replacement).unwrap(), b"else");
+        }
+    }
+
+    #[test]
+    fn the_location_of_a_kept_film_does_not_hide_a_full_disk() {
+        use crate::ui::{recpill::saved_note, thumb::EARLY};
+        FILM_ELSEWHERE.set(Some((KEPT, "Recording.mp4".into())));
+        let card = recording_title(EARLY);
+        let note = saved_note(crate::steady::Why::DiskFull, None).unwrap();
+        assert_eq!(card, EARLY);
+        assert!(note.0.contains("disk") || note.1.contains("disk"));
+        assert!(note.1.contains("Recording.mp4"));
+    }
+
+    #[test]
+    fn keeping_a_film_also_reports_a_missing_sound_track() {
+        use crate::ui::recpill::{saved_note, SOUND_MIC_LOST};
+        let dir = folder("sound when kept");
+        let film = dir.join("Recording 2.mp4");
+        std::fs::write(&film, b"finished").unwrap();
+        let kept = ask_where(film.clone(), |_, _, _| Saved::Failed).unwrap();
+        let (title, line) = saved_note(crate::steady::Why::Fine, Some(SOUND_MIC_LOST)).unwrap();
+        assert!(title.contains(SOUND_MIC_LOST.0), "{title}");
+        assert_eq!(std::path::Path::new(&line), kept);
+        assert!(film_elsewhere().is_none());
+    }
+
+    #[test]
+    fn cancelling_a_finished_recording_keeps_the_file_and_reports_its_folder() {
+        let dir = folder("cancel-save");
+        for ext in ["mp4", "gif"] {
+            let film = dir.join(format!("Recording 1.{ext}"));
+            std::fs::write(&film, b"finished").unwrap();
+            let kept = ask_where(film.clone(), |_, _, _| Saved::Cancelled);
+            assert_eq!(kept.as_ref(), Some(&film));
+            assert_eq!(std::fs::read(&film).unwrap(), b"finished");
+            assert_eq!(recording_title("Saved"), "Recording kept");
+            assert_eq!(film_elsewhere().unwrap().1, film.to_string_lossy());
+            assert_eq!(recording_title("Saved"), "Saved");
+            assert!(film_elsewhere().is_none());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_drags_at_one_instant_keep_both_files_and_leave_neighbours_alone() {
+        let dir = folder("drags at once");
+        let mine = dir.join("Screenshot 1.png");
+        std::fs::write(&mine, b"my file").unwrap();
+        let stamp = 1_750_000_000_000;
+        let a = drag_at(&dir, stamp, b"first").unwrap();
+        let b = drag_at(&dir, stamp, b"second").unwrap();
+        assert_eq!(std::fs::read(a).unwrap(), b"first");
+        assert_eq!(std::fs::read(b).unwrap(), b"second");
+        assert!(drag_sweep(&dir, 0));
+        assert_eq!(std::fs::read(mine).unwrap(), b"my file");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn missing_attachments_are_never_replaced_by_preview_pixels() {
+        let dir = folder("missing attachment");
+        for ext in ["gif", "mp4", "pdf"] {
+            let file = dir.join(format!("gone.{ext}"));
+            assert!(drag_source(Some(file.clone()), || panic!("exported the preview")).is_none());
+            std::fs::write(&file, b"saved").unwrap();
+            assert_eq!(drag_source(Some(file.clone()), || None), Some((file, None)));
+        }
+        assert!(drag_source(Some(dir), || None).is_none());
+    }
+
+    #[test]
+    #[ignore = "cargo test --release seeded_save -- --ignored --test-threads=1"]
+    fn seeded_save_with_late_writers_and_a_disappearing_folder() {
+        let root = folder("save collisions");
+        let dir = root.join("here");
+        let gone = root.join("away");
+        std::fs::create_dir(&dir).unwrap();
+        for n in crate::samples(0x54ae_0117).take(2048) {
+            let to = SavePath { path: dir.join(format!("{}.png", n % 29)), chosen: false };
+            let mine = n.to_le_bytes();
+            let other = &b"other"[..if n & 8 == 0 { 0 } else { 5 }];
+            let missing = n & 3 == 0;
+            let failed = n & 16 != 0;
+            let busy = n & 32 != 0;
+            if busy { std::fs::write(&to, other).unwrap(); }
+            if missing { std::fs::rename(&dir, &gone).unwrap(); }
+            let saved = write_file(&to, (!failed).then_some(&mine));
+            if missing { std::fs::rename(&gone, &dir).unwrap(); }
+            assert_eq!(saved, !(missing || failed || busy), "case {n}");
+            if busy || saved {
+                assert_eq!(std::fs::read(&to).unwrap(), if busy { other } else { &mine }, "case {n}");
+                std::fs::remove_file(&to).unwrap();
+            }
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "case {n}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn seeded_recovery_recognises_only_written_process_numbers() {
+        let head = ".Skyshot trim ";
+        for v in crate::samples(0x58c2_b5a1).take(4096) {
+            let name = |pid: &str| format!("{head}{pid}-{v:016x}.mp4");
+            let read = |pid: &str| part_of(&name(pid), head, &[".mp4"]);
+            assert_eq!(read(&v.to_string()), Some(v));
+            assert_eq!(read(&format!("+{v}")), None);
+            assert_eq!(read(&format!("0{v}")), None);
+            assert_eq!(read("0"), None);
+        }
+    }
+
+    #[test]
+    fn a_save_folder_must_stand_on_its_own() {
+        let d = folder("chosen folder");
+        let ours = d.join("Mine");
+        let other = d.join("Other");
+        assert_eq!(chosen(&ours.to_string_lossy()), Some(ours.clone()));
+        assert!(chosen(&ours.join("..").join("Other").to_string_lossy()).is_none());
+        assert!(!other.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn recovery_can_use_the_hundredth_name() {
+        let d = folder("many copies");
+        let held = d.join(".shot.mp4.0123456789abcdef.saving");
+        std::fs::write(&held, b"mine").unwrap();
+        let original = d.join("shot.mp4");
+        std::fs::write(&original, b"theirs").unwrap();
+        for n in 2..100 {
+            std::fs::write(d.join(format!("shot ({n}).mp4")), b"theirs").unwrap();
+        }
+        let restored = put_waiting_back(&d, |_| true);
+        assert_eq!(restored, [(d.join("shot (100).mp4"), true)], "left a recoverable film behind");
+        assert_eq!(std::fs::read(&restored[0].0).unwrap(), b"mine");
+        assert_eq!(std::fs::read(original).unwrap(), b"theirs");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_automatic_save_cannot_overwrite_a_reused_name() {
+        let d = folder("save collision");
+        let path = automatic(&d, "Screenshot", "png", 0);
+        std::fs::write(&path, b"another file").unwrap();
+        let ok = write_file(&path, Some(b"our picture"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"another file", "an automatic save replaced another file");
+        assert!(!ok);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_failed_save_cannot_delete_an_empty_file_chosen_in_the_dialog() {
+        let d = folder("save chosen");
+        let path = SavePath { path: d.join("chosen.png"), chosen: true };
+        std::fs::write(&path, []).unwrap();
+        let failed = !write_file(&path, None);
+        let kept = path.exists();
+        let replaced = write_file(&path, Some(b"our picture"));
+        assert!(failed && kept, "a failed save removed an existing empty file");
+        assert!(replaced && std::fs::read(&path).unwrap() == b"our picture");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn a_failed_save_leaves_no_empty_file() {
         let d = std::env::temp_dir().join(format!("skyshot-reserve-tests-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let p = reserve(&d, "Screenshot", "png");
-        assert!(p.exists(), "reserve holds the name with an empty file");
+        let p = automatic(&d, "Screenshot", "png", 0);
+        assert!(!p.exists(), "the name belongs to no one until the move");
         assert!(!write_file(&p, None));
         assert!(!p.exists(), "a failed save left the empty file behind");
-        let p = reserve(&d, "Screenshot", "png");
+        let p = automatic(&d, "Screenshot", "png", 0);
         assert!(write_file(&p, Some(b"picture")));
         assert_eq!(std::fs::read(&p).unwrap(), b"picture");
         assert!(!write_file(&p, None));
@@ -1101,11 +1507,47 @@ mod tests {
         assert!(lo.unwrap().len() < hi.unwrap().len());
     }
 
+    #[test]
+    fn a_locked_film_copy_never_claims_or_removes_a_later_file() {
+        use std::io::Write;
+        let dir = folder("late film");
+        let to = dir.join("Recording.mp4");
+        for finish in [false, true] {
+            let saved = copy_locked(&to, |file| {
+                file.write_all(b"recording").unwrap();
+                // A sync client takes the name while the last block is on its way.
+                if to.exists() { std::fs::rename(&to, dir.join("moved.mp4")).unwrap(); }
+                std::fs::write(&to, b"other").unwrap();
+                finish
+            });
+            assert_eq!(std::fs::read(&to).unwrap_or_default(), b"other");
+            assert!(!saved);
+            std::fs::remove_file(&to).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
     fn folder(name: &str) -> PathBuf {
         let d = crate::config::dir().join(name);
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn waiting_films_are_recovered_in_bounded_rounds() {
+        let dir = folder("waiting films");
+        for i in 0..65u8 {
+            std::fs::write(dir.join(format!(".Recording {i}.mp4.{i:016x}.saving")), [i]).unwrap();
+        }
+        let first = put_waiting_back(&dir, |_| true);
+        assert_eq!(first.len(), 64);
+        assert_eq!(waiting_in(&dir).count(), 1);
+        assert_eq!(put_waiting_back(&dir, |_| true).len(), 1);
+        for i in 0..65u8 {
+            assert_eq!(std::fs::read(dir.join(format!("Recording {i}.mp4"))).unwrap(), [i]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1134,6 +1576,29 @@ mod tests {
         std::fs::write(&from, b"third").unwrap();
         assert_eq!(put_back(&from, &path), Some(d.join("Recording 1 (3).mp4")));
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    }
+
+    #[test]
+    fn recovery_leaves_unrelated_files_and_folders_alone() {
+        let d = folder("waiting, other files");
+        let note = d.join(".notes.txt.0123456789abcdef.saving");
+        let folder = d.join(".Recording 9.mp4.0123456789abcdef.saving");
+        std::fs::write(&note, b"other program").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let gif = d.join(".My work 1.GIF.fedcba9876543210.saving");
+        std::fs::write(&gif, b"gif").unwrap();
+        let ready = put_waiting_back(&d, |_| true);
+        assert_eq!(ready, [(d.join("My work 1.GIF"), true)]);
+        assert!(note.is_file() && folder.is_dir() && !d.join("notes.txt").exists());
+        #[cfg(windows)]
+        assert!(!any_waiting(&d));
+        #[cfg(windows)]
+        {
+            let film = ".Skyshot film 24-1b12af89c2345678.part";
+            std::fs::write(d.join(format!(".{film}.0011223344556677.saving")), b"only copy").unwrap();
+            assert_eq!(put_waiting_back(&d, |_| true), [(d.join(film), true)]);
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A film whose save dialog a sudden end took away (a crash, a log off, the power) has its
@@ -1187,12 +1652,11 @@ mod tests {
         let second = d.join("Recording 1 (2).mp4");
         assert_eq!(kept.as_ref(), Some(&second));
         assert_eq!((std::fs::read(&second).unwrap(), std::fs::read(&first).unwrap()), (vec![2], vec![3]));
-        assert_eq!(ask_where(first.clone(), |_, _, _| Saved::Cancelled), None);
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "nothing is left waiting");
+        assert_eq!(ask_where(first.clone(), |_, _, _| Saved::Cancelled), Some(first));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3, "nothing is left waiting");
     }
 
-    /// A finished film goes in place of the empty file that held its name, and of nothing else: a
-    /// file that took the name meanwhile stays as it is, and the film goes beside it.
+    /// Even an empty file may belong to someone else.
     #[test]
     fn a_finished_film_never_replaces_another_file() {
         let d = folder("settle");
@@ -1212,8 +1676,6 @@ mod tests {
         assert_eq!(settle(&part(4), &d.join("Film.mp4")), d.join("Film.mp4"));
         // (the name of a film is let go only while there is nothing in it)
         let empty = reserve(&d, "Recording", "mp4");
-        free(&empty);
-        free(&to);
         assert!(!empty.exists() && to.exists());
     }
 
@@ -1246,7 +1708,8 @@ mod tests {
         crate::config::update(|c| c.shots_dir = mine.to_string_lossy().to_string());
         assert_eq!(pictures_place(), Ok(mine.clone()));
         let p = place(false, "Screenshot", "png", 0).expect("a place");
-        assert_eq!(p, mine.join("Screenshot 1.png"));
+        assert_eq!(p.path, mine.join("Screenshot 1.png"));
+        assert!(!p.chosen);
         crate::config::update(|c| c.shots_dir = String::new());
         // (once the folder can be made, it is)
         std::fs::remove_file(&shots).unwrap();
@@ -1315,6 +1778,66 @@ mod tests {
             }
         }
         Image { w, h, px }
+    }
+
+    #[test]
+    fn seeded_crops_keep_their_pixels_through_a_png_and_a_copy() {
+        let img = screen_like(53, 35);
+        let shot = Shot { w: 53, h: 35, x: -53, y: -35, px: img.px };
+        for v in crate::samples(0x934d_56b2).take(2048) {
+            let (x, y) = ((v % 53) as i32, ((v >> 8) % 35) as i32);
+            let (r, b) = (x + 1 + ((v >> 16) % 40) as i32, y + 1 + (v >> 27) as i32);
+            let mut crop = crop(&shot, x, y, r, b, &[]).unwrap();
+            assert_eq!((crop.w, crop.h), ((r.min(53) - x) as u32, (b.min(35) - y) as u32));
+            for (row, bytes) in crop.px.chunks_exact(crop.w as usize * 4).enumerate() {
+                let start = ((row + y as usize) * 53 + x as usize) * 4;
+                assert_eq!(bytes, &shot.px[start..start + bytes.len()]);
+            }
+            if v & 1 == 1 {
+                for (i, p) in crop.px.chunks_exact_mut(4).enumerate() {
+                    p[3] = (v as u8).wrapping_add(i as u8);
+                }
+            }
+            let png = whole_png(&crop, v & 1 == 1);
+            let (back, clear) = decode_png_clear(&png).unwrap();
+            assert_eq!(back.px, crop.px, "case {v}");
+            assert_eq!(clear, crop.px.chunks_exact(4).any(|p| p[3] != 255));
+            assert_eq!(decode_png_flat(&png).unwrap().px, on_white(&crop).px);
+            // Lose the tail at a different byte in each picture, including inside IEND.
+            assert!(decode_png_clear(&png[..v as usize % png.len()]).is_none(), "accepted a cut PNG, case {v}");
+        }
+    }
+
+    #[test]
+    fn the_png_reader_bounds_the_canvas_before_allocating() {
+        assert!(canvas_fits(10_000, 15_000));
+        assert!(!canvas_fits(u32::MAX, u32::MAX));
+        let mut png = Vec::new();
+        let mut enc = png::Encoder::new(&mut png, 10_000, 15_001);
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header().unwrap().finish().ok();
+        let tiny = whole_png(&screen_like(1, 1), true);
+        // Reuse only the small file's data and end chunks.
+        png.truncate(33);
+        png.extend_from_slice(&tiny[33..]);
+        assert!(png_size(&png).is_none());
+    }
+
+    #[test]
+    #[ignore = "cargo test --release png_read_cost -- --ignored --nocapture"]
+    fn png_read_cost() {
+        let mut img = screen_like(3840, 2160);
+        for p in img.px.chunks_exact_mut(4).step_by(5) { p[3] = 128; }
+        let png = encode_png_clear_at(&img, 100).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..9 {
+            let start = std::time::Instant::now();
+            let back = decode_png_flat(&png).unwrap();
+            times.push(start.elapsed().as_micros());
+            assert_eq!(back.px.len(), img.px.len());
+        }
+        times.sort_unstable();
+        eprintln!("4K RGBA on white, median {} us, best {} us", times[4], times[0]);
     }
 
     /// A PNG packed as it was before `encode_rows`: the whole picture turned first, then packed
